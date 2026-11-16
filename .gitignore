@@ -149,3 +149,6 @@ runa_claude.cmd
 # IDPF Framework (managed by Praxis Hub Manager)
 .claude/.announce-ledger.jsonl
 .idpf-update-check.json
+
+# IDPF Framework (managed by Praxis Hub Manager)
+.claude/agents/idpf
