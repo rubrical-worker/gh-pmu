@@ -125,5 +125,16 @@
         "note": "Checks tests did not corrupt config files (ci.yml)."
       }
     ]
+  },
+  "worktrees": {
+    "sparse": {
+      "exclude": [
+        "PRD",
+        "Proposal",
+        "Releases",
+        "docs",
+        "testdata"
+      ]
+    }
   }
 }
