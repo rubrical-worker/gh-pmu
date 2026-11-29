@@ -1,5 +1,5 @@
 ---
-version: "v0.123.0"
+version: "v0.124.0"
 description: Create text-based or diagrammatic screen mockups, using the IDPF framework.
 argument-hint: "[#NN] [--from-image <path>] [--serve [{Name}]] [--port <N>] [--open] [--showcase] [--apply-decisions] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -67,15 +67,15 @@ Scan `Mockups/` and subdirectories before asking questions: list all `Mockups/{N
 
 ### Step 1b-ii: ASCII-Only Detection and Conversion Offer
 
-**Detection:** `AsciiScreens/` has files AND `Screens/` is empty or missing.
+**Detection:** `AsciiScreens/` has files AND `Screens/` holds no `.html` mockups (empty, missing, or only other files).
 
 **If ASCII-only detected,** use `AskUserQuestion`:
 - "This mockup set contains only ASCII mockups. Convert them to interactive mockups and create specs?"
-- **Yes, convert** — Generate `.drawio.svg` mockups from ASCII sources and create specs in `Specs/`
+- **Yes, convert** — Generate interactive `.html` mockups from ASCII sources and create specs in `Specs/`
 - **No, continue** — Skip conversion
 
 **If Yes:**
-1. For each ASCII mockup, generate `.drawio.svg` in `Screens/` using layout/element data from ASCII source
+1. For each ASCII mockup, generate `Screens/{Screen-Name}-mockup.html` from its layout/element data — the Step 2 **Interactive HTML mockup** format, themed via `paletteToCSS()` (load the palette as Step 1e describes; conversion runs before Step 1e)
 2. Create spec `Mockups/{Name}/Specs/{Screen-Name}.md` if missing
 3. Report: `"Converted {N} ASCII mockups. Created {M} screen specs."`
 4. Continue normal processing
@@ -117,10 +117,9 @@ If used: generate mockup per path implying a distinct screen state. Group by cat
 
 - "Interactive HTML mockups" → `Screens/` as `.html`
 - "ASCII/text mockups" → `AsciiScreens/`
-- "Interactive UI mockups (drawio.svg)" → `Screens/`
-- "Both ASCII + drawio.svg" → both
+- "Both ASCII + HTML" → `AsciiScreens/` and `Screens/` as `.html`
 
-`/mockups` produces planning artifacts only (HTML / ASCII / drawio). Framework-native component generation removed per PRD #2333 (AC15/AC16/AC17).
+`/mockups` produces planning artifacts only (HTML / ASCII). Framework-native component generation removed per PRD #2333 (AC15/AC16/AC17).
 
 **Q4: How should screen content be sourced?**
 
@@ -154,7 +153,7 @@ Post-compaction: re-read spec, check `Mockups/{Name}/` for partially created fil
 
 ### Step 1e: Load Design Tokens
 
-Call `getMockupPalette(projectRoot)` from `.claude/scripts/shared/lib/dtcg-token-reader`; pass result through `paletteToCSS()` and `paletteToDrawioColors()` from `.claude/scripts/shared/mockup-token-styles`.
+Call `getMockupPalette(projectRoot)` from `.claude/scripts/shared/lib/dtcg-token-reader`; pass result through `paletteToCSS()` from `.claude/scripts/shared/mockup-token-styles`.
 
 - `palette.hasTokens === true`: tokens from `Design-System/idpf-design.tokens.json` — use token-derived values; `false`: built-in defaults — styling unchanged
 - **Custom property names:** `paletteToCSS()` emits `--color-*`, `--font-*`, `--spacing-*`, `--gradient-*`; every token-path character outside `[A-Za-z0-9_-]` maps to `-` (a dotted name is invalid CSS and dropped). Reference the mapped name: `semantic.background` → `var(--color-semantic-background)`, `fontSize.xs` → `var(--spacing-fontSize-xs)`. Two paths mapping to one name (`a.b`, `a-b`): first kept, warning names both.
@@ -183,9 +182,6 @@ Based on screen elements (from spec, source discovery, manual description, or is
 *Mockup created {YYYY-MM-DD} by /mockups*
 ```
 
-**Diagram-based mockup** → `Mockups/{Name}/Screens/{Screen-Name}-mockup.drawio.svg`:
-Use `.drawio.svg` with editable `mxGraphModel` per the `drawio-generation` skill. Apply token-derived colors from `paletteToDrawioColors()` to `mxCell` style attributes: `fillColor`, `fontColor`, `strokeColor`.
-
 **Interactive HTML mockup** → `Mockups/{Name}/Screens/{Screen-Name}-mockup.html`:
 Self-contained HTML using Tailwind via CDN. Structure:
 
@@ -208,7 +204,7 @@ Ensure directories exist: `Mockups/{Name}/{AsciiScreens,Screens,Specs,AC}/`.
 
 ### Step 4: Cross-Reference Updates
 
-**Update screen spec** (if exists in `Specs/`): read `Mockups/{Name}/Specs/{Screen-Name}.md`; append or update a `## Related Artifacts` section listing each created mockup file (ASCII and/or `.drawio.svg`); write back.
+**Update screen spec** (if exists in `Specs/`): read `Mockups/{Name}/Specs/{Screen-Name}.md`; append or update a `## Related Artifacts` section listing each created mockup file (ASCII and/or `.html`); write back.
 
 **Mockup references its spec** via the `**Screen Spec:**` field in its header.
 
@@ -246,7 +242,7 @@ From `.claude/scripts/shared/lib/screen-catalog.js`. `tokensApplied` is true whe
   "title": "Issue title",
   "generated": "YYYY-MM-DD",
   "criteria": [
-    { "id": "AC-1", "description": "Criterion text", "mockups": ["Screens/Login-mockup.drawio.svg"], "verified": false }
+    { "id": "AC-1", "description": "Criterion text", "mockups": ["Screens/Login-mockup.html"], "verified": false }
   ]
 }
 ```

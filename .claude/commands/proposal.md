@@ -1,5 +1,5 @@
 ---
-version: "v0.123.0"
+version: "v0.124.0"
 description: Create a proposal document and tracking issue, using the IDPF framework.
 argument-hint: "<title> [--prior-art] [--update [changes]] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -232,7 +232,7 @@ Ensure `Proposal/` directory exists. Create `Proposal/[Name].md`:
 - **Effort:** [Estimate]
 ```
 
-**Diagrams:** When a diagram path is specified, update `**Diagrams:**` from "None" to the path(s). Create `Proposal/Diagrams/` lazily. Naming: `Proposal/Diagrams/[Name]-*.drawio.svg`.
+**Diagrams:** When a diagram path is specified, update `**Diagrams:**` from "None" to the path(s). Create `Proposal/Diagrams/` lazily. Naming: `Proposal/Diagrams/[Name]-*.md` — a Mermaid diagram (a `.md` holding a ```mermaid block; renders on GitHub). The `mermaid-uml` skill, when installed, also writes an `.html` viewer beside it; `**Diagrams:**` names the `.md`.
 
 **"Document updated" AC (#3646).** Scope changes architecture, constraints, test strategy or a key decision → **ASK USER** whether to add an AC naming the living document it updates (`Project/Architecture.md`, `Project/Constraints.md`, `Project/Test-Strategy.md`, a `Construction/Design-Decisions/` entry). `CHARTER.md` only when the work introduces a new kind of entity or adopts a new technology — a new row, no count and no version; never an AC updating a count or a version there (`/review-issue` flags it: `charter-ac-stored-value`).
 ### Step 5: Create Tracking Issue

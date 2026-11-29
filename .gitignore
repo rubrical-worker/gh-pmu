@@ -152,3 +152,6 @@ runa_claude.cmd
 
 # IDPF Framework (managed by Praxis Hub Manager)
 .claude/agents/idpf
+
+# IDPF Framework (managed by Praxis Hub Manager)
+.claude/commands/nonstop-config.md

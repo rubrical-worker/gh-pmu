@@ -1,5 +1,5 @@
 ---
-version: "v0.123.0"
+version: "v0.124.0"
 description: Transform a proposal into an Agile PRD using the IDPF framework.
 argument-hint: "<issue-number> | --extract [<directory>] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -178,27 +178,21 @@ node .claude/scripts/shared/lib/story-dependency-inference.js --prd $STORIES_FIL
 <!-- USER-EXTENSION-END: pre-diagram -->
 
 ### Phase 5.5a: Diagram Style Selection
-Detect optional third-party `diagram-design` skill (#2969):
-```bash
-node .claude/scripts/shared/diagram-design-detect.js
-```
-→ `{found, source, skillPath, reason}` (probes project skill, user skill, plugin registry; never throws). Hold `skillPath` for 5.5b. Build options from result:
+Guarded load: verify `.claude/skills/mermaid-uml/SKILL.md` exists before offering Mermaid; build options from the check:
 ```javascript
 AskUserQuestion({
   questions: [{
     question: "Which diagram style should this PRD use?",
     header: "Diagrams",
     options: [
-      { label: "drawio (Rich SVG)", description: "Generate .drawio.svg files — editable in draw.io, rich visuals, stored in Diagrams/" },
-      { label: "ASCII (Text-based UML)", description: "Text-based UML inline in PRD markdown — renders everywhere, clean diffs, no external tooling" },
-      // only when found: true
-      { label: "diagram-design (editorial SVG)", description: "Editorial HTML + inline SVG via the diagram-design skill, exported to diffable .svg in Diagrams/" }
+      { label: "Mermaid (UML, renders on GitHub)", description: "Mermaid UML via the mermaid-uml skill — .md source + .html viewer per diagram in Diagrams/; clean diffs, renders on GitHub" },
+      { label: "ASCII (Text-based UML)", description: "Text-based UML inline in PRD markdown — renders everywhere, clean diffs, no external tooling" }
     ],
     multiSelect: false
   }]
 });
 ```
-`found: true` → three options. `found: false` → the two existing options, plus one line before the question: `diagram-design is not installed — optional third-party skill; see {frameworkPath}/Docs/02-Advanced/Diagram-Design-Optional-Skill.md for why and how to install it.` (absence visible, not silent; never blocks). Store selection for Phase 5.5b.
+Skill present → both. Missing → ASCII only: print `mermaid-uml skill is not installed — Mermaid diagrams unavailable; install it via Praxis Hub Manager. Using ASCII.` and select ASCII without asking (one option is no choice); never blocks. Store selection for 5.5b.
 
 ### Phase 5.5b: Diagram Generation
 | Type | Default | When |
@@ -209,7 +203,7 @@ AskUserQuestion({
 | Class | OFF | Data models, entities |
 | Component | OFF | System architecture |
 | State | OFF | State machines |
-**drawio style:** load `.claude/skills/drawio-generation/SKILL.md`. Generate UML as `.drawio.svg` at `PRD/{PRD-Name}/Diagrams/{Epic-Name}/{type}-{description}.drawio.svg`.
+**Mermaid style:** read `.claude/skills/mermaid-uml/SKILL.md` (verified in 5.5a) and follow its `resources/*.md` relative to the skill directory. **Do NOT invoke it with the Skill tool** — read the file, so Phase 6 still runs. If missing since 5.5a, report `mermaid-uml skill not installed. Install via Praxis Hub Manager.` and fall back to ASCII. **MUST** write each diagram as the skill's `.md` (holds the ```mermaid block; renders on GitHub) + `.html` (browser viewer) pair at `PRD/{PRD-Name}/Diagrams/{Epic-Name}/{type}-{description}.md` / `.html`; link the `.md` from the PRD's Diagrams table; commit both.
 **ASCII style:** generate UML **inline** in PRD markdown with box-drawing characters. Rules: wrap in ` ```text ... ``` ` for monospace; no plain-ASCII substitutes (`+`, `-`, `|`); proper monospace alignment (one col per char); place under `### Diagrams` per epic. No `Diagrams/` directory — all inline.
 **ASCII templates:**
 | Type | Key Elements |
@@ -220,15 +214,6 @@ AskUserQuestion({
 | Class | Class boxes with compartments (name, attributes, methods) |
 | Component | Component boxes with stereotype, interfaces |
 | State | State boxes, transitions with labels, start/end markers |
-**diagram-design style:** read the file at `skillPath` and follow its `references/*.md` relative to the skill directory. **Do NOT invoke it with the Skill tool** — `Skill` transfers control and does not return; Phase 6 would never run. **First-run style-guide gate:** the skill pauses before its first diagram in a project whose style guide is still default — allow that prompt **once**, relay it to the user, follow the chosen branch (a resolved `.diagram-design` profile or "keep default" skips it later). Never answer on the user's behalf. **Output:** skill writes `.html`; export to SVG by **reading and following `references/export.md`** — **SVG only** (no PNG, no Playwright). **Never invoke `/diagram-design:export-diagram`** — a slash command transfers control like `Skill`. **Keep the `.html`** beside the `.svg` as editable source; commit both at `PRD/{PRD-Name}/Diagrams/{Epic-Name}/{type}-{description}.html` + `.svg`; link the `.svg` from the PRD.
-| PRD type | diagram-design type |
-|---|---|
-| Sequence | Sequence |
-| State | State machine |
-| Class | UML class |
-| Activity | Flowchart (Swimlane when actors own lanes) |
-| Component | Architecture |
-| Use Case | **No counterpart** — fall back to the ASCII Use Case template for this type only, inline under `### Diagrams` |
 
 <!-- USER-EXTENSION-START: diagram-generator -->
 <!-- USER-EXTENSION-END: diagram-generator -->
@@ -240,7 +225,7 @@ AskUserQuestion({
 <!-- USER-EXTENSION-END: pre-generation -->
 
 ### Phase 6: Generate PRD
-Structure: `PRD/{PRD-Name}/PRD-{PRD-Name}.md` with `Diagrams/{Epic-Name}/{type}-{description}.drawio.svg` under it (drawio), or an `{type}-{description}.html` + `.svg` pair (diagram-design; Use Case falls back to inline ASCII). ASCII style: diagrams inline, no `Diagrams/`. Flat legacy PRDs (`PRD/PRD-{name}.md`) grandfathered.
+Structure: `PRD/{PRD-Name}/PRD-{PRD-Name}.md` with a `Diagrams/{Epic-Name}/{type}-{description}.md` + `.html` pair under it (Mermaid; the PRD links the `.md`). ASCII style: diagrams inline, no `Diagrams/`. Flat legacy PRDs (`PRD/PRD-{name}.md`) grandfathered.
 Create PRD at `PRD/{name}/PRD-{name}.md`. Load template `{frameworkPath}/Templates/artifacts/prd-template.md` and populate. **Graceful degradation:** template missing — warn `"PRD template file missing, using inline fallback."`, use sections: Overview, Epics, User Stories, Diagrams, Technical Notes, Non-Functional Requirements, Out of Scope, Dependencies, Open Questions.
 
 <!-- USER-EXTENSION-START: post-generation -->
@@ -375,7 +360,7 @@ fi
 | No changes to commit | `git diff --cached --quiet` short-circuits; skip, continue — non-blocking |
 | Unrelated staged changes | Use explicit paths — never `git add .` |
 | Proposal already in `Implemented/` | Step 1 skipped `git mv`; commit covers only `PRD/{name}/` |
-| Diagrams (drawio or diagram-design) | Already under `PRD/{name}/Diagrams/` — `.drawio.svg`, or the diagram-design `.html` + `.svg` pair — picked up by `git add PRD/{name}/` |
+| Diagrams (Mermaid) | Already under `PRD/{name}/Diagrams/` — the `.md` + `.html` pair — picked up by `git add PRD/{name}/` |
 | `git commit` fails | Surface error; on disk complete but uncommitted — do NOT roll back |
 **Message discipline:** `Refs #$issue_num` (not `Fixes`/`Closes`/`Resolves`) per `.claude/rules/02-github-workflow.md` — Step 2 already closed the proposal via `gh issue close`.
 
