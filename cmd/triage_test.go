@@ -1012,14 +1012,39 @@ func TestOutputTriageJSON(t *testing.T) {
 			},
 		}
 
+		// outputTriageJSON writes through cmd.OutOrStdout() (#1004), so the
+		// document can be captured and decoded.
 		cmd := newTriageCommand()
-		// NOTE: outputTriageJSON writes to os.Stdout directly (not
-		// cmd.OutOrStdout()); JSON output not capturable/decodable here — see
-		// #871 which tracks routing this through the cobra writer so fields can
-		// be asserted via json.Unmarshal.
-		err := outputTriageJSON(cmd, issues, "dry-run", "tracked")
-		if err != nil {
+		out := new(bytes.Buffer)
+		cmd.SetOut(out)
+		if err := outputTriageJSON(cmd, issues, "dry-run", "tracked"); err != nil {
 			t.Fatalf("outputTriageJSON() error = %v", err)
+		}
+
+		var doc map[string]interface{}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("invalid JSON: %v\n%s", err, out.String())
+		}
+		if doc["status"] != "dry-run" || doc["configName"] != "tracked" || doc["count"] != float64(1) {
+			t.Errorf("unexpected header fields: %v", doc)
+		}
+		issuesOut, ok := doc["issues"].([]interface{})
+		if !ok || len(issuesOut) != 1 {
+			t.Fatalf("issues = %v, want one entry", doc["issues"])
+		}
+		first := issuesOut[0].(map[string]interface{})
+		if first["number"] != float64(1) || first["title"] != "First issue" ||
+			first["url"] != "https://github.com/test/repo/issues/1" {
+			t.Errorf("unexpected issue entry: %v", first)
+		}
+		if labels, _ := first["labels"].([]interface{}); len(labels) != 1 || labels[0] != "bug" {
+			t.Errorf("labels = %v, want [bug]", first["labels"])
+		}
+		// The post-run fields belong to the completion summary only.
+		for _, key := range []string{"processedCount", "failedCount", "failed"} {
+			if _, present := doc[key]; present {
+				t.Errorf("dry-run document must omit %q, got %v", key, doc[key])
+			}
 		}
 	})
 
@@ -1027,11 +1052,22 @@ func TestOutputTriageJSON(t *testing.T) {
 		issues := []api.Issue{}
 
 		cmd := newTriageCommand()
-		// NOTE: outputTriageJSON writes to os.Stdout directly (not
-		// cmd.OutOrStdout()); JSON output not capturable here — see #871.
-		err := outputTriageJSON(cmd, issues, "no-matches", "estimate")
-		if err != nil {
+		out := new(bytes.Buffer)
+		cmd.SetOut(out)
+		if err := outputTriageJSON(cmd, issues, "no-matches", "estimate"); err != nil {
 			t.Fatalf("outputTriageJSON() error = %v", err)
+		}
+
+		var doc map[string]interface{}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("invalid JSON: %v\n%s", err, out.String())
+		}
+		if doc["status"] != "no-matches" || doc["count"] != float64(0) {
+			t.Errorf("unexpected header fields: %v", doc)
+		}
+		// issues is an empty array, not null.
+		if issuesOut, ok := doc["issues"].([]interface{}); !ok || len(issuesOut) != 0 {
+			t.Errorf("issues = %v, want []", doc["issues"])
 		}
 	})
 
@@ -1040,15 +1076,22 @@ func TestOutputTriageJSON(t *testing.T) {
 			{Number: 1, Title: "Test", State: "OPEN"},
 		}
 
-		cmd := newTriageCommand()
-
-		// NOTE: outputTriageJSON writes to os.Stdout directly (not
-		// cmd.OutOrStdout()); JSON output not capturable here — see #871.
-		statuses := []string{"dry-run", "no-matches", "completed"}
-		for _, status := range statuses {
-			err := outputTriageJSON(cmd, issues, status, "config")
-			if err != nil {
+		for _, status := range []string{"dry-run", "no-matches"} {
+			cmd := newTriageCommand()
+			out := new(bytes.Buffer)
+			cmd.SetOut(out)
+			if err := outputTriageJSON(cmd, issues, status, "config"); err != nil {
 				t.Errorf("outputTriageJSON() with status %q error = %v", status, err)
+				continue
+			}
+			var doc struct {
+				Status string `json:"status"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+				t.Fatalf("invalid JSON for %q: %v\n%s", status, err, out.String())
+			}
+			if doc.Status != status {
+				t.Errorf("status = %q, want %q", doc.Status, status)
 			}
 		}
 	})
