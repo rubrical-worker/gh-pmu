@@ -2173,7 +2173,7 @@ func (c *Client) executeBatchAdd(projectID string, issueIDs []string) ([]BatchAd
 		return nil, err
 	}
 
-	output, err := c.doRawGraphQLBody([]byte(requestBody), nil)
+	output, err := c.doRawGraphQLBodyNonIdempotent([]byte(requestBody), nil)
 	if err != nil {
 		return nil, fmt.Errorf("batch add failed: %w", err)
 	}
@@ -2309,7 +2309,7 @@ func (c *Client) BatchAddSubIssues(parentID string, childIDs []string) ([]BatchS
 		if err != nil {
 			return nil, err
 		}
-		output, err := c.doRawGraphQLBody([]byte(requestBody), nil)
+		output, err := c.doRawGraphQLBodyNonIdempotent([]byte(requestBody), nil)
 		if err != nil {
 			for _, id := range chunk {
 				results = append(results, BatchSubIssueResult{ChildID: id, Error: fmt.Sprintf("batch add sub-issues failed: %v", err)})

@@ -195,6 +195,72 @@ func TestRetryingGraphQL_NonIdempotentMutationRetriesRateLimit(t *testing.T) {
 	}
 }
 
+// ============================================================================
+// Non-idempotent raw batch mutations (#974)
+// ============================================================================
+//
+// Create-style batch mutations (addProjectV2ItemById, addSubIssue) travel the
+// raw path, which retried every retryable error. A raw request marked
+// non-idempotent must get the same rate-limit / dial-only predicate Mutate
+// applies to nonIdempotentMutations; unmarked raw requests keep 5xx retry.
+
+func TestRetryingRawGraphQL_NonIdempotentBodySentOnceOn502(t *testing.T) {
+	bg := &httpStatusError{code: 502, msg: "Bad Gateway"}
+	inner := &fakeRaw{errs: []error{bg, bg, bg, bg}, body: []byte("ok")}
+	dec := newRetryingRawGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})
+
+	data, err := dec.DoRawBodyNonIdempotent([]byte("body"), nil)
+	if err != bg {
+		t.Errorf("expected the 502 to surface without retry, got %v", err)
+	}
+	if data != nil {
+		t.Errorf("expected no payload on failure, got %q", string(data))
+	}
+	if inner.calls != 1 {
+		t.Errorf("expected exactly 1 send (no 5xx retry for a create-style batch), got %d", inner.calls)
+	}
+}
+
+func TestRetryingRawGraphQL_NonIdempotentBodyRetriesRateLimit(t *testing.T) {
+	rl := &httpStatusError{code: 429, msg: "Too Many Requests"}
+	inner := &fakeRaw{errs: []error{rl}, body: []byte("ok")}
+	dec := newRetryingRawGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})
+
+	data, err := dec.DoRawBodyNonIdempotent([]byte("body"), nil)
+	if err != nil || string(data) != "ok" {
+		t.Fatalf("expected success after rate-limit retry, got data=%q err=%v", string(data), err)
+	}
+	if inner.calls != 2 {
+		t.Errorf("expected 2 sends (429 is safe to retry), got %d", inner.calls)
+	}
+}
+
+func TestRetryingRawGraphQL_UnmarkedQueryRetriesOn502(t *testing.T) {
+	bg := &httpStatusError{code: 502, msg: "Bad Gateway"}
+	inner := &fakeRaw{errs: []error{bg}, body: []byte("ok")}
+	dec := newRetryingRawGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})
+
+	if _, err := dec.DoRaw("query { viewer { login } }", nil); err != nil {
+		t.Fatalf("expected an unmarked raw query to retry the 502 and succeed, got %v", err)
+	}
+	if inner.calls != 2 {
+		t.Errorf("expected 2 sends (query keeps 5xx retry), got %d", inner.calls)
+	}
+}
+
+func TestRetryingRawGraphQL_UnmarkedBatchUpdateRetriesOn502(t *testing.T) {
+	bg := &httpStatusError{code: 502, msg: "Bad Gateway"}
+	inner := &fakeRaw{errs: []error{bg}, body: []byte("ok")}
+	dec := newRetryingRawGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})
+
+	if _, err := dec.DoRawBody([]byte(`{"query":"mutation BatchUpdate { a0: updateProjectV2ItemFieldValue }"}`), nil); err != nil {
+		t.Fatalf("expected an unmarked batch update to retry the 502 and succeed, got %v", err)
+	}
+	if inner.calls != 2 {
+		t.Errorf("expected 2 sends (idempotent batch update keeps 5xx retry), got %d", inner.calls)
+	}
+}
+
 func TestRetryingGraphQL_IdempotentMutationStillRetries5xx(t *testing.T) {
 	bg := &httpStatusError{code: 502, msg: "Bad Gateway"}
 	inner := &fakeGQL{mutateErrs: []error{bg}} // then success

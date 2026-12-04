@@ -1136,6 +1136,20 @@ func (c *Client) doRawGraphQLBody(body []byte, extraHeaders map[string]string) (
 	return c.rawGQL.DoRawBody(body, extraHeaders)
 }
 
+// doRawGraphQLBodyNonIdempotent sends a create-style batch mutation — one whose
+// repeat after an ambiguous 502/503/504 could apply it twice (#974). A doer
+// that can narrow its retries for such a request does so; one that cannot (a
+// test double, which does not retry) gets a plain DoRawBody.
+func (c *Client) doRawGraphQLBodyNonIdempotent(body []byte, extraHeaders map[string]string) ([]byte, error) {
+	if c.rawGQL == nil {
+		return nil, fmt.Errorf("raw GraphQL client not initialized")
+	}
+	if doer, ok := c.rawGQL.(nonIdempotentRawDoer); ok {
+		return doer.DoRawBodyNonIdempotent(body, extraHeaders)
+	}
+	return c.rawGQL.DoRawBody(body, extraHeaders)
+}
+
 // GetProjectItemsByIssues fetches project items for specific issues using a targeted query.
 // This is more efficient than GetProjectItems when you know which issues you need,
 // as it only fetches the specified issues rather than the entire project.
