@@ -13,6 +13,7 @@ import (
 
 	"github.com/vektah/gqlparser/v2"
 	"github.com/vektah/gqlparser/v2/ast"
+	"github.com/vektah/gqlparser/v2/validator"
 )
 
 // ============================================================================
@@ -52,12 +53,14 @@ func documentOperationName(doc string) string {
 type capturingTransport struct {
 	mu        sync.Mutex
 	docs      []string
+	vars      map[string]map[string]any // last variables sent, by operation name
 	responses map[string]string
 }
 
 func (c *capturingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	var payload struct {
-		Query string `json:"query"`
+		Query     string         `json:"query"`
+		Variables map[string]any `json:"variables"`
 	}
 	if req.Body != nil {
 		body, err := io.ReadAll(req.Body)
@@ -70,6 +73,12 @@ func (c *capturingTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if payload.Query != "" {
 		c.mu.Lock()
 		c.docs = append(c.docs, payload.Query)
+		if name := documentOperationName(payload.Query); name != "" {
+			if c.vars == nil {
+				c.vars = make(map[string]map[string]any)
+			}
+			c.vars[name] = payload.Variables
+		}
 		c.mu.Unlock()
 	}
 
@@ -84,6 +93,14 @@ func (c *capturingTransport) captured() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]string(nil), c.docs...)
+}
+
+// capturedVariables returns the variables last sent with the named operation.
+func (c *capturingTransport) capturedVariables(name string) (map[string]any, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.vars[name]
+	return v, ok
 }
 
 // namedOperationInvocations drives one Client method per named operation.
@@ -147,6 +164,9 @@ func namedOperationInvocations() []func(c *Client) {
 		func(c *Client) { _, _, _ = c.GetProjectItemFieldValue("PVT_kw1", "PVTI_1", "Status") },
 		func(c *Client) {
 			_, _ = c.UpdateProjectFieldOptions("PVTSSF_1", []FieldOptionUpdate{{ID: "o1", Name: "Backlog", Color: "BLUE"}})
+		},
+		func(c *Client) {
+			_, _ = c.CreateProjectField("PVT_kw1", "Environment", "SINGLE_SELECT", []string{"Dev", "Prod"})
 		},
 		func(c *Client) { _, _ = c.GetAuthenticatedUser() },
 		func(c *Client) { _ = c.CreateLabel("owner", "repo", "bug", "d73a4a", "desc") },
@@ -403,6 +423,52 @@ func TestRawDocuments_ValidateAgainstVendoredSchema(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestCreateProjectV2Field_VariablesValidateAgainstVendoredSchema checks the
+// variables CreateProjectField sends, not only its document: the document
+// declares $input, so a missing non-null input field (#989: an option's color
+// or description) passes document validation and fails only on the variables.
+func TestCreateProjectV2Field_VariablesValidateAgainstVendoredSchema(t *testing.T) {
+	schema := loadVendoredSchema(t)
+
+	transport := &capturingTransport{responses: namedOperationResponses()}
+	SetTestTransport(transport)
+	defer SetTestTransport(nil)
+	SetTestAuthToken("test-token") // go-gh refuses to construct a client without one (CI lacks gh auth)
+	defer SetTestAuthToken("")
+
+	c, err := NewClient()
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	_, _ = c.CreateProjectField("PVT_kw1", "Environment", "SINGLE_SELECT", []string{"Dev", "Prod"})
+
+	var doc string
+	for _, d := range transport.captured() {
+		if documentOperationName(d) == "CreateProjectV2Field" {
+			doc = d
+		}
+	}
+	if doc == "" {
+		t.Fatal("CreateProjectV2Field was not sent — cannot validate its variables")
+	}
+	vars, ok := transport.capturedVariables("CreateProjectV2Field")
+	if !ok {
+		t.Fatal("no variables captured for CreateProjectV2Field")
+	}
+
+	query, gerrs := gqlparser.LoadQueryWithRules(schema, doc, nil)
+	if len(gerrs) > 0 {
+		t.Fatalf("CreateProjectV2Field document does not validate: %v", gerrs)
+	}
+	op := query.Operations.ForName("CreateProjectV2Field")
+	if op == nil {
+		t.Fatal("CreateProjectV2Field operation not found in the parsed document")
+	}
+	if _, err := validator.VariableValues(schema, op, vars); err != nil {
+		t.Errorf("CreateProjectV2Field variables do not validate against the vendored schema: %v\nvariables: %v", err, vars)
 	}
 }
 
