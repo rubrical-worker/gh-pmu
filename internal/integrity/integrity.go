@@ -19,17 +19,148 @@ const ChecksumFileName = ".gh-pmu.checksum"
 // ThrottleFileName is the name of the throttle state file.
 const ThrottleFileName = ".gh-pmu-integrity-check.json"
 
-// ThrottleState tracks when the last integrity check was performed and the
-// SHA-256 of the local config that check read. The throttle holds only while
-// the local config is byte-identical to that content (#1005).
+// ThrottleState tracks when the last integrity check was performed, the
+// SHA-256 of the local config that check read, and the commit HEAD named when
+// it ran. The throttle holds only while the local config is byte-identical to
+// that content and HEAD still names that commit (#1005).
 type ThrottleState struct {
 	LastCheck     string `json:"lastCheck"`
 	LocalChecksum string `json:"localChecksum,omitempty"`
+	HeadCommit    string `json:"headCommit,omitempty"`
 }
 
 // contentChecksum returns the SHA-256 hex digest of content.
 func contentChecksum(content []byte) string {
 	return fmt.Sprintf("%x", sha256.Sum256(content))
+}
+
+// maxSymrefDepth bounds how many symbolic refs HeadCommit follows.
+const maxSymrefDepth = 5
+
+// HeadCommit returns the commit id HEAD names for the repository containing
+// dir, read from the git directory's files without spawning git (#1005), so a
+// throttled run stays cheap. It follows a .git file pointer (worktree or
+// submodule), the worktree's commondir, a symbolic HEAD to its loose ref and
+// then packed-refs, and accepts a detached HEAD. It returns "" whenever the id
+// cannot be read this way — no repository, an unborn branch, GIT_DIR or
+// GIT_WORK_TREE set, an unrecognized ref storage — and callers treat "" as
+// "cannot prove HEAD unchanged".
+func HeadCommit(dir string) string {
+	if os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != "" {
+		return ""
+	}
+	gitDir := findGitDir(dir)
+	if gitDir == "" {
+		return ""
+	}
+	commonDir := gitDir
+	if data, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		c := strings.TrimSpace(string(data))
+		if !filepath.IsAbs(c) {
+			c = filepath.Join(gitDir, c)
+		}
+		commonDir = filepath.Clean(c)
+	}
+
+	data, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	value := strings.TrimSpace(string(data))
+	for depth := 0; depth < maxSymrefDepth; depth++ {
+		ref, symbolic := strings.CutPrefix(value, "ref: ")
+		if !symbolic {
+			if isCommitID(value) {
+				return value
+			}
+			return ""
+		}
+		ref = strings.TrimSpace(ref)
+		if !strings.HasPrefix(ref, "refs/") || strings.Contains(ref, "..") {
+			return ""
+		}
+		next, ok := readRef(gitDir, commonDir, ref)
+		if !ok {
+			return ""
+		}
+		value = next
+	}
+	return ""
+}
+
+// findGitDir walks up from dir to the nearest .git entry and returns the git
+// directory it names: the entry itself when it is a directory, or the target
+// of its "gitdir:" line when it is a file.
+func findGitDir(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return ""
+	}
+	for {
+		candidate := filepath.Join(abs, ".git")
+		info, err := os.Stat(candidate)
+		if err == nil {
+			if info.IsDir() {
+				return candidate
+			}
+			data, err := os.ReadFile(candidate)
+			if err != nil {
+				return ""
+			}
+			target, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:")
+			if !ok {
+				return ""
+			}
+			target = strings.TrimSpace(target)
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(abs, target)
+			}
+			return filepath.Clean(target)
+		}
+		parent := filepath.Dir(abs)
+		if parent == abs {
+			return ""
+		}
+		abs = parent
+	}
+}
+
+// readRef returns the content of a loose ref (the worktree's git directory
+// first, then the common directory), or the id packed-refs records for it.
+func readRef(gitDir, commonDir, ref string) (string, bool) {
+	for _, base := range []string{gitDir, commonDir} {
+		if data, err := os.ReadFile(filepath.Join(base, filepath.FromSlash(ref))); err == nil {
+			return strings.TrimSpace(string(data)), true
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(commonDir, "packed-refs"))
+	if err != nil {
+		return "", false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line[0] == '#' || line[0] == '^' {
+			continue
+		}
+		id, name, ok := strings.Cut(line, " ")
+		if ok && name == ref {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// isCommitID reports whether s is a full SHA-1 or SHA-256 hex object id.
+func isCommitID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // ComparisonResult holds the result of comparing local vs committed config.
@@ -71,11 +202,16 @@ func LoadChecksum(dir string) (string, error) {
 }
 
 // IsThrottled returns true if an integrity check was already performed today
-// against local config content byte-identical to local. Uses ISO 8601 date
-// comparison (midnight boundary in UTC). A state with no checksum (written
-// before #1005) or a different checksum reads as not throttled, so any local
-// edit since the recorded check is checked again.
-func IsThrottled(dir string, local []byte) (bool, error) {
+// against local config content byte-identical to local while HEAD named the
+// commit head (from HeadCommit). Uses ISO 8601 date comparison (midnight
+// boundary in UTC). A state with no checksum or HEAD commit (written before
+// #1005), a different checksum, a different commit, or an empty head reads as
+// not throttled, so any local edit or HEAD move since the recorded check is
+// checked again.
+func IsThrottled(dir string, local []byte, head string) (bool, error) {
+	if head == "" {
+		return false, nil
+	}
 	path := filepath.Join(dir, ThrottleFileName)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -94,6 +230,9 @@ func IsThrottled(dir string, local []byte) (bool, error) {
 	if state.LocalChecksum == "" || state.LocalChecksum != contentChecksum(local) {
 		return false, nil
 	}
+	if state.HeadCommit != head {
+		return false, nil
+	}
 
 	lastCheck, err := time.Parse(time.RFC3339, state.LastCheck)
 	if err != nil {
@@ -105,13 +244,15 @@ func IsThrottled(dir string, local []byte) (bool, error) {
 	return lastCheck.UTC().Format("2006-01-02") == now.Format("2006-01-02"), nil
 }
 
-// RecordCheck writes the current timestamp and the checksum of the local
-// config content the check read to the throttle state file, through a
-// temporary file and rename.
-func RecordCheck(dir string, local []byte) error {
+// RecordCheck writes the current timestamp, the checksum of the local config
+// content the check read and the HEAD commit id it ran against (from
+// HeadCommit, read before HEAD's content) to the throttle state file, through
+// a temporary file and rename.
+func RecordCheck(dir string, local []byte, head string) error {
 	state := ThrottleState{
 		LastCheck:     time.Now().UTC().Format(time.RFC3339),
 		LocalChecksum: contentChecksum(local),
+		HeadCommit:    head,
 	}
 	data, err := json.Marshal(state)
 	if err != nil {

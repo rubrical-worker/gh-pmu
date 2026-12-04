@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -105,12 +106,15 @@ func TestLoadChecksum_MissingFile_ReturnsEmpty(t *testing.T) {
 	}
 }
 
+// testHead stands in for a HEAD commit id in throttle tests that need no repository.
+var testHead = strings.Repeat("a", 40)
+
 func TestIsThrottled_NeverChecked_ReturnsFalse(t *testing.T) {
 	// ARRANGE
 	dir := t.TempDir()
 
 	// ACT
-	throttled, err := IsThrottled(dir, []byte(`{}`))
+	throttled, err := IsThrottled(dir, []byte(`{}`), testHead)
 
 	// ASSERT
 	if err != nil {
@@ -125,12 +129,12 @@ func TestIsThrottled_CheckedToday_ReturnsTrue(t *testing.T) {
 	// ARRANGE: Record today's check against the local content
 	dir := t.TempDir()
 	local := []byte(`{"project":{"owner":"o","number":1}}`)
-	if err := RecordCheck(dir, local); err != nil {
+	if err := RecordCheck(dir, local, testHead); err != nil {
 		t.Fatal(err)
 	}
 
 	// ACT: the local content is unchanged
-	throttled, err := IsThrottled(dir, local)
+	throttled, err := IsThrottled(dir, local, testHead)
 
 	// ASSERT
 	if err != nil {
@@ -149,6 +153,7 @@ func TestIsThrottled_CheckedYesterday_ReturnsFalse(t *testing.T) {
 	state := ThrottleState{
 		LastCheck:     yesterday.Format(time.RFC3339),
 		LocalChecksum: fmt.Sprintf("%x", sha256.Sum256(local)),
+		HeadCommit:    testHead,
 	}
 	data, _ := json.Marshal(state)
 	if err := os.WriteFile(filepath.Join(dir, ThrottleFileName), data, 0644); err != nil {
@@ -156,7 +161,7 @@ func TestIsThrottled_CheckedYesterday_ReturnsFalse(t *testing.T) {
 	}
 
 	// ACT
-	throttled, err := IsThrottled(dir, local)
+	throttled, err := IsThrottled(dir, local, testHead)
 
 	// ASSERT
 	if err != nil {
@@ -170,11 +175,11 @@ func TestIsThrottled_CheckedYesterday_ReturnsFalse(t *testing.T) {
 // #1005: the throttle is bound to the local content it was recorded against.
 func TestIsThrottled_LocalContentChanged_ReturnsFalse(t *testing.T) {
 	dir := t.TempDir()
-	if err := RecordCheck(dir, []byte(`{"project":{"owner":"o","number":1}}`)); err != nil {
+	if err := RecordCheck(dir, []byte(`{"project":{"owner":"o","number":1}}`), testHead); err != nil {
 		t.Fatal(err)
 	}
 
-	throttled, err := IsThrottled(dir, []byte(`{"project":{"owner":"changed","number":1}}`))
+	throttled, err := IsThrottled(dir, []byte(`{"project":{"owner":"changed","number":1}}`), testHead)
 	if err != nil {
 		t.Fatalf("Expected no error, got: %v", err)
 	}
@@ -192,7 +197,7 @@ func TestIsThrottled_LegacyStateWithoutChecksum_ReturnsFalse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	throttled, err := IsThrottled(dir, []byte(`{}`))
+	throttled, err := IsThrottled(dir, []byte(`{}`), testHead)
 	if err != nil {
 		t.Fatalf("Expected no error, got: %v", err)
 	}
@@ -201,12 +206,207 @@ func TestIsThrottled_LegacyStateWithoutChecksum_ReturnsFalse(t *testing.T) {
 	}
 }
 
+// #1005: the throttle is bound to the HEAD commit it was recorded against, so
+// a HEAD move with byte-identical local content is checked again.
+func TestIsThrottled_HeadCommitChanged_ReturnsFalse(t *testing.T) {
+	dir := t.TempDir()
+	local := []byte(`{"project":{"owner":"o","number":1}}`)
+	if err := RecordCheck(dir, local, testHead); err != nil {
+		t.Fatal(err)
+	}
+
+	throttled, err := IsThrottled(dir, local, strings.Repeat("b", 40))
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if throttled {
+		t.Error("Expected not throttled when HEAD names a different commit than the recorded check")
+	}
+}
+
+// #1005: when HEAD's commit cannot be read without git, nothing is throttled.
+func TestIsThrottled_UnknownHeadCommit_ReturnsFalse(t *testing.T) {
+	dir := t.TempDir()
+	local := []byte(`{"project":{"owner":"o","number":1}}`)
+	if err := RecordCheck(dir, local, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	throttled, err := IsThrottled(dir, local, "")
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if throttled {
+		t.Error("Expected not throttled when the HEAD commit is unknown")
+	}
+}
+
+// unsetGitEnv removes GIT_DIR and GIT_WORK_TREE for the test, restoring any
+// previous value afterwards: git rejects them set to an empty string, so
+// t.Setenv cannot clear them.
+func unsetGitEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE"} {
+		if value, ok := os.LookupEnv(key); ok {
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Setenv(key, value) })
+		}
+	}
+}
+
+// runGitIn runs git in dir with a fixed identity and returns its trimmed output.
+func runGitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=test",
+		"GIT_AUTHOR_EMAIL=test@test.com",
+		"GIT_COMMITTER_NAME=test",
+		"GIT_COMMITTER_EMAIL=test@test.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// newCommittedRepo creates a repository with one commit in a subdirectory of a
+// fresh temp dir and returns its path.
+func newCommittedRepo(t *testing.T) string {
+	t.Helper()
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(filepath.Join(repo, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "sub", ".gh-pmu.json"), []byte(`{}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitIn(t, repo, "init")
+	runGitIn(t, repo, "add", ".")
+	runGitIn(t, repo, "commit", "-m", "init")
+	return repo
+}
+
+// #1005: HeadCommit reads the commit id git itself resolves for HEAD, from a
+// subdirectory, for a loose ref, a packed ref, a detached HEAD and a linked
+// worktree.
+func TestHeadCommit_MatchesGitRevParse(t *testing.T) {
+	unsetGitEnv(t)
+
+	t.Run("loose ref", func(t *testing.T) {
+		repo := newCommittedRepo(t)
+		want := runGitIn(t, repo, "rev-parse", "HEAD")
+		if got := HeadCommit(filepath.Join(repo, "sub")); got != want {
+			t.Errorf("HeadCommit = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("packed ref", func(t *testing.T) {
+		repo := newCommittedRepo(t)
+		runGitIn(t, repo, "pack-refs", "--all", "--prune")
+		want := runGitIn(t, repo, "rev-parse", "HEAD")
+		if got := HeadCommit(repo); got != want {
+			t.Errorf("HeadCommit = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("detached HEAD", func(t *testing.T) {
+		repo := newCommittedRepo(t)
+		want := runGitIn(t, repo, "rev-parse", "HEAD")
+		runGitIn(t, repo, "checkout", "--detach")
+		if got := HeadCommit(repo); got != want {
+			t.Errorf("HeadCommit = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("linked worktree", func(t *testing.T) {
+		repo := newCommittedRepo(t)
+		wt := filepath.Join(filepath.Dir(repo), "wt")
+		runGitIn(t, repo, "worktree", "add", "-b", "wt-branch", wt)
+		if err := os.WriteFile(filepath.Join(wt, "sub", ".gh-pmu.json"), []byte(`{"a":1}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitIn(t, wt, "commit", "-am", "wt commit")
+		want := runGitIn(t, wt, "rev-parse", "HEAD")
+		if got := HeadCommit(filepath.Join(wt, "sub")); got != want {
+			t.Errorf("HeadCommit = %q, want %q", got, want)
+		}
+		if main := runGitIn(t, repo, "rev-parse", "HEAD"); main == want {
+			t.Fatal("test setup: the worktree commit should differ from the main checkout's HEAD")
+		}
+	})
+
+	t.Run("commit moves HEAD", func(t *testing.T) {
+		repo := newCommittedRepo(t)
+		before := HeadCommit(repo)
+		if err := os.WriteFile(filepath.Join(repo, "sub", ".gh-pmu.json"), []byte(`{"b":1}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitIn(t, repo, "commit", "-am", "second")
+		if after := HeadCommit(repo); after == before || after != runGitIn(t, repo, "rev-parse", "HEAD") {
+			t.Errorf("HeadCommit after a commit = %q, before = %q", after, before)
+		}
+	})
+}
+
+// #1005: HeadCommit fails safe to "" when it cannot read the id without git.
+func TestHeadCommit_Unreadable_ReturnsEmpty(t *testing.T) {
+	t.Run("no repository", func(t *testing.T) {
+		unsetGitEnv(t)
+		dir := t.TempDir()
+		// A temp dir may sit inside a repository; only a dir outside any is
+		// a meaningful case.
+		if findGitDir(dir) != "" {
+			t.Skip("temp dir is inside a git repository")
+		}
+		if got := HeadCommit(dir); got != "" {
+			t.Errorf("HeadCommit = %q, want empty", got)
+		}
+	})
+
+	t.Run("unborn branch", func(t *testing.T) {
+		unsetGitEnv(t)
+		repo := t.TempDir()
+		runGitIn(t, repo, "init")
+		if got := HeadCommit(repo); got != "" {
+			t.Errorf("HeadCommit = %q, want empty", got)
+		}
+	})
+
+	t.Run("GIT_DIR set", func(t *testing.T) {
+		unsetGitEnv(t)
+		repo := newCommittedRepo(t)
+		t.Setenv("GIT_DIR", filepath.Join(repo, ".git"))
+		if got := HeadCommit(repo); got != "" {
+			t.Errorf("HeadCommit = %q, want empty while GIT_DIR is set", got)
+		}
+	})
+
+	t.Run("malformed HEAD", func(t *testing.T) {
+		unsetGitEnv(t)
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: ../../outside\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := HeadCommit(dir); got != "" {
+			t.Errorf("HeadCommit = %q, want empty for a ref outside refs/", got)
+		}
+	})
+}
+
 func TestRecordCheck_WritesTimestamp(t *testing.T) {
 	// ARRANGE
 	dir := t.TempDir()
 
 	// ACT
-	err := RecordCheck(dir, []byte(`{}`))
+	err := RecordCheck(dir, []byte(`{}`), testHead)
 
 	// ASSERT
 	if err != nil {
@@ -283,7 +483,7 @@ func TestSaveChecksum_FailureBeforeRename_LeavesPreviousContentAndNoTempFile(t *
 
 func TestRecordCheck_FailureBeforeRename_LeavesPreviousContentAndNoTempFile(t *testing.T) {
 	assertFailedWriteLeavesPrevious(t, ThrottleFileName, func(dir string) error {
-		return RecordCheck(dir, []byte(`{}`))
+		return RecordCheck(dir, []byte(`{}`), testHead)
 	})
 }
 

@@ -29,22 +29,30 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 		return nil // Can't read config — skip silently
 	}
 
+	// The commit HEAD names, read from the git directory without spawning git.
+	// It is read before HEAD's content so a HEAD move between the two can only
+	// leave a recorded id that no longer matches, never one that hides a move.
+	headCommit := integrity.HeadCommit(configDir)
+
 	// Check throttle — already checked today against this exact local content
-	throttled, err := integrity.IsThrottled(configDir, localContent)
+	// and this HEAD commit
+	throttled, err := integrity.IsThrottled(configDir, localContent, headCommit)
 	if err != nil {
 		// Non-fatal: if we can't read throttle state, continue with check
 		throttled = false
 	}
 
 	// The throttle only quiets warn mode (#965), and it is decided before git is
-	// spawned. The throttle file is per directory, not per HEAD, so it says
-	// nothing about HEAD's mode now: HEAD can turn strict later the same day.
-	// The invariant is that the throttle holds only while the local file is
+	// spawned. The throttle file is per directory, so on its own it says nothing
+	// about HEAD's mode now: HEAD can turn strict later the same day. The
+	// invariant is that the throttle holds only while the local file is
 	// byte-identical to what a warn-mode run (neither HEAD nor local strict)
-	// checked and recorded (#1005). Any local edit since — such as removing a
-	// strict key HEAD gained after that run — misses the throttle, so HEAD is
-	// read and isStrictModeEither decides. A strict local config is always
-	// checked, so drift after a clean run earlier today still blocks.
+	// checked and HEAD still names the commit that run read (#1005). A local
+	// edit or a HEAD move since — a pull, branch switch or reset bringing a
+	// strict key — misses the throttle, so HEAD is read and isStrictModeEither
+	// decides; when HEAD's commit cannot be read without git, nothing is
+	// throttled. A strict local config is always checked, so drift after a
+	// clean run earlier today still blocks.
 	if throttled && !isStrictMode(localContent) {
 		return nil
 	}
@@ -68,7 +76,7 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 	if !result.Drifted {
 		// Record today's check, in warn mode only (see the throttle skip above)
 		if !strict {
-			_ = integrity.RecordCheck(configDir, localContent)
+			_ = integrity.RecordCheck(configDir, localContent, headCommit)
 		}
 		return nil
 	}
@@ -89,6 +97,6 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 	}
 
 	// Warn mode: the warning has been shown once; throttle it for the day.
-	_ = integrity.RecordCheck(configDir, localContent)
+	_ = integrity.RecordCheck(configDir, localContent, headCommit)
 	return nil
 }
