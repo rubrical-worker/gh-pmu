@@ -208,6 +208,53 @@ function processOutputChunk(chunk, totalTests, callback) {
     }
 }
 
+/**
+ * Detect a go test run that aborted on a timeout or panic (#942).
+ * Returns null when the output has no `panic:` line, otherwise
+ * { kind: 'timeout' | 'panic', detail, runningTest }, where runningTest is
+ * the test(s) Go lists under "running tests:" or, failing that, the last
+ * `=== RUN` test in the output.
+ */
+function detectAbort(output) {
+    const lines = output.split(/\r?\n/);
+    const panicIndex = lines.findIndex(l => /^panic: /.test(l));
+    if (panicIndex < 0) {
+        return null;
+    }
+    const detail = lines[panicIndex].replace(/^panic: /, '').trim();
+    const kind = /^test timed out after /.test(detail) ? 'timeout' : 'panic';
+
+    const running = [];
+    const listIndex = lines.findIndex((l, i) => i > panicIndex && /^\s*running tests:\s*$/.test(l));
+    if (listIndex >= 0) {
+        for (let i = listIndex + 1; i < lines.length; i++) {
+            const m = lines[i].match(/^\s+(Test\S*)/);
+            if (!m) break;
+            running.push(m[1]);
+        }
+    }
+    let runningTest = running.join(', ');
+    if (!runningTest) {
+        const runs = lines.slice(0, panicIndex)
+            .map(l => l.match(/^=== RUN\s+(\S+)/))
+            .filter(Boolean);
+        runningTest = runs.length > 0 ? runs[runs.length - 1][1] : 'unknown';
+    }
+    return { kind, detail, runningTest };
+}
+
+function buildMessage(success, abort, testsPassed, testsRun, testsFailed) {
+    if (success) {
+        return `E2E tests passed (${testsPassed}/${testsRun})`;
+    }
+    const counts = `${testsPassed}/${testsRun} passed, ${testsFailed} failed`;
+    if (abort) {
+        const what = abort.kind === 'timeout' ? 'timed out' : 'panicked';
+        return `E2E tests ${what} (${abort.detail}) while running ${abort.runningTest} (${counts})`;
+    }
+    return `E2E tests failed (${counts})`;
+}
+
 function finishWithCoverage(success, output, testsPassed, testsFailed, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile) {
     const testsRun = testsPassed + testsFailed;
 
@@ -287,9 +334,7 @@ function finishWithCoverage(success, output, testsPassed, testsFailed, duration,
 
     const response = {
         success,
-        message: success
-            ? `E2E tests passed (${testsPassed}/${testsRun})`
-            : `E2E tests failed (${testsPassed}/${testsRun} passed, ${testsFailed} failed)`,
+        message: buildMessage(success, detectAbort(output), testsPassed, testsRun, testsFailed),
         testsRun,
         testsPassed,
         testsFailed,
