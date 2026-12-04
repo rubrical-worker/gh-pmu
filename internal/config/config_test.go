@@ -2107,14 +2107,6 @@ type configWriteSite struct {
 	line int
 }
 
-// findConfigWriteSites walks the module for non-test Go files containing an
-// os.WriteFile call whose destination is built from ConfigFileName.
-//
-// The destination is identified by looking a few lines above the call for a
-// ConfigFileName reference, which is how all known writers are shaped:
-//
-//	jsonPath := filepath.Join(dir, ConfigFileName)
-//	if err := os.WriteFile(jsonPath, jsonData, 0600); err != nil {
 // skipGuardWalkDir reports whether a source-scanning guard walk should skip a
 // directory. Vendored and fixture trees are not ours to police, and a
 // .tmp-wt-* directory is a /work --concurrent member worktree: another
@@ -2127,6 +2119,14 @@ func skipGuardWalkDir(name string) bool {
 	return strings.HasPrefix(name, ".tmp-wt-")
 }
 
+// findConfigWriteSites walks the module for non-test Go files containing an
+// os.WriteFile call whose destination is built from ConfigFileName.
+//
+// The destination is identified by looking a few lines above the call for a
+// ConfigFileName reference, which is how all known writers are shaped:
+//
+//	jsonPath := filepath.Join(dir, ConfigFileName)
+//	if err := os.WriteFile(jsonPath, jsonData, 0600); err != nil {
 func findConfigWriteSites(t *testing.T, root string) []configWriteSite {
 	t.Helper()
 	const lookback = 5
