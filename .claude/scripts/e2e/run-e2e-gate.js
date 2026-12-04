@@ -167,7 +167,7 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
         console.log(JSON.stringify({
             success: false,
             message: `E2E test execution failed: ${err.message}`,
-            testsRun: 0,
+            testsRun: countTestsRun(totalTests, passed, failed),
             testsPassed: 0,
             testsFailed: 0,
             duration: parseFloat(duration),
