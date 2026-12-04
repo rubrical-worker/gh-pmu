@@ -138,13 +138,15 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
         // Final summary to stderr
         process.stderr.write(`\n${'─'.repeat(50)}\n`);
         process.stderr.write(`Results: ${passed} passed, ${failed} failed (${duration}s)\n`);
-        const abort = detectAbort(output);
+        // A passing run can still print a recovered "panic:" line; only a
+        // failed run is reported as aborted.
+        const abort = success ? null : detectAbort(output);
         if (abort) {
             process.stderr.write(`Aborted: ${abort.detail} while running ${abort.runningTest}\n`);
         }
         process.stderr.write('\n');
 
-        finishWithCoverage(success, output, passed, failed, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile);
+        finishWithCoverage(success, abort, output, passed, failed, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile);
     });
 
     proc.on('error', (err) => {
@@ -260,11 +262,17 @@ function buildMessage(success, abort, testsPassed, testsRun, testsFailed) {
     return `E2E tests failed (${counts})`;
 }
 
-function finishWithCoverage(success, output, testsPassed, testsFailed, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile) {
-    // The suite total from `go test -list` (#942), so a run that stops early
-    // reports fewer passed than run; falls back to the reported count when
-    // the list was unavailable (countTests() returned 0).
-    const testsRun = Math.max(totalTests, testsPassed + testsFailed);
+/**
+ * The suite total from `go test -list` (#942), so a run that stops early
+ * reports fewer passed than run; falls back to the reported count when the
+ * list was unavailable (countTests() returned 0).
+ */
+function countTestsRun(totalTests, testsPassed, testsFailed) {
+    return Math.max(totalTests, testsPassed + testsFailed);
+}
+
+function finishWithCoverage(success, abort, output, testsPassed, testsFailed, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile) {
+    const testsRun = countTestsRun(totalTests, testsPassed, testsFailed);
 
     // Process coverage data
     let coveragePercentage = null;
@@ -342,7 +350,7 @@ function finishWithCoverage(success, output, testsPassed, testsFailed, totalTest
 
     const response = {
         success,
-        message: buildMessage(success, detectAbort(output), testsPassed, testsRun, testsFailed),
+        message: buildMessage(success, abort, testsPassed, testsRun, testsFailed),
         testsRun,
         testsPassed,
         testsFailed,
@@ -396,4 +404,8 @@ function truncateOutput(output, maxLength) {
     return output.substring(0, maxLength) + '\n... (truncated)';
 }
 
-main();
+if (require.main === module) {
+    main();
+}
+
+module.exports = { detectAbort, buildMessage, countTestsRun, GO_TEST_TIMEOUT };
