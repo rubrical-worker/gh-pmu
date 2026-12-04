@@ -1819,6 +1819,11 @@ type BatchUpdateResult struct {
 	FieldName string
 	Success   bool
 	Error     string
+	// BatchFailed is set when the whole aliased mutation this update rode in
+	// failed (transport error, error status, undecodable body), so Error is the
+	// batch's error rather than one about this update. A caller reports it once
+	// for the batch instead of repeating it per issue (#956).
+	BatchFailed bool
 }
 
 // BatchUpdateProjectItemFields executes multiple field updates in a single GraphQL mutation.
@@ -1932,13 +1937,14 @@ func (c *Client) BatchUpdateProjectItemFields(projectID string, updates []FieldU
 
 		batchResults, err := c.executeBatchMutation(projectID, batch)
 		if err != nil {
-			// If batch fails entirely, mark all as failed
+			// If batch fails entirely, mark all as failed with the batch's error
 			for _, update := range batch {
 				results = append(results, BatchUpdateResult{
-					ItemID:    update.ItemID,
-					FieldName: update.FieldName,
-					Success:   false,
-					Error:     err.Error(),
+					ItemID:      update.ItemID,
+					FieldName:   update.FieldName,
+					Success:     false,
+					Error:       err.Error(),
+					BatchFailed: true,
 				})
 			}
 			continue

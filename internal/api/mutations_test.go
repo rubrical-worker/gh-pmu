@@ -3963,3 +3963,26 @@ func TestBatchUpdateProjectItemFields_ErrorStatusEmptyBody_ErrorNamesRequestIDAn
 	transport := &stubBatchResponseTransport{status: http.StatusForbidden, body: "", requestID: "REQ-403"}
 	assertBatchErrorNames(t, transport, "status 403", "REQ-403", "0 bytes")
 }
+
+func TestBatchUpdateProjectItemFields_WholeBatchFailure_MarksOnlyBatchedResults(t *testing.T) {
+	transport := &stubBatchResponseTransport{status: http.StatusOK, body: "", requestID: "REQ-BATCH"}
+	c := newStubbedBatchClient(t, transport)
+
+	results, err := c.BatchUpdateProjectItemFields("PVT_1", []FieldUpdate{
+		{ItemID: "PVTI_1", FieldName: "Status", Value: "Done"},
+		{ItemID: "PVTI_2", FieldName: "Status", Value: "Done"},
+		{ItemID: "PVTI_3", FieldName: "NoSuchField", Value: "x"},
+	}, batchStatusFields)
+	if err != nil {
+		t.Fatalf("BatchUpdateProjectItemFields: %v", err)
+	}
+
+	batchFailed := map[string]bool{}
+	for _, r := range results {
+		batchFailed[r.ItemID] = r.BatchFailed
+	}
+	want := map[string]bool{"PVTI_1": true, "PVTI_2": true, "PVTI_3": false}
+	if !reflect.DeepEqual(batchFailed, want) {
+		t.Errorf("BatchFailed by item = %v, want %v (only updates lost with the whole batch)", batchFailed, want)
+	}
+}
