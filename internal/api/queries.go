@@ -26,12 +26,21 @@ func safeGraphQLInt(n int) (graphql.Int, error) {
 // project. If both fail, both errors are preserved (errors.Join) so a genuine
 // user-path failure (e.g. a transient error on a user-owned project) is not
 // masked by the org fallback's "Could not resolve to an Organization" (#861).
+//
+// A network or other retryable user-path failure (IsRetryable covers network
+// errors, rate limits and transient 5xx) is returned unchanged without trying
+// the org path: the lookup never got an answer, so it says nothing about who
+// owns the project, and the org query's "Could not resolve" would only bury
+// the real cause (#957).
 func (c *Client) GetProject(owner string, number int) (*Project, error) {
 
 	// First try as user project
 	project, userErr := c.getUserProject(owner, number)
 	if userErr == nil {
 		return project, nil
+	}
+	if IsRetryable(userErr) {
+		return nil, userErr
 	}
 
 	// If that fails, try as organization project
