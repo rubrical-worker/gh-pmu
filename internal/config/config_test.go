@@ -2115,6 +2115,18 @@ type configWriteSite struct {
 //
 //	jsonPath := filepath.Join(dir, ConfigFileName)
 //	if err := os.WriteFile(jsonPath, jsonData, 0600); err != nil {
+// skipGuardWalkDir reports whether a source-scanning guard walk should skip a
+// directory. Vendored and fixture trees are not ours to police, and a
+// .tmp-wt-* directory is a /work --concurrent member worktree: another
+// checkout of this repository, not new code (#996).
+func skipGuardWalkDir(name string) bool {
+	switch name {
+	case ".git", "vendor", "testdata", "node_modules":
+		return true
+	}
+	return strings.HasPrefix(name, ".tmp-wt-")
+}
+
 func findConfigWriteSites(t *testing.T, root string) []configWriteSite {
 	t.Helper()
 	const lookback = 5
@@ -2125,9 +2137,7 @@ func findConfigWriteSites(t *testing.T, root string) []configWriteSite {
 			return err
 		}
 		if info.IsDir() {
-			// Vendored and fixture trees are not ours to police.
-			switch info.Name() {
-			case ".git", "vendor", "testdata", "node_modules":
+			if path != root && skipGuardWalkDir(info.Name()) {
 				return filepath.SkipDir
 			}
 			return nil

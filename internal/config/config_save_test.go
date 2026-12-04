@@ -547,15 +547,68 @@ func TestSaveCallSiteInventoryIsUnchanged(t *testing.T) {
 		"internal/config/config.go": 2, // LoadFromDirectoryAndNormalize, RefreshVersion
 	}
 
+	got := findSaveCallSites(t, filepath.Join("..", ".."))
+
+	for file, lines := range got {
+		if want[file] == 0 {
+			t.Errorf("New caller of Save in %s at line(s) %v. Confirm it saves a Config it loaded "+
+				"rather than one it constructed, then add it here and to the fourth acceptance "+
+				"criterion of #910.", file, lines)
+			continue
+		}
+		if len(lines) != want[file] {
+			t.Errorf("%s: expected %d Save call site(s), found %d at line(s) %v",
+				file, want[file], len(lines), lines)
+		}
+	}
+	for file, n := range want {
+		if len(got[file]) == 0 {
+			t.Errorf("%s: expected %d Save call site(s), found none — if one moved, update this "+
+				"guard so it keeps covering it", file, n)
+		}
+	}
+}
+
+// #996: a /work --concurrent member worktree (.tmp-wt-*) under the project root
+// is another checkout of this repository, not new code. Both guard walks must
+// skip it, or every live worktree's copy reads as a new Save caller and a new
+// .gh-pmu.json writer.
+func TestGuardWalks_SkipConcurrentWorktreeDirectories(t *testing.T) {
+	root := t.TempDir()
+	src := "package cmd\n\nfunc f(cfg *Config, dir string) {\n\tcfg.Save(dir)\n" +
+		"\tjsonPath := filepath.Join(dir, ConfigFileName)\n\t_ = os.WriteFile(jsonPath, nil, 0600)\n}\n"
+	for _, rel := range []string{"cmd/own.go", ".tmp-wt-agent-x/cmd/own.go"} {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	saves := findSaveCallSites(t, root)
+	if len(saves) != 1 || len(saves["cmd/own.go"]) != 1 {
+		t.Errorf("Save call sites = %v, want only cmd/own.go (the .tmp-wt-* worktree skipped)", saves)
+	}
+
+	writers := findConfigWriteSites(t, root)
+	if len(writers) != 1 || writers[0].file != "cmd/own.go" {
+		t.Errorf("config writers = %v, want only cmd/own.go (the .tmp-wt-* worktree skipped)", writers)
+	}
+}
+
+// findSaveCallSites returns, per root-relative file, the lines of every
+// non-test .go file under root that call .Save( outside a comment.
+func findSaveCallSites(t *testing.T, root string) map[string][]int {
+	t.Helper()
 	got := map[string][]int{}
-	root := filepath.Join("..", "..")
 	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
 		if info.IsDir() {
-			switch info.Name() {
-			case ".git", "vendor", "testdata", "node_modules":
+			if path != root && skipGuardWalkDir(info.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -586,25 +639,7 @@ func TestSaveCallSiteInventoryIsUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to walk %s: %v", root, err)
 	}
-
-	for file, lines := range got {
-		if want[file] == 0 {
-			t.Errorf("New caller of Save in %s at line(s) %v. Confirm it saves a Config it loaded "+
-				"rather than one it constructed, then add it here and to the fourth acceptance "+
-				"criterion of #910.", file, lines)
-			continue
-		}
-		if len(lines) != want[file] {
-			t.Errorf("%s: expected %d Save call site(s), found %d at line(s) %v",
-				file, want[file], len(lines), lines)
-		}
-	}
-	for file, n := range want {
-		if len(got[file]) == 0 {
-			t.Errorf("%s: expected %d Save call site(s), found none — if one moved, update this "+
-				"guard so it keeps covering it", file, n)
-		}
-	}
+	return got
 }
 
 // legacyReleaseConfigJSON is a config in the pre-#902 shape, with release fully
