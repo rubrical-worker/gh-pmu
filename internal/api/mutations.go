@@ -2200,6 +2200,11 @@ func (c *Client) BatchAddIssuesToProject(projectID string, issueIDs []string) ([
 	if projectID == "" {
 		return nil, fmt.Errorf("project ID is required")
 	}
+	// Validate every ID before the first chunk is sent, so an invalid ID in a
+	// later chunk cannot leave earlier chunks applied (#976).
+	if err := validateNodeIDs("issueIDs", issueIDs); err != nil {
+		return nil, err
+	}
 
 	for start := 0; start < len(issueIDs); start += batchAddChunkSize {
 		end := start + batchAddChunkSize
@@ -2274,6 +2279,17 @@ func buildBatchAddRequest(projectID string, issueIDs []string) (mutation string,
 	}
 
 	return mutation, string(bodyBytes), nil
+}
+
+// validateNodeIDs validates every ID, naming a failure by its index in ids
+// under name (e.g. "childIDs[50]").
+func validateNodeIDs(name string, ids []string) error {
+	for i, id := range ids {
+		if err := validateNodeID(id); err != nil {
+			return fmt.Errorf("%s[%d]: %w", name, i, err)
+		}
+	}
+	return nil
 }
 
 // parseBatchAddResponse decodes a batch add response into one result per issue.
@@ -2352,6 +2368,14 @@ func (c *Client) BatchAddSubIssues(parentID string, childIDs []string) ([]BatchS
 	if len(childIDs) == 0 {
 		return results, nil
 	}
+	// Validate every ID before the first chunk is sent, so no error return can
+	// discard the results of chunks already applied (#976).
+	if err := validateNodeID(parentID); err != nil {
+		return nil, fmt.Errorf("parentID: %w", err)
+	}
+	if err := validateNodeIDs("childIDs", childIDs); err != nil {
+		return nil, err
+	}
 
 	for start := 0; start < len(childIDs); start += batchSubIssueChunkSize {
 		end := start + batchSubIssueChunkSize
@@ -2362,7 +2386,12 @@ func (c *Client) BatchAddSubIssues(parentID string, childIDs []string) ([]BatchS
 
 		_, requestBody, err := buildBatchAddSubIssuesRequest(parentID, chunk)
 		if err != nil {
-			return nil, err
+			// Unreachable for validated IDs; reported per child so the results
+			// of chunks already sent are never discarded.
+			for _, id := range chunk {
+				results = append(results, BatchSubIssueResult{ChildID: id, Error: err.Error()})
+			}
+			continue
 		}
 		output, err := c.doRawGraphQLBodyNonIdempotent([]byte(requestBody), nil)
 		if err != nil {

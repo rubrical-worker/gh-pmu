@@ -4103,6 +4103,66 @@ func TestBatchAddIssuesToProject_Empty(t *testing.T) {
 }
 
 // ============================================================================
+// #976: every ID is validated before the first chunk is sent
+// ============================================================================
+
+// twoChunkIDsWithInvalidInSecond returns 51 IDs — two chunks of 50 — whose
+// second chunk holds the only invalid ID.
+func twoChunkIDsWithInvalidInSecond() []string {
+	ids := make([]string, 51)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("I_%d", i)
+	}
+	ids[50] = "bad id!"
+	return ids
+}
+
+func TestBatchAddSubIssues_InvalidIDInLaterChunkSendsNothing(t *testing.T) {
+	raw := &sequencedRawGraphQL{}
+	client := &Client{rawGQL: raw}
+
+	results, err := client.BatchAddSubIssues("I_parent", twoChunkIDsWithInvalidInSecond())
+	if err == nil || !strings.Contains(err.Error(), "childIDs[50]") {
+		t.Fatalf("err = %v, want the validation error naming childIDs[50]", err)
+	}
+	if len(raw.bodies) != 0 {
+		t.Errorf("an invalid ID in a later chunk must stop the call before any send, got %d requests", len(raw.bodies))
+	}
+	if results != nil {
+		t.Errorf("results = %+v, want nil when nothing was sent", results)
+	}
+}
+
+func TestBatchAddSubIssues_InvalidParentIDSendsNothing(t *testing.T) {
+	raw := &sequencedRawGraphQL{}
+	client := &Client{rawGQL: raw}
+
+	_, err := client.BatchAddSubIssues("bad parent!", []string{"I_a"})
+	if err == nil || !strings.Contains(err.Error(), "parentID") {
+		t.Fatalf("err = %v, want the parentID validation error", err)
+	}
+	if len(raw.bodies) != 0 {
+		t.Errorf("an invalid parent ID must stop the call before any send, got %d requests", len(raw.bodies))
+	}
+}
+
+func TestBatchAddIssuesToProject_InvalidIDInLaterChunkSendsNothing(t *testing.T) {
+	raw := &sequencedRawGraphQL{}
+	client := &Client{rawGQL: raw}
+
+	results, err := client.BatchAddIssuesToProject("PVT_proj", twoChunkIDsWithInvalidInSecond())
+	if err == nil || !strings.Contains(err.Error(), "issueIDs[50]") {
+		t.Fatalf("err = %v, want the validation error naming issueIDs[50]", err)
+	}
+	if len(raw.bodies) != 0 {
+		t.Errorf("an invalid ID in a later chunk must stop the call before any send, got %d requests", len(raw.bodies))
+	}
+	if results != nil {
+		t.Errorf("results = %+v, want nil when nothing was sent", results)
+	}
+}
+
+// ============================================================================
 // #860: GetProjectItemFieldValue found-bool + pagination (AC3)
 // ============================================================================
 
