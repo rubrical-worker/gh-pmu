@@ -159,6 +159,8 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 	// returned at the end, so the exit code reflects them (#980).
 	var processed, skipped, failed int
 	var failures partialFailures
+	var processedIssues []api.Issue
+	var failedNumbers []int
 
 	for _, issue := range matchingIssues {
 		// Apply triage rules
@@ -167,16 +169,18 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 			cmd.PrintErrf("Failed to process #%d: %v\n", issue.Number, err)
 			failures.add(fmt.Sprintf("triage #%d", issue.Number), err)
 			failed++
+			failedNumbers = append(failedNumbers, issue.Number)
 			continue
 		}
 
 		processed++
+		processedIssues = append(processedIssues, issue)
 		cmd.Printf("Processed #%d: %s\n", issue.Number, issue.Title)
 	}
 
 	// Summary
 	if opts.json {
-		if err := outputTriageJSON(cmd, matchingIssues, "completed", configName); err != nil {
+		if err := outputTriageCompletionJSON(cmd, processedIssues, failedNumbers, configName); err != nil {
 			return err
 		}
 		return failures.result(fmt.Sprintf("triaged %d issue(s)", processed), processed)
@@ -547,6 +551,11 @@ type triageJSONOutput struct {
 	ConfigName string            `json:"configName"`
 	Count      int               `json:"count"`
 	Issues     []triageJSONIssue `json:"issues"`
+	// Set only on the post-run summary (outputTriageCompletionJSON); the
+	// no-matches and dry-run documents omit them.
+	ProcessedCount *int   `json:"processedCount,omitempty"`
+	FailedCount    *int   `json:"failedCount,omitempty"`
+	Failed         *[]int `json:"failed,omitempty"`
 }
 
 type triageJSONIssue struct {
@@ -558,6 +567,35 @@ type triageJSONIssue struct {
 }
 
 func outputTriageJSON(cmd *cobra.Command, issues []api.Issue, status, configName string) error {
+	return encodeTriageJSON(cmd, newTriageJSONOutput(issues, status, configName))
+}
+
+// outputTriageCompletionJSON writes the post-run summary. issues lists only
+// the issues that were processed; failed names the issues that were not. The
+// status agrees with the exit code failures.result returns (#1004):
+// "completed" when nothing failed, "partial" when some failed, "failed" when
+// every issue failed.
+func outputTriageCompletionJSON(cmd *cobra.Command, processed []api.Issue, failed []int, configName string) error {
+	status := "completed"
+	switch {
+	case len(failed) > 0 && len(processed) == 0:
+		status = "failed"
+	case len(failed) > 0:
+		status = "partial"
+	}
+	if failed == nil {
+		failed = []int{}
+	}
+
+	output := newTriageJSONOutput(processed, status, configName)
+	processedCount, failedCount := len(processed), len(failed)
+	output.ProcessedCount = &processedCount
+	output.FailedCount = &failedCount
+	output.Failed = &failed
+	return encodeTriageJSON(cmd, output)
+}
+
+func newTriageJSONOutput(issues []api.Issue, status, configName string) triageJSONOutput {
 	output := triageJSONOutput{
 		Status:     status,
 		ConfigName: configName,
@@ -579,8 +617,11 @@ func outputTriageJSON(cmd *cobra.Command, issues []api.Issue, status, configName
 			Labels: labels,
 		})
 	}
+	return output
+}
 
-	encoder := json.NewEncoder(os.Stdout)
+func encodeTriageJSON(cmd *cobra.Command, output triageJSONOutput) error {
+	encoder := json.NewEncoder(cmd.OutOrStdout())
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(output)
 }
@@ -631,6 +672,8 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 	// Process issues, collecting per-issue failures for the exit code (#980).
 	var processed, skipped, failed int
 	var failures partialFailures
+	var processedIssues []api.Issue
+	var failedNumbers []int
 
 	for _, issue := range matchingIssues {
 		// Apply ad-hoc rules
@@ -639,16 +682,18 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 			cmd.PrintErrf("Failed to process #%d: %v\n", issue.Number, err)
 			failures.add(fmt.Sprintf("triage #%d", issue.Number), err)
 			failed++
+			failedNumbers = append(failedNumbers, issue.Number)
 			continue
 		}
 
 		processed++
+		processedIssues = append(processedIssues, issue)
 		cmd.Printf("Processed #%d: %s\n", issue.Number, issue.Title)
 	}
 
 	// Summary
 	if opts.json {
-		if err := outputTriageJSON(cmd, matchingIssues, "completed", "ad-hoc"); err != nil {
+		if err := outputTriageCompletionJSON(cmd, processedIssues, failedNumbers, "ad-hoc"); err != nil {
 			return err
 		}
 		return failures.result(fmt.Sprintf("triaged %d issue(s)", processed), processed)
