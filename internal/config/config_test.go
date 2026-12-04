@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -1119,6 +1120,67 @@ func TestWriteFileAtomic_ReplacesExistingContent(t *testing.T) {
 		t.Errorf("expected content %q, got %q", "new", got)
 	}
 	assertOnlyEntry(t, dir, "target.json")
+}
+
+func TestWriteFileAtomic_KeepsExistingFileMode(t *testing.T) {
+	// os.WriteFile applies perm only when it creates the file; the atomic
+	// write must not tighten or loosen the mode of a file that already exists.
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission bits are not represented on Windows")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "target.json")
+	if err := os.WriteFile(path, []byte("old"), 0644); err != nil {
+		t.Fatalf("failed to seed file: %v", err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatalf("failed to set mode: %v", err)
+	}
+
+	if err := WriteFileAtomic(path, []byte("new"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic returned error: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("failed to stat file: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0644 {
+		t.Errorf("expected existing mode 0644 to be kept, got %o", got)
+	}
+}
+
+func TestWriteFileAtomic_WritesThroughSymlink(t *testing.T) {
+	// os.WriteFile follows a symlink; renaming over the link instead would
+	// replace it with a regular file and leave its target stale.
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.json")
+	link := filepath.Join(dir, "link.json")
+	if err := os.WriteFile(target, []byte("old"), 0600); err != nil {
+		t.Fatalf("failed to seed target: %v", err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+
+	if err := WriteFileAtomic(link, []byte("new"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic returned error: %v", err)
+	}
+
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatalf("failed to lstat link: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Error("expected the symlink to remain a symlink")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("failed to read target: %v", err)
+	}
+	if string(got) != "new" {
+		t.Errorf("expected the link's target to hold %q, got %q", "new", got)
+	}
 }
 
 // ============================================================================

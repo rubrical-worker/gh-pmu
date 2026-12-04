@@ -606,7 +606,17 @@ func SetAtomicWriteFailpoint(fn func(tmpPath string) error) (restore func()) {
 // the target in place, a reader never observes a partly written file, and a
 // write that fails leaves the previous content untouched and removes the
 // temporary file (#971).
+//
+// As with os.WriteFile, perm applies only when the file is created: an
+// existing file keeps its mode, and a symlink is written through to its
+// target rather than replaced.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
+	if resolved, evalErr := filepath.EvalSymlinks(path); evalErr == nil {
+		path = resolved
+	}
+	if info, statErr := os.Stat(path); statErr == nil {
+		perm = info.Mode().Perm()
+	}
 	dir, base := filepath.Split(path)
 	if dir == "" {
 		dir = "."
