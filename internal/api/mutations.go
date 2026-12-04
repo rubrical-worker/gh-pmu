@@ -1111,7 +1111,8 @@ func (c *Client) getUserID(login string) (string, error) {
 	return query.User.ID, nil
 }
 
-// getMilestoneID gets a milestone ID from the repository
+// getMilestoneID gets an open milestone's ID from the repository, matching by
+// title or number. It pages through every open milestone (#969).
 func (c *Client) getMilestoneID(owner, repo, milestone string) (string, error) {
 	var query struct {
 		Repository struct {
@@ -1121,25 +1122,38 @@ func (c *Client) getMilestoneID(owner, repo, milestone string) (string, error) {
 					Title  string
 					Number int
 				}
-			} `graphql:"milestones(first: 100, states: OPEN)"`
+				PageInfo struct {
+					HasNextPage bool
+					EndCursor   string
+				}
+			} `graphql:"milestones(first: 100, after: $cursor, states: OPEN)"`
 		} `graphql:"repository(owner: $owner, name: $repo)"`
 	}
 
 	variables := map[string]interface{}{
-		"owner": graphql.String(owner),
-		"repo":  graphql.String(repo),
+		"owner":  graphql.String(owner),
+		"repo":   graphql.String(repo),
+		"cursor": (*graphql.String)(nil),
 	}
 
-	err := c.gql.Query("GetMilestones", &query, variables)
-	if err != nil {
-		return "", fmt.Errorf("failed to get milestones: %w", err)
-	}
-
-	// Try to match by title or number
-	for _, m := range query.Repository.Milestones.Nodes {
-		if m.Title == milestone || fmt.Sprintf("%d", m.Number) == milestone {
-			return m.ID, nil
+	for {
+		err := c.gql.Query("GetMilestones", &query, variables)
+		if err != nil {
+			return "", fmt.Errorf("failed to get milestones: %w", err)
 		}
+
+		// Try to match by title or number
+		for _, m := range query.Repository.Milestones.Nodes {
+			if m.Title == milestone || fmt.Sprintf("%d", m.Number) == milestone {
+				return m.ID, nil
+			}
+		}
+
+		page := query.Repository.Milestones.PageInfo
+		if !page.HasNextPage || page.EndCursor == "" {
+			break
+		}
+		variables["cursor"] = graphql.String(page.EndCursor)
 	}
 
 	return "", &milestoneNotFoundError{milestone: milestone}
