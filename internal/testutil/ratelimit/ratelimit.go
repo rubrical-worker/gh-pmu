@@ -77,6 +77,10 @@ func RetryAfter(output string) (time.Duration, bool) {
 	for _, re := range []*regexp.Regexp{retryAfterHeader, retryAfterProse} {
 		if m := re.FindStringSubmatch(output); m != nil {
 			if s, err := strconv.Atoi(m[1]); err == nil && s > 0 {
+				// Saturate rather than let seconds-to-Duration overflow negative.
+				if int64(s) > math.MaxInt64/int64(time.Second) {
+					return time.Duration(math.MaxInt64), true
+				}
 				return time.Duration(s) * time.Second, true
 			}
 		}

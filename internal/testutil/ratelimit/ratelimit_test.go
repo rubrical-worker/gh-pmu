@@ -288,6 +288,22 @@ func TestBackoff_ZeroRetryAfterStillWaits(t *testing.T) {
 	}
 }
 
+func TestBackoff_HugeRetryAfterStaysPositiveAndCapped(t *testing.T) {
+	const out = "HTTP 429\nRetry-After: 9999999999"
+
+	l := New(testConfig(), newFakeClock())
+	if d := l.backoff(0, out); d != testConfig().MaxDelay {
+		t.Errorf("MaxDelay=5s: Retry-After 9999999999 gave backoff %v, want the 5s cap (seconds-to-Duration overflowed)", d)
+	}
+
+	uncapped := testConfig()
+	uncapped.MaxDelay = 0
+	l = New(uncapped, newFakeClock())
+	if d := l.backoff(0, out); d <= 0 {
+		t.Errorf("MaxDelay=0: Retry-After 9999999999 gave backoff %v, want a positive delay", d)
+	}
+}
+
 func TestBackoff_CappedAtMaxDelayForEveryAttempt(t *testing.T) {
 	cfg := testConfig()
 	l := New(cfg, newFakeClock())
