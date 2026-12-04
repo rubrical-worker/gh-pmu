@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"bytes"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -273,6 +272,16 @@ func writeDriftedConfig(t *testing.T, original, modified string) string {
 	return configPath
 }
 
+// mustReadConfig returns the content of the config at path.
+func mustReadConfig(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
 // #965: a strict-mode failure must not record the daily throttle, or every
 // later command that day skips the check while the drift is still present.
 func TestRunIntegrityCheck_StrictDrift_FailsOnEveryRun(t *testing.T) {
@@ -360,6 +369,74 @@ func TestRunIntegrityCheck_ThrottledWarnMode_DoesNotReadHEAD(t *testing.T) {
 	}
 }
 
+// #1005: a warn-mode run records today's throttle; later the same day HEAD
+// becomes strict (a pull or branch switch) and the user removes the strict key
+// locally while drifting. The throttle was recorded against different local
+// content, so it must not skip the check: HEAD is read and strict mode fails.
+func TestRunIntegrityCheck_WarnThrottleThenHEADStrict_FailsSameDay(t *testing.T) {
+	configPath := writeDriftedConfig(t,
+		`{"project":{"owner":"original","number":1},"repositories":["test/repo"]}`,
+		`{"project":{"owner":"changed","number":1},"repositories":["test/repo"]}`)
+	dir := filepath.Dir(configPath)
+
+	if err := runIntegrityCheck(configPath, new(bytes.Buffer)); err != nil {
+		t.Fatalf("warn-mode run: expected no error, got: %v", err)
+	}
+
+	// HEAD becomes strict, as a pull would bring it.
+	strict := []byte(`{"project":{"owner":"original","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`)
+	if err := os.WriteFile(configPath, strict, 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".gh-pmu.json")
+	runGit(t, dir, "commit", "-m", "strict")
+
+	// The user removes the strict key locally and drifts the config.
+	tampered := []byte(`{"project":{"owner":"tampered","number":1},"repositories":["test/repo"]}`)
+	if err := os.WriteFile(configPath, tampered, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runIntegrityCheck(configPath, new(bytes.Buffer))
+	if err == nil || !strings.Contains(err.Error(), "strict mode") {
+		t.Fatalf("expected the strict-mode error: HEAD declares strict and the local file changed since the throttle was recorded, got: %v", err)
+	}
+}
+
+// #1005 (fix cycle 1): HEAD turns strict after a warn-mode run, and the user
+// restores the local file to exactly the content that run recorded (as a
+// stash, pull, pop and strict-key deletion would). The local checksum still
+// matches, but HEAD moved, so the throttle must not skip the check.
+func TestRunIntegrityCheck_WarnThrottleThenHEADStrict_SameLocalContent_FailsSameDay(t *testing.T) {
+	local := `{"project":{"owner":"changed","number":1},"repositories":["test/repo"]}`
+	configPath := writeDriftedConfig(t,
+		`{"project":{"owner":"original","number":1},"repositories":["test/repo"]}`,
+		local)
+	dir := filepath.Dir(configPath)
+
+	if err := runIntegrityCheck(configPath, new(bytes.Buffer)); err != nil {
+		t.Fatalf("warn-mode run: expected no error, got: %v", err)
+	}
+
+	// HEAD gains only the strict key.
+	strict := []byte(`{"project":{"owner":"original","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`)
+	if err := os.WriteFile(configPath, strict, 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".gh-pmu.json")
+	runGit(t, dir, "commit", "-m", "strict")
+
+	// The local file is restored byte-for-byte to the recorded content.
+	if err := os.WriteFile(configPath, []byte(local), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runIntegrityCheck(configPath, new(bytes.Buffer))
+	if err == nil || !strings.Contains(err.Error(), "strict mode") {
+		t.Fatalf("expected the strict-mode error: HEAD moved to a strict commit since the throttle was recorded, got: %v", err)
+	}
+}
+
 // #965: a clean strict-mode run leaves no throttle, so a later run whose local
 // strict key was removed cannot skip the check without reading HEAD.
 func TestRunIntegrityCheck_StrictNoDrift_DoesNotRecordThrottle(t *testing.T) {
@@ -369,7 +446,7 @@ func TestRunIntegrityCheck_StrictNoDrift_DoesNotRecordThrottle(t *testing.T) {
 	if err := runIntegrityCheck(configPath, new(bytes.Buffer)); err != nil {
 		t.Fatalf("expected no error, got: %v", err)
 	}
-	throttled, err := integrity.IsThrottled(filepath.Dir(configPath))
+	throttled, err := integrity.IsThrottled(filepath.Dir(configPath), mustReadConfig(t, configPath), integrity.HeadCommit(filepath.Dir(configPath)))
 	if err != nil {
 		t.Fatalf("IsThrottled: %v", err)
 	}
@@ -396,7 +473,7 @@ func TestRunIntegrityCheck_RecordsThrottle_NoDriftAndWarnMode(t *testing.T) {
 			if err := runIntegrityCheck(configPath, new(bytes.Buffer)); err != nil {
 				t.Fatalf("expected no error, got: %v", err)
 			}
-			throttled, err := integrity.IsThrottled(filepath.Dir(configPath))
+			throttled, err := integrity.IsThrottled(filepath.Dir(configPath), mustReadConfig(t, configPath), integrity.HeadCommit(filepath.Dir(configPath)))
 			if err != nil {
 				t.Fatalf("IsThrottled: %v", err)
 			}
@@ -426,12 +503,8 @@ func TestRunIntegrityCheck_Throttled_Skips(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Set throttle to today
-	state := integrity.ThrottleState{
-		LastCheck: time.Now().UTC().Format(time.RFC3339),
-	}
-	data, _ := json.Marshal(state)
-	if err := os.WriteFile(filepath.Join(dir, integrity.ThrottleFileName), data, 0644); err != nil {
+	// Set throttle to today, recorded against the current local content
+	if err := integrity.RecordCheck(dir, modified, integrity.HeadCommit(dir)); err != nil {
 		t.Fatal(err)
 	}
 
