@@ -256,6 +256,65 @@ func TestDo_ExponentialBackoffWithoutHint(t *testing.T) {
 	}
 }
 
+func TestBackoff_LargeAttemptStaysPositive(t *testing.T) {
+	for _, maxDelay := range []time.Duration{5 * time.Second, 0} {
+		cfg := testConfig()
+		cfg.MaxDelay = maxDelay
+		l := New(cfg, newFakeClock())
+
+		if d := l.backoff(64, ""); d <= 0 {
+			t.Errorf("MaxDelay=%v: backoff(64) = %v, want a positive delay (shift overflowed)", maxDelay, d)
+		}
+	}
+}
+
+func TestBackoff_ZeroBaseDelayStillWaits(t *testing.T) {
+	cfg := testConfig()
+	cfg.BaseDelay = 0
+	l := New(cfg, newFakeClock())
+
+	for _, attempt := range []int{0, 1, 64} {
+		if d := l.backoff(attempt, ""); d <= 0 {
+			t.Errorf("BaseDelay=0: backoff(%d) = %v, want a positive delay", attempt, d)
+		}
+	}
+}
+
+func TestBackoff_ZeroRetryAfterStillWaits(t *testing.T) {
+	l := New(testConfig(), newFakeClock())
+
+	if d := l.backoff(0, "HTTP 429\nRetry-After: 0"); d <= 0 {
+		t.Errorf("Retry-After: 0 gave backoff %v, want a positive delay", d)
+	}
+}
+
+func TestBackoff_HugeRetryAfterStaysPositiveAndCapped(t *testing.T) {
+	const out = "HTTP 429\nRetry-After: 9999999999"
+
+	l := New(testConfig(), newFakeClock())
+	if d := l.backoff(0, out); d != testConfig().MaxDelay {
+		t.Errorf("MaxDelay=5s: Retry-After 9999999999 gave backoff %v, want the 5s cap (seconds-to-Duration overflowed)", d)
+	}
+
+	uncapped := testConfig()
+	uncapped.MaxDelay = 0
+	l = New(uncapped, newFakeClock())
+	if d := l.backoff(0, out); d <= 0 {
+		t.Errorf("MaxDelay=0: Retry-After 9999999999 gave backoff %v, want a positive delay", d)
+	}
+}
+
+func TestBackoff_CappedAtMaxDelayForEveryAttempt(t *testing.T) {
+	cfg := testConfig()
+	l := New(cfg, newFakeClock())
+
+	for attempt := 3; attempt <= 128; attempt++ {
+		if d := l.backoff(attempt, ""); d != cfg.MaxDelay {
+			t.Errorf("backoff(%d) = %v, want MaxDelay %v", attempt, d, cfg.MaxDelay)
+		}
+	}
+}
+
 func TestDo_ExhaustedRetriesNameRateLimiting(t *testing.T) {
 	l := New(testConfig(), newFakeClock())
 	run, calls := scripted("API rate limit exceeded", "API rate limit exceeded", "API rate limit exceeded", "API rate limit exceeded")
@@ -378,6 +437,18 @@ func TestConfigFromEnv_RejectsInvalidValue(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), EnvMaxRetries) {
 		t.Errorf("err = %v, want an error naming %s", err, EnvMaxRetries)
+	}
+}
+
+func TestConfigFromEnv_RejectsZeroBaseDelay(t *testing.T) {
+	_, err := ConfigFromEnv(func(k string) string {
+		if k == EnvBaseDelay {
+			return "0"
+		}
+		return ""
+	})
+	if err == nil || !strings.Contains(err.Error(), EnvBaseDelay) {
+		t.Errorf("err = %v, want an error naming %s (a zero base delay retries without waiting)", err, EnvBaseDelay)
 	}
 }
 
