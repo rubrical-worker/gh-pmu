@@ -13,7 +13,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 // Requiring the gate must not start `go test`: main() runs only as the entry point.
-const { detectAbort, buildMessage, buildResult, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT } = require('./run-e2e-gate');
+const { detectAbort, buildMessage, buildResult, buildErrorResult, processOutputChunk, tallyTopLevel, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT } = require('./run-e2e-gate');
 
 const TIMEOUT_OUTPUT = [
     '=== RUN   TestQuick',
@@ -164,4 +164,56 @@ test('buildResult for a run that stopped early differs from a green run with a s
     const stopped = buildResult({ ...RESULT_BASE, testsSkipped: 0 });
     assert.notStrictEqual(skipped.testsSkipped, stopped.testsSkipped);
     assert.notStrictEqual(skipped.message, stopped.message);
+});
+
+// go test -v output in the shape the gate streams: a top-level skip (the
+// TestCleanupE2EIssues case), a pass, and a pass whose subtest skips.
+const SKIP_OUTPUT = [
+    '=== RUN   TestCleanupE2EIssues',
+    '    cleanup_test.go:18: Skipping cleanup: set E2E_CLEANUP=true to run',
+    '--- SKIP: TestCleanupE2EIssues (0.00s)',
+    '=== RUN   TestQuick',
+    '--- PASS: TestQuick (0.00s)',
+    '=== RUN   TestParent',
+    '=== RUN   TestParent/sub',
+    '    --- SKIP: TestParent/sub (0.00s)',
+    '--- PASS: TestParent (0.00s)',
+    'PASS',
+    '',
+].join('\n');
+
+function tallyOutput(output) {
+    const counts = { passed: 0, failed: 0, skipped: 0 };
+    processOutputChunk(output, 0, (info) => tallyTopLevel(counts, info));
+    return counts;
+}
+
+test('a top-level --- SKIP line in go test output counts as one skipped test', () => {
+    assert.deepStrictEqual(tallyOutput(SKIP_OUTPUT), { passed: 2, failed: 0, skipped: 1 });
+});
+
+test('tallyTopLevel does not count a subtest skip', () => {
+    const counts = { passed: 0, failed: 0, skipped: 0 };
+    tallyTopLevel(counts, { type: 'skip', name: 'TestParent/sub', duration: '0.00s', isSubtest: true });
+    assert.strictEqual(counts.skipped, 0);
+});
+
+test('buildErrorResult reports the spawn failure with zero counts and a testsSkipped field', () => {
+    const result = buildErrorResult(new Error('spawn go ENOENT'), 28, 0, 0, 0, '0.01');
+    assert.deepStrictEqual(result, {
+        success: false,
+        message: 'E2E test execution failed: spawn go ENOENT',
+        testsRun: 28,
+        testsPassed: 0,
+        testsFailed: 0,
+        testsSkipped: 0,
+        duration: 0.01,
+        coveragePercentage: null,
+        coverageMerged: false,
+        data: { error: 'spawn go ENOENT' },
+    });
+});
+
+test('buildErrorResult counts a skip toward testsRun when the suite total is unavailable', () => {
+    assert.strictEqual(buildErrorResult(new Error('x'), 0, 2, 0, 1, '0.01').testsRun, 3);
 });

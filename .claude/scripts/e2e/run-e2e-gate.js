@@ -83,9 +83,7 @@ function buildGoTestArgs() {
 function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, unitCoverageFile, htmlReportFile) {
     let output = '';
     let currentTest = 0;
-    let passed = 0;
-    let failed = 0;
-    let skipped = 0;
+    const counts = { passed: 0, failed: 0, skipped: 0 };
     let currentTestName = '';
 
     const proc = spawn('go', buildGoTestArgs(), {
@@ -101,6 +99,7 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
         const chunk = data.toString();
         output += chunk;
         processOutputChunk(chunk, totalTests, (info) => {
+            tallyTopLevel(counts, info);
             if (info.type === 'run') {
                 // Only increment counter for top-level tests
                 if (!info.isSubtest) {
@@ -111,26 +110,14 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
                 const indent = info.isSubtest ? '  ' : '';
                 process.stderr.write(`${progress} ${indent}RUN  ${info.name}\n`);
             } else if (info.type === 'pass') {
-                // Only count top-level passes
-                if (!info.isSubtest) {
-                    passed++;
-                }
                 const progress = totalTests > 0 ? `[${currentTest}/${totalTests}]` : `[${currentTest}]`;
                 const indent = info.isSubtest ? '  ' : '';
                 process.stderr.write(`${progress} ${indent}PASS ${info.name} (${info.duration})\n`);
             } else if (info.type === 'fail') {
-                // Only count top-level failures
-                if (!info.isSubtest) {
-                    failed++;
-                }
                 const progress = totalTests > 0 ? `[${currentTest}/${totalTests}]` : `[${currentTest}]`;
                 const indent = info.isSubtest ? '  ' : '';
                 process.stderr.write(`${progress} ${indent}FAIL ${info.name} (${info.duration})\n`);
             } else if (info.type === 'skip') {
-                // Only count top-level skips (#999)
-                if (!info.isSubtest) {
-                    skipped++;
-                }
                 const progress = totalTests > 0 ? `[${currentTest}/${totalTests}]` : `[${currentTest}]`;
                 const indent = info.isSubtest ? '  ' : '';
                 process.stderr.write(`${progress} ${indent}SKIP ${info.name} (${info.duration})\n`);
@@ -143,6 +130,7 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
     });
 
     proc.on('close', (code) => {
+        const { passed, failed, skipped } = counts;
         const duration = ((Date.now() - startTime) / 1000).toFixed(2);
         const success = code === 0;
 
@@ -170,23 +158,48 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
             // Ignore cleanup errors
         }
 
-        console.log(JSON.stringify({
-            success: false,
-            message: `E2E test execution failed: ${err.message}`,
-            testsRun: countTestsRun(totalTests, passed, failed, skipped),
-            testsPassed: passed,
-            testsFailed: failed,
-            testsSkipped: skipped,
-            duration: parseFloat(duration),
-            coveragePercentage: null,
-            coverageMerged: false,
-            data: {
-                error: err.message
-            }
-        }, null, 2));
+        console.log(JSON.stringify(
+            buildErrorResult(err, totalTests, counts.passed, counts.failed, counts.skipped, duration),
+            null, 2));
 
         process.exit(1);
     });
+}
+
+/**
+ * Add a top-level pass, fail or skip to counts; subtests and RUN lines are
+ * not counted. Skips are counted so a green run with a skipped top-level test
+ * reports passed + skipped = run (#999).
+ */
+function tallyTopLevel(counts, info) {
+    if (info.isSubtest) {
+        return;
+    }
+    if (info.type === 'pass') {
+        counts.passed++;
+    } else if (info.type === 'fail') {
+        counts.failed++;
+    } else if (info.type === 'skip') {
+        counts.skipped++;
+    }
+}
+
+/** The JSON result when `go test` could not be spawned. */
+function buildErrorResult(err, totalTests, passed, failed, skipped, duration) {
+    return {
+        success: false,
+        message: `E2E test execution failed: ${err.message}`,
+        testsRun: countTestsRun(totalTests, passed, failed, skipped),
+        testsPassed: 0,
+        testsFailed: 0,
+        testsSkipped: 0,
+        duration: parseFloat(duration),
+        coveragePercentage: null,
+        coverageMerged: false,
+        data: {
+            error: err.message
+        }
+    };
 }
 
 function processOutputChunk(chunk, totalTests, callback) {
@@ -436,4 +449,4 @@ if (require.main === module) {
     main();
 }
 
-module.exports = { detectAbort, buildMessage, buildResult, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT };
+module.exports = { detectAbort, buildMessage, buildResult, buildErrorResult, processOutputChunk, tallyTopLevel, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT };
