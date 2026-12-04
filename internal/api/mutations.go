@@ -306,6 +306,16 @@ func (c *Client) setNumberField(projectID, itemID, fieldID, value string) error 
 	return nil
 }
 
+// ClearProjectV2ItemFieldValueInput is the input for clearing a project item's
+// field value. It must be a named type: the GraphQL library declares the
+// variable's type from the Go type name, and an anonymous struct has none, which
+// sends "$input:!" (#960).
+type ClearProjectV2ItemFieldValueInput struct {
+	ProjectID graphql.ID `json:"projectId"`
+	ItemID    graphql.ID `json:"itemId"`
+	FieldID   graphql.ID `json:"fieldId"`
+}
+
 func (c *Client) setDateField(projectID, itemID, fieldID, value string) error {
 	// Handle empty value to clear the date field
 	if value == "" {
@@ -315,11 +325,7 @@ func (c *Client) setDateField(projectID, itemID, fieldID, value string) error {
 			} `graphql:"clearProjectV2ItemFieldValue(input: $input)"`
 		}
 
-		input := struct {
-			ProjectID graphql.ID `json:"projectId"`
-			ItemID    graphql.ID `json:"itemId"`
-			FieldID   graphql.ID `json:"fieldId"`
-		}{
+		input := ClearProjectV2ItemFieldValueInput{
 			ProjectID: graphql.ID(projectID),
 			ItemID:    graphql.ID(itemID),
 			FieldID:   graphql.ID(fieldID),

@@ -162,6 +162,8 @@ func namedOperationInvocations() []func(c *Client) {
 		func(c *Client) { _, _ = c.getLabelID("owner", "repo", "bug") },
 		func(c *Client) { _, _ = c.getMilestoneID("owner", "repo", "v1.0") },
 		func(c *Client) { _, _, _ = c.GetProjectItemFieldValue("PVT_kw1", "PVTI_1", "Status") },
+		// The DATE clear path (#960): an empty value sends ClearProjectV2ItemFieldValue.
+		func(c *Client) { _ = c.setDateField("PVT_kw1", "PVTI_1", "PVTF_1", "") },
 		func(c *Client) {
 			_, _ = c.UpdateProjectFieldOptions("PVTSSF_1", []FieldOptionUpdate{{ID: "o1", Name: "Backlog", Color: "BLUE"}})
 		},

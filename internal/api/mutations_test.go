@@ -600,6 +600,16 @@ func TestSetProjectItemField_DateField_ClearWithEmpty(t *testing.T) {
 	mock.mutateFunc = func(name string, mutation interface{}, variables map[string]interface{}) error {
 		if name == "ClearProjectV2ItemFieldValue" {
 			clearCalled = true
+			// A named input type is required: the GraphQL library takes the
+			// variable's declared type from the Go type name, so an anonymous
+			// struct declares "$input:!" (#960).
+			input, ok := variables["input"].(ClearProjectV2ItemFieldValueInput)
+			if !ok {
+				t.Fatalf("Expected input to be ClearProjectV2ItemFieldValueInput, got %T", variables["input"])
+			}
+			if input.ProjectID != "proj-id" || input.ItemID != "item-id" {
+				t.Errorf("Unexpected input: %+v", input)
+			}
 		}
 		return nil
 	}
