@@ -155,14 +155,17 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 		return nil
 	}
 
-	// Process issues
+	// Process issues. Per-issue failures are reported as they happen and
+	// returned at the end, so the exit code reflects them (#980).
 	var processed, skipped, failed int
+	var failures partialFailures
 
 	for _, issue := range matchingIssues {
 		// Apply triage rules
 		err := applyTriageRules(client, cfg, project, &issue, &triageCfg)
 		if err != nil {
 			cmd.PrintErrf("Failed to process #%d: %v\n", issue.Number, err)
+			failures.add(fmt.Sprintf("triage #%d", issue.Number), err)
 			failed++
 			continue
 		}
@@ -173,7 +176,10 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 
 	// Summary
 	if opts.json {
-		return outputTriageJSON(cmd, matchingIssues, "completed", configName)
+		if err := outputTriageJSON(cmd, matchingIssues, "completed", configName); err != nil {
+			return err
+		}
+		return failures.result(fmt.Sprintf("triaged %d issue(s)", processed), processed)
 	}
 
 	cmd.Printf("\nTriage complete: %d processed", processed)
@@ -185,7 +191,7 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 	}
 	cmd.Println()
 
-	return nil
+	return failures.result(fmt.Sprintf("triaged %d issue(s)", processed), processed)
 }
 
 func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) error {
@@ -622,14 +628,16 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 		return nil
 	}
 
-	// Process issues
+	// Process issues, collecting per-issue failures for the exit code (#980).
 	var processed, skipped, failed int
+	var failures partialFailures
 
 	for _, issue := range matchingIssues {
 		// Apply ad-hoc rules
 		err := applyAdHocTriageRules(client, cfg, project, &issue, applyFields)
 		if err != nil {
 			cmd.PrintErrf("Failed to process #%d: %v\n", issue.Number, err)
+			failures.add(fmt.Sprintf("triage #%d", issue.Number), err)
 			failed++
 			continue
 		}
@@ -640,7 +648,10 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 
 	// Summary
 	if opts.json {
-		return outputTriageJSON(cmd, matchingIssues, "completed", "ad-hoc")
+		if err := outputTriageJSON(cmd, matchingIssues, "completed", "ad-hoc"); err != nil {
+			return err
+		}
+		return failures.result(fmt.Sprintf("triaged %d issue(s)", processed), processed)
 	}
 
 	cmd.Printf("\nTriage complete: %d processed", processed)
@@ -652,7 +663,7 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 	}
 	cmd.Println()
 
-	return nil
+	return failures.result(fmt.Sprintf("triaged %d issue(s)", processed), processed)
 }
 
 // applyAdHocTriageRules applies fields specified via --apply flag
