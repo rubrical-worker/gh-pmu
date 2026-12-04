@@ -12,8 +12,10 @@ const defaultClientMaxRetries = 3
 // have been applied server-side before the response was lost. Re-running these
 // create-style operations would duplicate the artifact — a second issue,
 // comment, label, field, or copied project (#858). They still retry on rate
-// limits, which are safe to repeat. Idempotent mutations (field updates,
-// close/reopen, add/remove label) are absent here and keep full 5xx retry.
+// limits and on dial-phase network failures, which are safe to repeat; a
+// post-write reset or timeout is as ambiguous as a 502/504 and is not retried
+// (#957). Idempotent mutations (field updates, close/reopen, add/remove label)
+// are absent here and keep full 5xx and network retry.
 var nonIdempotentMutations = map[string]bool{
 	"CreateIssue":          true,
 	"AddComment":           true,
@@ -41,16 +43,25 @@ func newRetryingGraphQL(inner GraphQLClient, maxRetries int, delays []time.Durat
 }
 
 func (r *retryingGraphQL) Mutate(name string, mutation interface{}, vars map[string]interface{}) error {
-	// Non-idempotent (create-style) mutations must not retry on a transient 5xx,
-	// which could double-execute the write (#858); restrict them to rate-limit
-	// retries. All other mutations keep full retry semantics.
+	// Non-idempotent (create-style) mutations must not retry on a transient 5xx
+	// or a post-write network error, either of which could double-execute the
+	// write (#858); restrict them to rate limits and dial-phase network failures,
+	// where the request never reached the server (#957). All other mutations
+	// keep full retry semantics.
 	shouldRetry := IsRetryable
 	if nonIdempotentMutations[name] {
-		shouldRetry = IsRateLimited
+		shouldRetry = isSafeToRetryNonIdempotent
 	}
 	return withRetryPredicate(func() error {
 		return r.inner.Mutate(name, mutation, vars)
 	}, r.maxRetries, r.delays, shouldRetry)
+}
+
+// isSafeToRetryNonIdempotent reports whether a create-style mutation's failure
+// left the server untouched: a rate limit (rejected before processing) or a
+// dial-phase network failure (never sent).
+func isSafeToRetryNonIdempotent(err error) bool {
+	return IsRateLimited(err) || IsDialNetworkError(err)
 }
 
 func (r *retryingGraphQL) Query(name string, query interface{}, vars map[string]interface{}) error {

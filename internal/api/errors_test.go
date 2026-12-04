@@ -638,6 +638,55 @@ func TestRetryingGraphQL_IdempotentMutationRetriesNetworkError(t *testing.T) {
 	}
 }
 
+// A create-style mutation retries a network error only when the request never
+// reached the server (#858, #957).
+func TestRetryingGraphQL_NonIdempotentMutationRetriesDialFailure(t *testing.T) {
+	dialFailures := map[string]error{
+		"dial timeout":        dialTimeoutErr(),
+		"dial refused":        &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+		"DNS failure":         &net.DNSError{Err: "no such host", Name: "api.github.com", IsNotFound: true},
+		"string dial connect": errors.New("Post \"https://api.github.com/graphql\": dial tcp 140.82.114.5:443: connectex: failed to respond"),
+		"string no such host": errors.New("Post \"https://api.github.com/graphql\": lookup api.github.com: no such host"),
+	}
+	for name, e := range dialFailures {
+		t.Run(name, func(t *testing.T) {
+			inner := &fakeGQL{mutateErrs: []error{e}}
+			dec := newRetryingGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})
+
+			if err := dec.Mutate("CreateIssue", nil, nil); err != nil {
+				t.Fatalf("expected CreateIssue to retry a dial-phase failure, got %v", err)
+			}
+			if inner.mutateCalls != 2 {
+				t.Errorf("expected 2 calls, got %d", inner.mutateCalls)
+			}
+		})
+	}
+}
+
+func TestRetryingGraphQL_NonIdempotentMutationSkipsPostWriteNetworkError(t *testing.T) {
+	postWrite := map[string]error{
+		"read reset":              postWriteResetErr(),
+		"read timeout":            &net.OpError{Op: "read", Net: "tcp", Err: timeoutNetErr{}},
+		"unexpected EOF":          fmt.Errorf("reading body: %w", io.ErrUnexpectedEOF),
+		"client timeout":          &url.Error{Op: "Post", URL: "https://api.github.com/graphql", Err: timeoutNetErr{}},
+		"string reset":            errors.New("read tcp 10.0.0.1:5000->140.82.114.5:443: connection reset by peer"),
+		"string read i/o timeout": errors.New("read tcp 10.0.0.1:5000->140.82.114.5:443: i/o timeout"),
+	}
+	for name, e := range postWrite {
+		t.Run(name, func(t *testing.T) {
+			inner := &fakeGQL{mutateErrs: []error{e, e, e, e}}
+			dec := newRetryingGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})
+
+			if err := dec.Mutate("CreateIssue", nil, nil); err != e {
+				t.Fatalf("expected the post-write error to surface unretried, got %v", err)
+			}
+			if inner.mutateCalls != 1 {
+				t.Errorf("expected exactly 1 call (ambiguous write is never retried), got %d", inner.mutateCalls)
+			}
+		})
+	}
+}
+
 func TestRetryingRawGraphQL_DoRawRetriesNetworkError(t *testing.T) {
 	inner := &fakeRaw{errs: []error{errors.New("Post \"https://api.github.com/graphql\": dial tcp 140.82.114.5:443: connectex: failed to respond")}, body: []byte("ok")}
 	dec := newRetryingRawGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})

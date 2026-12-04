@@ -240,6 +240,45 @@ func IsNetworkError(err error) bool {
 	return false
 }
 
+// dialPhasePatterns are the plain-text forms of a failure that happened while
+// opening the connection, before any request byte was written.
+var dialPhasePatterns = []string{
+	"dial tcp",
+	"connectex",
+	"connection refused",
+	"no such host",
+}
+
+// IsDialNetworkError reports whether err is a network failure that provably
+// happened before the request reached the server: a failed dial (timeout,
+// refused) or a DNS lookup failure. A reset, read timeout or truncated body
+// after the request was written is excluded — like a 502/504, the server may
+// already have applied it. Non-idempotent mutations retry only on this
+// (#858, #957).
+func IsDialNetworkError(err error) bool {
+	if !IsNetworkError(err) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return opErr.Op == "dial"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	msg := err.Error()
+	for _, p := range dialPhasePatterns {
+		if strings.Contains(msg, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsRetryable returns true if an error should trigger automatic retry. It
 // composes IsRateLimited (429, rate-limited 403), IsTransient5xx
 // (502/503/504) and IsNetworkError (connection-level failures, #957).
