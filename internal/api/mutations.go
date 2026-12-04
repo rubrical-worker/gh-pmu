@@ -524,7 +524,9 @@ func (c *Client) CreateProjectField(projectID, name, dataType string, singleSele
 		var options []ProjectV2SingleSelectFieldOptionInput
 		for _, opt := range singleSelectOptions {
 			options = append(options, ProjectV2SingleSelectFieldOptionInput{
-				Name: graphql.String(opt),
+				Name:        graphql.String(opt),
+				Color:       graphql.String(defaultSingleSelectOptionColor),
+				Description: graphql.String(""),
 			})
 		}
 		input.SingleSelectOptions = &options
@@ -571,11 +573,17 @@ type CreateProjectV2FieldInput struct {
 	SingleSelectOptions *[]ProjectV2SingleSelectFieldOptionInput `json:"singleSelectOptions,omitempty"`
 }
 
-// ProjectV2SingleSelectFieldOptionInput represents an option for a single select field
+// defaultSingleSelectOptionColor is the color CreateProjectField gives each
+// option it creates: the schema requires one, and callers supply only names.
+const defaultSingleSelectOptionColor = "GRAY"
+
+// ProjectV2SingleSelectFieldOptionInput represents an option for a single select field.
+// Color and Description have no omitempty: both are non-null in the schema, so
+// an empty description must be sent as "" rather than dropped (#989).
 type ProjectV2SingleSelectFieldOptionInput struct {
 	Name        graphql.String `json:"name"`
-	Color       graphql.String `json:"color,omitempty"`
-	Description graphql.String `json:"description,omitempty"`
+	Color       graphql.String `json:"color"`
+	Description graphql.String `json:"description"`
 }
 
 // FieldOptionUpdate is one option in the full list sent to

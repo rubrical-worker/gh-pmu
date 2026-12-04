@@ -1126,6 +1126,57 @@ func TestCreateProjectField_SingleSelectSuccess(t *testing.T) {
 	}
 }
 
+// TestCreateProjectField_SingleSelectOptionsCarryColorAndDescription guards
+// #989: color and description are both non-null on
+// ProjectV2SingleSelectFieldOptionInput, so every option must send a valid
+// color and a description key — an empty description included.
+func TestCreateProjectField_SingleSelectOptionsCarryColorAndDescription(t *testing.T) {
+	validColors := map[string]bool{
+		"BLUE": true, "GRAY": true, "GREEN": true, "ORANGE": true,
+		"PINK": true, "PURPLE": true, "RED": true, "YELLOW": true,
+	}
+
+	var sent []map[string]interface{}
+	mock := &mockGraphQLClient{
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			if name != "CreateProjectV2Field" {
+				t.Fatalf("expected mutation CreateProjectV2Field, got %q", name)
+			}
+			// Marshal the input as the wire sees it, so omitempty is in effect.
+			raw, err := json.Marshal(variables["input"])
+			if err != nil {
+				t.Fatalf("cannot marshal input: %v", err)
+			}
+			var input struct {
+				SingleSelectOptions []map[string]interface{} `json:"singleSelectOptions"`
+			}
+			if err := json.Unmarshal(raw, &input); err != nil {
+				t.Fatalf("cannot unmarshal input: %v", err)
+			}
+			sent = input.SingleSelectOptions
+			return nil
+		},
+	}
+
+	client := NewClientWithGraphQL(mock)
+	if _, err := client.CreateProjectField("proj-id", "Environment", "SINGLE_SELECT", []string{"Dev", "Prod"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(sent) != 2 {
+		t.Fatalf("expected 2 options in the captured input, got %d", len(sent))
+	}
+	for _, opt := range sent {
+		color, _ := opt["color"].(string)
+		if !validColors[color] {
+			t.Errorf("option %v: color %q is not a ProjectV2SingleSelectFieldOptionColor value", opt["name"], color)
+		}
+		if _, ok := opt["description"].(string); !ok {
+			t.Errorf("option %v: no description key in the sent input; the schema declares it String!", opt["name"])
+		}
+	}
+}
+
 func TestCreateProjectField_MutationError(t *testing.T) {
 	mock := &mockGraphQLClient{
 		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
