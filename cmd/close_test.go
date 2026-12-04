@@ -648,3 +648,62 @@ func TestRunClose_InvalidReason(t *testing.T) {
 		t.Error("expected error for invalid close reason")
 	}
 }
+
+// close --update-status warned when the status move failed and exited 0 (#980).
+// The status move failing alone is a partial success (the issue is closed);
+// the status move and the close both failing is a failure.
+func TestRunCloseWithDeps_UpdateStatusFailureSetsExitCode(t *testing.T) {
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"test-org/test-repo"},
+	}
+	cases := map[string]struct {
+		closeErr    error
+		wantPartial bool
+	}{
+		"status move fails":          {closeErr: nil, wantPartial: true},
+		"status move and close fail": {closeErr: errors.New("mutation failed"), wantPartial: false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockCloseClient()
+			mock.setProjectItemFieldErr = errors.New("field update failed")
+			mock.closeIssueErr = tc.closeErr
+			cmd := newCloseCommand()
+			cmd.SetOut(new(bytes.Buffer))
+
+			oldErr := os.Stderr
+			_, w, _ := os.Pipe()
+			os.Stderr = w
+			err := runCloseWithDeps(cmd, mock, "test-org", "test-repo", 42, "completed", "", func() error {
+				return updateStatusToDoneWithDeps(42, "", cfg, mock, w)
+			})
+			_ = w.Close()
+			os.Stderr = oldErr
+
+			if err == nil {
+				t.Fatal("expected an error when the status move fails, got nil")
+			}
+			if got := api.IsPartialSuccess(err); got != tc.wantPartial {
+				t.Errorf("IsPartialSuccess = %v, want %v; err: %v", got, tc.wantPartial, err)
+			}
+			if tc.wantPartial && !strings.Contains(err.Error(), "#42") {
+				t.Errorf("expected the error to name #42, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunCloseWithDeps_UpdateStatusSucceeds(t *testing.T) {
+	mock := newMockCloseClient()
+	cmd := newCloseCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runCloseWithDeps(cmd, mock, "test-org", "test-repo", 42, "", "", func() error { return nil })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if mock.closedIssueID != "issue-node-123" {
+		t.Errorf("expected the issue to be closed, got %q", mock.closedIssueID)
+	}
+}
