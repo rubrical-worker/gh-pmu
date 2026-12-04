@@ -255,6 +255,74 @@ func overrideTargets(fields []api.ProjectField) *createTargets {
 	}
 }
 
+// #950: on a --project override the dry run makes the same check the real run
+// does, so a status or priority the target board cannot take is shown as left
+// unset with its reason, not as a value that will be written.
+func TestPrintCreateDryRun_OverrideShowsUnresolvableFieldsAsUnset(t *testing.T) {
+	fields := []api.ProjectField{
+		{Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{Name: "Backlog"}}},
+	}
+	cfg := &config.Config{Defaults: config.Defaults{Priority: "P1"}}
+	cmd := newCreateCommand()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+
+	printCreateDryRun(cmd, cfg, overrideTargets(fields), createPreview{repo: "other-org/target", title: "T", status: "Todo"})
+
+	out := buf.String()
+	wantStatus := `Status:     (will be left unset: "Todo" is not an option of Status)`
+	wantPriority := `Priority:   (will be left unset: the project has no Priority field)`
+	if !strings.Contains(out, wantStatus) || !strings.Contains(out, wantPriority) {
+		t.Errorf("expected unresolvable status and priority shown as left unset:\nwant %q\nand  %q\ngot:\n%s", wantStatus, wantPriority, out)
+	}
+}
+
+func TestPrintCreateDryRun_OverrideShowsResolvableFieldValues(t *testing.T) {
+	fields := []api.ProjectField{
+		{Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{Name: "Backlog"}}},
+		{Name: "Priority", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{Name: "P1"}}},
+	}
+	cfg := &config.Config{Defaults: config.Defaults{Priority: "P1"}}
+	cmd := newCreateCommand()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+
+	printCreateDryRun(cmd, cfg, overrideTargets(fields), createPreview{repo: "other-org/target", title: "T", status: "Backlog"})
+
+	out := buf.String()
+	if !strings.Contains(out, "Status:     Backlog\n") || !strings.Contains(out, "Priority:   P1 (config default)\n") {
+		t.Errorf("expected resolvable values printed as before, got:\n%s", out)
+	}
+}
+
+func TestPrintCreateDryRun_WithoutOverrideOutputUnchanged(t *testing.T) {
+	// Without --project nothing is pre-checked, matching setCreateFields: the
+	// values print as resolved even when the fetched fields lack them.
+	targets := &createTargets{project: &api.Project{ID: "proj-1", Title: "Local"}, projectOwner: "o", projectNumber: 1,
+		fields: []api.ProjectField{{Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{Name: "Backlog"}}}}}
+	cfg := &config.Config{Defaults: config.Defaults{Priority: "P1"}}
+	cmd := newCreateCommand()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+
+	printCreateDryRun(cmd, cfg, targets, createPreview{repo: "o/r", title: "T", milestone: "", status: "Todo"})
+
+	want := "Dry run: no issue will be created.\n" +
+		"  Repository: o/r\n" +
+		"  Project:    Local (o #1)\n" +
+		"  Title:      T\n" +
+		"  Body:       \n" +
+		"  Labels:     (none)\n" +
+		"  Assignees:  (none)\n" +
+		"  Milestone:  (none)\n" +
+		"  Status:     Todo\n" +
+		"  Priority:   P1 (config default)\n" +
+		"  Branch:     (none)\n"
+	if buf.String() != want {
+		t.Errorf("dry-run output without override changed:\nwant:\n%s\ngot:\n%s", want, buf.String())
+	}
+}
+
 func TestSetCreateFields_OverrideResolvesAgainstSelectedProject(t *testing.T) {
 	client := newMockCreateClient()
 	fields := []api.ProjectField{
