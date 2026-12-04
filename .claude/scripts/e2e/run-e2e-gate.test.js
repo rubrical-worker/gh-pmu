@@ -13,7 +13,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 // Requiring the gate must not start `go test`: main() runs only as the entry point.
-const { detectAbort, buildMessage, countTestsRun, GO_TEST_TIMEOUT } = require('./run-e2e-gate');
+const { detectAbort, buildMessage, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT } = require('./run-e2e-gate');
 
 const TIMEOUT_OUTPUT = [
     '=== RUN   TestQuick',
@@ -52,6 +52,13 @@ test('GO_TEST_TIMEOUT is longer than go test\'s 10-minute default', () => {
     const match = GO_TEST_TIMEOUT.match(/^(\d+)m$/);
     assert.ok(match, `expected a whole-minute duration, got ${GO_TEST_TIMEOUT}`);
     assert.ok(Number(match[1]) > 10, `expected more than 10m, got ${GO_TEST_TIMEOUT}`);
+});
+
+test('the go test command line passes -timeout GO_TEST_TIMEOUT', () => {
+    const args = buildGoTestArgs();
+    const i = args.indexOf('-timeout');
+    assert.ok(i >= 0, `expected -timeout in go test args, got: ${args.join(' ')}`);
+    assert.strictEqual(args[i + 1], GO_TEST_TIMEOUT);
 });
 
 test('detectAbort classifies a go test timeout and lists the running tests', () => {

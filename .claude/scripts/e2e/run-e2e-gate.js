@@ -67,6 +67,18 @@ function countTests() {
     return lines.length;
 }
 
+/** The `go test` arguments for the E2E run, with the explicit timeout (#942). */
+function buildGoTestArgs() {
+    return [
+        'test',
+        '-tags=e2e',
+        '-v',
+        '-count=1',
+        '-timeout', GO_TEST_TIMEOUT,
+        './test/e2e/...'
+    ];
+}
+
 function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, unitCoverageFile, htmlReportFile) {
     let output = '';
     let currentTest = 0;
@@ -74,14 +86,7 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
     let failed = 0;
     let currentTestName = '';
 
-    const proc = spawn('go', [
-        'test',
-        '-tags=e2e',
-        '-v',
-        '-count=1',
-        '-timeout', GO_TEST_TIMEOUT,
-        './test/e2e/...'
-    ], {
+    const proc = spawn('go', buildGoTestArgs(), {
         env: {
             ...process.env,
             GOCOVERDIR: coverDir
@@ -408,4 +413,4 @@ if (require.main === module) {
     main();
 }
 
-module.exports = { detectAbort, buildMessage, countTestsRun, GO_TEST_TIMEOUT };
+module.exports = { detectAbort, buildMessage, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT };
