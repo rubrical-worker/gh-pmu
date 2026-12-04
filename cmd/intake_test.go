@@ -45,6 +45,7 @@ type mockIntakeClient struct {
 	batchUpdateCalls [][]api.FieldUpdate
 	addFailures      map[string]string // issueID -> error
 	updateFailures   map[string]string // itemID -> error
+	batchFailure     string            // when set, every update result is a whole-batch failure with this error
 }
 
 func (m *mockIntakeClient) BatchAddIssuesToProject(projectID string, issueIDs []string) ([]api.BatchAddResult, error) {
@@ -65,6 +66,10 @@ func (m *mockIntakeClient) BatchUpdateProjectItemFields(projectID string, update
 	m.lastFieldsPassed = fields
 	results := make([]api.BatchUpdateResult, 0, len(updates))
 	for _, u := range updates {
+		if m.batchFailure != "" {
+			results = append(results, api.BatchUpdateResult{ItemID: u.ItemID, FieldName: u.FieldName, Error: m.batchFailure, BatchFailed: true})
+			continue
+		}
 		if msg, failed := m.updateFailures[u.ItemID]; failed {
 			results = append(results, api.BatchUpdateResult{ItemID: u.ItemID, FieldName: u.FieldName, Error: msg})
 			continue
@@ -1382,6 +1387,40 @@ func TestRunIntakeWithDeps_ApplyPartialBatchFailure(t *testing.T) {
 		if u.ItemID == "item-issue-2" {
 			t.Error("an issue that failed to add must not receive field updates")
 		}
+	}
+}
+
+// TestRunIntakeWithDeps_ApplyWholeBatchFailureReportedOnce: a whole-batch field
+// update failure is one error about the batch, so it is reported once rather
+// than per issue/field, and every issue it touched is counted as failed (#1002).
+func TestRunIntakeWithDeps_ApplyWholeBatchFailureReportedOnce(t *testing.T) {
+	mock := newMockIntakeClient()
+	mock.repositoryIssues = []api.Issue{
+		{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"},
+		{ID: "issue-2", Number: 2, Title: "Two", State: "OPEN"},
+	}
+	mock.batchFailure = "batch request failed: HTTP 502"
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"owner/repo"},
+		Defaults:     config.Defaults{Status: "backlog", Priority: "p2"},
+	}
+
+	cmd := newIntakeCommand()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	_ = cmd.Flags().Set("apply", " ")
+	opts := &intakeOptions{apply: " "}
+	if err := runIntakeWithDeps(cmd, opts, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if n := strings.Count(stderr.String(), mock.batchFailure); n != 1 {
+		t.Errorf("expected the batch error once on stderr, got %d times: %s", n, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Added 0 issue(s) to project (2 failed)") {
+		t.Errorf("expected both issues counted as failed, got: %s", stdout.String())
 	}
 }
 
