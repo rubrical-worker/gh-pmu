@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/rubrical-works/gh-pmu/internal/config"
 )
 
 // ChecksumFileName is the name of the checksum file stored in the project root.
@@ -39,10 +41,11 @@ func ComputeChecksum(path string) (string, error) {
 	return fmt.Sprintf("%x", hash), nil
 }
 
-// SaveChecksum writes a checksum string to the checksum file in dir.
+// SaveChecksum writes a checksum string to the checksum file in dir, through
+// a temporary file and rename so a failed write keeps the previous checksum.
 func SaveChecksum(dir, checksum string) error {
 	path := filepath.Join(dir, ChecksumFileName)
-	return os.WriteFile(path, []byte(checksum+"\n"), 0600)
+	return config.WriteFileAtomic(path, []byte(checksum+"\n"), 0600)
 }
 
 // LoadChecksum reads the stored checksum from the checksum file in dir.
@@ -87,7 +90,8 @@ func IsThrottled(dir string) (bool, error) {
 	return lastCheck.UTC().Format("2006-01-02") == now.Format("2006-01-02"), nil
 }
 
-// RecordCheck writes the current timestamp to the throttle state file.
+// RecordCheck writes the current timestamp to the throttle state file,
+// through a temporary file and rename.
 func RecordCheck(dir string) error {
 	state := ThrottleState{
 		LastCheck: time.Now().UTC().Format(time.RFC3339),
@@ -97,7 +101,7 @@ func RecordCheck(dir string) error {
 		return fmt.Errorf("failed to marshal throttle state: %w", err)
 	}
 	path := filepath.Join(dir, ThrottleFileName)
-	return os.WriteFile(path, data, 0600)
+	return config.WriteFileAtomic(path, data, 0600)
 }
 
 // UpdateChecksumForConfig computes the checksum of the config file at path
