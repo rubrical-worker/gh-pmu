@@ -6,10 +6,14 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	ghapi "github.com/cli/go-gh/v2/pkg/api"
+	graphql "github.com/cli/shurcooL-graphql"
 )
 
 func TestIsNotFound_WithNotFoundError(t *testing.T) {
@@ -573,6 +577,20 @@ func TestIsNetworkError_Classification(t *testing.T) {
 		{"GraphQL error", errors.New("Could not resolve to an Organization with the login of 'rubrical-worker'"), false},
 		{"rate limit", ErrRateLimited, false},
 		{"plain error", errors.New("boom"), false},
+		// Windows forms (#957 fix cycle 1): Winsock errnos are not Go's invented
+		// syscall.ECONNRESET / ECONNREFUSED, and their text is Windows wording.
+		{"windows reset errno", fmt.Errorf("read: %w", syscall.Errno(10054)), true},
+		{"windows refused errno", fmt.Errorf("connect: %w", syscall.Errno(10061)), true},
+		{"windows string reset", errors.New("Post \"https://api.github.com/graphql\": read tcp 10.0.0.1:5000->140.82.114.5:443: wsarecv: An existing connection was forcibly closed by the remote host."), true},
+		{"windows string refused", errors.New("Post \"https://api.github.com/graphql\": dial tcp 140.82.114.5:443: connectex: No connection could be made because the target machine actively refused it."), true},
+		// A GraphQL response error is an answer from the server, whatever its
+		// text says, and free text without a Go net-error shape is not a
+		// network error.
+		{"shurcooL GraphQL errors with network text", graphql.Errors{{Message: "dial tcp 140.82.114.5:443: connection refused"}}, false},
+		{"go-gh GraphQLError with network text", &ghapi.GraphQLError{Errors: []ghapi.GraphQLErrorItem{{Message: "lookup api.github.com: no such host"}}}, false},
+		{"validation text mentioning connection refused", errors.New("invalid status \"connection refused\": not an option"), false},
+		{"label text mentioning no such host", errors.New("label 'no such host' not found in repository"), false},
+		{"text mentioning dial tcp without an address", errors.New("field value 'dial tcp' is too long"), false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -702,6 +720,9 @@ func TestRetryWarning_NamesCause(t *testing.T) {
 		{"read reset", postWriteResetErr(), "Warning: network error (connection reset), retrying in", "rate limited"},
 		{"string connectex", errors.New("dial tcp 140.82.114.5:443: connectex: failed to respond"), "Warning: network error (dial failed), retrying in", "transient error"},
 		{"string dial i/o timeout", errors.New("Post \"https://api.github.com/graphql\": dial tcp 140.82.114.5:443: i/o timeout"), "Warning: network error (dial timeout), retrying in", "transient error"},
+		{"windows typed read reset", &net.OpError{Op: "read", Net: "tcp", Err: &os.SyscallError{Syscall: "wsarecv", Err: syscall.Errno(10054)}}, "Warning: network error (connection reset), retrying in", "rate limited"},
+		{"windows string reset", errors.New("read tcp 10.0.0.1:5000->140.82.114.5:443: wsarecv: An existing connection was forcibly closed by the remote host."), "Warning: network error (connection reset), retrying in", "transient error"},
+		{"windows string refused", errors.New("dial tcp 140.82.114.5:443: connectex: No connection could be made because the target machine actively refused it."), "Warning: network error (connection refused), retrying in", "transient error"},
 		{"rate limit", &httpStatusError{code: 429, msg: "Too Many Requests"}, "Warning: rate limited, retrying in", "network error"},
 		{"transient 5xx", &httpStatusError{code: 503, msg: "Service Unavailable"}, "Warning: transient error, retrying in", "network error"},
 	}
@@ -722,6 +743,55 @@ func TestRetryWarning_NamesCause(t *testing.T) {
 			}
 			if strings.Contains(out, tc.notWant) {
 				t.Errorf("expected stderr not to contain %q, got %q", tc.notWant, out)
+			}
+		})
+	}
+}
+
+// A GraphQL error whose message merely reads like a dial failure is a server
+// answer: a create-style mutation must not retry it (#957 fix cycle 1).
+func TestRetryingGraphQL_NonIdempotentMutationSkipsGraphQLErrorWithNetworkText(t *testing.T) {
+	gqlErrs := map[string]error{
+		"shurcooL Errors":    graphql.Errors{{Message: "dial tcp 140.82.114.5:443: connectex: failed to respond"}},
+		"go-gh GraphQLError": &ghapi.GraphQLError{Errors: []ghapi.GraphQLErrorItem{{Message: "lookup api.github.com: no such host"}}},
+		"plain text":         errors.New("title contains 'no such host' and 'connection refused'"),
+	}
+	for name, e := range gqlErrs {
+		t.Run(name, func(t *testing.T) {
+			inner := &fakeGQL{mutateErrs: []error{e, e, e, e}}
+			dec := newRetryingGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})
+
+			if err := dec.Mutate("CreateIssue", nil, nil); err == nil || err.Error() != e.Error() {
+				t.Fatalf("expected the GraphQL error to surface unretried, got %v", err)
+			}
+			if inner.mutateCalls != 1 {
+				t.Errorf("expected exactly 1 call, got %d", inner.mutateCalls)
+			}
+		})
+	}
+}
+
+// A Windows reset after the request was written stays ambiguous for a
+// create-style mutation, in typed and flattened form alike.
+func TestRetryingGraphQL_NonIdempotentMutationSkipsWindowsReset(t *testing.T) {
+	resets := map[string]error{
+		"typed":  &net.OpError{Op: "read", Net: "tcp", Err: &os.SyscallError{Syscall: "wsarecv", Err: syscall.Errno(10054)}},
+		"string": errors.New("read tcp 10.0.0.1:5000->140.82.114.5:443: wsarecv: An existing connection was forcibly closed by the remote host."),
+	}
+	for name, e := range resets {
+		t.Run(name, func(t *testing.T) {
+			inner := &fakeGQL{mutateErrs: []error{e, e, e, e}}
+			dec := newRetryingGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})
+			if err := dec.Mutate("CreateIssue", nil, nil); err != e {
+				t.Fatalf("expected the reset to surface unretried, got %v", err)
+			}
+			if inner.mutateCalls != 1 {
+				t.Errorf("expected exactly 1 call, got %d", inner.mutateCalls)
+			}
+
+			idem := &fakeGQL{mutateErrs: []error{e}}
+			if err := newRetryingGraphQL(idem, 3, []time.Duration{1 * time.Millisecond}).Mutate("UpdateProjectV2ItemFieldValue", nil, nil); err != nil {
+				t.Fatalf("expected an idempotent mutation to retry the Windows reset, got %v", err)
 			}
 		})
 	}

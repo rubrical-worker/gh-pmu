@@ -5,10 +5,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	ghapi "github.com/cli/go-gh/v2/pkg/api"
+	graphql "github.com/cli/shurcooL-graphql"
 )
 
 // Common errors
@@ -191,28 +195,68 @@ func IsTransient5xx(err error) bool {
 		strings.Contains(msg, "non-200 OK status code: 504")
 }
 
-// networkErrorPatterns are the plain-text forms a connection-level failure takes
-// once a GraphQL client has flattened it into a string (#957).
-var networkErrorPatterns = []string{
-	"dial tcp",
-	"connectex",
-	"i/o timeout",
-	"connection reset by peer",
-	"connection refused",
-	"no such host",
+// Winsock error numbers. On Windows a refused or reset connection carries these,
+// not Go's invented syscall.ECONNREFUSED / ECONNRESET, so errors.Is against the
+// syscall names alone misses them. Defined as plain Errno values so the checks
+// compile, and are tested, on every platform (#957).
+const (
+	wsaeConnAborted syscall.Errno = 10053
+	wsaeConnReset   syscall.Errno = 10054
+	wsaeTimedOut    syscall.Errno = 10060
+	wsaeConnRefused syscall.Errno = 10061
+)
+
+// netOpTextRe matches the text Go's *net.OpError produces once a client has
+// flattened it into a string: "dial tcp 140.82.114.5:443: ...",
+// "read tcp 10.0.0.1:5000->140.82.114.5:443: ..." or "dial tcp: lookup ...".
+// Group 1 is the operation. Matching that shape rather than a bare phrase such
+// as "connection refused" keeps free text that mentions a phrase from being
+// read as a network failure (#957).
+var netOpTextRe = regexp.MustCompile(`(?:^|[\s:"])(dial|read|write) (?:tcp|udp)[46]?(?: \S+)?: `)
+
+// dnsTextRe matches a flattened *net.DNSError: "lookup api.github.com: no such
+// host" or "lookup api.github.com on 8.8.8.8:53: no such host".
+var dnsTextRe = regexp.MustCompile(`lookup \S+(?: on \S+)?: no such host`)
+
+func isConnRefused(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, wsaeConnRefused)
+}
+
+func isConnReset(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, wsaeConnReset) ||
+		errors.Is(err, wsaeConnAborted)
+}
+
+// isGraphQLResponseError reports whether err is a GraphQL errors[] answer from
+// the server, as shurcooL-graphql or go-gh return it. The server answered, so
+// it is never a network error, whatever its message text says.
+func isGraphQLResponseError(err error) bool {
+	var shurcoolErrs graphql.Errors
+	if errors.As(err, &shurcoolErrs) {
+		return true
+	}
+	var ghErr *ghapi.GraphQLError
+	return errors.As(err, &ghErr)
 }
 
 // IsNetworkError reports whether err is a connection-level failure: a dial
 // timeout, a refused or reset connection, a DNS failure or a body cut short.
 // Such an error carries no HTTP status, because no response arrived. An error
 // that does carry one (4xx, 5xx) is never a network error, and neither is a
-// GraphQL error (#957).
+// GraphQL response error (#957).
+//
+// Typed errors are checked first. A plain-text error counts only when its text
+// has the shape of a flattened *net.OpError or *net.DNSError (netOpTextRe,
+// dnsTextRe), never for a phrase found elsewhere in the message.
 func IsNetworkError(err error) bool {
 	if err == nil {
 		return false
 	}
 	var sc httpStatusCoder
 	if errors.As(err, &sc) {
+		return false
+	}
+	if isGraphQLResponseError(err) {
 		return false
 	}
 	var opErr *net.OpError
@@ -223,7 +267,7 @@ func IsNetworkError(err error) bool {
 	if errors.As(err, &dnsErr) {
 		return true
 	}
-	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+	if isConnRefused(err) || isConnReset(err) || errors.Is(err, wsaeTimedOut) ||
 		errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
@@ -232,12 +276,7 @@ func IsNetworkError(err error) bool {
 		return true
 	}
 	msg := err.Error()
-	for _, p := range networkErrorPatterns {
-		if strings.Contains(msg, p) {
-			return true
-		}
-	}
-	return false
+	return netOpTextRe.MatchString(msg) || dnsTextRe.MatchString(msg)
 }
 
 // networkErrorCause returns a short description of a network error's cause for
@@ -248,7 +287,7 @@ func networkErrorCause(err error) string {
 	if errors.As(err, &dnsErr) {
 		return "DNS lookup failed"
 	}
-	isTimeout := false
+	isTimeout := errors.Is(err, wsaeTimedOut)
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		isTimeout = true
@@ -258,46 +297,40 @@ func networkErrorCause(err error) string {
 		switch {
 		case isTimeout:
 			return "dial timeout"
-		case errors.Is(err, syscall.ECONNREFUSED):
+		case isConnRefused(err):
 			return "connection refused"
 		}
 		return "dial failed"
 	}
 	switch {
-	case errors.Is(err, syscall.ECONNREFUSED):
+	case isConnRefused(err):
 		return "connection refused"
-	case errors.Is(err, syscall.ECONNRESET):
+	case isConnReset(err):
 		return "connection reset"
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		return "connection closed unexpectedly"
 	case isTimeout:
 		return "timeout"
 	}
+	// Plain text: Unix and Windows wordings of the same failures.
 	msg := err.Error()
+	m := netOpTextRe.FindStringSubmatch(msg)
+	isDial := m != nil && m[1] == "dial"
 	switch {
-	case strings.Contains(msg, "no such host"):
+	case dnsTextRe.MatchString(msg):
 		return "DNS lookup failed"
-	case strings.Contains(msg, "connection refused"):
+	case strings.Contains(msg, "connection refused") || strings.Contains(msg, "actively refused"):
 		return "connection refused"
-	case strings.Contains(msg, "connection reset by peer"):
+	case strings.Contains(msg, "connection reset by peer") || strings.Contains(msg, "forcibly closed by the remote host"):
 		return "connection reset"
-	case strings.Contains(msg, "dial tcp") && strings.Contains(msg, "i/o timeout"):
+	case isDial && strings.Contains(msg, "i/o timeout"):
 		return "dial timeout"
-	case strings.Contains(msg, "dial tcp") || strings.Contains(msg, "connectex"):
+	case isDial:
 		return "dial failed"
 	case strings.Contains(msg, "i/o timeout"):
 		return "timeout"
 	}
 	return "connection failed"
-}
-
-// dialPhasePatterns are the plain-text forms of a failure that happened while
-// opening the connection, before any request byte was written.
-var dialPhasePatterns = []string{
-	"dial tcp",
-	"connectex",
-	"connection refused",
-	"no such host",
 }
 
 // IsDialNetworkError reports whether err is a network failure that provably
@@ -318,16 +351,16 @@ func IsDialNetworkError(err error) bool {
 	if errors.As(err, &dnsErr) {
 		return true
 	}
-	if errors.Is(err, syscall.ECONNREFUSED) {
+	if isConnRefused(err) {
 		return true
 	}
+	// Plain text: the flattened OpError names its operation; a DNS failure
+	// happens before the dial.
 	msg := err.Error()
-	for _, p := range dialPhasePatterns {
-		if strings.Contains(msg, p) {
-			return true
-		}
+	if m := netOpTextRe.FindStringSubmatch(msg); m != nil && m[1] == "dial" {
+		return true
 	}
-	return false
+	return dnsTextRe.MatchString(msg)
 }
 
 // IsRetryable returns true if an error should trigger automatic retry. It
