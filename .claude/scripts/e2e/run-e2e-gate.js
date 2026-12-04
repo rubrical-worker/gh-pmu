@@ -20,6 +20,11 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
+// Explicit go test timeout (#942). Go's 10-minute default is shorter than the
+// suite's runtime against the live test project (killed at 607.5s on the
+// v1.7.0 run); 30m leaves headroom.
+const GO_TEST_TIMEOUT = '30m';
+
 function main() {
     const startTime = Date.now();
     const coverDir = path.join(os.tmpdir(), 'e2e-coverage-' + Date.now());
@@ -62,6 +67,18 @@ function countTests() {
     return lines.length;
 }
 
+/** The `go test` arguments for the E2E run, with the explicit timeout (#942). */
+function buildGoTestArgs() {
+    return [
+        'test',
+        '-tags=e2e',
+        '-v',
+        '-count=1',
+        '-timeout', GO_TEST_TIMEOUT,
+        './test/e2e/...'
+    ];
+}
+
 function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, unitCoverageFile, htmlReportFile) {
     let output = '';
     let currentTest = 0;
@@ -69,13 +86,7 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
     let failed = 0;
     let currentTestName = '';
 
-    const proc = spawn('go', [
-        'test',
-        '-tags=e2e',
-        '-v',
-        '-count=1',
-        './test/e2e/...'
-    ], {
+    const proc = spawn('go', buildGoTestArgs(), {
         env: {
             ...process.env,
             GOCOVERDIR: coverDir
@@ -131,9 +142,16 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
 
         // Final summary to stderr
         process.stderr.write(`\n${'─'.repeat(50)}\n`);
-        process.stderr.write(`Results: ${passed} passed, ${failed} failed (${duration}s)\n\n`);
+        process.stderr.write(`Results: ${passed} passed, ${failed} failed (${duration}s)\n`);
+        // A passing run can still print a recovered "panic:" line; only a
+        // failed run is reported as aborted.
+        const abort = success ? null : detectAbort(output);
+        if (abort) {
+            process.stderr.write(`Aborted: ${abort.detail} while running ${abort.runningTest}\n`);
+        }
+        process.stderr.write('\n');
 
-        finishWithCoverage(success, output, passed, failed, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile);
+        finishWithCoverage(success, abort, output, passed, failed, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile);
     });
 
     proc.on('error', (err) => {
@@ -149,7 +167,7 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
         console.log(JSON.stringify({
             success: false,
             message: `E2E test execution failed: ${err.message}`,
-            testsRun: 0,
+            testsRun: countTestsRun(totalTests, passed, failed),
             testsPassed: 0,
             testsFailed: 0,
             duration: parseFloat(duration),
@@ -202,8 +220,64 @@ function processOutputChunk(chunk, totalTests, callback) {
     }
 }
 
-function finishWithCoverage(success, output, testsPassed, testsFailed, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile) {
-    const testsRun = testsPassed + testsFailed;
+/**
+ * Detect a go test run that aborted on a timeout or panic (#942).
+ * Returns null when the output has no `panic:` line, otherwise
+ * { kind: 'timeout' | 'panic', detail, runningTest }, where runningTest is
+ * the test(s) Go lists under "running tests:" or, failing that, the last
+ * `=== RUN` test in the output.
+ */
+function detectAbort(output) {
+    const lines = output.split(/\r?\n/);
+    const panicIndex = lines.findIndex(l => /^panic: /.test(l));
+    if (panicIndex < 0) {
+        return null;
+    }
+    const detail = lines[panicIndex].replace(/^panic: /, '').trim();
+    const kind = /^test timed out after /.test(detail) ? 'timeout' : 'panic';
+
+    const running = [];
+    const listIndex = lines.findIndex((l, i) => i > panicIndex && /^\s*running tests:\s*$/.test(l));
+    if (listIndex >= 0) {
+        for (let i = listIndex + 1; i < lines.length; i++) {
+            const m = lines[i].match(/^\s+(Test\S*)/);
+            if (!m) break;
+            running.push(m[1]);
+        }
+    }
+    let runningTest = running.join(', ');
+    if (!runningTest) {
+        const runs = lines.slice(0, panicIndex)
+            .map(l => l.match(/^=== RUN\s+(\S+)/))
+            .filter(Boolean);
+        runningTest = runs.length > 0 ? runs[runs.length - 1][1] : 'unknown';
+    }
+    return { kind, detail, runningTest };
+}
+
+function buildMessage(success, abort, testsPassed, testsRun, testsFailed) {
+    if (success) {
+        return `E2E tests passed (${testsPassed}/${testsRun})`;
+    }
+    const counts = `${testsPassed}/${testsRun} passed, ${testsFailed} failed`;
+    if (abort) {
+        const what = abort.kind === 'timeout' ? 'timed out' : 'panicked';
+        return `E2E tests ${what} (${abort.detail}) while running ${abort.runningTest} (${counts})`;
+    }
+    return `E2E tests failed (${counts})`;
+}
+
+/**
+ * The suite total from `go test -list` (#942), so a run that stops early
+ * reports fewer passed than run; falls back to the reported count when the
+ * list was unavailable (countTests() returned 0).
+ */
+function countTestsRun(totalTests, testsPassed, testsFailed) {
+    return Math.max(totalTests, testsPassed + testsFailed);
+}
+
+function finishWithCoverage(success, abort, output, testsPassed, testsFailed, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile) {
+    const testsRun = countTestsRun(totalTests, testsPassed, testsFailed);
 
     // Process coverage data
     let coveragePercentage = null;
@@ -281,9 +355,7 @@ function finishWithCoverage(success, output, testsPassed, testsFailed, duration,
 
     const response = {
         success,
-        message: success
-            ? `E2E tests passed (${testsPassed}/${testsRun})`
-            : `E2E tests failed (${testsPassed}/${testsRun} passed, ${testsFailed} failed)`,
+        message: buildMessage(success, abort, testsPassed, testsRun, testsFailed),
         testsRun,
         testsPassed,
         testsFailed,
@@ -337,4 +409,8 @@ function truncateOutput(output, maxLength) {
     return output.substring(0, maxLength) + '\n... (truncated)';
 }
 
-main();
+if (require.main === module) {
+    main();
+}
+
+module.exports = { detectAbort, buildMessage, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT };
