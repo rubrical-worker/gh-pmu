@@ -694,7 +694,7 @@ func writeConfig(dir string, cfg *InitConfig) error {
 	}
 	jsonData = append(jsonData, '\n')
 	jsonPath := filepath.Join(dir, config.ConfigFileName)
-	if err := os.WriteFile(jsonPath, jsonData, 0600); err != nil {
+	if err := config.WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
@@ -805,7 +805,7 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 	}
 	jsonData := append(indented.Bytes(), '\n')
 	jsonPath := filepath.Join(dir, config.ConfigFileName)
-	if err := os.WriteFile(jsonPath, jsonData, 0600); err != nil {
+	if err := config.WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 

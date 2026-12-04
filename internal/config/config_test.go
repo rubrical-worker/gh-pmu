@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -1048,6 +1049,231 @@ func TestConfig_Save_InvalidPath(t *testing.T) {
 	if err == nil {
 		t.Fatal("Expected error for invalid path, got nil")
 	}
+}
+
+// assertOnlyEntry fails unless dir holds exactly the one entry name, so a
+// temporary file left behind by a failed atomic write is caught.
+func assertOnlyEntry(t *testing.T, dir, name string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("failed to list %s: %v", dir, err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if len(names) != 1 || names[0] != name {
+		t.Errorf("expected only %s in the directory, found %v", name, names)
+	}
+}
+
+func TestConfig_Save_FailureBeforeRename_LeavesPreviousContentAndNoTempFile(t *testing.T) {
+	// ARRANGE: an existing config file and a failpoint that aborts every
+	// atomic write before its rename
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, ConfigFileName)
+	previous := []byte("{\n  \"version\": \"previous\"\n}\n")
+	if err := os.WriteFile(configPath, previous, 0600); err != nil {
+		t.Fatalf("failed to seed config: %v", err)
+	}
+	restore := SetAtomicWriteFailpoint(func(string) error {
+		return fmt.Errorf("forced failure before rename")
+	})
+	defer restore()
+
+	cfg := &Config{Version: "next", Project: Project{Owner: "test", Number: 1}}
+
+	// ACT
+	err := cfg.Save(dir)
+
+	// ASSERT: the error surfaces, the old file is intact, no temp file remains
+	if err == nil {
+		t.Fatal("expected Save to return the forced error, got nil")
+	}
+	got, readErr := os.ReadFile(configPath)
+	if readErr != nil {
+		t.Fatalf("failed to read config after failed save: %v", readErr)
+	}
+	if !bytes.Equal(got, previous) {
+		t.Errorf("config content changed by a failed save:\n got: %q\nwant: %q", got, previous)
+	}
+	assertOnlyEntry(t, dir, ConfigFileName)
+}
+
+func TestWriteFileAtomic_ReplacesExistingContent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "target.json")
+	if err := os.WriteFile(path, []byte("old content that is longer"), 0600); err != nil {
+		t.Fatalf("failed to seed file: %v", err)
+	}
+
+	if err := WriteFileAtomic(path, []byte("new"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic returned error: %v", err)
+	}
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("failed to read file: %v", err)
+	}
+	if string(got) != "new" {
+		t.Errorf("expected content %q, got %q", "new", got)
+	}
+	assertOnlyEntry(t, dir, "target.json")
+}
+
+func TestWriteFileAtomic_KeepsExistingFileMode(t *testing.T) {
+	// os.WriteFile applies perm only when it creates the file; the atomic
+	// write must not tighten or loosen the mode of a file that already exists.
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission bits are not represented on Windows")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "target.json")
+	if err := os.WriteFile(path, []byte("old"), 0644); err != nil {
+		t.Fatalf("failed to seed file: %v", err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatalf("failed to set mode: %v", err)
+	}
+
+	if err := WriteFileAtomic(path, []byte("new"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic returned error: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("failed to stat file: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0644 {
+		t.Errorf("expected existing mode 0644 to be kept, got %o", got)
+	}
+}
+
+func TestWriteFileAtomic_WritesThroughSymlink(t *testing.T) {
+	// os.WriteFile follows a symlink; renaming over the link instead would
+	// replace it with a regular file and leave its target stale.
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.json")
+	link := filepath.Join(dir, "link.json")
+	if err := os.WriteFile(target, []byte("old"), 0600); err != nil {
+		t.Fatalf("failed to seed target: %v", err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+
+	if err := WriteFileAtomic(link, []byte("new"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic returned error: %v", err)
+	}
+
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatalf("failed to lstat link: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Error("expected the symlink to remain a symlink")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("failed to read target: %v", err)
+	}
+	if string(got) != "new" {
+		t.Errorf("expected the link's target to hold %q, got %q", "new", got)
+	}
+}
+
+func TestWriteFileAtomic_DanglingSymlinkCreatesItsTarget(t *testing.T) {
+	// os.WriteFile follows a link whose target does not exist yet and creates
+	// the target; the atomic write must not replace the link instead.
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.json")
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink("real.json", link); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+
+	if err := WriteFileAtomic(link, []byte("new"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic returned error: %v", err)
+	}
+
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatalf("failed to lstat link: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Error("expected the dangling symlink to remain a symlink")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("expected the link's target to be created: %v", err)
+	}
+	if string(got) != "new" {
+		t.Errorf("expected the link's target to hold %q, got %q", "new", got)
+	}
+}
+
+func TestWriteFileAtomic_SymlinkCycleReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.json")
+	b := filepath.Join(dir, "b.json")
+	if err := os.Symlink("b.json", a); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+	if err := os.Symlink("a.json", b); err != nil {
+		t.Fatalf("failed to create second link: %v", err)
+	}
+
+	err := WriteFileAtomic(a, []byte("new"), 0600)
+
+	if err == nil || !strings.Contains(err.Error(), "too many levels of symlinks") {
+		t.Fatalf("expected a symlink-cycle error, got %v", err)
+	}
+	entries, readErr := os.ReadDir(dir)
+	if readErr != nil {
+		t.Fatalf("failed to list %s: %v", dir, readErr)
+	}
+	if len(entries) != 2 {
+		t.Errorf("expected only the two links in the directory, found %d entries", len(entries))
+	}
+}
+
+func TestWriteFileAtomic_ReadOnlyTargetIsRefusedAndKept(t *testing.T) {
+	// os.WriteFile fails on a read-only file. A rename needs only directory
+	// write permission, so without an explicit check the atomic write would
+	// silently replace a file the user made read-only.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "target.json")
+	previous := []byte("read-only content")
+	if err := os.WriteFile(path, previous, 0600); err != nil {
+		t.Fatalf("failed to seed file: %v", err)
+	}
+	if err := os.Chmod(path, 0444); err != nil {
+		t.Fatalf("failed to make file read-only: %v", err)
+	}
+	// Restore write permission so TempDir cleanup can remove it on Windows.
+	t.Cleanup(func() { _ = os.Chmod(path, 0600) })
+	if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+		t.Skip("read-only permission is not enforced for this user (e.g. root)")
+	}
+
+	err := WriteFileAtomic(path, []byte("new"), 0600)
+
+	if err == nil {
+		t.Fatal("expected an error writing a read-only file, got nil")
+	}
+	if !os.IsPermission(err) {
+		t.Errorf("expected a permission error, got %v", err)
+	}
+	got, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("failed to read file: %v", readErr)
+	}
+	if string(got) != string(previous) {
+		t.Errorf("read-only file content changed: got %q, want %q", got, previous)
+	}
+	assertOnlyEntry(t, dir, "target.json")
 }
 
 // ============================================================================
@@ -2120,13 +2346,14 @@ func skipGuardWalkDir(name string) bool {
 }
 
 // findConfigWriteSites walks the module for non-test Go files containing an
-// os.WriteFile call whose destination is built from ConfigFileName.
+// os.WriteFile or WriteFileAtomic call whose destination is built from
+// ConfigFileName.
 //
 // The destination is identified by looking a few lines above the call for a
 // ConfigFileName reference, which is how all known writers are shaped:
 //
 //	jsonPath := filepath.Join(dir, ConfigFileName)
-//	if err := os.WriteFile(jsonPath, jsonData, 0600); err != nil {
+//	if err := WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
 func findConfigWriteSites(t *testing.T, root string) []configWriteSite {
 	t.Helper()
 	const lookback = 5
@@ -2151,7 +2378,10 @@ func findConfigWriteSites(t *testing.T, root string) []configWriteSite {
 		}
 		lines := strings.Split(string(data), "\n")
 		for i, line := range lines {
-			if !strings.Contains(line, "os.WriteFile(") {
+			// Writers go through WriteFileAtomic since #971; a bare
+			// os.WriteFile of the config is still counted so a regression to
+			// the truncating write is caught here too.
+			if !strings.Contains(line, "os.WriteFile(") && !strings.Contains(line, "WriteFileAtomic(") {
 				continue
 			}
 			start := i - lookback

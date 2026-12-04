@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rubrical-works/gh-pmu/internal/config"
 )
 
 func TestComputeChecksum_ReturnsSHA256(t *testing.T) {
@@ -197,6 +199,57 @@ func TestRecordCheck_WritesTimestamp(t *testing.T) {
 	if time.Since(parsed) > time.Minute {
 		t.Errorf("Timestamp too old: %v", parsed)
 	}
+}
+
+// assertFailedWriteLeavesPrevious seeds name in a fresh directory, forces
+// every atomic write to fail before its rename, runs write, and asserts the
+// write reported the failure, the previous content is unchanged and no
+// temporary file was left beside it (#971).
+func assertFailedWriteLeavesPrevious(t *testing.T, name string, write func(dir string) error) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, name)
+	previous := []byte("previous content\n")
+	if err := os.WriteFile(path, previous, 0600); err != nil {
+		t.Fatalf("failed to seed %s: %v", name, err)
+	}
+	restore := config.SetAtomicWriteFailpoint(func(string) error {
+		return fmt.Errorf("forced failure before rename")
+	})
+	defer restore()
+
+	if err := write(dir); err == nil {
+		t.Fatalf("expected the write of %s to return the forced error, got nil", name)
+	}
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("failed to read %s after failed write: %v", name, err)
+	}
+	if string(got) != string(previous) {
+		t.Errorf("%s content changed by a failed write:\n got: %q\nwant: %q", name, got, previous)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("failed to list %s: %v", dir, err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if len(names) != 1 || names[0] != name {
+		t.Errorf("expected only %s in the directory, found %v", name, names)
+	}
+}
+
+func TestSaveChecksum_FailureBeforeRename_LeavesPreviousContentAndNoTempFile(t *testing.T) {
+	assertFailedWriteLeavesPrevious(t, ChecksumFileName, func(dir string) error {
+		return SaveChecksum(dir, "next-checksum")
+	})
+}
+
+func TestRecordCheck_FailureBeforeRename_LeavesPreviousContentAndNoTempFile(t *testing.T) {
+	assertFailedWriteLeavesPrevious(t, ThrottleFileName, RecordCheck)
 }
 
 func TestCompareConfigs_NoDrift(t *testing.T) {

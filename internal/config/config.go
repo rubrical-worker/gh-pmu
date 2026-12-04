@@ -577,11 +577,118 @@ func (c *Config) Save(dir string) error {
 	jsonData = append(jsonData, '\n')
 
 	jsonPath := filepath.Join(dir, ConfigFileName)
-	if err := os.WriteFile(jsonPath, jsonData, 0600); err != nil {
+	if err := WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
 	return nil
+}
+
+// atomicWriteFailpoint, when set, runs after WriteFileAtomic has written and
+// closed the temporary file and before it renames it over the target. A
+// non-nil return aborts the write exactly as a real failure at that point
+// would. It exists so tests can prove a failed write leaves the target intact.
+var atomicWriteFailpoint func(tmpPath string) error
+
+// SetAtomicWriteFailpoint installs fn as the failpoint WriteFileAtomic calls
+// before its rename and returns a function that restores the previous one.
+// It is a test seam: production code never calls it. It is exported so the
+// tests of packages that write through WriteFileAtomic (integrity) can force
+// a failure too.
+func SetAtomicWriteFailpoint(fn func(tmpPath string) error) (restore func()) {
+	previous := atomicWriteFailpoint
+	atomicWriteFailpoint = fn
+	return func() { atomicWriteFailpoint = previous }
+}
+
+// WriteFileAtomic writes data to path through a temporary file in the same
+// directory, then renames it over path. Unlike os.WriteFile, which truncates
+// the target in place, a reader never observes a partly written file, and a
+// write that fails leaves the previous content untouched and removes the
+// temporary file (#971).
+//
+// As with os.WriteFile, perm applies only when the file is created: an
+// existing file keeps its mode, and a symlink is written through to its
+// target rather than replaced. An existing file that cannot be opened for
+// writing (a read-only file) is refused with the same permission error
+// os.WriteFile returns: a rename needs only directory write permission, so
+// without that check a read-only file would be silently replaced.
+func WriteFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
+	if path, err = resolveSymlinkTarget(path); err != nil {
+		return err
+	}
+	if info, statErr := os.Stat(path); statErr == nil {
+		perm = info.Mode().Perm()
+		// Open without O_TRUNC: this only proves the file is writable and
+		// leaves its content untouched.
+		probe, openErr := os.OpenFile(path, os.O_WRONLY, 0)
+		if openErr != nil {
+			return openErr
+		}
+		if err = probe.Close(); err != nil {
+			return err
+		}
+	}
+	dir, base := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	tmp, err := os.CreateTemp(dir, "."+base+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err = tmp.Write(data); err != nil {
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if err = os.Chmod(tmpPath, perm); err != nil {
+		return err
+	}
+	if atomicWriteFailpoint != nil {
+		if err = atomicWriteFailpoint(tmpPath); err != nil {
+			return err
+		}
+	}
+	return os.Rename(tmpPath, path)
+}
+
+// maxSymlinkHops bounds resolveSymlinkTarget so a link cycle ends in an error.
+const maxSymlinkHops = 40
+
+// resolveSymlinkTarget follows path through any chain of symlinks to the file
+// a write should replace. Unlike filepath.EvalSymlinks it does not require the
+// final target to exist, so a dangling link resolves to the file os.WriteFile
+// would create. A path that is not a symlink, or does not exist, is returned
+// unchanged.
+func resolveSymlinkTarget(path string) (string, error) {
+	for hops := 0; hops < maxSymlinkHops; hops++ {
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			return path, nil
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "", fmt.Errorf("failed to read symlink %s: %w", path, err)
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		path = target
+	}
+	return "", fmt.Errorf("too many levels of symlinks resolving %s", path)
 }
 
 // RefreshVersion stamps the running version into the config in dir, recording
