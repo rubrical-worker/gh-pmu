@@ -1050,6 +1050,77 @@ func TestConfig_Save_InvalidPath(t *testing.T) {
 	}
 }
 
+// assertOnlyEntry fails unless dir holds exactly the one entry name, so a
+// temporary file left behind by a failed atomic write is caught.
+func assertOnlyEntry(t *testing.T, dir, name string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("failed to list %s: %v", dir, err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if len(names) != 1 || names[0] != name {
+		t.Errorf("expected only %s in the directory, found %v", name, names)
+	}
+}
+
+func TestConfig_Save_FailureBeforeRename_LeavesPreviousContentAndNoTempFile(t *testing.T) {
+	// ARRANGE: an existing config file and a failpoint that aborts every
+	// atomic write before its rename
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, ConfigFileName)
+	previous := []byte("{\n  \"version\": \"previous\"\n}\n")
+	if err := os.WriteFile(configPath, previous, 0600); err != nil {
+		t.Fatalf("failed to seed config: %v", err)
+	}
+	restore := SetAtomicWriteFailpoint(func(string) error {
+		return fmt.Errorf("forced failure before rename")
+	})
+	defer restore()
+
+	cfg := &Config{Version: "next", Project: Project{Owner: "test", Number: 1}}
+
+	// ACT
+	err := cfg.Save(dir)
+
+	// ASSERT: the error surfaces, the old file is intact, no temp file remains
+	if err == nil {
+		t.Fatal("expected Save to return the forced error, got nil")
+	}
+	got, readErr := os.ReadFile(configPath)
+	if readErr != nil {
+		t.Fatalf("failed to read config after failed save: %v", readErr)
+	}
+	if !bytes.Equal(got, previous) {
+		t.Errorf("config content changed by a failed save:\n got: %q\nwant: %q", got, previous)
+	}
+	assertOnlyEntry(t, dir, ConfigFileName)
+}
+
+func TestWriteFileAtomic_ReplacesExistingContent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "target.json")
+	if err := os.WriteFile(path, []byte("old content that is longer"), 0600); err != nil {
+		t.Fatalf("failed to seed file: %v", err)
+	}
+
+	if err := WriteFileAtomic(path, []byte("new"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic returned error: %v", err)
+	}
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("failed to read file: %v", err)
+	}
+	if string(got) != "new" {
+		t.Errorf("expected content %q, got %q", "new", got)
+	}
+	assertOnlyEntry(t, dir, "target.json")
+}
+
 // ============================================================================
 // AddFieldMetadata Tests
 // ============================================================================
@@ -2120,13 +2191,14 @@ func skipGuardWalkDir(name string) bool {
 }
 
 // findConfigWriteSites walks the module for non-test Go files containing an
-// os.WriteFile call whose destination is built from ConfigFileName.
+// os.WriteFile or WriteFileAtomic call whose destination is built from
+// ConfigFileName.
 //
 // The destination is identified by looking a few lines above the call for a
 // ConfigFileName reference, which is how all known writers are shaped:
 //
 //	jsonPath := filepath.Join(dir, ConfigFileName)
-//	if err := os.WriteFile(jsonPath, jsonData, 0600); err != nil {
+//	if err := WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
 func findConfigWriteSites(t *testing.T, root string) []configWriteSite {
 	t.Helper()
 	const lookback = 5
@@ -2151,7 +2223,10 @@ func findConfigWriteSites(t *testing.T, root string) []configWriteSite {
 		}
 		lines := strings.Split(string(data), "\n")
 		for i, line := range lines {
-			if !strings.Contains(line, "os.WriteFile(") {
+			// Writers go through WriteFileAtomic since #971; a bare
+			// os.WriteFile of the config is still counted so a regression to
+			// the truncating write is caught here too.
+			if !strings.Contains(line, "os.WriteFile(") && !strings.Contains(line, "WriteFileAtomic(") {
 				continue
 			}
 			start := i - lookback
