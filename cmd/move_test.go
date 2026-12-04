@@ -2984,6 +2984,26 @@ func TestRunMoveWithDeps_DryRunPrintsGateWaiversAfterBanner(t *testing.T) {
 	}
 }
 
+// #951: a real run still reports waivers once, ahead of the bulk-update listing.
+func TestRunMoveWithDeps_RealRunPrintsGateWaiversOnceBeforeIssueList(t *testing.T) {
+	mock, buf, cmd := gateMarkerMoveSetup("## AC\n- [ ] Manual check → QA: #11")
+	addMoveTestIssue(mock, 43, "## AC\n- [x] Done")
+
+	err := runMoveWithDeps(cmd, []string{"42", "43"}, &moveOptions{status: "done", yes: true}, gateMarkerMoveConfig(), mock)
+
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	output := buf.String()
+	report := "#42: 1 unchecked AC line(s) accepted as gates:\n    Manual check → QA: #11\n\nIssues to update (2):"
+	if !strings.HasPrefix(output, report) {
+		t.Errorf("Expected output to open with the waiver report then the issue list, got: %s", output)
+	}
+	if n := strings.Count(output, "accepted as gates"); n != 1 {
+		t.Errorf("Expected the waiver report exactly once, got %d in: %s", n, output)
+	}
+}
+
 // AC-648-5: Given --force dry-run, Then no changes are made but validation passes
 func TestRunMoveWithDeps_ForceDryRunNoChanges(t *testing.T) {
 	// ARRANGE - Issue with unchecked checkboxes
