@@ -23,7 +23,8 @@ var nonIdempotentMutations = map[string]bool{
 }
 
 // retryingGraphQL decorates a GraphQLClient so every Mutate / Query call is
-// transparently retried on retryable errors (rate limits + transient 5xx).
+// transparently retried on retryable errors (rate limits + transient 5xx +
+// network errors).
 // All gh-pmu commands inherit this without per-call-site wrapping.
 type retryingGraphQL struct {
 	inner      GraphQLClient

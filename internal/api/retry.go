@@ -16,8 +16,9 @@ var DefaultRetryDelays = []time.Duration{
 }
 
 // WithRetry executes a function with automatic retry on retryable errors.
-// Retryable errors are rate limits (429, rate-limited 403) and transient
-// 5xx responses (502/503/504); see IsRetryable. Uses exponential backoff
+// Retryable errors are rate limits (429, rate-limited 403), transient
+// 5xx responses (502/503/504) and connection-level network failures; see
+// IsRetryable. Uses exponential backoff
 // with positive jitter to avoid thundering herd on coordinated retries.
 // Returns the function's error if not retryable, or after max retries exceeded.
 func WithRetry(fn func() error, maxRetries int) error {
@@ -28,7 +29,8 @@ func WithRetry(fn func() error, maxRetries int) error {
 // This variant is primarily for testing to allow faster tests.
 // If the error carries a Retry-After header, that value overrides the default
 // delay (and is not jittered — server-mandated delay is honored exactly).
-// Retryability is decided by IsRetryable (rate limits + transient 5xx).
+// Retryability is decided by IsRetryable (rate limits + transient 5xx +
+// network errors).
 func WithRetryDelays(fn func() error, maxRetries int, delays []time.Duration) error {
 	return withRetryPredicate(fn, maxRetries, delays, IsRetryable)
 }

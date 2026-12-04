@@ -241,11 +241,12 @@ func IsNetworkError(err error) bool {
 }
 
 // IsRetryable returns true if an error should trigger automatic retry. It
-// composes IsRateLimited (429, rate-limited 403) with IsTransient5xx
-// (502/503/504). Callers that need rate-limit-only semantics should keep
-// using IsRateLimited directly.
+// composes IsRateLimited (429, rate-limited 403), IsTransient5xx
+// (502/503/504) and IsNetworkError (connection-level failures, #957).
+// Callers that need rate-limit-only semantics should keep using
+// IsRateLimited directly.
 func IsRetryable(err error) bool {
-	return IsRateLimited(err) || IsTransient5xx(err)
+	return IsRateLimited(err) || IsTransient5xx(err) || IsNetworkError(err)
 }
 
 // GetRetryAfter extracts a Retry-After duration from an error, if available.

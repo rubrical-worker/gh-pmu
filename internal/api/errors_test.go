@@ -582,3 +582,71 @@ func TestIsNetworkError_Classification(t *testing.T) {
 		})
 	}
 }
+
+// ============================================================================
+// Network-error retry through the decorators (#957)
+// ============================================================================
+
+// dialTimeoutErr is the connection failure that broke `gh pmu move` in #957: the
+// TCP dial to api.github.com timed out, so the request never left the machine.
+func dialTimeoutErr() error {
+	return &url.Error{Op: "Post", URL: "https://api.github.com/graphql",
+		Err: &net.OpError{Op: "dial", Net: "tcp", Err: timeoutNetErr{}}}
+}
+
+// postWriteResetErr is a connection reset after the request was written: the
+// server may already have applied it.
+func postWriteResetErr() error {
+	return &url.Error{Op: "Post", URL: "https://api.github.com/graphql",
+		Err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}}
+}
+
+func TestRetryingGraphQL_QueryRetriesNetworkError(t *testing.T) {
+	inner := &fakeGQL{queryErrs: []error{dialTimeoutErr(), postWriteResetErr()}}
+	dec := newRetryingGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})
+
+	if err := dec.Query("GetUserProject", nil, nil); err != nil {
+		t.Fatalf("expected success after 2 network retries, got %v", err)
+	}
+	if inner.queryCalls != 3 {
+		t.Errorf("expected 3 Query calls, got %d", inner.queryCalls)
+	}
+}
+
+func TestRetryingGraphQL_QueryNetworkErrorStopsAtBudget(t *testing.T) {
+	e := dialTimeoutErr()
+	inner := &fakeGQL{queryErrs: []error{e, e, e, e, e}}
+	dec := newRetryingGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})
+
+	if err := dec.Query("GetUserProject", nil, nil); err != e {
+		t.Fatalf("expected the network error after the budget, got %v", err)
+	}
+	if inner.queryCalls != 4 {
+		t.Errorf("expected 4 Query calls (1 + 3 retries), got %d", inner.queryCalls)
+	}
+}
+
+func TestRetryingGraphQL_IdempotentMutationRetriesNetworkError(t *testing.T) {
+	inner := &fakeGQL{mutateErrs: []error{dialTimeoutErr(), postWriteResetErr()}}
+	dec := newRetryingGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})
+
+	if err := dec.Mutate("UpdateProjectV2ItemFieldValue", nil, nil); err != nil {
+		t.Fatalf("expected idempotent mutation to retry network errors, got %v", err)
+	}
+	if inner.mutateCalls != 3 {
+		t.Errorf("expected 3 Mutate calls, got %d", inner.mutateCalls)
+	}
+}
+
+func TestRetryingRawGraphQL_DoRawRetriesNetworkError(t *testing.T) {
+	inner := &fakeRaw{errs: []error{errors.New("Post \"https://api.github.com/graphql\": dial tcp 140.82.114.5:443: connectex: failed to respond")}, body: []byte("ok")}
+	dec := newRetryingRawGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})
+
+	data, err := dec.DoRaw("query", nil)
+	if err != nil {
+		t.Fatalf("expected success after a network retry, got %v", err)
+	}
+	if string(data) != "ok" || inner.calls != 2 {
+		t.Errorf("expected payload 'ok' after 2 calls, got %q after %d", string(data), inner.calls)
+	}
+}
