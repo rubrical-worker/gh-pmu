@@ -4717,6 +4717,33 @@ func TestGetProject_NetworkUserErrorSkipsOrgFallback(t *testing.T) {
 	}
 }
 
+// TestGetOwnerID_NetworkOrgErrorSkipsUserFallback covers #957: GetOwnerID's
+// org-to-user fallback is the mirror of GetProject's. A network failure on the
+// org lookup is reported, not swapped for a user lookup.
+func TestGetOwnerID_NetworkOrgErrorSkipsUserFallback(t *testing.T) {
+	netErr := errors.New("Post \"https://api.github.com/graphql\": dial tcp 140.82.114.5:443: connectex: failed to respond")
+	mock := &queryMockClient{
+		queryFunc: func(qname string, query interface{}, variables map[string]interface{}) error {
+			if qname == "GetOrganizationID" {
+				return netErr
+			}
+			return errors.New("Could not resolve to a User with the login of 'someone'")
+		},
+	}
+	client := NewClientWithGraphQL(mock)
+
+	_, err := client.GetOwnerID("someone")
+	if err == nil {
+		t.Fatal("expected the network error")
+	}
+	if !errors.Is(err, netErr) {
+		t.Errorf("expected the org-lookup network error to be reported, got: %v", err)
+	}
+	if len(mock.queryCalls) != 1 {
+		t.Errorf("expected only GetOrganizationID to be queried, got: %v", mock.queryCalls)
+	}
+}
+
 // ============================================================================
 // #860: pagination (AC1/AC5)
 // ============================================================================
