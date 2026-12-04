@@ -347,7 +347,7 @@ func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs
 
 	// Fetch comments per-issue if requested (sequential, opt-in)
 	allComments := make(map[issueKey][]api.Comment)
-	if opts.comments {
+	if wantsComments(opts) {
 		for _, ref := range refs {
 			k := issueKey(ref)
 			if _, ok := allIssues[k]; ok {
@@ -513,7 +513,7 @@ func runViewWithDeps(cmd *cobra.Command, opts *viewOptions, client viewClient, o
 
 	// Fetch comments if requested (not parallelized - only when needed)
 	var comments []api.Comment
-	if opts.comments {
+	if wantsComments(opts) {
 		var commentsErr error
 		comments, commentsErr = client.GetIssueComments(owner, repo, number)
 		if commentsErr != nil {
@@ -1093,6 +1093,23 @@ func canonicalizeViewJSONFlag(cmd *cobra.Command) error {
 		return fmt.Errorf("no valid fields in --json=%s. Run 'gh pmu view --json-fields' to see available fields", input)
 	}
 	return cmd.Flags().Set("json", strings.Join(fields, ","))
+}
+
+// wantsComments reports whether comments must be fetched: --comments is set,
+// or comments is among the requested --json fields (#962).
+func wantsComments(opts *viewOptions) bool {
+	if opts.comments {
+		return true
+	}
+	if opts.jsonFields == "" {
+		return false
+	}
+	for _, f := range parseJSONFields(opts.jsonFields, viewAvailableFields) {
+		if f == "comments" {
+			return true
+		}
+	}
+	return false
 }
 
 // parseJSONFields parses comma-separated field names and returns a slice
