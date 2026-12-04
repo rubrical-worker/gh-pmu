@@ -19,9 +19,17 @@ const ChecksumFileName = ".gh-pmu.checksum"
 // ThrottleFileName is the name of the throttle state file.
 const ThrottleFileName = ".gh-pmu-integrity-check.json"
 
-// ThrottleState tracks when the last integrity check was performed.
+// ThrottleState tracks when the last integrity check was performed and the
+// SHA-256 of the local config that check read. The throttle holds only while
+// the local config is byte-identical to that content (#1005).
 type ThrottleState struct {
-	LastCheck string `json:"lastCheck"`
+	LastCheck     string `json:"lastCheck"`
+	LocalChecksum string `json:"localChecksum,omitempty"`
+}
+
+// contentChecksum returns the SHA-256 hex digest of content.
+func contentChecksum(content []byte) string {
+	return fmt.Sprintf("%x", sha256.Sum256(content))
 }
 
 // ComparisonResult holds the result of comparing local vs committed config.
@@ -62,9 +70,12 @@ func LoadChecksum(dir string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
-// IsThrottled returns true if an integrity check was already performed today.
-// Uses ISO 8601 date comparison (midnight boundary in UTC).
-func IsThrottled(dir string) (bool, error) {
+// IsThrottled returns true if an integrity check was already performed today
+// against local config content byte-identical to local. Uses ISO 8601 date
+// comparison (midnight boundary in UTC). A state with no checksum (written
+// before #1005) or a different checksum reads as not throttled, so any local
+// edit since the recorded check is checked again.
+func IsThrottled(dir string, local []byte) (bool, error) {
 	path := filepath.Join(dir, ThrottleFileName)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -80,6 +91,10 @@ func IsThrottled(dir string) (bool, error) {
 		return false, nil
 	}
 
+	if state.LocalChecksum == "" || state.LocalChecksum != contentChecksum(local) {
+		return false, nil
+	}
+
 	lastCheck, err := time.Parse(time.RFC3339, state.LastCheck)
 	if err != nil {
 		return false, nil
@@ -90,11 +105,13 @@ func IsThrottled(dir string) (bool, error) {
 	return lastCheck.UTC().Format("2006-01-02") == now.Format("2006-01-02"), nil
 }
 
-// RecordCheck writes the current timestamp to the throttle state file,
-// through a temporary file and rename.
-func RecordCheck(dir string) error {
+// RecordCheck writes the current timestamp and the checksum of the local
+// config content the check read to the throttle state file, through a
+// temporary file and rename.
+func RecordCheck(dir string, local []byte) error {
 	state := ThrottleState{
-		LastCheck: time.Now().UTC().Format(time.RFC3339),
+		LastCheck:     time.Now().UTC().Format(time.RFC3339),
+		LocalChecksum: contentChecksum(local),
 	}
 	data, err := json.Marshal(state)
 	if err != nil {

@@ -110,7 +110,7 @@ func TestIsThrottled_NeverChecked_ReturnsFalse(t *testing.T) {
 	dir := t.TempDir()
 
 	// ACT
-	throttled, err := IsThrottled(dir)
+	throttled, err := IsThrottled(dir, []byte(`{}`))
 
 	// ASSERT
 	if err != nil {
@@ -122,18 +122,15 @@ func TestIsThrottled_NeverChecked_ReturnsFalse(t *testing.T) {
 }
 
 func TestIsThrottled_CheckedToday_ReturnsTrue(t *testing.T) {
-	// ARRANGE: Write today's date
+	// ARRANGE: Record today's check against the local content
 	dir := t.TempDir()
-	state := ThrottleState{
-		LastCheck: time.Now().UTC().Format(time.RFC3339),
-	}
-	data, _ := json.Marshal(state)
-	if err := os.WriteFile(filepath.Join(dir, ThrottleFileName), data, 0644); err != nil {
+	local := []byte(`{"project":{"owner":"o","number":1}}`)
+	if err := RecordCheck(dir, local); err != nil {
 		t.Fatal(err)
 	}
 
-	// ACT
-	throttled, err := IsThrottled(dir)
+	// ACT: the local content is unchanged
+	throttled, err := IsThrottled(dir, local)
 
 	// ASSERT
 	if err != nil {
@@ -148,8 +145,10 @@ func TestIsThrottled_CheckedYesterday_ReturnsFalse(t *testing.T) {
 	// ARRANGE: Write yesterday's date
 	dir := t.TempDir()
 	yesterday := time.Now().UTC().AddDate(0, 0, -1)
+	local := []byte(`{"project":{"owner":"o","number":1}}`)
 	state := ThrottleState{
-		LastCheck: yesterday.Format(time.RFC3339),
+		LastCheck:     yesterday.Format(time.RFC3339),
+		LocalChecksum: fmt.Sprintf("%x", sha256.Sum256(local)),
 	}
 	data, _ := json.Marshal(state)
 	if err := os.WriteFile(filepath.Join(dir, ThrottleFileName), data, 0644); err != nil {
@@ -157,7 +156,7 @@ func TestIsThrottled_CheckedYesterday_ReturnsFalse(t *testing.T) {
 	}
 
 	// ACT
-	throttled, err := IsThrottled(dir)
+	throttled, err := IsThrottled(dir, local)
 
 	// ASSERT
 	if err != nil {
@@ -168,12 +167,46 @@ func TestIsThrottled_CheckedYesterday_ReturnsFalse(t *testing.T) {
 	}
 }
 
+// #1005: the throttle is bound to the local content it was recorded against.
+func TestIsThrottled_LocalContentChanged_ReturnsFalse(t *testing.T) {
+	dir := t.TempDir()
+	if err := RecordCheck(dir, []byte(`{"project":{"owner":"o","number":1}}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	throttled, err := IsThrottled(dir, []byte(`{"project":{"owner":"changed","number":1}}`))
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if throttled {
+		t.Error("Expected not throttled when the local content changed since the recorded check")
+	}
+}
+
+// #1005: a state written before the checksum existed reads as not throttled,
+// so one extra check runs and re-records it.
+func TestIsThrottled_LegacyStateWithoutChecksum_ReturnsFalse(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte(`{"lastCheck":"` + time.Now().UTC().Format(time.RFC3339) + `"}`)
+	if err := os.WriteFile(filepath.Join(dir, ThrottleFileName), data, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	throttled, err := IsThrottled(dir, []byte(`{}`))
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if throttled {
+		t.Error("Expected not throttled for a legacy state file without a checksum")
+	}
+}
+
 func TestRecordCheck_WritesTimestamp(t *testing.T) {
 	// ARRANGE
 	dir := t.TempDir()
 
 	// ACT
-	err := RecordCheck(dir)
+	err := RecordCheck(dir, []byte(`{}`))
 
 	// ASSERT
 	if err != nil {
@@ -249,7 +282,9 @@ func TestSaveChecksum_FailureBeforeRename_LeavesPreviousContentAndNoTempFile(t *
 }
 
 func TestRecordCheck_FailureBeforeRename_LeavesPreviousContentAndNoTempFile(t *testing.T) {
-	assertFailedWriteLeavesPrevious(t, ThrottleFileName, RecordCheck)
+	assertFailedWriteLeavesPrevious(t, ThrottleFileName, func(dir string) error {
+		return RecordCheck(dir, []byte(`{}`))
+	})
 }
 
 func TestCompareConfigs_NoDrift(t *testing.T) {
