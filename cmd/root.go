@@ -119,13 +119,40 @@ func applyFallbackFlags(cmd *cobra.Command) {
 	})
 }
 
+// preRunExemptCommands are the commands, with every subcommand beneath them,
+// that skip the version refresh and the daily integrity check. The config
+// subtree is read-only and is what the integrity warning tells the user to run,
+// so it must neither be blocked by strict mode nor rewrite the config (#964).
+var preRunExemptCommands = map[string]bool{
+	"config": true,
+}
+
+// isPreRunExempt reports whether cmd or any of its ancestors is an exempt
+// command. Cobra passes PersistentPreRunE the leaf command ('verify' for
+// 'gh pmu config verify'), so the leaf name alone cannot decide the exemption.
+func isPreRunExempt(cmd *cobra.Command) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		name := c.Name()
+		if exemptCommands[name] || preRunExemptCommands[name] {
+			return true
+		}
+	}
+	return false
+}
+
 // shouldRefreshVersion reports whether the version refresh runs for a command.
 //
-// It mirrors the guard checkAcceptance and runDailyIntegrityCheck already apply:
-// the commands a user reaches for before a repo is configured must not write to
-// the config as a side effect of being run.
-func shouldRefreshVersion(name string) bool {
-	return !exemptCommands[name]
+// It mirrors the guard runDailyIntegrityCheck applies: the commands a user
+// reaches for before a repo is configured, and the read-only config subtree,
+// must not write to the config as a side effect of being run.
+func shouldRefreshVersion(cmd *cobra.Command) bool {
+	return !isPreRunExempt(cmd)
+}
+
+// shouldRunIntegrityCheck reports whether the daily integrity check runs for a
+// command.
+func shouldRunIntegrityCheck(cmd *cobra.Command) bool {
+	return !isPreRunExempt(cmd)
 }
 
 // refreshConfigVersion stamps the running version into .gh-pmu.json so the file
@@ -135,7 +162,7 @@ func shouldRefreshVersion(name string) bool {
 // stored version is stale (see config.RefreshVersion). Failures warn and never
 // abort the command — a version stamp is bookkeeping, not a precondition.
 func refreshConfigVersion(cmd *cobra.Command) {
-	if !shouldRefreshVersion(cmd.Name()) {
+	if !shouldRefreshVersion(cmd) {
 		return
 	}
 
@@ -236,8 +263,7 @@ func checkAcceptance(cmd *cobra.Command) error {
 // Runs silently if no config exists or if already checked today.
 func runDailyIntegrityCheck(cmd *cobra.Command) error {
 	// Skip for exempt commands
-	name := cmd.Name()
-	if exemptCommands[name] || name == "config" {
+	if !shouldRunIntegrityCheck(cmd) {
 		return nil
 	}
 

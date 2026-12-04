@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/rubrical-works/gh-pmu/internal/config"
+	"github.com/spf13/cobra"
 )
 
 func TestRefreshConfigVersionInDir_StaleVersion_Rewrites(t *testing.T) {
@@ -146,15 +147,66 @@ func TestShouldRefreshVersion_HonorsExemptCommands(t *testing.T) {
 	// checkAcceptance and runDailyIntegrityCheck both skip these; the version
 	// refresh must agree or 'gh pmu help' would write the config.
 	for name := range exemptCommands {
-		if shouldRefreshVersion(name) {
+		if shouldRefreshVersion(&cobra.Command{Use: name}) {
 			t.Errorf("Expected exempt command %q to skip the version refresh", name)
 		}
 	}
 
-	for _, name := range []string{"list", "move", "board", "config"} {
-		if !shouldRefreshVersion(name) {
+	for _, name := range []string{"list", "move", "board"} {
+		if !shouldRefreshVersion(&cobra.Command{Use: name}) {
 			t.Errorf("Expected non-exempt command %q to run the version refresh", name)
 		}
+	}
+}
+
+// findSubcommand resolves a command path against a freshly built root command,
+// the way Cobra resolves it before PersistentPreRunE runs.
+func findSubcommand(t *testing.T, path ...string) *cobra.Command {
+	t.Helper()
+	found, _, err := NewRootCommand().Find(path)
+	if err != nil {
+		t.Fatalf("Find(%v) failed: %v", path, err)
+	}
+	if found.Name() != path[len(path)-1] {
+		t.Fatalf("Find(%v) resolved %q", path, found.Name())
+	}
+	return found
+}
+
+func TestPreRunExemption_ConfigSubcommandSkipsIntegrityCheckAndVersionRefresh(t *testing.T) {
+	// Cobra hands PersistentPreRunE the leaf: for 'gh pmu config verify' that is
+	// 'verify', whose parent is 'config'. The exemption must follow the parent
+	// chain, or strict mode blocks the very command its drift warning names and a
+	// version bump rewrites the config from a read-only command (#964).
+	verify := findSubcommand(t, "config", "verify")
+	if verify.Parent() == nil || verify.Parent().Name() != "config" {
+		t.Fatalf("Expected 'verify' to have parent 'config', got %v", verify.Parent())
+	}
+
+	if shouldRunIntegrityCheck(verify) {
+		t.Errorf("Expected 'config verify' to skip the daily integrity check")
+	}
+	if shouldRefreshVersion(verify) {
+		t.Errorf("Expected 'config verify' to skip the version refresh write")
+	}
+
+	configCmd := findSubcommand(t, "config")
+	if shouldRunIntegrityCheck(configCmd) {
+		t.Errorf("Expected 'config' to skip the daily integrity check")
+	}
+	if shouldRefreshVersion(configCmd) {
+		t.Errorf("Expected 'config' to skip the version refresh write")
+	}
+}
+
+func TestPreRunExemption_NonConfigCommandRunsIntegrityCheckAndVersionRefresh(t *testing.T) {
+	list := findSubcommand(t, "list")
+
+	if !shouldRunIntegrityCheck(list) {
+		t.Errorf("Expected 'list' to run the daily integrity check")
+	}
+	if !shouldRefreshVersion(list) {
+		t.Errorf("Expected 'list' to run the version refresh")
 	}
 }
 
