@@ -211,7 +211,7 @@ func captureNamedOperationDocuments(t *testing.T) map[string]string {
 // namedOperationResponses supplies canned responses for the operations whose
 // callers chain a second request off the first one's result.
 //
-// Only one is needed. 36 of the 40 operations are harvested from an empty
+// Only one is needed. Every other operation is harvested from an empty
 // response, because the document is already on the wire by the time the reply is
 // unmarshalled. The exceptions are the four label mutations: each resolves the
 // label's node id first and bails with "label %q not found" on an empty result,
