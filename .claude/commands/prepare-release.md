@@ -216,6 +216,8 @@ release:
 node .claude/scripts/e2e/run-e2e-gate.js
 ```
 
+**Run it in the background** (Bash `run_in_background: true`), or in a terminal with no 10-minute limit: the suite runs longer than an agent Bash call's 10-minute foreground limit, which kills the gate before it prints any JSON. Wait for the exit notification, then read the JSON once it exits.
+
 The script outputs JSON: `{"success": true/false, "testsRun": N, "testsPassed": N, "duration": N}`
 
 **If `success` is false, STOP and report the error.**

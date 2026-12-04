@@ -217,3 +217,29 @@ test('buildErrorResult reports the spawn failure with zero counts and a testsSki
 test('buildErrorResult counts a skip toward testsRun when the suite total is unavailable', () => {
     assert.strictEqual(buildErrorResult(new Error('x'), 0, 2, 0, 1, '0.01').testsRun, 3);
 });
+
+// #998: the suite outlasts an agent Bash call's 10-minute foreground limit, so
+// every command that runs the gate must say to run it in the background (or in
+// a terminal with no such limit) and read its JSON once it exits.
+const fs = require('node:fs');
+const path = require('node:path');
+
+const GATE_CALLERS = ['merge-branch.md', 'prepare-release.md', 'prepare-beta.md'];
+
+function gateSection(text) {
+    const at = text.indexOf('node .claude/scripts/e2e/run-e2e-gate.js');
+    assert.ok(at >= 0, 'run-e2e-gate.js invocation not found');
+    const start = text.lastIndexOf('\n#', at);
+    const end = text.indexOf('<!-- USER-EXTENSION-END', at);
+    return text.slice(start, end < 0 ? undefined : end);
+}
+
+for (const file of GATE_CALLERS) {
+    test(`${file} tells the caller to run the E2E gate in the background and read its JSON once it exits`, () => {
+        const text = fs.readFileSync(path.join(__dirname, '..', '..', 'commands', file), 'utf8');
+        const section = gateSection(text);
+        assert.match(section, /run_in_background: true/, `${file}: no background-mode instruction for run-e2e-gate.js`);
+        assert.match(section, /no 10-minute limit/, `${file}: does not offer a terminal with no 10-minute limit`);
+        assert.match(section, /JSON once it exits/, `${file}: does not say to read the JSON once the gate exits`);
+    });
+}
