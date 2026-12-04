@@ -187,6 +187,13 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 		return fmt.Errorf("failed to get project: %w", err)
 	}
 
+	// Every step the move could not complete — an argument it could not
+	// resolve, a sub-issue tree it could not list (#938), a field or label it
+	// could not set — is recorded here while the rest of the move goes ahead,
+	// and returned at the end: a partial success when some issues moved, a
+	// failure when none did (#980).
+	var moveFailures partialFailures
+
 	// Pre-parse all arguments to build issue references
 	var issueRefs []api.IssueRef
 	var parseErrors []string
@@ -194,11 +201,13 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 		owner, repo, number, err := parseIssueReference(arg)
 		if err != nil {
 			parseErrors = append(parseErrors, fmt.Sprintf("#%s: %v", arg, err))
+			moveFailures.add(fmt.Sprintf("parse %q", arg), err)
 			continue
 		}
 		if owner == "" || repo == "" {
 			if defaultOwner == "" || defaultRepo == "" {
 				parseErrors = append(parseErrors, fmt.Sprintf("#%d: no repository specified", number))
+				moveFailures.add(fmt.Sprintf("move #%d", number), fmt.Errorf("no repository specified"))
 				continue
 			}
 			owner = defaultOwner
@@ -243,16 +252,9 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 	// Collect all issues to update from all args
 	var issuesToUpdate []issueInfo
 	var collectionErrors []string
-	// Sub-issue trees that could not be listed or enriched; the rest of the
-	// move goes ahead and the gap is reported at the end (#938).
-	var collectFailures partialFailures
-	hasErrors := false
 
 	// Add parse errors to collection errors
 	collectionErrors = append(collectionErrors, parseErrors...)
-	if len(parseErrors) > 0 {
-		hasErrors = true
-	}
 
 	for _, ref := range issueRefs {
 		owner, repo, number := ref.Owner, ref.Repo, ref.Number
@@ -261,7 +263,7 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 		rootItemID, inProject := itemIDMap[rootKey]
 		if !inProject {
 			collectionErrors = append(collectionErrors, fmt.Sprintf("#%d: not in project", number))
-			hasErrors = true
+			moveFailures.add(fmt.Sprintf("move #%d", number), fmt.Errorf("not in project"))
 			continue
 		}
 
@@ -272,7 +274,7 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 			issue, err := client.GetIssue(owner, repo, number)
 			if err != nil {
 				collectionErrors = append(collectionErrors, fmt.Sprintf("#%d: %v", number, err))
-				hasErrors = true
+				moveFailures.add(fmt.Sprintf("move #%d", number), err)
 				continue
 			}
 			issueData = issue
@@ -296,7 +298,7 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 			subIssues, err := collectSubIssuesRecursive(client, owner, repo, number, itemIDMap, itemFieldsMap, itemDataMap, 1, opts.depth)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: failed to collect sub-issues for #%d: %v\n", number, err)
-				collectFailures.add(fmt.Sprintf("move sub-issues of #%d", number), err)
+				moveFailures.add(fmt.Sprintf("move sub-issues of #%d", number), err)
 			}
 			{
 				// Enrich sub-issues not yet in the maps with targeted project item query
@@ -313,7 +315,7 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 						// Swallowing this made the affected sub-issues look like they
 						// were "(not in project, will skip)". Surface the real cause.
 						fmt.Fprintf(os.Stderr, "Warning: failed to enrich %d sub-issue(s) with project data; they may be misreported as not in project: %v\n", len(missingRefs), serr)
-						collectFailures.add(fmt.Sprintf("move %d sub-issue(s) of #%d", len(missingRefs), number), serr)
+						moveFailures.add(fmt.Sprintf("move %d sub-issue(s) of #%d", len(missingRefs), number), serr)
 					}
 					if serr == nil {
 						for _, item := range subItems {
@@ -644,13 +646,13 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 			for _, res := range itemRes {
 				if !res.Success {
 					fmt.Fprintf(os.Stderr, "Warning: failed to set %s for #%d: %s\n", res.FieldName, info.Number, res.Error)
+					moveFailures.add(fmt.Sprintf("set %s on #%d", res.FieldName, info.Number), fmt.Errorf("%s", res.Error))
 					updateFailed = true
 				}
 			}
 
 			if updateFailed {
 				errorCount++
-				hasErrors = true
 				if multiIssueMode {
 					fmt.Fprintln(w, "failed")
 				}
@@ -665,6 +667,7 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 					return client.SetProjectItemFieldWithFields(project.ID, info.ItemID, "Status", statusValue, projectFields)
 				}, 3); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: failed to set status for #%d: %v\n", info.Number, err)
+					moveFailures.add(fmt.Sprintf("set status on #%d", info.Number), err)
 					updateFailed = true
 				}
 			}
@@ -674,6 +677,7 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 					return client.SetProjectItemFieldWithFields(project.ID, info.ItemID, "Priority", priorityValue, projectFields)
 				}, 3); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: failed to set priority for #%d: %v\n", info.Number, err)
+					moveFailures.add(fmt.Sprintf("set priority on #%d", info.Number), err)
 					updateFailed = true
 				}
 			}
@@ -683,6 +687,7 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 					return client.SetProjectItemFieldWithFields(project.ID, info.ItemID, branchFieldName, releaseValue, projectFields)
 				}, 3); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: failed to set branch for #%d: %v\n", info.Number, err)
+					moveFailures.add(fmt.Sprintf("set branch on #%d", info.Number), err)
 					updateFailed = true
 				}
 			}
@@ -692,13 +697,13 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 					return client.SetProjectItemFieldWithFields(project.ID, info.ItemID, branchFieldName, "", projectFields)
 				}, 3); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: failed to clear branch for #%d: %v\n", info.Number, err)
+					moveFailures.add(fmt.Sprintf("clear branch on #%d", info.Number), err)
 					updateFailed = true
 				}
 			}
 
 			if updateFailed {
 				errorCount++
-				hasErrors = true
 				if multiIssueMode {
 					fmt.Fprintln(w, "failed")
 				}
@@ -713,13 +718,13 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 				if err := client.AddLabelToIssue(info.Owner, info.Repo, info.IssueID, "assigned"); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: failed to add 'assigned' label to #%d: %v\n", info.Number, err)
 					// The issue moved, so this is reported, not fatal (#980).
-					collectFailures.add(fmt.Sprintf("add 'assigned' label to #%d", info.Number), err)
+					moveFailures.add(fmt.Sprintf("add 'assigned' label to #%d", info.Number), err)
 				}
 			} else if clearRelease && (info.State == "OPEN" || info.State == "open" || info.State == "") {
 				// Returning to backlog — remove 'assigned' label (only for open issues)
 				if err := client.RemoveLabelFromIssue(info.Owner, info.Repo, info.IssueID, "assigned"); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: failed to remove 'assigned' label from #%d: %v\n", info.Number, err)
-					collectFailures.add(fmt.Sprintf("remove 'assigned' label from #%d", info.Number), err)
+					moveFailures.add(fmt.Sprintf("remove 'assigned' label from #%d", info.Number), err)
 				}
 			}
 		}
@@ -746,11 +751,7 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 		fmt.Fprintln(cmd.OutOrStdout(), "WARNING: Workflow rules may have been violated.")
 	}
 
-	if hasErrors {
-		return fmt.Errorf("some issues could not be updated")
-	}
-
-	return collectFailures.err(fmt.Sprintf("updated %d issue(s)", updatedCount))
+	return moveFailures.result(fmt.Sprintf("updated %d issue(s)", updatedCount), updatedCount)
 }
 
 // subIssueCollector holds shared state for recursive sub-issue collection.

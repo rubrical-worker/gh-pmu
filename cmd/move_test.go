@@ -1087,13 +1087,16 @@ func TestRunMoveWithDeps_StatusUpdateFails(t *testing.T) {
 
 	opts := &moveOptions{status: "in_progress"}
 
-	// Should return error when update fails (hasErrors = true)
+	// The only issue failed: a failure, not a partial success (#980).
 	err := runMoveWithDeps(cmd, []string{"123"}, opts, cfg, mock)
 	if err == nil {
 		t.Fatal("Expected error when update fails")
 	}
-	if !strings.Contains(err.Error(), "could not be updated") {
-		t.Errorf("Expected 'could not be updated' error, got: %v", err)
+	if api.IsPartialSuccess(err) {
+		t.Errorf("Expected a non-partial failure when every issue fails, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "#123") {
+		t.Errorf("Expected the error to name #123, got: %v", err)
 	}
 }
 
@@ -2493,9 +2496,12 @@ func TestRunMoveWithDeps_BatchMutations_PartialFailure(t *testing.T) {
 	err := runMoveWithDeps(cmd, []string{"1", "2"}, opts, cfg, mock)
 
 	// ASSERT
-	// Should return error due to partial failure
-	if err == nil {
-		t.Fatal("Expected error due to partial failure")
+	// #1 moved and #2 did not: a partial success, not a plain error (#980).
+	if !api.IsPartialSuccess(err) {
+		t.Fatalf("Expected a partial-success error, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "#2") {
+		t.Errorf("Expected the error to name #2, got: %v", err)
 	}
 	// Batch was called
 	if mock.batchUpdateCalls != 1 {
@@ -3551,5 +3557,76 @@ func TestRunMoveWithDeps_PriorityP3Alias(t *testing.T) {
 	}
 	if update := mock.fieldUpdates[0]; update.fieldName != "Priority" || update.value != "P3" {
 		t.Errorf("Expected Priority=P3, got %s=%s", update.fieldName, update.value)
+	}
+}
+
+// move returned a plain "some issues could not be updated" error whether one
+// issue or every issue failed, so a caller could not tell a partial move from
+// a failed one (#980). Batch and sequential-fallback failures both count.
+func TestRunMoveWithDeps_UpdateFailuresSetExitCode(t *testing.T) {
+	cases := map[string]struct {
+		failFor     map[string]error
+		batchErr    error
+		wantPartial bool
+	}{
+		"batch: some issues fail":       {failFor: map[string]error{"item-2": fmt.Errorf("update failed")}, wantPartial: true},
+		"batch: every issue fails":      {failFor: map[string]error{"item-1": fmt.Errorf("update failed"), "item-2": fmt.Errorf("update failed")}, wantPartial: false},
+		"sequential: some issues fail":  {failFor: map[string]error{"item-2": fmt.Errorf("update failed")}, batchErr: fmt.Errorf("batch failed"), wantPartial: true},
+		"sequential: every issue fails": {failFor: map[string]error{"item-1": fmt.Errorf("update failed"), "item-2": fmt.Errorf("update failed")}, batchErr: fmt.Errorf("batch failed"), wantPartial: false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockMoveClient()
+			mock.project = &api.Project{ID: "proj-1", Number: 1, Title: "Test Project"}
+			mock.projectItems = []api.ProjectItem{
+				{ID: "item-1", Issue: &api.Issue{Number: 1, Title: "Issue 1", Repository: api.Repository{Owner: "testowner", Name: "testrepo"}}},
+				{ID: "item-2", Issue: &api.Issue{Number: 2, Title: "Issue 2", Repository: api.Repository{Owner: "testowner", Name: "testrepo"}}},
+			}
+			mock.setProjectItemErrFor = tc.failFor
+			mock.batchUpdateErr = tc.batchErr
+			cmd := &cobra.Command{}
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+
+			oldErr := os.Stderr
+			_, w, _ := os.Pipe()
+			os.Stderr = w
+			err := runMoveWithDeps(cmd, []string{"1", "2"}, &moveOptions{status: "in_progress", yes: true}, testMoveConfig(), mock)
+			_ = w.Close()
+			os.Stderr = oldErr
+
+			if err == nil {
+				t.Fatal("expected an error when updates fail, got nil")
+			}
+			if got := api.IsPartialSuccess(err); got != tc.wantPartial {
+				t.Errorf("IsPartialSuccess = %v, want %v; err: %v", got, tc.wantPartial, err)
+			}
+			if !strings.Contains(err.Error(), "#2") {
+				t.Errorf("expected the error to name #2, got: %v", err)
+			}
+		})
+	}
+}
+
+// An argument that is not in the project is a failure alongside the issues
+// that did move: a partial success, not a plain error (#980).
+func TestRunMoveWithDeps_NotInProjectWithOthersMovedIsPartialSuccess(t *testing.T) {
+	mock := setupMockWithIssue(1, "Issue 1", "item-1")
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(new(bytes.Buffer))
+
+	oldErr := os.Stderr
+	_, w, _ := os.Pipe()
+	os.Stderr = w
+	err := runMoveWithDeps(cmd, []string{"1", "99"}, &moveOptions{status: "in_progress", yes: true}, testMoveConfig(), mock)
+	_ = w.Close()
+	os.Stderr = oldErr
+
+	if !api.IsPartialSuccess(err) {
+		t.Fatalf("expected a partial-success error, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "#99") {
+		t.Errorf("expected the error to name #99, got: %v", err)
 	}
 }
