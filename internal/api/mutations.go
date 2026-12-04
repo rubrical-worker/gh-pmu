@@ -982,10 +982,18 @@ func (c *Client) getLabelIDs(owner, repo string, labelNames []string) (map[strin
 				ID string `json:"id"`
 			} `json:"repository"`
 		} `json:"data"`
+		Errors []rawGraphQLError `json:"errors"`
 	}
 
 	if err := json.Unmarshal(output, &response); err != nil {
 		return nil, fmt.Errorf("failed to parse batch label response: %w", err)
+	}
+	// The raw transport fails only on non-200, so a rate limit or a bad token
+	// arrives as HTTP 200 with an errors array. Any error fails the lookup,
+	// alias-scoped ones included: read as "label absent", it would make
+	// resolveLabelIDs reject a custom label or re-create an existing one (#968).
+	if len(response.Errors) > 0 {
+		return nil, fmt.Errorf("batch label query returned GraphQL errors: %s", response.Errors[0].Message)
 	}
 
 	// Build result map

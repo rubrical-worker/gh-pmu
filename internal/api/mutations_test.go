@@ -40,6 +40,39 @@ func TestResolveLabelIDs_LookupErrorPropagates(t *testing.T) {
 	}
 }
 
+// TestGetLabelIDs_GraphQLErrorsReturnError guards #968: an HTTP 200 response
+// carrying GraphQL errors and null repository data must be an error, not an
+// empty map — an empty map reads as "every label absent", so resolveLabelIDs
+// would reject custom labels as non-standard and re-create existing ones.
+func TestGetLabelIDs_GraphQLErrorsReturnError(t *testing.T) {
+	client := &Client{rawGQL: &mockRawGraphQL{
+		response: []byte(`{"data":{"repository":null},"errors":[{"message":"x"}]}`),
+	}}
+
+	ids, err := client.getLabelIDs("owner", "repo", []string{"bug", "custom-existing-label"})
+	if err == nil {
+		t.Fatalf("expected an error for a response carrying GraphQL errors, got nil and %v", ids)
+	}
+	if ids != nil {
+		t.Errorf("expected no label map alongside the error, got %v", ids)
+	}
+	if !strings.Contains(err.Error(), "x") {
+		t.Errorf("expected the GraphQL error message in the error, got: %v", err)
+	}
+}
+
+// An alias-scoped error (one label's lookup failing) is still an error: reading
+// it as "absent" would make resolveLabelIDs re-create a label that exists (#968).
+func TestGetLabelIDs_AliasScopedGraphQLErrorReturnsError(t *testing.T) {
+	client := &Client{rawGQL: &mockRawGraphQL{
+		response: []byte(`{"data":{"repository":{"l0":{"id":"LA_1"},"l1":null}},"errors":[{"message":"label lookup failed","path":["repository","l1"]}]}`),
+	}}
+
+	if _, err := client.getLabelIDs("owner", "repo", []string{"bug", "enhancement"}); err == nil {
+		t.Fatal("expected an error for an alias-scoped GraphQL error, got nil")
+	}
+}
+
 func TestCreateIssueWithOptions_AssigneeLookupFailureAborts(t *testing.T) {
 	// Reverses #872 finding 4 (#895). That finding made a failed assignee lookup
 	// warn with its reason rather than drop silently, and let creation proceed.
