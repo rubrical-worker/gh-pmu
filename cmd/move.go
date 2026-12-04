@@ -591,10 +591,32 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 		}
 	}
 
+	// A whole-batch failure is one error about the batch, not about any issue:
+	// report it once and send every issue it touched to the sequential fallback
+	// below, as when the batch call itself errors, instead of repeating the
+	// message per issue (#956). The whole issue falls back, not just its lost
+	// updates, so an issue whose fields spanned two batches is never left with
+	// one update silently dropped; re-setting a field is idempotent.
+	batchFailedItems := make(map[string]bool)
+	reportedBatchErrs := make(map[string]bool)
+	for _, result := range results {
+		if !result.BatchFailed {
+			continue
+		}
+		batchFailedItems[result.ItemID] = true
+		if !reportedBatchErrs[result.Error] {
+			reportedBatchErrs[result.Error] = true
+			fmt.Fprintf(os.Stderr, "Warning: batch update failed, falling back to sequential: %s\n", result.Error)
+		}
+	}
+
 	// Process results and report per-issue
 	// Group results by itemID
 	itemResults := make(map[string][]api.BatchUpdateResult)
 	for _, result := range results {
+		if batchFailedItems[result.ItemID] {
+			continue
+		}
 		itemResults[result.ItemID] = append(itemResults[result.ItemID], result)
 	}
 
