@@ -2964,6 +2964,46 @@ func TestRunMoveWithDeps_ForceWithMarkerOnlyLinesHasNoForceWarning(t *testing.T)
 	}
 }
 
+// #951: in a dry run the waiver report must not precede the dry-run banner.
+func TestRunMoveWithDeps_DryRunPrintsGateWaiversAfterBanner(t *testing.T) {
+	mock, buf, cmd := gateMarkerMoveSetup("## AC\n- [ ] Manual check → QA: #2755")
+
+	err := runMoveWithDeps(cmd, []string{"42"}, &moveOptions{status: "done", dryRun: true}, gateMarkerMoveConfig(), mock)
+
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	output := buf.String()
+	banner := strings.Index(output, "Dry run - no changes will be made")
+	waiver := strings.Index(output, "#42: 1 unchecked AC line(s) accepted as gates")
+	if banner < 0 || waiver < 0 {
+		t.Fatalf("Expected both the banner and the waiver report, got: %s", output)
+	}
+	if waiver < banner {
+		t.Errorf("Expected waiver report after the dry-run banner, got: %s", output)
+	}
+}
+
+// #951: a real run still reports waivers once, ahead of the bulk-update listing.
+func TestRunMoveWithDeps_RealRunPrintsGateWaiversOnceBeforeIssueList(t *testing.T) {
+	mock, buf, cmd := gateMarkerMoveSetup("## AC\n- [ ] Manual check → QA: #11")
+	addMoveTestIssue(mock, 43, "## AC\n- [x] Done")
+
+	err := runMoveWithDeps(cmd, []string{"42", "43"}, &moveOptions{status: "done", yes: true}, gateMarkerMoveConfig(), mock)
+
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	output := buf.String()
+	report := "#42: 1 unchecked AC line(s) accepted as gates:\n    Manual check → QA: #11\n\nIssues to update (2):"
+	if !strings.HasPrefix(output, report) {
+		t.Errorf("Expected output to open with the waiver report then the issue list, got: %s", output)
+	}
+	if n := strings.Count(output, "accepted as gates"); n != 1 {
+		t.Errorf("Expected the waiver report exactly once, got %d in: %s", n, output)
+	}
+}
+
 // AC-648-5: Given --force dry-run, Then no changes are made but validation passes
 func TestRunMoveWithDeps_ForceDryRunNoChanges(t *testing.T) {
 	// ARRANGE - Issue with unchecked checkboxes
