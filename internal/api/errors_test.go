@@ -687,6 +687,46 @@ func TestRetryingGraphQL_NonIdempotentMutationSkipsPostWriteNetworkError(t *test
 	}
 }
 
+// The retry warning names a network cause so a user can tell it from a rate
+// limit or a 5xx retry (#957).
+func TestRetryWarning_NamesCause(t *testing.T) {
+	tests := []struct {
+		name    string
+		err     error
+		want    string
+		notWant string
+	}{
+		{"dial timeout", dialTimeoutErr(), "Warning: network error (dial timeout), retrying in", "rate limited"},
+		{"dial refused", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, "Warning: network error (connection refused), retrying in", "rate limited"},
+		{"DNS failure", &net.DNSError{Err: "no such host", Name: "api.github.com", IsNotFound: true}, "Warning: network error (DNS lookup failed), retrying in", "rate limited"},
+		{"read reset", postWriteResetErr(), "Warning: network error (connection reset), retrying in", "rate limited"},
+		{"string connectex", errors.New("dial tcp 140.82.114.5:443: connectex: failed to respond"), "Warning: network error (dial failed), retrying in", "transient error"},
+		{"string dial i/o timeout", errors.New("Post \"https://api.github.com/graphql\": dial tcp 140.82.114.5:443: i/o timeout"), "Warning: network error (dial timeout), retrying in", "transient error"},
+		{"rate limit", &httpStatusError{code: 429, msg: "Too Many Requests"}, "Warning: rate limited, retrying in", "network error"},
+		{"transient 5xx", &httpStatusError{code: 503, msg: "Service Unavailable"}, "Warning: transient error, retrying in", "network error"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			out := captureStderr(t, func() {
+				_ = WithRetryDelays(func() error {
+					calls++
+					if calls == 1 {
+						return tc.err
+					}
+					return nil
+				}, 3, []time.Duration{1 * time.Millisecond})
+			})
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("expected stderr to contain %q, got %q", tc.want, out)
+			}
+			if strings.Contains(out, tc.notWant) {
+				t.Errorf("expected stderr not to contain %q, got %q", tc.notWant, out)
+			}
+		})
+	}
+}
+
 func TestRetryingRawGraphQL_DoRawRetriesNetworkError(t *testing.T) {
 	inner := &fakeRaw{errs: []error{errors.New("Post \"https://api.github.com/graphql\": dial tcp 140.82.114.5:443: connectex: failed to respond")}, body: []byte("ok")}
 	dec := newRetryingRawGraphQL(inner, 3, []time.Duration{1 * time.Millisecond})

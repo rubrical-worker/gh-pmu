@@ -55,8 +55,11 @@ func withRetryPredicate(fn func() error, maxRetries int, delays []time.Duration,
 				delay = applyJitter(delay)
 			}
 			reason := "transient error"
-			if IsRateLimited(err) {
+			switch {
+			case IsRateLimited(err):
 				reason = "rate limited"
+			case IsNetworkError(err):
+				reason = fmt.Sprintf("network error (%s)", networkErrorCause(err))
 			}
 			fmt.Fprintf(os.Stderr, "Warning: %s, retrying in %v...\n", reason, delay)
 			time.Sleep(delay)

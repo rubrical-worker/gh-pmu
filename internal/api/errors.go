@@ -240,6 +240,57 @@ func IsNetworkError(err error) bool {
 	return false
 }
 
+// networkErrorCause returns a short description of a network error's cause for
+// the retry warning, e.g. "dial timeout" or "connection reset" (#957). It
+// assumes IsNetworkError(err) is true.
+func networkErrorCause(err error) string {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "DNS lookup failed"
+	}
+	isTimeout := false
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		isTimeout = true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		switch {
+		case isTimeout:
+			return "dial timeout"
+		case errors.Is(err, syscall.ECONNREFUSED):
+			return "connection refused"
+		}
+		return "dial failed"
+	}
+	switch {
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection refused"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "connection reset"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "connection closed unexpectedly"
+	case isTimeout:
+		return "timeout"
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "no such host"):
+		return "DNS lookup failed"
+	case strings.Contains(msg, "connection refused"):
+		return "connection refused"
+	case strings.Contains(msg, "connection reset by peer"):
+		return "connection reset"
+	case strings.Contains(msg, "dial tcp") && strings.Contains(msg, "i/o timeout"):
+		return "dial timeout"
+	case strings.Contains(msg, "dial tcp") || strings.Contains(msg, "connectex"):
+		return "dial failed"
+	case strings.Contains(msg, "i/o timeout"):
+		return "timeout"
+	}
+	return "connection failed"
+}
+
 // dialPhasePatterns are the plain-text forms of a failure that happened while
 // opening the connection, before any request byte was written.
 var dialPhasePatterns = []string{
