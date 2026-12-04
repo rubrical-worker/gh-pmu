@@ -15,6 +15,7 @@ package ratelimit
 import (
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -318,7 +319,13 @@ func (l *Limiter) Do(mutating, retry bool, run func() (string, error)) Outcome {
 func (l *Limiter) backoff(attempt int, output string) time.Duration {
 	d, ok := RetryAfter(output)
 	if !ok {
-		d = l.cfg.BaseDelay << attempt
+		d = l.cfg.BaseDelay
+		// Double one step at a time and stop before the next doubling would
+		// overflow: a bare BaseDelay << attempt wraps to zero or a negative
+		// Duration past ~30 retries, which also slips under the MaxDelay cap.
+		for i := 0; i < attempt && d > 0 && d <= math.MaxInt64/2; i++ {
+			d *= 2
+		}
 	}
 	if l.cfg.MaxDelay > 0 && d > l.cfg.MaxDelay {
 		d = l.cfg.MaxDelay

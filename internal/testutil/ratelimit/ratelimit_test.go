@@ -256,6 +256,18 @@ func TestDo_ExponentialBackoffWithoutHint(t *testing.T) {
 	}
 }
 
+func TestBackoff_LargeAttemptStaysPositive(t *testing.T) {
+	for _, maxDelay := range []time.Duration{5 * time.Second, 0} {
+		cfg := testConfig()
+		cfg.MaxDelay = maxDelay
+		l := New(cfg, newFakeClock())
+
+		if d := l.backoff(64, ""); d <= 0 {
+			t.Errorf("MaxDelay=%v: backoff(64) = %v, want a positive delay (shift overflowed)", maxDelay, d)
+		}
+	}
+}
+
 func TestDo_ExhaustedRetriesNameRateLimiting(t *testing.T) {
 	l := New(testConfig(), newFakeClock())
 	run, calls := scripted("API rate limit exceeded", "API rate limit exceeded", "API rate limit exceeded", "API rate limit exceeded")
