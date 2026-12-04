@@ -268,6 +268,17 @@ func TestBackoff_LargeAttemptStaysPositive(t *testing.T) {
 	}
 }
 
+func TestBackoff_CappedAtMaxDelayForEveryAttempt(t *testing.T) {
+	cfg := testConfig()
+	l := New(cfg, newFakeClock())
+
+	for attempt := 3; attempt <= 128; attempt++ {
+		if d := l.backoff(attempt, ""); d != cfg.MaxDelay {
+			t.Errorf("backoff(%d) = %v, want MaxDelay %v", attempt, d, cfg.MaxDelay)
+		}
+	}
+}
+
 func TestDo_ExhaustedRetriesNameRateLimiting(t *testing.T) {
 	l := New(testConfig(), newFakeClock())
 	run, calls := scripted("API rate limit exceeded", "API rate limit exceeded", "API rate limit exceeded", "API rate limit exceeded")
