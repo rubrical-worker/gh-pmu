@@ -241,8 +241,22 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 			if err != nil {
 				return fmt.Errorf("failed to set fields on added issues: %w", err)
 			}
+			// A whole-batch failure is one error about the batch, not about any
+			// issue/field: report it once and count every issue it touched as
+			// failed, instead of repeating it per result (#1002, as #956 in move).
+			reportedBatchErrs := make(map[string]bool)
 			for _, result := range updateResults {
-				if result.Success {
+				if !result.BatchFailed {
+					continue
+				}
+				failedIDs[itemIssue[result.ItemID].ID] = true
+				if !reportedBatchErrs[result.Error] {
+					reportedBatchErrs[result.Error] = true
+					cmd.PrintErrf("Warning: batch field update failed: %s\n", result.Error)
+				}
+			}
+			for _, result := range updateResults {
+				if result.Success || result.BatchFailed {
 					continue
 				}
 				issue := itemIssue[result.ItemID]
