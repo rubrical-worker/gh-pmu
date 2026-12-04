@@ -1,16 +1,19 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
 )
 
 func TestResolveLabelIDs_LookupErrorPropagates(t *testing.T) {
@@ -2924,6 +2927,101 @@ func TestCreateIssueWithOptions_MutationError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "failed to create issue") {
 		t.Errorf("Expected 'failed to create issue' error, got: %v", err)
+	}
+}
+
+// captureMilestoneStdout runs fn with os.Stdout redirected to a pipe and returns
+// what was written, so a test can assert create's stdout stays clean (#969).
+func captureMilestoneStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+	fn()
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+	return string(out)
+}
+
+func TestCreateIssueWithOptions_MilestoneLookupErrorIsReturned(t *testing.T) {
+	// #969: a lookup failure that is not "not found" (auth, rate limit, network)
+	// must be returned, not reported on stdout as "not found" with the issue
+	// created anyway.
+	var mutateCalled bool
+	mock := &mockGraphQLClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name == "GetRepositoryID" {
+				reflect.ValueOf(query).Elem().FieldByName("Repository").FieldByName("ID").SetString("repo-123")
+				return nil
+			}
+			if name == "GetMilestones" {
+				return errors.New("API rate limit exceeded")
+			}
+			return nil
+		},
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			mutateCalled = true
+			return nil
+		},
+	}
+	client := NewClientWithGraphQL(mock)
+	var warnings bytes.Buffer
+	client.warnOut = &warnings
+
+	var err error
+	stdout := captureMilestoneStdout(t, func() {
+		_, err = client.CreateIssueWithOptions("owner", "repo", "title", "body", nil, nil, "v1.0.0")
+	})
+
+	if err == nil {
+		t.Fatal("expected the milestone lookup error to be returned, got nil")
+	}
+	if !strings.Contains(err.Error(), "API rate limit exceeded") {
+		t.Errorf("expected the underlying lookup error, got: %v", err)
+	}
+	if stdout != "" {
+		t.Errorf("expected nothing on stdout, got %q", stdout)
+	}
+	if mutateCalled {
+		t.Error("expected no issue to be created when the milestone lookup fails")
+	}
+}
+
+func TestCreateIssueWithOptions_MilestoneNotFoundWarnsToWarnWriter(t *testing.T) {
+	// #969: a missing milestone still warns and creates the issue, but the
+	// warning goes to the client's warning writer, never stdout.
+	mock := &mockGraphQLClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name == "GetRepositoryID" {
+				reflect.ValueOf(query).Elem().FieldByName("Repository").FieldByName("ID").SetString("repo-123")
+			}
+			return nil
+		},
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			return nil
+		},
+	}
+	client := NewClientWithGraphQL(mock)
+	var warnings bytes.Buffer
+	client.warnOut = &warnings
+
+	var err error
+	stdout := captureMilestoneStdout(t, func() {
+		_, err = client.CreateIssueWithOptions("owner", "repo", "title", "body", nil, nil, "nonexistent")
+	})
+
+	if err != nil {
+		t.Fatalf("expected creation to proceed for a missing milestone, got: %v", err)
+	}
+	if stdout != "" {
+		t.Errorf("expected nothing on stdout, got %q", stdout)
+	}
+	if !strings.Contains(warnings.String(), `milestone "nonexistent" not found`) {
+		t.Errorf("expected the not-found warning on the warning writer, got %q", warnings.String())
 	}
 }
 
