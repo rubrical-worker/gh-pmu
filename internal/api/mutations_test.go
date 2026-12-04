@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -3881,4 +3883,83 @@ func TestGetProjectItemFieldValue_Pagination(t *testing.T) {
 	if !found || value != "Done" {
 		t.Errorf("expected found Status=Done on page 2, got found=%v value=%q", found, value)
 	}
+}
+
+// ============================================================================
+// Undecodable batch mutation responses (#956)
+// ============================================================================
+
+// stubBatchResponseTransport answers every request with one fixed status,
+// body and X-Github-Request-Id header, standing in for the GraphQL endpoint.
+type stubBatchResponseTransport struct {
+	status    int
+	body      string
+	requestID string
+	calls     int
+}
+
+func (s *stubBatchResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.calls++
+	header := make(http.Header)
+	header.Set("Content-Type", "application/json")
+	header.Set("X-Github-Request-Id", s.requestID)
+	return &http.Response{
+		StatusCode: s.status,
+		Status:     fmt.Sprintf("%d %s", s.status, http.StatusText(s.status)),
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader(s.body)),
+		Request:    req,
+	}, nil
+}
+
+// batchStatusFields is a project with one single-select Status field.
+var batchStatusFields = []ProjectField{
+	{ID: "field-status", Name: "Status", DataType: "SINGLE_SELECT", Options: []FieldOption{{ID: "opt-done", Name: "Done"}}},
+}
+
+func newStubbedBatchClient(t *testing.T, transport *stubBatchResponseTransport) *Client {
+	t.Helper()
+	c, err := NewClientWithOptions(ClientOptions{Host: "github.com", Transport: transport, AuthToken: "test-token"})
+	if err != nil {
+		t.Fatalf("NewClientWithOptions: %v", err)
+	}
+	return c
+}
+
+// assertBatchErrorNames runs a one-update batch against transport and asserts
+// the single failed result's error names every wanted fragment.
+func assertBatchErrorNames(t *testing.T, transport *stubBatchResponseTransport, wants ...string) {
+	t.Helper()
+	c := newStubbedBatchClient(t, transport)
+	results, err := c.BatchUpdateProjectItemFields("PVT_1", []FieldUpdate{
+		{ItemID: "PVTI_1", FieldName: "Status", Value: "Done"},
+	}, batchStatusFields)
+	if err != nil {
+		t.Fatalf("BatchUpdateProjectItemFields: %v", err)
+	}
+	if len(results) != 1 || results[0].Success {
+		t.Fatalf("results = %+v, want one failed result", results)
+	}
+	for _, want := range wants {
+		if !strings.Contains(results[0].Error, want) {
+			t.Errorf("batch error %q does not name %q", results[0].Error, want)
+		}
+	}
+}
+
+func TestBatchUpdateProjectItemFields_EmptyBody_ErrorNamesStatusRequestIDAndLength(t *testing.T) {
+	transport := &stubBatchResponseTransport{status: http.StatusOK, body: "", requestID: "C0DE:1A2B:3C4D:5E6F:7A8B"}
+	assertBatchErrorNames(t, transport, "status 200", "C0DE:1A2B:3C4D:5E6F:7A8B", "0 bytes")
+}
+
+func TestBatchUpdateProjectItemFields_NonJSONBody_ErrorNamesStatusRequestIDAndLength(t *testing.T) {
+	body := "<html>upstream reset</html>"
+	transport := &stubBatchResponseTransport{status: http.StatusOK, body: body, requestID: "REQ-42"}
+	assertBatchErrorNames(t, transport, "status 200", "REQ-42", fmt.Sprintf("%d bytes", len(body)))
+}
+
+func TestBatchUpdateProjectItemFields_ErrorStatusEmptyBody_ErrorNamesRequestIDAndLength(t *testing.T) {
+	// A 403 is not retried, so the stub answers once and its error reaches the result.
+	transport := &stubBatchResponseTransport{status: http.StatusForbidden, body: "", requestID: "REQ-403"}
+	assertBatchErrorNames(t, transport, "status 403", "REQ-403", "0 bytes")
 }
