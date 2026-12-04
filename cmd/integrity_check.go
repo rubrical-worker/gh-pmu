@@ -14,18 +14,16 @@ import (
 // Returns nil on success (even if drift is detected in non-strict mode).
 // Returns an error only in strict mode when drift is detected.
 // Writes warnings to w when drift is detected.
+// The daily throttle skips the check only in non-strict mode.
 func runIntegrityCheck(configPath string, w io.Writer) error {
 	configDir := filepath.Dir(configPath)
 	configName := filepath.Base(configPath)
 
-	// Check throttle — skip if already checked today
+	// Check throttle — already checked today
 	throttled, err := integrity.IsThrottled(configDir)
 	if err != nil {
 		// Non-fatal: if we can't read throttle state, continue with check
 		throttled = false
-	}
-	if throttled {
-		return nil
 	}
 
 	// Read local config
@@ -39,6 +37,14 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 	committedContent, err := gitShowFile(configDir, configPathspec("HEAD", configName))
 	if err != nil {
 		// No committed version — skip check (might be new repo)
+		return nil
+	}
+
+	// The throttle only quiets warn mode (#965). Strict mode checks on every
+	// command, so drift introduced after a clean run earlier today still blocks;
+	// it is decided from HEAD-or-local so a locally removed strict key cannot
+	// turn the throttle back on.
+	if throttled && !isStrictModeEither(localContent, committedContent) {
 		return nil
 	}
 

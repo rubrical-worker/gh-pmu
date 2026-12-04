@@ -288,6 +288,47 @@ func TestRunIntegrityCheck_StrictDrift_FailsOnEveryRun(t *testing.T) {
 	}
 }
 
+// #965: a clean strict-mode run records the daily throttle, but drift
+// introduced later the same day must still fail the next command.
+func TestRunIntegrityCheck_StrictCleanThenDrift_FailsSameDay(t *testing.T) {
+	clean := `{"project":{"owner":"original","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`
+	configPath := writeDriftedConfig(t, clean, clean)
+
+	if err := runIntegrityCheck(configPath, new(bytes.Buffer)); err != nil {
+		t.Fatalf("clean run: expected no error, got: %v", err)
+	}
+
+	drifted := []byte(`{"project":{"owner":"changed","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`)
+	if err := os.WriteFile(configPath, drifted, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runIntegrityCheck(configPath, new(bytes.Buffer))
+	if err == nil || !strings.Contains(err.Error(), "strict mode") {
+		t.Fatalf("expected the strict-mode error for drift introduced after a clean run today, got: %v", err)
+	}
+}
+
+// #965: removing the strict key locally after a clean run must not let the
+// throttle skip the check while HEAD still declares strict.
+func TestRunIntegrityCheck_StrictCleanThenStrictKeyRemoved_FailsSameDay(t *testing.T) {
+	clean := `{"project":{"owner":"original","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`
+	configPath := writeDriftedConfig(t, clean, clean)
+
+	if err := runIntegrityCheck(configPath, new(bytes.Buffer)); err != nil {
+		t.Fatalf("clean run: expected no error, got: %v", err)
+	}
+
+	tampered := []byte(`{"project":{"owner":"changed","number":1},"repositories":["test/repo"]}`)
+	if err := os.WriteFile(configPath, tampered, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runIntegrityCheck(configPath, new(bytes.Buffer)); err == nil {
+		t.Fatal("expected the strict-mode error: HEAD declares strict, so the throttle must not skip the check")
+	}
+}
+
 // #965: the throttle is still recorded when no drift is found and in warn mode.
 func TestRunIntegrityCheck_RecordsThrottle_NoDriftAndWarnMode(t *testing.T) {
 	cases := []struct {
