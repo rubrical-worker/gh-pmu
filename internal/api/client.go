@@ -241,11 +241,52 @@ func (h *httpRawGraphQL) DoRawBody(body []byte, headers map[string]string) ([]by
 		return nil, fmt.Errorf("failed to read GraphQL response: %w", err)
 	}
 
+	// The status and request id are captured here, while the response is in
+	// hand: once only the body bytes leave this function, an empty or truncated
+	// body is undiagnosable after the fact (#956).
+	requestID := resp.Header.Get("X-Github-Request-Id")
 	if resp.StatusCode != http.StatusOK {
-		return nil, &rawHTTPError{statusCode: resp.StatusCode, body: string(data)}
+		return nil, &rawHTTPError{statusCode: resp.StatusCode, requestID: requestID, body: string(data)}
+	}
+	if !json.Valid(data) {
+		return nil, newUndecodableResponseError(resp.StatusCode, requestID, data)
 	}
 
 	return data, nil
+}
+
+// responseContext names the request id and body length of a raw GraphQL
+// response, the details needed to trace a failed request with GitHub (#956).
+func responseContext(requestID string, bodyLen int) string {
+	if requestID == "" {
+		requestID = "none"
+	}
+	return fmt.Sprintf("X-Github-Request-Id %s, %d bytes", requestID, bodyLen)
+}
+
+// undecodableResponseError reports a response whose status said success but
+// whose body is empty or not JSON, such as a connection dropped mid-body (#956).
+// It deliberately carries no HTTP status interface: a 200 is not a transient
+// 5xx, and the retry classifiers must not treat it as one.
+type undecodableResponseError struct {
+	statusCode int
+	requestID  string
+	bodyLen    int
+	cause      string
+}
+
+func newUndecodableResponseError(statusCode int, requestID string, data []byte) *undecodableResponseError {
+	var probe json.RawMessage
+	cause := "invalid JSON"
+	if err := json.Unmarshal(data, &probe); err != nil {
+		cause = err.Error()
+	}
+	return &undecodableResponseError{statusCode: statusCode, requestID: requestID, bodyLen: len(data), cause: cause}
+}
+
+func (e *undecodableResponseError) Error() string {
+	return fmt.Sprintf("GraphQL response could not be decoded (status %d, %s): %s",
+		e.statusCode, responseContext(e.requestID, e.bodyLen), e.cause)
 }
 
 // graphQLEndpoint builds the GraphQL API endpoint URL for host, mirroring go-gh's
@@ -267,11 +308,13 @@ func graphQLEndpoint(host string) string {
 // raw GraphQL path the same way as typed go-gh errors.
 type rawHTTPError struct {
 	statusCode int
+	requestID  string
 	body       string
 }
 
 func (e *rawHTTPError) Error() string {
-	return fmt.Sprintf("GraphQL request returned status %d: %s", e.statusCode, e.body)
+	return fmt.Sprintf("GraphQL request returned status %d (%s): %s",
+		e.statusCode, responseContext(e.requestID, len(e.body)), e.body)
 }
 
 func (e *rawHTTPError) HTTPStatusCode() int {

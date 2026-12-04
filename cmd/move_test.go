@@ -2539,6 +2539,101 @@ func TestRunMoveWithDeps_BatchMutations_FallbackOnError(t *testing.T) {
 	}
 }
 
+// A whole-batch failure (here an empty 200 body) is one error about the batch,
+// not about any issue: it is reported once and the lost updates fall back to
+// sequential, rather than repeating the same message for every issue (#956).
+func TestRunMoveWithDeps_BatchMutations_WholeBatchFailureReportedOnce(t *testing.T) {
+	mock := newMockMoveClient()
+	mock.project = &api.Project{ID: "proj-1", Number: 1, Title: "Test Project"}
+	batchErr := "batch mutation failed: GraphQL response could not be decoded (status 200, X-Github-Request-Id REQ-956, 0 bytes): unexpected end of JSON input"
+	for i := 1; i <= 3; i++ {
+		itemID := fmt.Sprintf("item-%d", i)
+		mock.projectItems = append(mock.projectItems, api.ProjectItem{
+			ID:    itemID,
+			Issue: &api.Issue{Number: i, Title: fmt.Sprintf("Issue %d", i), Repository: api.Repository{Owner: "testowner", Name: "testrepo"}},
+		})
+		mock.batchUpdateResults = append(mock.batchUpdateResults, api.BatchUpdateResult{
+			ItemID: itemID, FieldName: "Status", Success: false, Error: batchErr, BatchFailed: true,
+		})
+	}
+
+	cmd := &cobra.Command{}
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+
+	oldErr := os.Stderr
+	r, w, _ := os.Pipe()
+	os.Stderr = w
+
+	opts := &moveOptions{status: "in_progress", yes: true}
+	err := runMoveWithDeps(cmd, []string{"1", "2", "3"}, opts, testMoveConfig(), mock)
+
+	_ = w.Close()
+	os.Stderr = oldErr
+	var errBuf bytes.Buffer
+	_, _ = io.Copy(&errBuf, r)
+	stderr := errBuf.String()
+
+	if got := strings.Count(stderr, "Warning: batch update failed, falling back to sequential: "+batchErr); got != 1 {
+		t.Errorf("batch warning printed %d times, want exactly 1; stderr:\n%s", got, stderr)
+	}
+	if got := strings.Count(stderr, batchErr); got != 1 {
+		t.Errorf("batch error repeated %d times, want once for the batch; stderr:\n%s", got, stderr)
+	}
+	if strings.Contains(stderr, "failed to set") {
+		t.Errorf("whole-batch failure was reported per issue; stderr:\n%s", stderr)
+	}
+	if err != nil {
+		t.Errorf("sequential fallback updated every issue, want no error, got: %v", err)
+	}
+	if len(mock.fieldUpdates) != 3 {
+		t.Errorf("sequential fallback field updates = %d, want 3", len(mock.fieldUpdates))
+	}
+}
+
+// An issue whose fields spanned two batches, one applied and one lost with its
+// batch, falls back whole: the lost update is retried, never dropped (#956).
+func TestRunMoveWithDeps_BatchMutations_IssueSpanningFailedBatchFallsBackWhole(t *testing.T) {
+	mock := newMockMoveClient()
+	mock.project = &api.Project{ID: "proj-1", Number: 1, Title: "Test Project"}
+	mock.projectItems = []api.ProjectItem{
+		{ID: "item-1", Issue: &api.Issue{Number: 1, Title: "Issue 1", Repository: api.Repository{Owner: "testowner", Name: "testrepo"}}},
+	}
+	mock.batchUpdateResults = []api.BatchUpdateResult{
+		{ItemID: "item-1", FieldName: "Status", Success: true},
+		{ItemID: "item-1", FieldName: "Priority", Success: false, Error: "batch mutation failed: EOF", BatchFailed: true},
+	}
+
+	cmd := &cobra.Command{}
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+
+	oldErr := os.Stderr
+	_, w, _ := os.Pipe()
+	os.Stderr = w
+
+	opts := &moveOptions{status: "in_progress", priority: "high", yes: true}
+	err := runMoveWithDeps(cmd, []string{"1"}, opts, testMoveConfig(), mock)
+
+	_ = w.Close()
+	os.Stderr = oldErr
+
+	if err != nil {
+		t.Fatalf("expected the fallback to apply both fields, got: %v", err)
+	}
+	var priorityRetried bool
+	for _, u := range mock.fieldUpdates {
+		if u.itemID == "item-1" && u.fieldName == "Priority" {
+			priorityRetried = true
+		}
+	}
+	if !priorityRetried {
+		t.Errorf("Priority lost with its batch was not retried; sequential updates: %+v", mock.fieldUpdates)
+	}
+}
+
 func TestRunMoveWithDeps_BatchMutations_ReducedAPICalls(t *testing.T) {
 	// ARRANGE - 10 issues with 3 fields each = 30 updates in 1 batch call
 	mock := newMockMoveClient()
