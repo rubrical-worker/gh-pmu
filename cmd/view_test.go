@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -40,6 +41,10 @@ type mockViewClient struct {
 
 	// Repo-scoped issues for multi-repo collision tests: "owner/repo" -> number -> issue
 	issuesByRepo map[string]map[int]*api.Issue
+
+	// Per-issue comments (falls back to comments when unset) and the fetches seen (#962)
+	commentsMap      map[int][]api.Comment
+	commentFetchNums []int
 }
 
 func newMockViewClient() *mockViewClient {
@@ -85,8 +90,12 @@ func (m *mockViewClient) GetParentIssue(owner, repo string, number int) (*api.Is
 }
 
 func (m *mockViewClient) GetIssueComments(owner, repo string, number int) ([]api.Comment, error) {
+	m.commentFetchNums = append(m.commentFetchNums, number)
 	if m.getIssueCommentsErr != nil {
 		return nil, m.getIssueCommentsErr
+	}
+	if m.commentsMap != nil {
+		return m.commentsMap[number], nil
 	}
 	return m.comments, nil
 }
@@ -2607,5 +2616,113 @@ func TestOutputViewTable_BranchTracker_WithSubIssues_HidesPlaceholder(t *testing
 	}
 	if !strings.Contains(out, "#210") {
 		t.Errorf("expected sub-issue #210 to still render, got:\n%s", out)
+	}
+}
+
+// ============================================================================
+// --json comments fetches comments (#962)
+// ============================================================================
+
+func TestRunViewWithDeps_JSONCommentsFieldReturnsComments(t *testing.T) {
+	mock := newMockViewClient()
+	mock.comments = []api.Comment{
+		{Author: "user1", Body: "First comment", CreatedAt: "2024-01-01T10:00:00Z"},
+		{Author: "user2", Body: "Second comment", CreatedAt: "2024-01-02T11:00:00Z"},
+	}
+
+	cmd := newViewCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	opts := &viewOptions{jsonFields: "number,comments"}
+	if err := runViewWithDeps(cmd, opts, mock, "owner", "repo", 42); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var result struct {
+		Comments []CommentJSON `json:"comments"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &result); err != nil {
+		t.Fatalf("expected valid JSON, got error: %v\noutput: %s", err, buf.String())
+	}
+	if len(result.Comments) != 2 || result.Comments[0].Body != "First comment" || result.Comments[1].Body != "Second comment" {
+		t.Errorf("expected --json comments to carry both comments, got:\n%s", buf.String())
+	}
+}
+
+func TestRunViewMulti_JSONCommentsFieldReturnsCommentsPerIssue(t *testing.T) {
+	mock := newMultiMockViewClient()
+	mock.commentsMap = map[int][]api.Comment{
+		42: {{Author: "user1", Body: "Comment on 42", CreatedAt: "2024-01-01T10:00:00Z"}},
+		43: {{Author: "user2", Body: "Comment on 43", CreatedAt: "2024-01-02T11:00:00Z"}},
+	}
+
+	cmd := &cobra.Command{}
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	refs := []viewIssueRef{
+		{owner: "o", repo: "r", number: 42},
+		{owner: "o", repo: "r", number: 43},
+	}
+
+	if err := runViewMulti(cmd, &viewOptions{jsonFields: "number,comments"}, mock, refs, nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var result []struct {
+		Number   int           `json:"number"`
+		Comments []CommentJSON `json:"comments"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &result); err != nil {
+		t.Fatalf("expected valid JSON array, got error: %v\noutput: %s", err, buf.String())
+	}
+	if len(result) != 2 {
+		t.Fatalf("expected 2 issues, got %d:\n%s", len(result), buf.String())
+	}
+	for _, r := range result {
+		want := fmt.Sprintf("Comment on %d", r.Number)
+		if len(r.Comments) != 1 || r.Comments[0].Body != want {
+			t.Errorf("issue #%d: expected comment %q, got:\n%s", r.Number, want, buf.String())
+		}
+	}
+}
+
+func TestRunView_NoCommentFetchWhenCommentsNotRequested(t *testing.T) {
+	refs := []viewIssueRef{
+		{owner: "o", repo: "r", number: 42},
+		{owner: "o", repo: "r", number: 43},
+	}
+	cases := []struct {
+		name string
+		run  func(m *mockViewClient, cmd *cobra.Command) error
+	}{
+		{"single table", func(m *mockViewClient, cmd *cobra.Command) error {
+			return runViewWithDeps(cmd, &viewOptions{}, m, "o", "r", 42)
+		}},
+		{"single json without comments", func(m *mockViewClient, cmd *cobra.Command) error {
+			return runViewWithDeps(cmd, &viewOptions{jsonFields: "number,title"}, m, "o", "r", 42)
+		}},
+		{"multi table", func(m *mockViewClient, cmd *cobra.Command) error {
+			return runViewMulti(cmd, &viewOptions{}, m, refs, nil)
+		}},
+		{"multi json without comments", func(m *mockViewClient, cmd *cobra.Command) error {
+			return runViewMulti(cmd, &viewOptions{jsonFields: "number,title"}, m, refs, nil)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newMultiMockViewClient()
+			mock.issue = &api.Issue{Number: 42, Title: "Test Issue", State: "OPEN", Author: api.Actor{Login: "u"}}
+			mock.comments = []api.Comment{{Author: "u", Body: "c", CreatedAt: "2024-01-01T10:00:00Z"}}
+			cmd := &cobra.Command{}
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			if err := tc.run(mock, cmd); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(mock.commentFetchNums) != 0 {
+				t.Errorf("expected no comment fetch, got fetches for %v", mock.commentFetchNums)
+			}
+		})
 	}
 }
