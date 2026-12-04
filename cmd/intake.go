@@ -130,7 +130,11 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 
 	// Find untracked issues from each repository. Membership comes from each open
 	// issue's own projectItems, never from paging the project board (#918).
+	// A repository whose search fails is skipped, and the failures are returned
+	// at the end so the exit code reflects them (#980).
 	var untrackedIssues []api.Issue
+	var failures partialFailures
+	searched := 0
 	for _, repoFullName := range cfg.Repositories {
 		parts := strings.SplitN(repoFullName, "/", 2)
 		if len(parts) != 2 {
@@ -143,8 +147,10 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 		candidates, err := client.SearchIntakeCandidates(owner, repo, opts.label, project.ID)
 		if err != nil {
 			cmd.PrintErrf("Warning: failed to get issues from %s: %v\n", repoFullName, err)
+			failures.add("search "+repoFullName, err)
 			continue
 		}
+		searched++
 
 		for _, candidate := range candidates {
 			issue := candidate.Issue
@@ -159,6 +165,12 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 			}
 		}
 	}
+
+	// Every repository search failed: there is nothing to report on.
+	if searched == 0 && len(failures.steps) > 0 {
+		return failures.result("", 0)
+	}
+	listed := func(n int) string { return fmt.Sprintf("listed %d untracked issue(s)", n) }
 
 	// Apply assignee filter if specified. Resolve first — filterIntakeByAssignee
 	// compares logins literally, so @me would match nothing.
@@ -179,16 +191,22 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 			encoder.SetIndent("", "  ")
 			_ = encoder.Encode(map[string]interface{}{"issues": []interface{}{}, "count": 0})
 		}
-		return nil
+		return failures.result(listed(0), searched)
 	}
 
 	// Dry run - just show what would be added
 	if opts.dryRun {
+		var outErr error
 		if opts.json {
-			return outputIntakeJSON(cmd, untrackedIssues, "dry-run")
+			outErr = outputIntakeJSON(cmd, untrackedIssues, "dry-run")
+		} else {
+			cmd.Printf("Would add %d issue(s) to project:\n\n", len(untrackedIssues))
+			outErr = outputIntakeTable(cmd, untrackedIssues)
 		}
-		cmd.Printf("Would add %d issue(s) to project:\n\n", len(untrackedIssues))
-		return outputIntakeTable(cmd, untrackedIssues)
+		if outErr != nil {
+			return outErr
+		}
+		return failures.result(listed(len(untrackedIssues)), searched)
 	}
 
 	// Apply - add issues to project
@@ -226,6 +244,7 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 			issue := byID[result.IssueID]
 			if !result.Success {
 				cmd.PrintErrf("Failed to add #%d: %s\n", issue.Number, result.Error)
+				failures.add(fmt.Sprintf("add #%d", issue.Number), fmt.Errorf("%s", result.Error))
 				failedIDs[issue.ID] = true
 				continue
 			}
@@ -249,7 +268,11 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 				if !result.BatchFailed {
 					continue
 				}
-				failedIDs[itemIssue[result.ItemID].ID] = true
+				issue := itemIssue[result.ItemID]
+				if !failedIDs[issue.ID] {
+					failures.add(fmt.Sprintf("set fields on #%d", issue.Number), fmt.Errorf("%s", result.Error))
+				}
+				failedIDs[issue.ID] = true
 				if !reportedBatchErrs[result.Error] {
 					reportedBatchErrs[result.Error] = true
 					cmd.PrintErrf("Warning: batch field update failed: %s\n", result.Error)
@@ -261,6 +284,7 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 				}
 				issue := itemIssue[result.ItemID]
 				cmd.PrintErrf("Warning: failed to set %s on #%d: %s\n", result.FieldName, issue.Number, result.Error)
+				failures.add(fmt.Sprintf("set %s on #%d", result.FieldName, issue.Number), fmt.Errorf("%s", result.Error))
 				failedIDs[issue.ID] = true
 			}
 		}
@@ -273,8 +297,12 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 			}
 		}
 
+		done := fmt.Sprintf("added %d issue(s) to project", len(added))
 		if opts.json {
-			return outputIntakeJSON(cmd, added, "applied")
+			if err := outputIntakeJSON(cmd, added, "applied"); err != nil {
+				return err
+			}
+			return failures.result(done, len(added))
 		}
 
 		cmd.Printf("Added %d issue(s) to project", len(added))
@@ -282,12 +310,15 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 			cmd.Printf(" (%d failed)", len(failedIDs))
 		}
 		cmd.Println()
-		return nil
+		return failures.result(done, len(added))
 	}
 
 	// Default - just list untracked issues
 	if opts.json {
-		return outputIntakeJSON(cmd, untrackedIssues, "untracked")
+		if err := outputIntakeJSON(cmd, untrackedIssues, "untracked"); err != nil {
+			return err
+		}
+		return failures.result(listed(len(untrackedIssues)), searched)
 	}
 
 	cmd.Printf("Found %d untracked issue(s):\n\n", len(untrackedIssues))
@@ -295,7 +326,7 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 		return err
 	}
 	cmd.Println("\nUse --apply to add these issues to the project")
-	return nil
+	return failures.result(listed(len(untrackedIssues)), searched)
 }
 
 type intakeFieldValue struct {

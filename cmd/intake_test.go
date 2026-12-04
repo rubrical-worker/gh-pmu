@@ -33,6 +33,7 @@ type mockIntakeClient struct {
 	// Error injection
 	getProjectErr             error
 	searchRepositoryIssuesErr error
+	searchErrFor              map[string]error // "owner/repo" -> error, for per-repository failures
 	getProjectFieldsErr       error
 
 	// Bulk field-setting tracking (#833)
@@ -109,6 +110,9 @@ func (m *mockIntakeClient) SearchIntakeCandidates(owner, repo string, labels []s
 	m.intakeSearchCalls = append(m.intakeSearchCalls, intakeSearchCall{owner: owner, repo: repo, labels: labels, projectID: projectID})
 	if m.searchRepositoryIssuesErr != nil {
 		return nil, m.searchRepositoryIssuesErr
+	}
+	if err, ok := m.searchErrFor[owner+"/"+repo]; ok {
+		return nil, err
 	}
 	onBoard := make(map[string]bool)
 	for _, item := range m.projectItems {
@@ -755,22 +759,107 @@ func TestRunIntakeWithDeps_GetProjectError(t *testing.T) {
 
 func TestRunIntakeWithDeps_SearchErrorWarnsAndContinues(t *testing.T) {
 	mock := newMockIntakeClient()
-	mock.searchRepositoryIssuesErr = errors.New("search failed")
+	mock.searchErrFor = map[string]error{"owner/repo": errors.New("search failed")}
+	mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
 	cfg := &config.Config{
 		Project:      config.Project{Owner: "test-org", Number: 1},
-		Repositories: []string{"owner/repo"},
+		Repositories: []string{"owner/repo", "owner/other"},
 	}
 
 	cmd := newIntakeCommand()
-	var stderr bytes.Buffer
-	cmd.SetOut(new(bytes.Buffer))
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
 	opts := &intakeOptions{}
-	if err := runIntakeWithDeps(cmd, opts, cfg, mock); err != nil {
-		t.Fatalf("a per-repository search failure should warn, not abort: %v", err)
-	}
+	err := runIntakeWithDeps(cmd, opts, cfg, mock)
 	if !strings.Contains(stderr.String(), "failed to get issues from owner/repo") {
 		t.Errorf("expected per-repository warning, got: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Found 1 untracked issue(s)") {
+		t.Errorf("expected the remaining repository to be listed, got: %s", stdout.String())
+	}
+	// The run carried on, but one repository was not searched (#980).
+	if !api.IsPartialSuccess(err) {
+		t.Errorf("expected a partial-success error, got: %v", err)
+	}
+}
+
+// Intake reported a failed repository search and failed adds on stderr and
+// returned nil, so the run exited 0 (#980). Some failing is a partial success;
+// all failing is a failure.
+func TestRunIntakeWithDeps_SearchFailuresSetExitCode(t *testing.T) {
+	cases := map[string]struct {
+		failFor     map[string]error
+		wantPartial bool
+	}{
+		"some repositories fail": {failFor: map[string]error{"owner/repo2": errors.New("search failed")}, wantPartial: true},
+		"every repository fails": {failFor: map[string]error{"owner/repo1": errors.New("search failed"), "owner/repo2": errors.New("search failed")}, wantPartial: false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockIntakeClient()
+			mock.searchErrFor = tc.failFor
+			mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo1", "owner/repo2"},
+			}
+			cmd := newIntakeCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+
+			err := runIntakeWithDeps(cmd, &intakeOptions{dryRun: true}, cfg, mock)
+
+			if err == nil {
+				t.Fatal("expected an error when a repository search fails, got nil")
+			}
+			if got := api.IsPartialSuccess(err); got != tc.wantPartial {
+				t.Errorf("IsPartialSuccess = %v, want %v; err: %v", got, tc.wantPartial, err)
+			}
+			if !strings.Contains(err.Error(), "owner/repo2") {
+				t.Errorf("expected the error to name owner/repo2, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunIntakeWithDeps_ApplyFailuresSetExitCode(t *testing.T) {
+	cases := map[string]struct {
+		addFailures map[string]string
+		wantPartial bool
+	}{
+		"some issues fail":  {addFailures: map[string]string{"issue-2": "permission denied"}, wantPartial: true},
+		"every issue fails": {addFailures: map[string]string{"issue-1": "permission denied", "issue-2": "permission denied"}, wantPartial: false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockIntakeClient()
+			mock.repositoryIssues = []api.Issue{
+				{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"},
+				{ID: "issue-2", Number: 2, Title: "Two", State: "OPEN"},
+			}
+			mock.addFailures = tc.addFailures
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+			}
+			cmd := newIntakeCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+			_ = cmd.Flags().Set("apply", " ")
+
+			err := runIntakeWithDeps(cmd, &intakeOptions{apply: " "}, cfg, mock)
+
+			if err == nil {
+				t.Fatal("expected an error when adds fail, got nil")
+			}
+			if got := api.IsPartialSuccess(err); got != tc.wantPartial {
+				t.Errorf("IsPartialSuccess = %v, want %v; err: %v", got, tc.wantPartial, err)
+			}
+			if !strings.Contains(err.Error(), "#2") {
+				t.Errorf("expected the error to name #2, got: %v", err)
+			}
+		})
 	}
 }
 
@@ -1370,8 +1459,8 @@ func TestRunIntakeWithDeps_ApplyPartialBatchFailure(t *testing.T) {
 	cmd.SetErr(&stderr)
 	_ = cmd.Flags().Set("apply", " ")
 	opts := &intakeOptions{apply: " "}
-	if err := runIntakeWithDeps(cmd, opts, cfg, mock); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err := runIntakeWithDeps(cmd, opts, cfg, mock); !api.IsPartialSuccess(err) {
+		t.Fatalf("expected a partial-success error when some issues fail, got: %v", err)
 	}
 
 	if !strings.Contains(stderr.String(), "Failed to add #2: permission denied") {
@@ -1412,8 +1501,8 @@ func TestRunIntakeWithDeps_ApplyWholeBatchFailureReportedOnce(t *testing.T) {
 	cmd.SetErr(&stderr)
 	_ = cmd.Flags().Set("apply", " ")
 	opts := &intakeOptions{apply: " "}
-	if err := runIntakeWithDeps(cmd, opts, cfg, mock); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err := runIntakeWithDeps(cmd, opts, cfg, mock); err == nil || api.IsPartialSuccess(err) {
+		t.Fatalf("expected a non-partial failure when every issue fails, got: %v", err)
 	}
 
 	if n := strings.Count(stderr.String(), mock.batchFailure); n != 1 {
