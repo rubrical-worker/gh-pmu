@@ -139,7 +139,7 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
         process.stderr.write(`\n${'─'.repeat(50)}\n`);
         process.stderr.write(`Results: ${passed} passed, ${failed} failed (${duration}s)\n\n`);
 
-        finishWithCoverage(success, output, passed, failed, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile);
+        finishWithCoverage(success, output, passed, failed, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile);
     });
 
     proc.on('error', (err) => {
@@ -255,8 +255,11 @@ function buildMessage(success, abort, testsPassed, testsRun, testsFailed) {
     return `E2E tests failed (${counts})`;
 }
 
-function finishWithCoverage(success, output, testsPassed, testsFailed, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile) {
-    const testsRun = testsPassed + testsFailed;
+function finishWithCoverage(success, output, testsPassed, testsFailed, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile) {
+    // The suite total from `go test -list` (#942), so a run that stops early
+    // reports fewer passed than run; falls back to the reported count when
+    // the list was unavailable (countTests() returned 0).
+    const testsRun = Math.max(totalTests, testsPassed + testsFailed);
 
     // Process coverage data
     let coveragePercentage = null;
