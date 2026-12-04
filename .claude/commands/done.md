@@ -1,5 +1,5 @@
 ---
-version: "v0.124.0"
+version: "v0.126.0"
 description: Complete issues with criteria verification and status transitions, using the IDPF framework.
 argument-hint: "[#issue... | --all] [--yes] (optional) [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -31,6 +31,12 @@ Move issues from `in_review` → `done` with a STOP boundary. Final transition o
 **REQUIRED:** Routed command — two-phase task creation. Phase 1: one preamble task. Phase 2 (after preamble confirms no redirect/early exit): bulk-create remaining tasks, **emitted in one message as parallel tool calls** — not one call per message (`07-task-creation-timing.md` § Emission). Redirect/early exit → mark preamble complete, stop. For each non-empty `USER-EXTENSION`, add a Phase 2 task. Track `in_progress` → `completed`. Post-compaction: re-read spec, resume from first incomplete task — no re-routing.
 ---
 ## Workflow
+### Step 0-pre: GitHub Status Pre-flight (#4206)
+Before Step 0 (before any Done move or push); advisory, never blocking:
+```bash
+node .claude/scripts/shared/lib/github-status.js --profile base
+```
+Print `report` verbatim (non-operational `base` components; active incidents with latest update). `prompt: true` → options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*), **ASK USER** via `AskUserQuestion`, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; previews: *Proceed* continues; *Stop* → **STOP**, nothing moved or pushed. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
 ### Step 0: Ride-Along Check (#3640)
 **Before the first `done-preamble.js` call that moves an issue** — that call performs the Done move, so *Stop* must leave every issue as it was. Step 2.4 is a bare `git push`: closing one issue publishes every unpushed commit on the branch, other In review issues and a peer's commits included.
 **Issue set:** the arguments; `--all`/no arguments → Step 1's discovery call first (moves nothing), then the selected set; an epic → the epic plus its `in_review` sub-issues (`gh pmu sub list`). Run **once**, before the first issue, against the whole set — never per issue:
@@ -65,6 +71,7 @@ node .claude/scripts/shared/done-preamble.js --issue $ISSUE          # single
 node .claude/scripts/shared/done-preamble.js --issues "$ISSUE1,$ISSUE2"  # multiple
 node .claude/scripts/shared/done-preamble.js                         # discovery
 ```
+Run the `--issues` call, and the `--all` re-run that uses it, with `run_in_background: true`; read its envelope on completion (#4238). Its batched Done move's budget starts only when the move does, so a large batch can outlast the Bash tool's limit. No envelope → **STOP**: report the moves' outcome unknown and check the board before re-running.
 Parse JSON, check `ok`:
 - **`ok: false`:** report `errors[]` (`code`, `message`, optional `suggestion`) → **STOP**
 - **Discovery** (`discovery` field): `mode: 'query'` (no-args) — present `discovery.issues` for user selection, re-run with `--issue N`. `mode: 'all'` (`--all`) — present list, ask "Complete all N in_review issues?"; yes → re-run with `--issues` for all numbers (deferred push: single push after last); empty list → "No in_review issues on current branch", STOP. **`yes: true` in envelope** (`--yes`): SKIP the prompt, re-run with `--issues` for all, passing `--yes` through — that one `--issues … --yes` call verifies, hands off and moves every issue; no `--force-move` or `--release-handoff` pass follows. `query` mode still requires user selection.
@@ -73,7 +80,7 @@ Parse JSON, check `ok`:
 
 **Safety gates under `--yes`:** suppresses interactive prompts only. Does NOT bypass AC verification, the epic guard (`gates.skippedReason: "epic-guard"`), an unchecked criterion with no gate marker (the move refuses it), force-move prohibition (`/work` Step 4b), `gh pmu` errors, or any failure halt — all halt as usual regardless of `--yes`.
 
-- **`ok: true` + `gates.movedToDone: true`:** report `Issue #$ISSUE: $TITLE → Done`. `context.trackerLinked: true` → `Linked #$ISSUE to branch tracker #$TRACKER`. `context.nextSteps` present → report `context.nextSteps.guidance` (approval-gate steps, e.g., `/review-prd` before `/create-backlog`). `gates.lifecycleBox` present (a `test-plan` approval issue reached Done — #3636): the preamble already checked `Test plan approved` on the PRD tracker, by label, only when the box names this issue. Report `PRD tracker #<tracker>: Test plan approved — <reason>` (`checked`, `already-checked`, `absent`, `reference-mismatch`); `tracker: null` → `no PRD tracker found (Extract Mode PRD)`. A failed lookup or write arrives as a `LIFECYCLE_BOX_FAILED` warning — the close stands. **Do not write the box by hand.**
+- **`ok: true` + `gates.movedToDone: true`:** report `Issue #$ISSUE: $TITLE → Done` **only when `gates.closed: true`** — the Done move does not close the issue; the project's auto-close does, asynchronously and not always (#4070), and the preamble reads the state after the move; an issue still OPEN after the first reads has its Status cleared and set to Done again, once, inside the same check budget, re-triggering the auto-close (#4239). `gates.closed: false` arrives with a `NOT_CLOSED` warning: report `Issue #$ISSUE: $TITLE → Done on the board, but still <state> — NOT closed` with its message, never the bare `→ Done` line; the message says whether the retry was made — when it says the board Status may be empty, relay the `gh pmu move` it names too; do not close it yourself. **Batch (`--issues`):** `notClosed` lists each moved issue that did not close (plus a batch-level `NOT_CLOSED` warning, each with whether its Done retry was made — the retry runs for every moved member, one confirmed Done after a cut-off batched move included, #4239) — report `Not closed: #N, #M` in the closing summary even when the run otherwise succeeded; empty → every moved issue closed. `context.trackerLinked: true` → `Linked #$ISSUE to branch tracker #$TRACKER`. `context.nextSteps` present → report `context.nextSteps.guidance` (approval-gate steps, e.g., `/review-prd` before `/create-backlog`). `gates.lifecycleBox` present (a `test-plan` approval issue reached Done — #3636): the preamble already checked `Test plan approved` on the PRD tracker, by label, only when the box names this issue. Report `PRD tracker #<tracker>: Test plan approved — <reason>` (`checked`, `already-checked`, `absent`, `reference-mismatch`); `tracker: null` → `no PRD tracker found (Extract Mode PRD)`. A failed lookup or write arrives as a `LIFECYCLE_BOX_FAILED` warning — the close stands. **Do not write the box by hand.**
 
 Report any `warnings[]` (non-blocking).
 **Multiple issues:** process each through Step 1 sequentially; execute Steps 2–3 once after the last (batch push). Count total at start (explicit list, discovery selection or branch tracker batch), track position.
@@ -89,12 +96,16 @@ After preamble succeeds for a single issue, check `context.issue.labels` for `ep
 | `qa_required` | **Warn:** "Sub-issue #N is qa_required — QA gate open, run /qa #N" |
 | `backlog`/`ready`/other | **Warn:** "Sub-issue #N is in {status} — was never started" |
 **`qa_required` is its own row, not `other` (#2821).** Its gate is open and a human must run the check, so "was never started" is false and unactionable — it names no command and the epic stalls. The row names the one command that closes the gate.
-All `done` → skip processing, proceed to epic. `in_review` exist → process each through standard `/done` (Steps 1–3); per-sub-issue `Sub-issue #N: $TITLE → Done (M/T processed)`; push deferred until after epic.
+All `done` → skip processing, proceed to epic. `in_review` exist → process each through standard `/done` (Steps 1–3); per-sub-issue `Sub-issue #N: $TITLE → Done (M/T processed)` — a sub-issue with `gates.closed: false` is reported as Step 1 directs for `NOT_CLOSED`, never with the bare `→ Done` line; push deferred until after epic.
 **Complete the epic with an explicit close, NEVER the preamble:** `done-preamble.js` refuses to move an `epic`-labeled issue (guard #2367) and reports it as `gates.skippedReason: "epic-guard"` plus a matching `warnings[]` entry (#2670), so running it for the epic cannot move it whatever flags are passed.
 ```bash
 gh pmu move $ISSUE --status done --force
 ```
-Final report — emit the `Epic: Done` line **only if the close succeeded**; on failure report the epic's actual status and the error instead, since a reported close that did not happen is the defect #2670 was filed against:
+This move bypasses the preamble's post-move state check, so read the epic's state after it, allowing a few seconds for auto-close (#4070):
+```bash
+gh issue view $ISSUE --json state --jq .state
+```
+Final report — emit the `Epic: Done` line **only if the close succeeded and the state is `CLOSED`**; on a failed move report the epic's actual status and the error instead, since a reported close that did not happen is the defect #2670 was filed against; moved but not `CLOSED` → `Epic: Done on the board, but still <state> — NOT closed (#$ISSUE)` in place of `Epic: Done`:
 ```
 Epic #$ISSUE: $TITLE — Done
   Sub-issues completed: N

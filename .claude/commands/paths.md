@@ -1,5 +1,5 @@
 ---
-version: "v0.124.0"
+version: "v0.126.0"
 description: Analyze paths collaboratively for proposals and enhancements, using the IDPF framework.
 argument-hint: "#issue [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -25,7 +25,7 @@ Turn-based collaborative scenario path discovery on proposals/enhancements. AI a
 **`--help` takes precedence over every other argument and performs no action:** run `node .claude/scripts/shared/command-help.js paths`, report its output, and STOP.
 
 ## Execution
-**REQUIRED:** `TaskCreate` tasks from steps + one per non-empty `USER-EXTENSION` block; mark `in_progress`→`completed`; post-compaction re-read and regenerate.
+**REQUIRED:** `TaskCreate` tasks from steps + one per non-empty `USER-EXTENSION` block; mark `in_progress`→`completed`; post-compaction re-read spec and call `TaskList` to resume from first incomplete task.
 ## Workflow
 
 <!-- USER-EXTENSION-START: pre-paths -->

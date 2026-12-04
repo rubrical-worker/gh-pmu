@@ -21,7 +21,7 @@
     "test-scaffold",
     "test-writing-patterns"
   ],
-  "frameworkVersion": "0.124.0",
+  "frameworkVersion": "0.126.0",
   "frameworkPath": ".claude/framework",
   "$schema": "framework-config.schema.json",
   "reviewSweep": "full",
@@ -37,7 +37,8 @@
         "full": "go test ./...",
         "scoped": {
           "mode": "package"
-        }
+        },
+        "execution": "gate"
       },
       {
         "id": "go-subprocess-e2e",
@@ -71,7 +72,8 @@
         "full": "go vet -tags \"integration e2e\" ./...",
         "scoped": {
           "mode": "package"
-        }
+        },
+        "execution": "gate"
       },
       {
         "id": "golangci-lint",
@@ -83,7 +85,8 @@
         "full": "golangci-lint run --timeout=5m ./...",
         "scoped": {
           "mode": "package"
-        }
+        },
+        "execution": "gate"
       },
       {
         "id": "go-test-race",
@@ -97,7 +100,8 @@
           "mode": "package"
         },
         "concurrency": "parallel",
-        "note": "Race detector; needs cgo (gcc on Windows). CI skips -race on Windows runners."
+        "note": "Race detector; needs cgo (gcc on Windows). CI skips -race on Windows runners.",
+        "execution": "gate"
       },
       {
         "id": "go-build",
@@ -110,7 +114,8 @@
         "scoped": {
           "mode": "package"
         },
-        "concurrency": "parallel"
+        "concurrency": "parallel",
+        "execution": "gate"
       },
       {
         "id": "verify-config",
@@ -122,9 +127,11 @@
         ],
         "full": "node .claude/scripts/open-release/verify-config.js",
         "concurrency": "parallel",
-        "note": "Checks tests did not corrupt config files (ci.yml)."
+        "note": "Checks tests did not corrupt config files (ci.yml).",
+        "execution": "gate"
       }
-    ]
+    ],
+    "sweepScope": "all"
   },
   "worktrees": {
     "sparse": {
@@ -136,5 +143,19 @@
         "testdata"
       ]
     }
+  },
+  "reviewExpansion": {
+    "expansionCap": 20,
+    "resolveCap": 20
+  },
+  "nonstopFixes": {
+    "attempts": 2,
+    "reviewCycles": 2
+  },
+  "reviewAgents": 3,
+  "tmpCleanup": true,
+  "supplyChainRows": {
+    "npmrc": true,
+    "dependabot": true
   }
 }

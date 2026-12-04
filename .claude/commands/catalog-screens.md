@@ -1,40 +1,29 @@
 ---
-version: "v0.124.0"
+version: "v0.126.0"
 description: Discover and catalog screen elements from source code, using the IDPF framework.
 argument-hint: "[#NN] [--help]"
 copyright: "Rubrical Works (c) 2026"
 ---
+
 <!-- EXTENSIBLE -->
 # /catalog-screens
-Discovers and catalogs UI screen elements from source code, producing structured per-screen spec documents. Fully interactive — uses `AskUserQuestion`. All element fields defined by `.claude/metadata/screen-spec-schema.json`.
-
+Catalogs UI screen elements from source into per-screen specs. Fully interactive — asks what is needed using `AskUserQuestion`. All element fields come from the shared schema `.claude/metadata/screen-spec-schema.json`.
 **Extension Points:** See `.claude/metadata/extension-points.json` or run `/extensions --list --command catalog-screens`
-## Prerequisites
-- Project contains UI source code (React, Electron, Vue, vanilla HTML, React Native)
-- Shared schema: `.claude/metadata/screen-spec-schema.json`
+**Prerequisites:** UI source code (React, Electron, Vue, vanilla HTML, or React Native); schema `.claude/metadata/screen-spec-schema.json`
 ## Arguments
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `#NN` | No | Issue number (enhancement, bug, proposal). Reads body for context, enables writeback. |
-| `--from-screenshot <path>` | No | AC11 — single-screenshot extraction. Path validated by `validateScreenshotFile` from `.claude/scripts/shared/lib/screenshot-input.js` (NFR-3 mime allowlist). |
-| `--from-screenshots <dir>` | No | AC12 — bulk-extraction from directory. Non-image files skipped with warning. |
-| `--showcase` | No | Launch Living Style Guide showcase (#2429, Story 1.3). Bundles screen-catalog entries into UI Components and Iconography sections. Mutex with `--apply-decisions`. |
-| `--apply-decisions` | No | Apply pending decisions from `Design-System/showcase/decisions.json` without launching server (#2429, Story 1.4). `applyCatalogScreens` in `.claude/scripts/shared/showcase-resume.js` records rows to `Mockups/.showcase-applied.jsonl`. |
+| `#NN` | No | Enhancement, bug, or proposal issue: context plus spec-reference writeback. |
+| `--from-screenshot <path>` | No | AC11 — extract one spec from a screenshot. Validated by `validateScreenshotFile` (`.claude/scripts/shared/lib/screenshot-input.js`; NFR-3 mime allowlist png/jpeg/webp). |
+| `--from-screenshots <dir>` | No | AC12 — bulk-extract; each file validated by `validateScreenshotFile`, non-images skipped with warning. |
+| `--showcase` | No | Living Style Guide showcase (#2429, Story 1.3): catalog entries as UI Components and Iconography. Mutually exclusive with `--apply-decisions`. |
+| `--apply-decisions` | No | Apply pending `Design-System/showcase/decisions.json` decisions without the server (#2429, Story 1.4); implicit resume otherwise — `applyCatalogScreens` (`.claude/scripts/shared/showcase-resume.js`) logs rows to `Mockups/.showcase-applied.jsonl`. |
 | `--help` | No | Open this command's docs page. Takes precedence over every other argument and performs no action. |
 
 **`--help` takes precedence over every other argument and performs no action:** run `node .claude/scripts/shared/command-help.js catalog-screens`, report its output, and STOP.
-
-```
-/catalog-screens            # Interactive, no issue context
-/catalog-screens #42        # With issue #42 context (enables writeback)
-/catalog-screens --from-screenshot ./design/home.png
-/catalog-screens --from-screenshots ./design/screenshots/
-/catalog-screens --showcase                  # Browser-based review (#2429)
-/catalog-screens --apply-decisions           # Apply pending decisions headlessly
-```
-Former arguments (screen names, `--scope`, `--update`) are incorporated into the interactive flow.
+Former arguments (screen names, `--scope`, `--update`) are now part of the interactive flow.
 ## Execution Instructions
-**REQUIRED:**
+**REQUIRED:** Before executing:
 1. **Create Task List:** Parse workflow steps, use `TaskCreate` to create tasks
 2. **Include Extensions:** Add task for each non-empty `USER-EXTENSION` block
 3. **Track Progress:** Mark tasks `in_progress` → `completed` as you work
@@ -45,220 +34,122 @@ Former arguments (screen names, `--scope`, `--update`) are incorporated into the
 <!-- USER-EXTENSION-END: pre-catalog -->
 
 ### Step 1: Discovery and Interactive Setup
-**Step 1a: Load Schema and Issue Context**
-Read `.claude/metadata/screen-spec-schema.json` — source of truth for element fields, do not define inline.
-
+**Step 1a: Load Shared Schema and Issue Context** — read `.claude/metadata/screen-spec-schema.json`; it is the source of truth for element fields — do not define fields inline.
 **If `#NN` provided:**
-1. Read issue body:
+1. Read the issue:
 ```bash
 gh issue view #NN --json body,title,labels
 ```
-2. Extract: issue type (from labels), screen/feature names from title/body
-3. Hold context for Q2 name suggestion and Step 7 writeback
-
-**Step 1b: Discover Existing Content**
-Scan `Mockups/` and subdirectories:
-- List all `Mockups/{Name}/` directories
-- For each, check `Specs/` for existing files
-- Note last-updated dates and element counts
-
+2. Extract issue type (labels) and screen/feature names; hold for Q2 and Step 7 writeback
+**Step 1b: Discover Existing Content** — before any question, list every `Mockups/{Name}/` and its `Specs/` (last-updated dates, element counts) to shape questions and options.
 **Step 1c: Interactive Question Flow**
-
-**Spec-literal option lists (#2383):** Present each question with its options **verbatim** as written. Context adaptation is permitted only as **pre-selection** of a listed option — never substitution, omission, or invention. Pre-select when context strongly implies an answer; keep full list visible. See `Construction/Design-Decisions/2026-04-19-mockups-catalog-screens-spec-literal-questions.md`.
-
-#### Mode Selection (Q1-Q3)
-**Q1: What would you like to do?**
-- "Create new screen specs"
-- "Update existing screen specs"
-- "Re-scan source for changes"
-- "Initialize full screen catalog" (brownfield bulk discovery — invokes `node .claude/scripts/shared/lib/bulk-discover-screens.js` to seed `Mockups/screen-catalog.json`, writing one placeholder spec per screen at `Mockups/Catalog/Specs/{Name}.json` (`placeholder: true`, never overwriting an existing file) so every `canonicalSpec` resolves and Step 6 validation passes on a fresh project, then renders `Mockups/NAVIGATION.md` via `navigation-graph.js`)
-
-**Condition:** If no existing specs found, skip Q1 and default to "Create new".
-
-**Q2: Which mockup set should these specs belong to?**
-- List each existing `Mockups/{Name}/` directory **verbatim** (directory names only — do NOT annotate with type/element-count/metadata)
+**Spec-literal option lists (#2383 design decision):** the lists below are the contract. Present each question with its options **verbatim**. Context may only **pre-select** a listed option — never substitute, omit (a question whose options are still valid), or invent options. Keep the full list visible so the user can override. Rationale: `Construction/Design-Decisions/2026-04-19-mockups-catalog-screens-spec-literal-questions.md`.
+#### Step 1c-i: Mode Selection (Q1–Q3)
+**Q1: What would you like to do?** Use `AskUserQuestion`:
+- "Create new screen specs" (replaces bare `/catalog-screens`)
+- "Update existing screen specs" (replaces `--update`)
+- "Re-scan source for changes" (replaces `--update` with diff)
+- "Initialize full screen catalog" (brownfield — `node .claude/scripts/shared/lib/bulk-discover-screens.js` seeds `Mockups/screen-catalog.json`, writes a `placeholder: true` spec per screen at `Mockups/Catalog/Specs/{Name}.json` (never overwriting) so every `canonicalSpec` resolves and Step 6 validation passes, then renders `Mockups/NAVIGATION.md` via `navigation-graph.js`. Refs #2340, #3089)
+No existing specs in any `Mockups/*/Specs/` → skip Q1, default "Create new screen specs".
+**Q2: Which mockup set should these specs belong to?** Use `AskUserQuestion`:
+- Each existing `Mockups/{Name}/` as an option — **directory name verbatim**. Do NOT annotate with type, element count, or metadata; set names only.
 - "Create a new mockup set"
-
-**Q2a** (if "Create new mockup set"): Ask for name. Used to create `Mockups/{Name}/Specs/`.
-
+**Q2a** (if "Create a new mockup set"): ask the name via `AskUserQuestion` free text. Creates `Mockups/{Name}/Specs/`.
 **Q3: How should screens be discovered?**
-
-**Always ask in Create-new flow — present full option set verbatim.** Do NOT substitute or drop options. Pre-selection based on context is permitted; substitution/omission/invention are not.
-
-- "Scan source code automatically"
-- "Scan a specific directory"
-- "Enter screen details manually"
-- "From screenshot(s)" (AC13 — invokes `validateScreenshotFile`/`validateScreenshotDir` from `.claude/scripts/shared/lib/screenshot-input.js`, then uses multimodal Read to extract spec(s))
-- "From existing mockup files" (AC14 — reads existing `Mockups/{Name}/Screen.html` or `.svg` to extract spec structure)
-
-**Condition:** Only for "Create new" flow. For Update/Re-scan, skip to Q6. (Spec-documented conditional — not a reshape.)
-
-**Q3a** (if "Scan a specific directory"): Ask for path. Validate existence.
-- **Path does not exist:**
-  ```
-  Directory not found: {path}
-  Did you mean one of these?
-    - {similar-path-1}
-    - {similar-path-2}
-  ```
-  → Re-ask Q3a
-#### Screen Selection and Review (Q4-Q6)
-**Q4** (after automated scan): **Which screens should be cataloged?**
-`AskUserQuestion` with `multiSelect: true`:
-- List discovered screens with element counts (e.g., "Login — 5 elements (2 inputs, 2 buttons, 1 link)")
+**Always ask in the Create-new flow — full option set verbatim.** Do NOT substitute (e.g., "Re-scan {screenName}" for "Scan source code automatically") or drop options; only pre-select. Every discovery path must remain reachable.
+Use `AskUserQuestion`:
+- "Scan source code automatically" (replaces default discovery behavior)
+- "Scan a specific directory" (replaces `--scope <path>`)
+- "Enter screen details manually" (replaces manual catalog mode)
+- "From screenshot(s)" (AC13 — `validateScreenshotFile` / `validateScreenshotDir` from `.claude/scripts/shared/lib/screenshot-input.js`, then multimodal Read extracts spec(s) from the validated image(s))
+- "From existing mockup files" (AC14 — reads existing `Mockups/{Name}/Screen.html` or `.svg` outputs and extracts spec structure)
+Create-new flow only; "Update existing" or "Re-scan" skip to Q6 (a spec-documented conditional, not a reshape).
+**Q3a** (if "Scan a specific directory"): ask the path via `AskUserQuestion` free text; validate existence. Missing → report `Directory not found: {path}` with `Did you mean one of these?` and similar paths → re-ask Q3a.
+#### Step 1c-ii: Screen Selection and Review (Q4–Q6)
+**Q4** (after automated scan): **Which screens should be cataloged?** Use `AskUserQuestion` with `multiSelect: true`:
+- Discovered screens with element counts (e.g., "Login — 5 elements (2 inputs, 2 buttons, 1 link)")
 - "All of the above"
-
-**Q5** (per screen, after extraction): **Review elements for {Screen}?**
+(Replaces named screen arguments like `/catalog-screens Login Dashboard`)
+**Q5** (per screen, after extraction): **Review elements for {Screen}?** Present elements with known/unknown fields. Use `AskUserQuestion`:
 - "Looks good, save as-is"
 - "I'd like to add or correct details"
 - "Skip this screen"
-
-If "add or correct": prompt per-element for missing fields from schema.
-
-**Q6** (Update/Re-scan flow): **Which specs should be updated?**
-`multiSelect: true`:
-- List existing specs with last-updated dates
+"add or correct" → prompt per element for missing schema fields.
+**Q6** ("Update existing" or "Re-scan"): **Which specs should be updated?** Use `AskUserQuestion` with `multiSelect: true`:
+- Specs in the set's `Specs/` with last-updated dates (e.g., "{Screen-Name}.md — last updated {date}")
 - "All specs in this set"
 ### Step 2: Framework Detection
-Scan project source to identify UI framework(s).
-
+Scan source to identify the UI framework(s).
+#### Detection Strategies
 | Framework | Detection Signals | Discovery Approach |
 |-----------|-------------------|--------------------|
-| React / Next.js | `.jsx`/`.tsx`, React imports, JSX, form libraries (Formik, React Hook Form) | Parse JSX for props, form elements, event handlers; traverse component hierarchy |
-| Electron | `BrowserWindow`, main process, IPC-bound forms | Identify BrowserWindow views, parse IPC bindings, extract form elements from renderer HTML/JSX |
-| Vue | `.vue` files, single-file components, `<template>` blocks | Parse `<template>` for form elements, `v-model` bindings, `v-if`/`v-show` |
-| Vanilla HTML | `.html` with `<form>`, `<input>`, `<select>` | Parse HTML form elements, extract `name`, `type`, `required`, `pattern` attributes |
-| React Native | RN imports, `NavigationContainer`, screen components | Identify via navigation structure, extract `TextInput`, `Picker`, `Switch` |
-| Mockup files | `.md`/`.txt` with ASCII art, `.html` with Tailwind/CSS + form elements | Parse ASCII art for labeled elements (`[___]`, `[ Label ]`, `[x]`, dropdowns); parse HTML for `<input>`, `<button>`, `<select>`, `<form>` |
+| React / Next.js | `.jsx`/`.tsx` files, React imports, JSX syntax, form libraries (Formik, React Hook Form) | Parse JSX components for props, form elements, event handlers; traverse component hierarchy for nested screens |
+| Electron | `BrowserWindow` usage, electron main process, IPC-bound forms | Identify BrowserWindow views, parse IPC channel bindings, extract form elements from renderer process HTML/JSX |
+| Vue | `.vue` files, single-file components, `<template>` blocks | Parse `<template>` blocks for form elements, extract `v-model` bindings, `v-if`/`v-show` conditions |
+| Vanilla HTML | `.html` files with `<form>`, `<input>`, `<select>` elements | Parse HTML form elements, extract `name`, `type`, `required`, `pattern` attributes directly |
+| React Native | React Native imports, `NavigationContainer`, screen components | Identify screen components via navigation structure, extract `TextInput`, `Picker`, `Switch` elements |
+| Mockup files | `.md`/`.txt` with ASCII art (box-drawing chars, `[ ]` inputs), `.html` with Tailwind/CSS and form elements | Parse ASCII art for labeled elements (text inputs `[___]`, buttons `[ Label ]`, checkboxes `[x]`, dropdowns); parse HTML for `<input>`, `<button>`, `<select>`, `<form>` and interactive components |
 
-**Consistent output:** All specs use fields from `.claude/metadata/screen-spec-schema.json`. The `framework` metadata records detection strategy (`mockup-ascii` or `mockup-html` for mockup sources).
-
-**Conditionally rendered elements:** Elements via `v-if`, ternary JSX, feature flags MUST populate the `conditionalRender` field.
-
-**Deeply nested components:** Traverse up to 10+ levels. Flatten deep hierarchies into one element table with parent in `componentRef`.
-
-**Abstraction-layer tracing (CRITICAL):** When a component delegates rendering to another layer (e.g., Svelte bridge calling vanilla JS `addEditOps()`), follow delegation to actual DOM-producing code. Classify elements based on rendering implementation, not wrapper API. A bridge exposing 3 methods may render a single `<select>` with 12+ options — the dropdown is the element, not the 3 methods. When wrapper and implementation disagree, trust the implementation. Record delegation source in `componentRef`, library wrapper in `libraryComponent`.
-
-**Circular element dependencies:** If A depends on B and B depends on A, document both with `(circular)` warning in `dependencies`. Report and continue.
+**Consistent output:** schema fields regardless of framework; `framework` metadata records the strategy (`mockup-ascii`/`mockup-html` for mockups).
+**Conditionally rendered elements** (`v-if`, ternary JSX, feature flags) must populate `conditionalRender`.
+**Deeply nested components:** traverse 10+ levels; flatten into one element table with the parent component in `componentRef`.
+**Abstraction-layer tracing (CRITICAL):** when a component delegates rendering (e.g., a Svelte bridge calling vanilla `addEditOps()`), follow the chain to the DOM-producing code and classify by the implementation, not the wrapper API (3 bridge methods may render one 12-option `<select>` — the element). On disagreement trust the implementation. Delegation source → `componentRef`; library wrapper → `libraryComponent`.
+**Circular element dependencies:** A↔B → document both with a `(circular)` warning in `dependencies`. Do not fail — report the cycle and continue.
 #### Framework Edge Cases
-**If no UI framework detected:**
-Check for mockup files:
+**No UI framework detected:** before stopping, check for mockup files:
 ```bash
+# ASCII mockups (box-drawing characters)
 find $SCAN_DIR -maxdepth 2 \( -name "*.md" -o -name "*.txt" \) -exec grep -l '[+|┌┐└┘├┤─│\[___\]]' {} \;
+# HTML mockups (form elements or Tailwind)
 find $SCAN_DIR -maxdepth 2 -name "*.html" -exec grep -l 'tailwindcss\|<form\|<input\|<button\|<select' {} \;
 ```
-**If mockup files found:** `AskUserQuestion`:
-- "Yes, extract from mockups"
-- "No, enter manually"
-- "Cancel"
-
-**If no mockup files:**
-```
-No recognized UI framework found.
-Suggestions:
-  - Re-run and choose "Scan a specific directory"
-  - Verify the project contains UI code
-  - Choose "Enter screen details manually"
-```
-→ **STOP**
-
-**Multiple frameworks:** Apply all strategies. Report: `"Detected frameworks: {list}"`
-
-**Unparseable source** (binary, minified, unsupported):
-```
-Cannot parse source files in {path} — falling back to manual catalog mode.
-```
-→ Switch to **Manual Catalog Mode** (Step 3b).
+**Mockup files found:** Use `AskUserQuestion`: "This directory contains mockup files. Extract screen specs from mockups?" — options "Yes, extract from mockups", "No, enter manually", "Cancel". Yes → mockup discovery strategy (ASCII art labeled elements, HTML form elements).
+**None found:** report `No recognized UI framework found in project source.` suggesting "Scan a specific directory", verifying UI code exists, or "Enter screen details manually" → **STOP**
+**Multiple frameworks:** apply all relevant strategies; report `"Detected frameworks: {list}"`.
+**Unparseable source** (binary, minified, unsupported language): report `Cannot parse source files in {path} — falling back to manual catalog mode.` → **Manual Catalog Mode** (Step 3b).
 ### Step 3: Screen Discovery
-**Step 3a: Automated Discovery**
-For each screen discovered, extract:
-- Screen name (from component name, route, or file name)
-- All interactive elements (inputs, buttons, selects, checkboxes)
-- Element properties from schema:
-  - Core: type, label, default values, validation, dependencies
-  - Convention: `dataTestId`, `ariaLabel`, `ariaRole`, `cssSelector`, `placeholder`, `autocomplete`, `eventHandlers`, `stateBinding`, `conditionalRender`, `componentRef`, `libraryComponent`
-- Screen-level: `libraries` (component/CSS/form/animation/icon libraries detected)
-
-**Delegation chain verification:** When a component delegates (bridge pattern, imperative rendering, vanilla JS from framework), trace to actual rendering code. Wrapper API shape (e.g., 3 methods) may not match rendered UI (e.g., 1 dropdown with 12 options). Read the delegated method to determine:
-- DOM elements actually created (`<select>`, `<input>`, `<button>`)
-- How many distinct interactive elements rendered
-- Whether elements are conditional
-
-Present discovered screens via Q4.
-
-**Screen not found:**
-```
-Screen "{name}" not found.
-Did you mean one of these?
-  - Foobar (src/views/Foobar.tsx)
-  - FooBarSettings (src/views/FooBarSettings.vue)
-```
-
-**CLI-only or API-only project:**
-```
-No screens found. This appears to be a CLI/API-only project.
-Re-run and choose "Scan a specific directory" if UI code is in a specific directory.
-```
-→ **STOP**
-
-**Step 3b: Manual Catalog Mode (Fallback)**
-When automated discovery fails or user chose manual:
-1. Ask user to name the screen
-2. Prompt per-element for schema fields (core required, convention optional)
-3. Build spec from user input
+**Step 3a: Automated Discovery** — per discovered screen, extract:
+- Screen name (component name, route, or file name)
+- All interactive elements (inputs, buttons, selects, checkboxes, etc.)
+- Every schema field determinable from source — core: type, label, default values, validation, dependencies; convention: `dataTestId`, `ariaLabel`, `ariaRole`, `cssSelector`, `placeholder`, `autocomplete`, `eventHandlers`, `stateBinding`, `conditionalRender`, `componentRef`, `libraryComponent`
+- Screen metadata: `libraries` (component/CSS/form/animation/icon)
+**Delegation chain verification:** for bridges, imperative rendering or vanilla JS called from components, read the delegated implementation before classifying: which DOM elements are created (`<select>`, `<input>`, `<button>`), how many distinct interactive ones, and whether conditional (e.g., button only for image shapes).
+Present screens via Q4.
+**Screen not found:** report `Screen "{name}" not found in source.` with `Did you mean one of these?` fuzzy suggestions (name and path).
+**CLI-only or API-only project:** report `No screens found in project source.` / `This appears to be a CLI-only or API-only project.`, suggest "Scan a specific directory" → **STOP**
+**Step 3b: Manual Catalog Mode (Fallback)** — discovery failed or Q3 "Enter screen details manually": ask the screen name, then per element all schema fields (core required, convention optional); build the spec.
+Use `AskUserQuestion` for each element to gather field values.
 
 <!-- USER-EXTENSION-START: post-discovery -->
 <!-- USER-EXTENSION-END: post-discovery -->
 
 ### Step 4: Element Specification and Enrichment
-Build per-element spec using fields from `.claude/metadata/screen-spec-schema.json`.
-
-Discovery fills what it can from source. Present for enrichment via Q5:
-```
-Screen: Login
-  Element: username (text-input)
-    - label: "Username" (from source)
-    - required: true (from validation)
-    - dataTestId: "username-input" (from source)
-    - defaultValue: (unknown — please specify or leave blank)
-    - validationMessage: (unknown — please specify)
-```
-Use `AskUserQuestion` for fields the agent couldn't determine.
+Build each confirmed screen's per-element spec from `.claude/metadata/screen-spec-schema.json`. **Discovery fills what it can**; present via Q5, marking each field `(from source)`/`(from validation)` or `(unknown — please specify)`. Use `AskUserQuestion` to let the user enrich fields the agent couldn't determine.
 ### Step 5: Incremental Update (Q1 "Update" or "Re-scan" flow)
-1. **Read existing specs** from `Mockups/{Name}/Specs/` (selected via Q2, filtered via Q6)
+1. **Read existing specs** from `Mockups/{Name}/Specs/` (Q2 set, Q6 filter)
 2. **Re-scan source** for current elements
-3. **Diff** source-discovered against existing:
-   - **New elements:** Report additions, append to spec
-   - **Removed elements:** Mark `(source removed)`, preserve user-enriched data, flag for review
-   - **Changed elements:** Report changes, preserve user-enriched fields
-   - **Orphaned specs:** Screen renamed — detect via fuzzy matching, suggest rename via `AskUserQuestion`
-   - **Deleted source components:** Mark all elements `(source removed)`, preserve user data, flag: `"Source component deleted — spec preserved for review"`
+3. **Diff** against the spec:
+   - **New elements:** report, append
+   - **Removed elements:** mark `(source removed)`, preserve all user-enriched data, flag for review
+   - **Changed elements:** report, preserve user-enriched fields (defaults, validation, notes, populated convention fields)
+   - **Orphaned specs:** screen renamed in source — detect via fuzzy matching (similar element sets, file path patterns), suggest rename via `AskUserQuestion`
+   - **Deleted source components:** mark all elements `(source removed)`, preserve user data, flag `"Source component deleted — spec preserved for review"`
 4. **Present changes** for confirmation before writing
-5. **Registry drift report (AC9):** invoke `detectDrift(catalog, sourceFiles)` from `.claude/scripts/shared/lib/screen-catalog.js`, then `formatDriftReport(drift)` and print the returned string so the user sees new/missing/changed before writing
-6. **Registry validation (AC44):** `node .claude/scripts/shared/validate-screen-catalog.js` and print result. Report-only — non-blocking.
-
-**Never silently overwrite user-enriched data.**
+5. **Registry drift report (AC9):** print `formatDriftReport(detectDrift(catalog, sourceFiles))` (`.claude/scripts/shared/lib/screen-catalog.js`) before writing
+6. **Registry validation (AC44):** run `node .claude/scripts/shared/validate-screen-catalog.js` and print the result. Report-only — warnings and errors do not halt the re-scan.
+**Conflict resolution:** re-read the spec file before writing in case the user edited it. **Never silently overwrite user-enriched data.**
 ### Step 6: Write Screen Specs
 #### Step 6a: Collision Protection
-Check if target file exists.
-- **Exists:** `AskUserQuestion`: overwrite, save with alternative name (`{Screen-Name}-v2.md`), or skip
-- **Does not exist:** Write directly.
-
-Ensure `Mockups/{Name}/Specs/` exists (create if missing).
-
-Write one file per screen: `Mockups/{Name}/Specs/{Screen-Name}.md`
-
-**Registry upsert (AC8):** Thread the upsert return value — `upsertScreen` is **pure**; discarding it persists the pre-upsert catalog and drops the new screen (#2380):
-
+- **File exists:** Use `AskUserQuestion`: "Overwrite existing spec" / "Save with alternative name" (suggest `{Screen-Name}-v2.md` or similar) / "Skip this screen"
+- **Absent:** write directly
+Create `Mockups/{Name}/Specs/` (and parents) if missing. One file per screen: `Mockups/{Name}/Specs/{Screen-Name}.md`
+**Registry upsert (AC8):** after each spec, thread the upsert return value through `saveCatalog` — `upsertScreen` is a **pure function** (returns a new catalog; does NOT mutate input). Discarding the return persists the pre-upsert catalog and silently drops the screen (#2380):
 ```js
 catalog = upsertScreen(catalog, screenName, { status: 'active', kind, canonicalSpec, source, route });
 saveCatalog(catalog);
 ```
-
-From `.claude/scripts/shared/lib/screen-catalog.js`. Helper invocation failure halts spec creation (atomic).
-
-**Navigation graph regeneration (AC40):** After Step 6, regenerate `Mockups/NAVIGATION.md` via `renderNavigationMarkdown(catalog)` from `.claude/scripts/shared/lib/navigation-graph.js`. Sections: Pages, Wizards (with steps), Unreachable (AC41). 200+ screens paginate per NFR-4 (page size 50).
-
+Both from `.claude/scripts/shared/lib/screen-catalog.js`. `Mockups/screen-catalog.json` must reflect the screen after `saveCatalog` returns; helper failure halts spec creation (atomic).
+**Navigation graph regeneration (AC40):** after Step 6, write `renderNavigationMarkdown(catalog)` (`.claude/scripts/shared/lib/navigation-graph.js`) to `Mockups/NAVIGATION.md` — Pages, Wizards (with steps), Unreachable (AC41); 200+ screens paginate per NFR-4 (50).
 #### Step 6b: Screen Spec Format
 ```markdown
 # Screen: {Screen Name}
@@ -282,6 +173,8 @@ From `.claude/scripts/shared/lib/screen-catalog.js`. Helper invocation failure h
 
 ### Convention Fields (per element, when discovered)
 
+For each element with convention data, list below the table:
+
 **username:**
 - dataTestId: `username-input`
 - ariaLabel: `Enter your username`
@@ -303,69 +196,49 @@ From `.claude/scripts/shared/lib/screen-catalog.js`. Helper invocation failure h
 <!-- USER-EXTENSION-END: post-catalog -->
 
 ### Step 7: Issue Writeback (if applicable)
-If triggered with `#NN`, write spec references back:
-
-**Proposal:** Read document, append/update `## Screen Specs` section:
-```markdown
-## Screen Specs
-
-- `Mockups/{Name}/Specs/{Screen-Name-1}.md` — {element count} elements
-- `Mockups/{Name}/Specs/{Screen-Name-2}.md` — {element count} elements
-```
-If proposal path invalid → warn, skip writeback, spec still created.
-
-**Enhancement or Bug:** Update issue body with same format. Replace contents if section exists.
+With `#NN`, write spec references back to the source.
+**Proposal:** read the proposal document; append or update `## Screen Specs` with lines `` - `Mockups/{Name}/Specs/{Screen-Name}.md` — {element count} elements ``. Invalid/deleted proposal path → warn, skip writeback, spec still created.
+**Enhancement or Bug:** append or update `## Screen Specs` in the same format, replacing an existing section's contents:
 ```bash
 gh pmu view #NN --body-stdout > .tmp-#NN.md
 # Update ## Screen Specs section
 gh pmu edit #NN -F .tmp-#NN.md && rm .tmp-#NN.md
 ```
-
-**No `#NN`:** Skip writeback.
+**No `#NN` provided:** skip writeback.
 ### Step 8: Report
-```
-Screen Catalog complete.
-  Screens cataloged: N
-  Total elements: M
-  Output: Mockups/{Name}/Specs/{names...}.md
-
-  Next: Run /mockups to create visual mockups.
-```
+Report `Screen Catalog complete.` with screens cataloged, total elements, output paths (`Mockups/{Name}/Specs/{names...}.md`), and `Next: Run /mockups to create visual mockups.`
 ### Step 9: Commit Offer
-If any files created/modified, offer to commit via `AskUserQuestion`:
+If any files were created or modified, use `AskUserQuestion`:
+- Question: "Stage and commit catalog changes?"
 - **Yes** — Stage and commit all screen spec artifacts
-- **No** — Skip
-
+- **No** — Skip, leave changes uncommitted
 **If Yes:**
 ```bash
 git add Mockups/{Name}/Specs/
 git commit -m "Refs #NN -- Catalog screen elements for {Name}"
 ```
-- If `#NN` available, use `Refs #NN` (cataloging does not close issues)
-- If no issue context: `"Catalog screen elements for {Name}"`
-
-**If No:** Do not stage or commit.
-
+With issue context use `Refs #NN` (cataloging does not close issues); without: `"Catalog screen elements for {Name}"`. **If No:** Do not stage or commit.
 ### Step 10: Closing Cleanup
-The prune is **part of** this step, and this step is **numbered** — what makes the claim hold. `One task per numbered step` now covers it, so an unpruned list surfaces as an unfinished task like any other step. The same claim as prose alone was overridden by the rules beside it (#2641).
-**Prune the task list** (unconditional — every path, including early-exit paths where Phase 1 created tasks and later phases never ran):
+The prune is **part of** this step, and this step is **numbered**, so an unpruned list surfaces as an unfinished task (#2641).
+**Prune the task list** (unconditional — every path, including early exits where Phase 1 created tasks and later phases never ran):
 1. `TaskList` — enumerate all tasks.
 2. For every task owned by this `/catalog-screens` invocation, `TaskUpdate status=deleted`.
-3. Do **not** delete tasks created outside this invocation (user TODOs).
+3. Do **not** delete tasks created outside this invocation (e.g., TODOs the user added by hand).
 **STOP.** Do not proceed without user instruction.
 ## Error Handling
 | Situation | Response |
 |-----------|----------|
-| No UI framework detected | Report with suggestions → STOP |
+| No UI framework detected | Report failure with suggestions → STOP |
 | Scan directory not found | Error with path suggestion → re-ask Q3a |
-| Screen not found in source | Fuzzy suggestions → continue |
-| CLI/API project, no screens | Report, suggest re-running → STOP |
+| Screen not found in source | Report with fuzzy suggestions → continue with others |
+| CLI/API project, no screens | Report no screens found, suggest re-running → STOP |
 | Unparseable source files | Fall back to manual catalog mode |
-| No existing specs (Update flow) | Skip Q6, report "No specs found" → redirect to Create |
-| `#NN` issue not found | Continue without context |
-| Writeback path invalid (proposal) | Warn, skip writeback, spec created |
-| Writeback update fails | Warn, skip writeback, spec created |
+| No existing specs (Update flow) | Skip Q6, report "No specs found in this set" → redirect to Create flow |
+| `#NN` issue not found | "Issue #NN not found" → continue without issue context |
+| Writeback path invalid (proposal) | Warn, skip writeback, spec still created |
+| Writeback update fails (enhancement/bug) | Warn, skip writeback, spec still created |
 | `Mockups/{Name}/Specs/` missing | Create directory automatically |
-| File collision on write | Ask: overwrite, alternative name, skip |
-| Schema file missing | Report missing → STOP |
+| File collision on write | Ask user: overwrite, alternative name, or skip |
+| Schema file missing | "Shared schema not found at .claude/metadata/screen-spec-schema.json" → STOP |
+
 **End of /catalog-screens Command**

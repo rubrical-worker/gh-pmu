@@ -1,5 +1,5 @@
 ---
-version: "v0.124.0"
+version: "v0.126.0"
 description: Tag a beta from a feature branch without merging to main, using the IDPF framework.
 argument-hint: "[--skip-coverage] [--skip-review] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -164,6 +164,12 @@ The script polls CI status every 60 seconds (5-minute timeout).
 
 ---
 ## Phase 4: Tag (No Merge)
+### Step 4.0: GitHub Status Pre-flight (#4206)
+Before Step 4.1 (branch push), so before the Step 4.2 tag push and Step 4.3 CI wait; advisory, never blocking:
+```bash
+node .claude/scripts/shared/lib/github-status.js --profile base-actions
+```
+Print `report` verbatim (non-operational `base-actions` components; active incidents with latest update). `prompt: true` → options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*), **ASK USER** via `AskUserQuestion`, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; previews: *Proceed* continues; *Stop* → **STOP**, nothing pushed or tagged; edits and any commit made by earlier steps stay local. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
 ### Step 4.1: Commit Changes
 ```bash
 git add -A
