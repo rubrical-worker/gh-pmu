@@ -13,7 +13,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 // Requiring the gate must not start `go test`: main() runs only as the entry point.
-const { detectAbort, buildMessage, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT } = require('./run-e2e-gate');
+const { detectAbort, buildMessage, buildResult, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT } = require('./run-e2e-gate');
 
 const TIMEOUT_OUTPUT = [
     '=== RUN   TestQuick',
@@ -124,4 +124,44 @@ test('countTestsRun reports the full suite total when a run stops early', () => 
 
 test('countTestsRun falls back to the reported count when the suite total is unavailable', () => {
     assert.strictEqual(countTestsRun(0, 3, 1), 4);
+});
+
+// #999: a top-level test that skips (TestCleanupE2EIssues without E2E_CLEANUP=true)
+// is in the `go test -list` total, so a green run must account for it.
+test('countTestsRun counts a top-level skip toward the suite total', () => {
+    assert.strictEqual(countTestsRun(28, 27, 0, 1), 28);
+});
+
+test('countTestsRun counts a top-level skip when the suite total is unavailable', () => {
+    assert.strictEqual(countTestsRun(0, 27, 0, 1), 28);
+});
+
+test('buildMessage names the skips on a passing run', () => {
+    assert.strictEqual(buildMessage(true, null, 27, 28, 0, 1), 'E2E tests passed (27/28, 1 skipped)');
+});
+
+test('a passing run with a skip reads differently from a run that stopped early with the same passed count', () => {
+    assert.notStrictEqual(buildMessage(true, null, 27, 28, 0, 1), buildMessage(true, null, 27, 28, 0, 0));
+});
+
+test('buildMessage names the skips on a failing run', () => {
+    assert.strictEqual(buildMessage(false, null, 26, 28, 1, 1), 'E2E tests failed (26/28 passed, 1 failed, 1 skipped)');
+});
+
+const RESULT_BASE = {
+    success: true, abort: null, output: '', testsPassed: 27, testsFailed: 0, totalTests: 28,
+    duration: '1.00', coveragePercentage: null, coverageMerged: false,
+};
+
+test('buildResult reports testsSkipped so passed + skipped equals run on a green run with a skip', () => {
+    const result = buildResult({ ...RESULT_BASE, testsSkipped: 1 });
+    assert.strictEqual(result.testsSkipped, 1);
+    assert.strictEqual(result.testsPassed + result.testsSkipped, result.testsRun);
+});
+
+test('buildResult for a run that stopped early differs from a green run with a skip', () => {
+    const skipped = buildResult({ ...RESULT_BASE, testsSkipped: 1 });
+    const stopped = buildResult({ ...RESULT_BASE, testsSkipped: 0 });
+    assert.notStrictEqual(skipped.testsSkipped, stopped.testsSkipped);
+    assert.notStrictEqual(skipped.message, stopped.message);
 });

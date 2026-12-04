@@ -7,7 +7,8 @@
  *
  * Run via: node .claude/scripts/e2e/run-e2e-gate.js
  *
- * Output: JSON with success, testsRun, testsPassed, duration, coveragePercentage
+ * Output: JSON with success, message, testsRun, testsPassed, testsFailed, testsSkipped,
+ *         duration, coveragePercentage, coverageMerged
  * Exit code: 0 on success, 1 on failure
  *
  * Progress output (stderr):
@@ -84,6 +85,7 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
     let currentTest = 0;
     let passed = 0;
     let failed = 0;
+    let skipped = 0;
     let currentTestName = '';
 
     const proc = spawn('go', buildGoTestArgs(), {
@@ -125,6 +127,10 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
                 const indent = info.isSubtest ? '  ' : '';
                 process.stderr.write(`${progress} ${indent}FAIL ${info.name} (${info.duration})\n`);
             } else if (info.type === 'skip') {
+                // Only count top-level skips (#999)
+                if (!info.isSubtest) {
+                    skipped++;
+                }
                 const progress = totalTests > 0 ? `[${currentTest}/${totalTests}]` : `[${currentTest}]`;
                 const indent = info.isSubtest ? '  ' : '';
                 process.stderr.write(`${progress} ${indent}SKIP ${info.name} (${info.duration})\n`);
@@ -142,7 +148,7 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
 
         // Final summary to stderr
         process.stderr.write(`\n${'─'.repeat(50)}\n`);
-        process.stderr.write(`Results: ${passed} passed, ${failed} failed (${duration}s)\n`);
+        process.stderr.write(`Results: ${passed} passed, ${failed} failed, ${skipped} skipped (${duration}s)\n`);
         // A passing run can still print a recovered "panic:" line; only a
         // failed run is reported as aborted.
         const abort = success ? null : detectAbort(output);
@@ -151,7 +157,7 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
         }
         process.stderr.write('\n');
 
-        finishWithCoverage(success, abort, output, passed, failed, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile);
+        finishWithCoverage(success, abort, output, passed, failed, skipped, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile);
     });
 
     proc.on('error', (err) => {
@@ -167,9 +173,10 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
         console.log(JSON.stringify({
             success: false,
             message: `E2E test execution failed: ${err.message}`,
-            testsRun: countTestsRun(totalTests, passed, failed),
-            testsPassed: 0,
-            testsFailed: 0,
+            testsRun: countTestsRun(totalTests, passed, failed, skipped),
+            testsPassed: passed,
+            testsFailed: failed,
+            testsSkipped: skipped,
             duration: parseFloat(duration),
             coveragePercentage: null,
             coverageMerged: false,
@@ -255,11 +262,17 @@ function detectAbort(output) {
     return { kind, detail, runningTest };
 }
 
-function buildMessage(success, abort, testsPassed, testsRun, testsFailed) {
+/**
+ * The result message. Top-level skips are named when there are any (#999), so
+ * a green run with a skipped test (27/28, 1 skipped) never reads like a run
+ * that stopped early (27/28).
+ */
+function buildMessage(success, abort, testsPassed, testsRun, testsFailed, testsSkipped = 0) {
+    const skips = testsSkipped > 0 ? `, ${testsSkipped} skipped` : '';
     if (success) {
-        return `E2E tests passed (${testsPassed}/${testsRun})`;
+        return `E2E tests passed (${testsPassed}/${testsRun}${skips})`;
     }
-    const counts = `${testsPassed}/${testsRun} passed, ${testsFailed} failed`;
+    const counts = `${testsPassed}/${testsRun} passed, ${testsFailed} failed${skips}`;
     if (abort) {
         const what = abort.kind === 'timeout' ? 'timed out' : 'panicked';
         return `E2E tests ${what} (${abort.detail}) while running ${abort.runningTest} (${counts})`;
@@ -270,14 +283,34 @@ function buildMessage(success, abort, testsPassed, testsRun, testsFailed) {
 /**
  * The suite total from `go test -list` (#942), so a run that stops early
  * reports fewer passed than run; falls back to the reported count when the
- * list was unavailable (countTests() returned 0).
+ * list was unavailable (countTests() returned 0). The list total includes
+ * top-level tests that skip, so the fallback counts skips too (#999).
  */
-function countTestsRun(totalTests, testsPassed, testsFailed) {
-    return Math.max(totalTests, testsPassed + testsFailed);
+function countTestsRun(totalTests, testsPassed, testsFailed, testsSkipped = 0) {
+    return Math.max(totalTests, testsPassed + testsFailed + testsSkipped);
 }
 
-function finishWithCoverage(success, abort, output, testsPassed, testsFailed, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile) {
-    const testsRun = countTestsRun(totalTests, testsPassed, testsFailed);
+/** The JSON result for a finished run (#999: carries testsSkipped). */
+function buildResult({ success, abort, output, testsPassed, testsFailed, testsSkipped, totalTests, duration, coveragePercentage, coverageMerged }) {
+    const testsRun = countTestsRun(totalTests, testsPassed, testsFailed, testsSkipped);
+    return {
+        success,
+        message: buildMessage(success, abort, testsPassed, testsRun, testsFailed, testsSkipped),
+        testsRun,
+        testsPassed,
+        testsFailed,
+        testsSkipped,
+        duration: parseFloat(duration),
+        coveragePercentage,
+        coverageMerged,
+        data: {
+            exitCode: success ? 0 : 1,
+            output: truncateOutput(output, 2000)
+        }
+    };
+}
+
+function finishWithCoverage(success, abort, output, testsPassed, testsFailed, testsSkipped, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile) {
 
     // Process coverage data
     let coveragePercentage = null;
@@ -353,20 +386,10 @@ function finishWithCoverage(success, abort, output, testsPassed, testsFailed, to
         // Ignore cleanup errors
     }
 
-    const response = {
-        success,
-        message: buildMessage(success, abort, testsPassed, testsRun, testsFailed),
-        testsRun,
-        testsPassed,
-        testsFailed,
-        duration: parseFloat(duration),
-        coveragePercentage,
-        coverageMerged,
-        data: {
-            exitCode: success ? 0 : 1,
-            output: truncateOutput(output, 2000)
-        }
-    };
+    const response = buildResult({
+        success, abort, output, testsPassed, testsFailed, testsSkipped, totalTests,
+        duration, coveragePercentage, coverageMerged
+    });
 
     console.log(JSON.stringify(response, null, 2));
 
@@ -413,4 +436,4 @@ if (require.main === module) {
     main();
 }
 
-module.exports = { detectAbort, buildMessage, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT };
+module.exports = { detectAbort, buildMessage, buildResult, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT };
