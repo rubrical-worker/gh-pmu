@@ -609,13 +609,25 @@ func SetAtomicWriteFailpoint(fn func(tmpPath string) error) (restore func()) {
 //
 // As with os.WriteFile, perm applies only when the file is created: an
 // existing file keeps its mode, and a symlink is written through to its
-// target rather than replaced.
+// target rather than replaced. An existing file that cannot be opened for
+// writing (a read-only file) is refused with the same permission error
+// os.WriteFile returns: a rename needs only directory write permission, so
+// without that check a read-only file would be silently replaced.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
 	if path, err = resolveSymlinkTarget(path); err != nil {
 		return err
 	}
 	if info, statErr := os.Stat(path); statErr == nil {
 		perm = info.Mode().Perm()
+		// Open without O_TRUNC: this only proves the file is writable and
+		// leaves its content untouched.
+		probe, openErr := os.OpenFile(path, os.O_WRONLY, 0)
+		if openErr != nil {
+			return openErr
+		}
+		if err = probe.Close(); err != nil {
+			return err
+		}
 	}
 	dir, base := filepath.Split(path)
 	if dir == "" {

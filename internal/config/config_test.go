@@ -1238,6 +1238,44 @@ func TestWriteFileAtomic_SymlinkCycleReturnsError(t *testing.T) {
 	}
 }
 
+func TestWriteFileAtomic_ReadOnlyTargetIsRefusedAndKept(t *testing.T) {
+	// os.WriteFile fails on a read-only file. A rename needs only directory
+	// write permission, so without an explicit check the atomic write would
+	// silently replace a file the user made read-only.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "target.json")
+	previous := []byte("read-only content")
+	if err := os.WriteFile(path, previous, 0600); err != nil {
+		t.Fatalf("failed to seed file: %v", err)
+	}
+	if err := os.Chmod(path, 0444); err != nil {
+		t.Fatalf("failed to make file read-only: %v", err)
+	}
+	// Restore write permission so TempDir cleanup can remove it on Windows.
+	t.Cleanup(func() { _ = os.Chmod(path, 0600) })
+	if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+		t.Skip("read-only permission is not enforced for this user (e.g. root)")
+	}
+
+	err := WriteFileAtomic(path, []byte("new"), 0600)
+
+	if err == nil {
+		t.Fatal("expected an error writing a read-only file, got nil")
+	}
+	if !os.IsPermission(err) {
+		t.Errorf("expected a permission error, got %v", err)
+	}
+	got, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("failed to read file: %v", readErr)
+	}
+	if string(got) != string(previous) {
+		t.Errorf("read-only file content changed: got %q, want %q", got, previous)
+	}
+	assertOnlyEntry(t, dir, "target.json")
+}
+
 // ============================================================================
 // AddFieldMetadata Tests
 // ============================================================================
