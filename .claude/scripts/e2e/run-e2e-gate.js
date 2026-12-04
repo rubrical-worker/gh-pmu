@@ -85,6 +85,7 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
     let currentTest = 0;
     const counts = { passed: 0, failed: 0, skipped: 0 };
     let currentTestName = '';
+    const lineBuffer = createLineBuffer();
 
     const proc = spawn('go', buildGoTestArgs(), {
         env: {
@@ -98,38 +99,42 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
     proc.stdout.on('data', (data) => {
         const chunk = data.toString();
         output += chunk;
-        processOutputChunk(chunk, totalTests, (info) => {
-            tallyTopLevel(counts, info);
-            if (info.type === 'run') {
-                // Only increment counter for top-level tests
-                if (!info.isSubtest) {
-                    currentTest++;
-                }
-                currentTestName = info.name;
-                const progress = totalTests > 0 ? `[${currentTest}/${totalTests}]` : `[${currentTest}]`;
-                const indent = info.isSubtest ? '  ' : '';
-                process.stderr.write(`${progress} ${indent}RUN  ${info.name}\n`);
-            } else if (info.type === 'pass') {
-                const progress = totalTests > 0 ? `[${currentTest}/${totalTests}]` : `[${currentTest}]`;
-                const indent = info.isSubtest ? '  ' : '';
-                process.stderr.write(`${progress} ${indent}PASS ${info.name} (${info.duration})\n`);
-            } else if (info.type === 'fail') {
-                const progress = totalTests > 0 ? `[${currentTest}/${totalTests}]` : `[${currentTest}]`;
-                const indent = info.isSubtest ? '  ' : '';
-                process.stderr.write(`${progress} ${indent}FAIL ${info.name} (${info.duration})\n`);
-            } else if (info.type === 'skip') {
-                const progress = totalTests > 0 ? `[${currentTest}/${totalTests}]` : `[${currentTest}]`;
-                const indent = info.isSubtest ? '  ' : '';
-                process.stderr.write(`${progress} ${indent}SKIP ${info.name} (${info.duration})\n`);
-            }
-        });
+        processOutputChunk(lineBuffer.push(chunk), totalTests, reportProgress);
     });
+
+    function reportProgress(info) {
+        tallyTopLevel(counts, info);
+        if (info.type === 'run') {
+            // Only increment counter for top-level tests
+            if (!info.isSubtest) {
+                currentTest++;
+            }
+            currentTestName = info.name;
+            const progress = totalTests > 0 ? `[${currentTest}/${totalTests}]` : `[${currentTest}]`;
+            const indent = info.isSubtest ? '  ' : '';
+            process.stderr.write(`${progress} ${indent}RUN  ${info.name}\n`);
+        } else if (info.type === 'pass') {
+            const progress = totalTests > 0 ? `[${currentTest}/${totalTests}]` : `[${currentTest}]`;
+            const indent = info.isSubtest ? '  ' : '';
+            process.stderr.write(`${progress} ${indent}PASS ${info.name} (${info.duration})\n`);
+        } else if (info.type === 'fail') {
+            const progress = totalTests > 0 ? `[${currentTest}/${totalTests}]` : `[${currentTest}]`;
+            const indent = info.isSubtest ? '  ' : '';
+            process.stderr.write(`${progress} ${indent}FAIL ${info.name} (${info.duration})\n`);
+        } else if (info.type === 'skip') {
+            const progress = totalTests > 0 ? `[${currentTest}/${totalTests}]` : `[${currentTest}]`;
+            const indent = info.isSubtest ? '  ' : '';
+            process.stderr.write(`${progress} ${indent}SKIP ${info.name} (${info.duration})\n`);
+        }
+    }
 
     proc.stderr.on('data', (data) => {
         output += data.toString();
     });
 
     proc.on('close', (code) => {
+        // A last line with no trailing newline is still held in the buffer.
+        processOutputChunk(lineBuffer.flush(), totalTests, reportProgress);
         const { passed, failed, skipped } = counts;
         const duration = ((Date.now() - startTime) / 1000).toFixed(2);
         const success = code === 0;
@@ -199,6 +204,30 @@ function buildErrorResult(err, totalTests, passed, failed, skipped, duration) {
         data: {
             error: err.message
         }
+    };
+}
+
+/**
+ * Carry-over buffer for stdout 'data' chunks (#1003): push() returns the
+ * complete lines received so far (through the last newline) and holds back a
+ * trailing partial line, so a result line split across chunks is matched
+ * whole; flush() returns whatever is still held back.
+ */
+function createLineBuffer() {
+    let pending = '';
+    return {
+        push(chunk) {
+            pending += chunk;
+            const end = pending.lastIndexOf('\n') + 1;
+            const complete = pending.slice(0, end);
+            pending = pending.slice(end);
+            return complete;
+        },
+        flush() {
+            const rest = pending;
+            pending = '';
+            return rest;
+        },
     };
 }
 
@@ -449,4 +478,4 @@ if (require.main === module) {
     main();
 }
 
-module.exports = { detectAbort, buildMessage, buildResult, buildErrorResult, processOutputChunk, tallyTopLevel, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT };
+module.exports = { detectAbort, buildMessage, buildResult, buildErrorResult, processOutputChunk, createLineBuffer, tallyTopLevel, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT };

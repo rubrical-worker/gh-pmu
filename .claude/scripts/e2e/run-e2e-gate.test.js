@@ -13,7 +13,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 // Requiring the gate must not start `go test`: main() runs only as the entry point.
-const { detectAbort, buildMessage, buildResult, buildErrorResult, processOutputChunk, tallyTopLevel, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT } = require('./run-e2e-gate');
+const { detectAbort, buildMessage, buildResult, buildErrorResult, processOutputChunk, createLineBuffer, tallyTopLevel, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT } = require('./run-e2e-gate');
 
 const TIMEOUT_OUTPUT = [
     '=== RUN   TestQuick',
@@ -196,6 +196,48 @@ test('tallyTopLevel does not count a subtest skip', () => {
     const counts = { passed: 0, failed: 0, skipped: 0 };
     tallyTopLevel(counts, { type: 'skip', name: 'TestParent/sub', duration: '0.00s', isSubtest: true });
     assert.strictEqual(counts.skipped, 0);
+});
+
+// #1003: stdout arrives in arbitrary 'data' chunks, so a result line can be
+// split across two of them. The gate routes every chunk through a line buffer
+// that hands processOutputChunk only complete lines and flushes the rest on close.
+function tallyChunks(chunks) {
+    const counts = { passed: 0, failed: 0, skipped: 0 };
+    const tally = (info) => tallyTopLevel(counts, info);
+    const buffer = createLineBuffer();
+    for (const chunk of chunks) {
+        processOutputChunk(buffer.push(chunk), 0, tally);
+    }
+    processOutputChunk(buffer.flush(), 0, tally);
+    return counts;
+}
+
+for (const [kind, expected] of [
+    ['SKIP', { passed: 0, failed: 0, skipped: 1 }],
+    ['PASS', { passed: 1, failed: 0, skipped: 0 }],
+    ['FAIL', { passed: 0, failed: 1, skipped: 0 }],
+]) {
+    test(`a --- ${kind} line split across two stdout chunks is counted once`, () => {
+        assert.deepStrictEqual(tallyChunks([`=== RUN   TestX\n--- ${kind}: Te`, 'stX (0.00s)\n']), expected);
+    });
+}
+
+test('a final --- SKIP line with no trailing newline is counted after flush', () => {
+    assert.deepStrictEqual(tallyChunks(['=== RUN   TestX\n', '--- SKIP: TestX (0.00s)']), { passed: 0, failed: 0, skipped: 1 });
+});
+
+test('CRLF output split across chunks still tallies each result line', () => {
+    assert.deepStrictEqual(
+        tallyChunks(['--- PASS: TestA (0.00s)\r', '\n--- SKIP: Tes', 'tB (0.00s)\r\n--- FAIL: TestC (0.01s)\r\n']),
+        { passed: 1, failed: 1, skipped: 1 });
+});
+
+test('createLineBuffer holds back a partial line until its newline arrives', () => {
+    const buffer = createLineBuffer();
+    assert.strictEqual(buffer.push('one\ntw'), 'one\n');
+    assert.strictEqual(buffer.push('o\nthr'), 'two\n');
+    assert.strictEqual(buffer.flush(), 'thr');
+    assert.strictEqual(buffer.flush(), '');
 });
 
 test('buildErrorResult reports the spawn failure with zero counts and a testsSkipped field', () => {
