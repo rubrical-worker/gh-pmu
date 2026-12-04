@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -464,11 +465,9 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 			fmt.Fprintln(cmd.OutOrStdout())
 		}
 		// Report gate waivers so a pass is never silent about what it accepted.
-		if len(gateWaivers) > 0 {
-			for _, g := range gateWaivers {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s\n", g)
-			}
-			fmt.Fprintln(cmd.OutOrStdout())
+		// A dry run reports them after its banner instead (#951).
+		if !opts.dryRun {
+			printGateWaivers(cmd.OutOrStdout(), gateWaivers)
 		}
 	}
 
@@ -479,6 +478,7 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 		if opts.dryRun {
 			fmt.Fprintln(w, "Dry run - no changes will be made")
 			fmt.Fprintln(w)
+			printGateWaivers(w, gateWaivers)
 		}
 
 		fmt.Fprintf(w, "Issues to update (%d):\n", len(issuesToUpdate))
@@ -896,4 +896,16 @@ func findActiveBranchForMove(issues []api.Issue) *api.Issue {
 		}
 	}
 	return nil
+}
+
+// printGateWaivers writes the unchecked lines accepted via configured gate
+// markers (#923), followed by a blank line; it writes nothing when there are none.
+func printGateWaivers(w io.Writer, gateWaivers []string) {
+	if len(gateWaivers) == 0 {
+		return
+	}
+	for _, g := range gateWaivers {
+		fmt.Fprintf(w, "%s\n", g)
+	}
+	fmt.Fprintln(w)
 }
