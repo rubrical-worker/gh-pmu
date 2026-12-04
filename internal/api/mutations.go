@@ -2144,27 +2144,32 @@ func parseBatchMutationResponse(output []byte, updates []FieldUpdate) ([]BatchUp
 		result := BatchUpdateResult{
 			ItemID:    update.ItemID,
 			FieldName: update.FieldName,
-			Success:   true,
 		}
 
 		// Check if this specific update failed. The leading path segment is the
 		// alias (a string); non-string segments never match an alias.
+		aliasErr := false
 		for _, graphErr := range response.Errors {
 			if len(graphErr.Path) > 0 {
 				if seg, ok := graphErr.Path[0].(string); ok && seg == alias {
-					result.Success = false
+					aliasErr = true
 					result.Error = graphErr.Message
 					break
 				}
 			}
 		}
 
-		// Check if we got a response for this alias
-		if _, ok := response.Data[alias]; !ok && result.Success {
-			// No data and no specific error - might have failed silently
-			if len(response.Errors) > 0 {
-				result.Success = false
+		// Success requires a non-null value under this alias and no
+		// alias-scoped error. A missing or JSON-null alias is a failure even
+		// when the response carries no errors (#966).
+		if !aliasErr {
+			raw, ok := response.Data[alias]
+			if ok && len(raw) > 0 && string(raw) != "null" {
+				result.Success = true
+			} else if len(response.Errors) > 0 {
 				result.Error = response.Errors[0].Message
+			} else {
+				result.Error = "no result returned for update"
 			}
 		}
 

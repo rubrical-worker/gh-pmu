@@ -885,6 +885,9 @@ func TestScenario_Move_ResolvesAliasAndSubmitsMutation(t *testing.T) {
 	handler.respondToQueryContaining("i0_0: issue(number:",
 		batchIssueLookupFixture(42, "Movable issue", "OPEN", "proj-1", "item-1", "Backlog"))
 	handler.respondTo("GetProjectFields", projectFieldsFixture())
+	handler.respondTo("BatchUpdate", gqlData(map[string]interface{}{
+		"u0": map[string]interface{}{"projectV2Item": map[string]interface{}{"id": "item-1"}},
+	}))
 
 	_, cleanup := setupTestEnvironment(t, handler)
 	defer cleanup()

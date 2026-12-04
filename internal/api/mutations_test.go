@@ -3690,6 +3690,64 @@ func TestParseBatchMutationResponse_IntegerPathSegment(t *testing.T) {
 	}
 }
 
+// TestParseBatchMutationResponse_NullOrMissingAliasIsFailure covers #966: an
+// update counts as successful only when its alias holds a non-null value and
+// no error is scoped to it. A null alias, a missing alias with no errors, and
+// top-level {} or null bodies must report every affected update as failed.
+func TestParseBatchMutationResponse_NullOrMissingAliasIsFailure(t *testing.T) {
+	updates := []FieldUpdate{
+		{ItemID: "item-0", FieldName: "Status"},
+		{ItemID: "item-1", FieldName: "Priority"},
+	}
+
+	tests := []struct {
+		name        string
+		body        string
+		wantSuccess []bool
+	}{
+		{
+			name:        "null alias value fails, non-null alias succeeds",
+			body:        `{"data": {"u0": null, "u1": {"projectV2Item": {"id": "item-1"}}}}`,
+			wantSuccess: []bool{false, true},
+		},
+		{
+			name:        "missing alias with no errors fails",
+			body:        `{"data": {"u1": {"projectV2Item": {"id": "item-1"}}}}`,
+			wantSuccess: []bool{false, true},
+		},
+		{
+			name:        "top-level empty object fails every update",
+			body:        `{}`,
+			wantSuccess: []bool{false, false},
+		},
+		{
+			name:        "top-level null fails every update",
+			body:        `null`,
+			wantSuccess: []bool{false, false},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			results, err := parseBatchMutationResponse([]byte(tt.body), updates)
+			if err != nil {
+				t.Fatalf("unexpected parse error: %v", err)
+			}
+			if len(results) != len(updates) {
+				t.Fatalf("expected %d results, got %d", len(updates), len(results))
+			}
+			for i, want := range tt.wantSuccess {
+				if results[i].Success != want {
+					t.Errorf("update u%d Success = %v, want %v", i, results[i].Success, want)
+				}
+				if !want && results[i].Error == "" {
+					t.Errorf("update u%d failed without an error message", i)
+				}
+			}
+		})
+	}
+}
+
 // ============================================================================
 // #917: UpdateProjectFieldOptions
 // ============================================================================
