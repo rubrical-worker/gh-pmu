@@ -3,7 +3,11 @@ package api
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -528,4 +532,53 @@ func (e *ghHTTPError) HTTPStatusCode() int {
 
 func (e *ghHTTPError) RetryAfterSeconds() string {
 	return e.retryAfter
+}
+
+// ============================================================================
+// IsNetworkError (#957)
+// ============================================================================
+
+// timeoutNetErr is a net.Error that reports a timeout, the shape an HTTP client
+// deadline produces.
+type timeoutNetErr struct{}
+
+func (timeoutNetErr) Error() string   { return "client deadline exceeded" }
+func (timeoutNetErr) Timeout() bool   { return true }
+func (timeoutNetErr) Temporary() bool { return true }
+
+func TestIsNetworkError_Classification(t *testing.T) {
+	dialTimeout := &net.OpError{Op: "dial", Net: "tcp", Err: timeoutNetErr{}}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"dial timeout OpError", dialTimeout, true},
+		{"dial timeout wrapped in url.Error", &url.Error{Op: "Post", URL: "https://api.github.com/graphql", Err: dialTimeout}, true},
+		{"connection refused errno", fmt.Errorf("post: %w", syscall.ECONNREFUSED), true},
+		{"connection reset errno", fmt.Errorf("read: %w", syscall.ECONNRESET), true},
+		{"read reset OpError", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, true},
+		{"DNS failure", &net.DNSError{Err: "no such host", Name: "api.github.com", IsNotFound: true}, true},
+		{"unexpected EOF", fmt.Errorf("reading body: %w", io.ErrUnexpectedEOF), true},
+		{"net.Error timeout", timeoutNetErr{}, true},
+		{"string dial tcp connectex", errors.New("Post \"https://api.github.com/graphql\": dial tcp 140.82.114.5:443: connectex: A connection attempt failed because the connected party did not properly respond"), true},
+		{"string i/o timeout", errors.New("read tcp 10.0.0.1:5000->140.82.114.5:443: i/o timeout"), true},
+		{"string connection reset", errors.New("read tcp: connection reset by peer"), true},
+		{"string no such host", errors.New("lookup api.github.com: no such host"), true},
+		{"HTTP 404", &httpStatusError{code: 404, msg: "Not Found"}, false},
+		{"HTTP 403", &httpStatusError{code: 403, msg: "Forbidden"}, false},
+		{"HTTP 500", &httpStatusError{code: 500, msg: "Internal Server Error"}, false},
+		{"string 500", errors.New("non-200 OK status code: 500 Internal Server Error body: \"\""), false},
+		{"GraphQL error", errors.New("Could not resolve to an Organization with the login of 'rubrical-worker'"), false},
+		{"rate limit", ErrRateLimited, false},
+		{"plain error", errors.New("boom"), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsNetworkError(tc.err); got != tc.want {
+				t.Errorf("IsNetworkError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
 }

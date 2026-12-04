@@ -3,8 +3,11 @@ package api
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -186,6 +189,55 @@ func IsTransient5xx(err error) bool {
 	return strings.Contains(msg, "non-200 OK status code: 502") ||
 		strings.Contains(msg, "non-200 OK status code: 503") ||
 		strings.Contains(msg, "non-200 OK status code: 504")
+}
+
+// networkErrorPatterns are the plain-text forms a connection-level failure takes
+// once a GraphQL client has flattened it into a string (#957).
+var networkErrorPatterns = []string{
+	"dial tcp",
+	"connectex",
+	"i/o timeout",
+	"connection reset by peer",
+	"connection refused",
+	"no such host",
+}
+
+// IsNetworkError reports whether err is a connection-level failure: a dial
+// timeout, a refused or reset connection, a DNS failure or a body cut short.
+// Such an error carries no HTTP status, because no response arrived. An error
+// that does carry one (4xx, 5xx) is never a network error, and neither is a
+// GraphQL error (#957).
+func IsNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sc httpStatusCoder
+	if errors.As(err, &sc) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	msg := err.Error()
+	for _, p := range networkErrorPatterns {
+		if strings.Contains(msg, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsRetryable returns true if an error should trigger automatic retry. It
