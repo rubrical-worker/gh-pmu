@@ -1160,17 +1160,13 @@ func (c *Client) getMilestoneID(owner, repo, milestone string) (string, error) {
 }
 
 // milestoneNotFoundError marks a getMilestoneID miss, so a caller can tell it
-// apart from a failed lookup (#969). It matches ErrNotFound for errors.Is.
+// apart from a failed lookup (#969).
 type milestoneNotFoundError struct {
 	milestone string
 }
 
 func (e *milestoneNotFoundError) Error() string {
 	return fmt.Sprintf("milestone %q not found", e.milestone)
-}
-
-func (e *milestoneNotFoundError) Is(target error) bool {
-	return target == ErrNotFound
 }
 
 // CreateIssueWithOptions creates an issue with extended options
