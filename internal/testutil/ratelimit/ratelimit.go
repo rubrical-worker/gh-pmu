@@ -142,7 +142,8 @@ func DefaultConfig() Config {
 
 // ConfigFromEnv builds a Config from DefaultConfig plus any environment
 // overrides. A value that is not a non-negative integer is an error naming the
-// variable, rather than a silent fallback to the default.
+// variable, rather than a silent fallback to the default. The base delay must
+// also be positive: zero would retry without waiting.
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	cfg := DefaultConfig()
 	ms := []struct {
@@ -162,6 +163,9 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		if set {
 			*m.dst = time.Duration(n) * time.Millisecond
 		}
+	}
+	if cfg.BaseDelay <= 0 {
+		return Config{}, fmt.Errorf("%s=%q: want a positive integer (a zero base delay retries without waiting)", EnvBaseDelay, strings.TrimSpace(getenv(EnvBaseDelay)))
 	}
 	n, set, err := nonNegativeInt(getenv, EnvMaxRetries)
 	if err != nil {
@@ -316,14 +320,22 @@ func (l *Limiter) Do(mutating, retry bool, run func() (string, error)) Outcome {
 	return o
 }
 
+// minBackoff replaces a non-positive BaseDelay so a retry always waits.
+const minBackoff = time.Second
+
 func (l *Limiter) backoff(attempt int, output string) time.Duration {
 	d, ok := RetryAfter(output)
 	if !ok {
 		d = l.cfg.BaseDelay
+		if d <= 0 {
+			// ConfigFromEnv rejects a zero base delay; a Config built in code
+			// can still carry one, and backing off by zero is no backoff.
+			d = minBackoff
+		}
 		// Double one step at a time and stop before the next doubling would
 		// overflow: a bare BaseDelay << attempt wraps to zero or a negative
 		// Duration past ~30 retries, which also slips under the MaxDelay cap.
-		for i := 0; i < attempt && d > 0 && d <= math.MaxInt64/2; i++ {
+		for i := 0; i < attempt && d <= math.MaxInt64/2; i++ {
 			d *= 2
 		}
 	}
