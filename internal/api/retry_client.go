@@ -98,6 +98,12 @@ func (r *retryingRawGraphQL) DoRawBody(body []byte, headers map[string]string) (
 	return r.doRawBody(body, headers, IsRetryable)
 }
 
+// nonIdempotentRawDoer is implemented by a raw doer that can send a request
+// whose repeat is unsafe. Callers reach it through doRawGraphQLBodyNonIdempotent.
+type nonIdempotentRawDoer interface {
+	DoRawBodyNonIdempotent(body []byte, headers map[string]string) ([]byte, error)
+}
+
 // DoRawBodyNonIdempotent sends a create-style batch mutation (#974). Like a
 // nonIdempotentMutations entry on Mutate, it retries only where the server was
 // provably untouched — a rate limit or a dial-phase network failure — never on

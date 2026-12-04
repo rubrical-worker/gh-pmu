@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestResolveLabelIDs_LookupErrorPropagates(t *testing.T) {
@@ -3749,6 +3750,55 @@ func TestBatchAddSubIssues_Empty(t *testing.T) {
 	results, err := client.BatchAddSubIssues("I_parent", nil)
 	if err != nil || len(results) != 0 || len(raw.bodies) != 0 {
 		t.Errorf("empty input should send nothing, got results=%v err=%v requests=%d", results, err, len(raw.bodies))
+	}
+}
+
+// ============================================================================
+// #974: create-style raw batches are not retried on an ambiguous 5xx
+// ============================================================================
+
+// newRetryingClientOver502 wraps a raw doer that always answers 502 in the
+// production retrying decorator, so a test sees how many sends a call makes.
+func newRetryingClientOver502() (*Client, *sequencedRawGraphQL) {
+	bg := &httpStatusError{code: 502, msg: "Bad Gateway"}
+	raw := &sequencedRawGraphQL{errs: []error{bg, bg, bg, bg}}
+	return &Client{rawGQL: newRetryingRawGraphQL(raw, 3, []time.Duration{time.Millisecond})}, raw
+}
+
+func TestBatchAddIssuesToProject_502IsSentOnce(t *testing.T) {
+	client, raw := newRetryingClientOver502()
+
+	results, err := client.BatchAddIssuesToProject("PVT_proj", []string{"I_a"})
+	if err != nil {
+		t.Fatalf("a failed chunk is reported per issue, not as an error: %v", err)
+	}
+	if len(raw.bodies) != 1 {
+		t.Errorf("a create-style batch add must be sent once on a 502, got %d sends", len(raw.bodies))
+	}
+	if len(results) != 1 || results[0].Success || !strings.Contains(results[0].Error, "Bad Gateway") {
+		t.Errorf("results = %+v, want the issue marked failed with the 502", results)
+	}
+}
+
+func TestBatchAddSubIssues_502IsSentOnce(t *testing.T) {
+	client, raw := newRetryingClientOver502()
+
+	results, err := client.BatchAddSubIssues("I_parent", []string{"I_a"})
+	if err != nil {
+		t.Fatalf("a failed chunk is reported per child, not as an error: %v", err)
+	}
+	if len(raw.bodies) != 1 {
+		t.Errorf("a create-style sub-issue batch must be sent once on a 502, got %d sends", len(raw.bodies))
+	}
+	if len(results) != 1 || results[0].Success || !strings.Contains(results[0].Error, "Bad Gateway") {
+		t.Errorf("results = %+v, want the child marked failed with the 502", results)
+	}
+}
+
+func TestDoRawGraphQLBodyNonIdempotent_NilClient(t *testing.T) {
+	client := &Client{rawGQL: nil}
+	if _, err := client.doRawGraphQLBodyNonIdempotent([]byte(`{}`), nil); err == nil {
+		t.Fatal("expected error for nil rawGQL")
 	}
 }
 
