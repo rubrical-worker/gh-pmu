@@ -959,18 +959,30 @@ func (c *Client) getLabelIDs(owner, repo string, labelNames []string) (map[strin
 		return nil, err
 	}
 
-	// Build a GraphQL query with aliases for each label
-	// Example: query { repository(owner:"o", name:"r") { l0: label(name:"bug") { id } l1: label(name:"help") { id } } }
+	// Build a GraphQL query with an alias per label. Every name is a declared
+	// variable, never interpolated into the query text (#968), e.g.:
+	// query GetLabelIDs($owner: String!, $repo: String!, $l0: String!) {
+	//   repository(owner: $owner, name: $repo) { l0: label(name: $l0) { id } } }
+	varDecls := []string{"$owner: String!", "$repo: String!"}
+	variables := map[string]interface{}{"owner": owner, "repo": repo}
 	var queryParts []string
 	for i, name := range labelNames {
-		queryParts = append(queryParts, fmt.Sprintf(`l%d: label(name: %q) { id }`, i, name))
+		alias := fmt.Sprintf("l%d", i)
+		varDecls = append(varDecls, fmt.Sprintf("$%s: String!", alias))
+		variables[alias] = name
+		queryParts = append(queryParts, fmt.Sprintf(`%s: label(name: $%s) { id }`, alias, alias))
 	}
 
-	query := fmt.Sprintf(`query { repository(owner: %q, name: %q) { %s } }`,
-		owner, repo, strings.Join(queryParts, " "))
+	query := fmt.Sprintf(`query GetLabelIDs(%s) { repository(owner: $owner, name: $repo) { %s } }`,
+		strings.Join(varDecls, ", "), strings.Join(queryParts, " "))
+
+	body, err := json.Marshal(map[string]interface{}{"query": query, "variables": variables})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal batch label query: %w", err)
+	}
 
 	// Execute via go-gh HTTP client
-	output, err := c.doRawGraphQL(query, nil)
+	output, err := c.doRawGraphQLBody(body, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute batch label query: %w", err)
 	}

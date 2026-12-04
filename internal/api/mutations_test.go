@@ -73,6 +73,46 @@ func TestGetLabelIDs_AliasScopedGraphQLErrorReturnsError(t *testing.T) {
 	}
 }
 
+// TestGetLabelIDs_PassesLabelNamesAsVariables guards #968: label names travel
+// as GraphQL variables, never interpolated into the query text, so GraphQL
+// receives them as values rather than Go-escaped string literals.
+func TestGetLabelIDs_PassesLabelNamesAsVariables(t *testing.T) {
+	raw := &mockRawGraphQL{
+		response: []byte(`{"data":{"repository":{"l0":{"id":"LA_1"},"l1":{"id":"LA_2"}}}}`),
+	}
+	client := &Client{rawGQL: raw}
+
+	ids, err := client.getLabelIDs("octo-org", "gh-pmu", []string{"bug", "priority:high"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ids["bug"] != "LA_1" || ids["priority:high"] != "LA_2" {
+		t.Errorf("expected both labels resolved from their aliases, got %v", ids)
+	}
+
+	var body struct {
+		Query     string            `json:"query"`
+		Variables map[string]string `json:"variables"`
+	}
+	if err := json.Unmarshal([]byte(raw.lastQuery), &body); err != nil {
+		t.Fatalf("expected a JSON request body carrying query and variables, got %q: %v", raw.lastQuery, err)
+	}
+	want := map[string]string{"owner": "octo-org", "repo": "gh-pmu", "l0": "bug", "l1": "priority:high"}
+	if !reflect.DeepEqual(body.Variables, want) {
+		t.Errorf("variables = %v, want %v", body.Variables, want)
+	}
+	for _, literal := range []string{"octo-org", "gh-pmu", "bug", "priority:high"} {
+		if strings.Contains(body.Query, literal) {
+			t.Errorf("query text interpolates %q instead of passing it as a variable: %s", literal, body.Query)
+		}
+	}
+	for _, decl := range []string{"$owner: String!", "$repo: String!", "$l0: String!", "$l1: String!"} {
+		if !strings.Contains(body.Query, decl) {
+			t.Errorf("query does not declare %s: %s", decl, body.Query)
+		}
+	}
+}
+
 func TestCreateIssueWithOptions_AssigneeLookupFailureAborts(t *testing.T) {
 	// Reverses #872 finding 4 (#895). That finding made a failed assignee lookup
 	// warn with its reason rather than drop silently, and let creation proceed.
