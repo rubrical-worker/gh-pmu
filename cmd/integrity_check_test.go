@@ -253,6 +253,70 @@ func TestRunIntegrityCheck_MonorepoSubdirectoryBaseline(t *testing.T) {
 	}
 }
 
+// #965: writeDriftedConfig commits original and then writes modified locally,
+// returning the config path.
+func writeDriftedConfig(t *testing.T, original, modified string) string {
+	t.Helper()
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, ".gh-pmu.json")
+	if err := os.WriteFile(configPath, []byte(original), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init")
+	runGit(t, dir, "add", ".gh-pmu.json")
+	runGit(t, dir, "commit", "-m", "init")
+	if modified != original {
+		if err := os.WriteFile(configPath, []byte(modified), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return configPath
+}
+
+// #965: a strict-mode failure must not record the daily throttle, or every
+// later command that day skips the check while the drift is still present.
+func TestRunIntegrityCheck_StrictDrift_FailsOnEveryRun(t *testing.T) {
+	configPath := writeDriftedConfig(t,
+		`{"project":{"owner":"original","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`,
+		`{"project":{"owner":"changed","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`)
+
+	for run := 1; run <= 2; run++ {
+		err := runIntegrityCheck(configPath, new(bytes.Buffer))
+		if err == nil || !strings.Contains(err.Error(), "strict mode") {
+			t.Fatalf("run %d: expected the strict-mode error while drift persists, got: %v", run, err)
+		}
+	}
+}
+
+// #965: the throttle is still recorded when no drift is found and in warn mode.
+func TestRunIntegrityCheck_RecordsThrottle_NoDriftAndWarnMode(t *testing.T) {
+	cases := []struct {
+		name, original, modified string
+	}{
+		{"warn-mode drift",
+			`{"project":{"owner":"original","number":1},"repositories":["test/repo"]}`,
+			`{"project":{"owner":"changed","number":1},"repositories":["test/repo"]}`},
+		{"no drift (strict config)",
+			`{"project":{"owner":"o","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`,
+			`{"project":{"owner":"o","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			configPath := writeDriftedConfig(t, tc.original, tc.modified)
+			if err := runIntegrityCheck(configPath, new(bytes.Buffer)); err != nil {
+				t.Fatalf("expected no error, got: %v", err)
+			}
+			throttled, err := integrity.IsThrottled(filepath.Dir(configPath))
+			if err != nil {
+				t.Fatalf("IsThrottled: %v", err)
+			}
+			if !throttled {
+				t.Error("expected the daily throttle to be recorded")
+			}
+		})
+	}
+}
+
 func TestRunIntegrityCheck_Throttled_Skips(t *testing.T) {
 	// ARRANGE: Config drifted BUT throttle is active
 	dir := t.TempDir()

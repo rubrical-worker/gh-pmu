@@ -48,10 +48,9 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 		return nil // Comparison failed — skip silently
 	}
 
-	// Record that we performed the check today
-	_ = integrity.RecordCheck(configDir)
-
 	if !result.Drifted {
+		// Record that we performed the check today
+		_ = integrity.RecordCheck(configDir)
 		return nil
 	}
 
@@ -64,9 +63,13 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 
 	// Strict mode: block command execution. Decided from HEAD-or-local so removing
 	// the strict key locally cannot disable enforcement while HEAD still declares it.
+	// The throttle is not recorded here (#965): a recorded check would let every
+	// later command today skip the check while the drift is still present.
 	if isStrictModeEither(localContent, committedContent) {
 		return fmt.Errorf("config integrity check failed (strict mode) — resolve drift before continuing")
 	}
 
+	// Warn mode: the warning has been shown once; throttle it for the day.
+	_ = integrity.RecordCheck(configDir)
 	return nil
 }
