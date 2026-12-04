@@ -4717,6 +4717,90 @@ func TestGetProject_NetworkUserErrorSkipsOrgFallback(t *testing.T) {
 	}
 }
 
+// TestListProjects_RetryableUserErrorSkipsOrgFallback covers #997: ListProjects
+// has the same user-to-org fallback as GetProject, so a network or other
+// retryable failure on the user lookup is returned unchanged and the org query
+// is not tried, while a non-retryable user failure still falls back to it.
+func TestListProjects_RetryableUserErrorSkipsOrgFallback(t *testing.T) {
+	cases := map[string]error{
+		"dial timeout": &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("i/o timeout")},
+		"string dial":  errors.New("Post \"https://api.github.com/graphql\": dial tcp 140.82.114.5:443: connectex: failed to respond"),
+		"HTTP 503":     &httpStatusError{code: 503, msg: "Service Unavailable"},
+		"rate limited": &httpStatusError{code: 429, msg: "Too Many Requests"},
+	}
+	for name, userErr := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := &queryMockClient{
+				queryFunc: func(qname string, query interface{}, variables map[string]interface{}) error {
+					if qname == "ListUserProjects" {
+						return userErr
+					}
+					return errors.New("Could not resolve to an Organization with the login of 'rubrical-worker'")
+				},
+			}
+			client := NewClientWithGraphQL(mock)
+
+			projects, err := client.ListProjects("rubrical-worker")
+			if err == nil {
+				t.Fatal("expected the user-lookup error")
+			}
+			if projects != nil {
+				t.Errorf("expected nil projects, got: %v", projects)
+			}
+			if err != userErr {
+				t.Errorf("expected the user-lookup error to be returned unchanged, got: %v", err)
+			}
+			if !IsRetryable(err) {
+				t.Errorf("expected the returned error to stay retryable, got: %v", err)
+			}
+			if strings.Contains(err.Error(), "Could not resolve to an Organization") {
+				t.Errorf("expected no org-fallback noise, got: %v", err)
+			}
+			for _, call := range mock.queryCalls {
+				if call == "ListOrgProjects" {
+					t.Errorf("expected ListOrgProjects not to be queried, got: %v", mock.queryCalls)
+				}
+			}
+		})
+	}
+
+	t.Run("non-retryable user error falls back to org", func(t *testing.T) {
+		userErr := errors.New("Could not resolve to a User with the login of 'myorg'")
+		if IsRetryable(userErr) {
+			t.Fatalf("test premise: %v must not be retryable", userErr)
+		}
+		mock := &queryMockClient{
+			queryFunc: func(qname string, query interface{}, variables map[string]interface{}) error {
+				if qname == "ListUserProjects" {
+					return userErr
+				}
+				return errors.New("Could not resolve to an Organization with the login of 'myorg'")
+			},
+		}
+		client := NewClientWithGraphQL(mock)
+
+		_, err := client.ListProjects("myorg")
+		if err == nil {
+			t.Fatal("expected an error when both paths fail")
+		}
+		queriedOrg := false
+		for _, call := range mock.queryCalls {
+			if call == "ListOrgProjects" {
+				queriedOrg = true
+			}
+		}
+		if !queriedOrg {
+			t.Errorf("expected the org fallback to be queried, got: %v", mock.queryCalls)
+		}
+		if !errors.Is(err, userErr) {
+			t.Errorf("expected the user-path error to be preserved, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "Could not resolve to an Organization") {
+			t.Errorf("expected the org-path error to be joined in, got: %v", err)
+		}
+	})
+}
+
 // TestGetOwnerID_NetworkOrgErrorSkipsUserFallback covers #957: GetOwnerID's
 // org-to-user fallback is the mirror of GetProject's. A network failure on the
 // org lookup is reported, not swapped for a user lookup.
