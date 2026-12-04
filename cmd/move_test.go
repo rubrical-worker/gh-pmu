@@ -3379,10 +3379,67 @@ func TestRunMoveWithDeps_LabelErrorIsNonBlocking(t *testing.T) {
 
 	opts := &moveOptions{branch: "release/v1.0"}
 
-	// Should not return error even though label operation failed
+	oldErr := os.Stderr
+	_, w, _ := os.Pipe()
+	os.Stderr = w
 	err := runMoveWithDeps(cmd, []string{"42"}, opts, cfg, mock)
-	if err != nil {
-		t.Fatalf("Label error should be non-blocking, got: %v", err)
+	_ = w.Close()
+	os.Stderr = oldErr
+
+	// The label failure does not stop the move: the field is still set.
+	if len(mock.fieldUpdates) == 0 {
+		t.Error("the branch field should still be set when the label fails")
+	}
+	// But it is reflected in the exit code as a partial success (#980).
+	if !api.IsPartialSuccess(err) {
+		t.Errorf("expected a partial-success error, got: %v", err)
+	}
+}
+
+// A label failure after a field update was only a warning, so move exited 0
+// with the 'assigned' label out of step with the branch field (#980). The
+// issues were moved, so a label failure is a partial success even when it
+// fails for every issue: retrying would repeat the field update, not create
+// anything, but the caller needs to know the labels are wrong.
+func TestRunMoveWithDeps_LabelFailuresArePartialSuccess(t *testing.T) {
+	cases := map[string]struct {
+		opts      *moveOptions
+		setErr    func(m *mockMoveClient)
+		wantLabel string
+	}{
+		"add 'assigned' fails": {
+			opts:      &moveOptions{branch: "release/v1.0"},
+			setErr:    func(m *mockMoveClient) { m.addLabelErr = fmt.Errorf("label API error") },
+			wantLabel: "add 'assigned' label to #42",
+		},
+		"remove 'assigned' fails": {
+			opts:      &moveOptions{backlog: true},
+			setErr:    func(m *mockMoveClient) { m.removeLabelErr = fmt.Errorf("label API error") },
+			wantLabel: "remove 'assigned' label from #42",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := setupMockWithIssue(42, "Test Issue", "item-42")
+			tc.setErr(mock)
+			cmd := &cobra.Command{}
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+
+			oldErr := os.Stderr
+			_, w, _ := os.Pipe()
+			os.Stderr = w
+			err := runMoveWithDeps(cmd, []string{"42"}, tc.opts, testMoveConfig(), mock)
+			_ = w.Close()
+			os.Stderr = oldErr
+
+			if !api.IsPartialSuccess(err) {
+				t.Fatalf("expected a partial-success error, got: %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantLabel) {
+				t.Errorf("expected the error to name %q, got: %v", tc.wantLabel, err)
+			}
+		})
 	}
 }
 

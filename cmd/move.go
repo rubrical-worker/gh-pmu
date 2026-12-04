@@ -712,11 +712,14 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 				// Adding to a branch — add 'assigned' label
 				if err := client.AddLabelToIssue(info.Owner, info.Repo, info.IssueID, "assigned"); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: failed to add 'assigned' label to #%d: %v\n", info.Number, err)
+					// The issue moved, so this is reported, not fatal (#980).
+					collectFailures.add(fmt.Sprintf("add 'assigned' label to #%d", info.Number), err)
 				}
 			} else if clearRelease && (info.State == "OPEN" || info.State == "open" || info.State == "") {
 				// Returning to backlog — remove 'assigned' label (only for open issues)
 				if err := client.RemoveLabelFromIssue(info.Owner, info.Repo, info.IssueID, "assigned"); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: failed to remove 'assigned' label from #%d: %v\n", info.Number, err)
+					collectFailures.add(fmt.Sprintf("remove 'assigned' label from #%d", info.Number), err)
 				}
 			}
 		}
