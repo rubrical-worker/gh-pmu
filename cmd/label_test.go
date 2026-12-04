@@ -23,6 +23,7 @@ type mockLabelClient struct {
 	updateCalls    []updateLabelCall
 	deleteCalls    []string
 	createErr      error
+	createErrFor   map[string]error // label name -> error, for per-label failures
 	updateErr      error
 	deleteErr      error
 	listErr        error
@@ -56,6 +57,9 @@ func (m *mockLabelClient) CreateLabel(owner, repo, name, color, description stri
 	m.createCalls = append(m.createCalls, createLabelCall{name, color, description})
 	if m.createErr != nil {
 		return m.createErr
+	}
+	if err, ok := m.createErrFor[name]; ok {
+		return err
 	}
 	m.labels[name] = &api.RepoLabel{Name: name, Color: color, Description: description}
 	return nil
@@ -542,5 +546,46 @@ func TestResolveRepo_FromConfig(t *testing.T) {
 	}
 	if owner != "test-owner" || repo != "test-repo" {
 		t.Errorf("expected test-owner/test-repo, got %s/%s", owner, repo)
+	}
+}
+
+// Label sync counted API errors as "skipped" and returned nil, so a sync that
+// created none of its labels exited 0 (#980). Some failing is a partial
+// success; all failing is a failure.
+func TestSyncLabels_APIFailuresSetExitCode(t *testing.T) {
+	defs := []defaults.LabelDef{
+		{Name: "bug", Color: "d73a4a", Description: "Something isn't working"},
+		{Name: "enhancement", Color: "1d76db", Description: "New feature or request"},
+	}
+	cases := map[string]struct {
+		failFor     map[string]error
+		wantPartial bool
+	}{
+		"some labels fail":  {failFor: map[string]error{"enhancement": fmt.Errorf("API error")}, wantPartial: true},
+		"every label fails": {failFor: map[string]error{"bug": fmt.Errorf("API error"), "enhancement": fmt.Errorf("API error")}, wantPartial: false},
+	}
+	for _, update := range []bool{false, true} {
+		for name, tc := range cases {
+			t.Run(fmt.Sprintf("update=%v/%s", update, name), func(t *testing.T) {
+				mock := newMockLabelClient()
+				mock.createErrFor = tc.failFor
+				var buf bytes.Buffer
+
+				err := SyncLabels(&buf, ui.New(&buf), mock, "owner", "repo", defs, false, update)
+
+				if err == nil {
+					t.Fatal("expected an error when a label create fails, got nil")
+				}
+				if got := api.IsPartialSuccess(err); got != tc.wantPartial {
+					t.Errorf("IsPartialSuccess = %v, want %v; err: %v", got, tc.wantPartial, err)
+				}
+				if !strings.Contains(err.Error(), "enhancement") {
+					t.Errorf("expected the error to name the failed label, got: %v", err)
+				}
+				if !strings.Contains(buf.String(), "failed") {
+					t.Errorf("expected the summary to count failures, got: %s", buf.String())
+				}
+			})
+		}
 	}
 }

@@ -72,6 +72,7 @@ type mockTriageClient struct {
 	projectError       error
 	addToProjectItemID string
 	addToProjectError  error
+	addToProjectErrFor map[string]error // issueID -> error, for per-issue failures
 	addLabelError      error
 	setFieldError      error
 	getIssuesCalled    bool
@@ -110,6 +111,9 @@ func (m *mockTriageClient) GetProject(owner string, number int) (*api.Project, e
 
 func (m *mockTriageClient) AddIssueToProject(projectID, issueID string) (string, error) {
 	m.addToProjectCalled = true
+	if err, ok := m.addToProjectErrFor[issueID]; ok {
+		return "", err
+	}
 	return m.addToProjectItemID, m.addToProjectError
 }
 
@@ -1280,8 +1284,9 @@ func TestRunTriageWithDeps(t *testing.T) {
 		cmd.SetErr(errBuf)
 
 		err := runTriageWithDeps(cmd, []string{"tracked"}, opts, cfg, mock)
-		if err != nil {
-			t.Fatalf("runTriageWithDeps() should not return error, got: %v", err)
+		// Every issue failed, so the run is a failure, not a partial success (#980).
+		if err == nil || api.IsPartialSuccess(err) {
+			t.Fatalf("expected a non-partial failure when every issue fails, got: %v", err)
 		}
 
 		output := buf.String()
@@ -1617,5 +1622,64 @@ func TestMatchesTriageQuery_MixedLabels_NegativePresent(t *testing.T) {
 	issue := api.Issue{Labels: []api.Label{{Name: "bug"}, {Name: "triaged"}}}
 	if matchesTriageQuery(issue, "label:bug -label:triaged") {
 		t.Error("Expected no match: has excluded 'triaged' label")
+	}
+}
+
+// Triage reported per-issue failures on stderr and returned nil, so a run that
+// failed some or all of its issues exited 0 (#980). Some failing is a partial
+// success; all failing is a failure.
+func TestRunTriageWithDeps_PerIssueFailuresSetExitCode(t *testing.T) {
+	makeConfig := func() *config.Config {
+		return &config.Config{
+			Project:      config.Project{Owner: "test-owner", Number: 1},
+			Repositories: []string{"test-owner/test-repo"},
+			Triage: map[string]config.Triage{
+				"tracked": {Query: "is:open", Apply: config.TriageApply{Labels: []string{"triaged"}}},
+			},
+		}
+	}
+	modes := map[string]struct {
+		args []string
+		opts *triageOptions
+	}{
+		"config": {args: []string{"tracked"}, opts: &triageOptions{}},
+		"ad-hoc": {args: nil, opts: &triageOptions{query: "is:open", apply: "status:backlog"}},
+	}
+	failures := map[string]struct {
+		failFor     map[string]error
+		wantPartial bool
+	}{
+		"some issues fail":  {failFor: map[string]error{"issue-2": fmt.Errorf("add failed")}, wantPartial: true},
+		"every issue fails": {failFor: map[string]error{"issue-1": fmt.Errorf("add failed"), "issue-2": fmt.Errorf("add failed")}, wantPartial: false},
+	}
+	for modeName, mode := range modes {
+		for failName, fc := range failures {
+			t.Run(modeName+"/"+failName, func(t *testing.T) {
+				mock := &mockTriageClient{
+					project:            &api.Project{ID: "proj-1"},
+					addToProjectItemID: "item-1",
+					addToProjectErrFor: fc.failFor,
+					issues: []api.Issue{
+						{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"},
+						{ID: "issue-2", Number: 2, Title: "Two", State: "OPEN"},
+					},
+				}
+				cmd := newTriageCommand()
+				cmd.SetOut(new(bytes.Buffer))
+				cmd.SetErr(new(bytes.Buffer))
+
+				err := runTriageWithDeps(cmd, mode.args, mode.opts, makeConfig(), mock)
+
+				if err == nil {
+					t.Fatal("expected an error when issues fail, got nil")
+				}
+				if got := api.IsPartialSuccess(err); got != fc.wantPartial {
+					t.Errorf("IsPartialSuccess = %v, want %v; err: %v", got, fc.wantPartial, err)
+				}
+				if !strings.Contains(err.Error(), "#2") {
+					t.Errorf("expected the error to name the failed issue #2, got: %v", err)
+				}
+			})
+		}
 	}
 }

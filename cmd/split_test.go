@@ -19,6 +19,7 @@ type mockSplitClient struct {
 	// Error injection
 	getIssueErr    error
 	createIssueErr error
+	createErrFor   map[string]error // task title -> error, for per-task failures
 	addSubIssueErr error
 }
 
@@ -44,6 +45,9 @@ func (m *mockSplitClient) GetIssue(owner, repo string, number int) (*api.Issue, 
 func (m *mockSplitClient) CreateIssue(owner, repo, title, body string, labels []string) (*api.Issue, error) {
 	if m.createIssueErr != nil {
 		return nil, m.createIssueErr
+	}
+	if err, ok := m.createErrFor[title]; ok {
+		return nil, err
 	}
 	if m.createIndex < len(m.createdIssues) {
 		issue := m.createdIssues[m.createIndex]
@@ -120,8 +124,9 @@ func TestRunSplitWithDeps_LinkFailureExposedInJSON(t *testing.T) {
 	cmd.SetOut(&buf)
 
 	opts := &splitOptions{from: "body", json: true}
-	if err := runSplitWithDeps(cmd, []string{"42"}, opts, mock, "owner", "repo", 42); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	// The sub-issue exists but is not linked: a partial success (#980).
+	if err := runSplitWithDeps(cmd, []string{"42"}, opts, mock, "owner", "repo", 42); !api.IsPartialSuccess(err) {
+		t.Fatalf("expected a partial-success error on link failure, got: %v", err)
 	}
 
 	var out map[string]interface{}
@@ -775,4 +780,38 @@ func TestSplitJSONOutput_Structure(t *testing.T) {
 			t.Errorf("Expected createdCount 0, got %v", result["createdCount"])
 		}
 	})
+}
+
+// Split reported failed creates on stderr and returned nil, so a run that
+// created none of its sub-issues exited 0 (#980). Some failing is a partial
+// success; all failing is a failure.
+func TestRunSplitWithDeps_CreateFailuresSetExitCode(t *testing.T) {
+	cases := map[string]struct {
+		failFor     map[string]error
+		wantPartial bool
+	}{
+		"some tasks fail":  {failFor: map[string]error{"Task 2": errors.New("create failed")}, wantPartial: true},
+		"every task fails": {failFor: map[string]error{"Task 1": errors.New("create failed"), "Task 2": errors.New("create failed")}, wantPartial: false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockSplitClient()
+			mock.createErrFor = tc.failFor
+			cmd := newSplitCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+
+			err := runSplitWithDeps(cmd, []string{"42"}, &splitOptions{from: "body"}, mock, "owner", "repo", 42)
+
+			if err == nil {
+				t.Fatal("expected an error when a create fails, got nil")
+			}
+			if got := api.IsPartialSuccess(err); got != tc.wantPartial {
+				t.Errorf("IsPartialSuccess = %v, want %v; err: %v", got, tc.wantPartial, err)
+			}
+			if !strings.Contains(err.Error(), "Task 2") {
+				t.Errorf("expected the error to name the failed task, got: %v", err)
+			}
+		})
+	}
 }

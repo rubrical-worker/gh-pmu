@@ -101,14 +101,6 @@ func runClose(cmd *cobra.Command, args []string, opts *closeOptions) error {
 		return err
 	}
 
-	// If --update-status, update project status to "done" first
-	if opts.updateStatus {
-		if err := updateStatusToDone(issueNum, opts.repo); err != nil {
-			// Warn but continue with close
-			fmt.Fprintf(os.Stderr, "Warning: failed to update status: %v\n", err)
-		}
-	}
-
 	// Resolve repository
 	owner, repo, err := resolveCloseRepo(opts.repo)
 	if err != nil {
@@ -121,7 +113,32 @@ func runClose(cmd *cobra.Command, args []string, opts *closeOptions) error {
 		return fmt.Errorf("failed to create API client: %w", err)
 	}
 
-	return runCloseWithClient(cmd, client, owner, repo, issueNum, normalizedReason, opts.comment)
+	// If --update-status, update project status to "done" first
+	var updateStatus func() error
+	if opts.updateStatus {
+		updateStatus = func() error { return updateStatusToDone(issueNum, opts.repo) }
+	}
+
+	return runCloseWithDeps(cmd, client, owner, repo, issueNum, normalizedReason, opts.comment, updateStatus)
+}
+
+// runCloseWithDeps moves the issue to done when updateStatus is non-nil, then
+// closes it. A failed status move warns and the close goes ahead, but the
+// command returns a partial-success error so the exit code shows the issue was
+// closed without reaching done (#980). A failed close is a plain failure.
+func runCloseWithDeps(cmd *cobra.Command, client closeClient, owner, repo string, issueNum int, normalizedReason, comment string, updateStatus func() error) error {
+	var failures partialFailures
+	if updateStatus != nil {
+		if err := updateStatus(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to update status: %v\n", err)
+			failures.add(fmt.Sprintf("move #%d to done", issueNum), err)
+		}
+	}
+
+	if err := runCloseWithClient(cmd, client, owner, repo, issueNum, normalizedReason, comment); err != nil {
+		return err
+	}
+	return failures.err(fmt.Sprintf("closed issue #%d", issueNum))
 }
 
 // resolveCloseRepo determines the owner/repo from the --repo flag or config.

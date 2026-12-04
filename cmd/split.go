@@ -160,12 +160,16 @@ func runSplitWithDeps(cmd *cobra.Command, args []string, opts *splitOptions, cli
 	var created []api.Issue
 	var failed []string
 	var linkFailed []int // numbers of issues created but not linked to the parent
+	// Failed creates and links are returned at the end so the exit code
+	// reflects them (#980).
+	var failures partialFailures
 
 	for _, task := range tasks {
 		// Create the issue
 		newIssue, err := client.CreateIssue(owner, repo, task, "", nil)
 		if err != nil {
 			cmd.PrintErrf("Failed to create sub-issue %q: %v\n", task, err)
+			failures.add(fmt.Sprintf("create sub-issue %q", task), err)
 			failed = append(failed, task)
 			continue
 		}
@@ -175,6 +179,7 @@ func runSplitWithDeps(cmd *cobra.Command, args []string, opts *splitOptions, cli
 		// since the issue exists).
 		if err := client.AddSubIssue(parentIssue.ID, newIssue.ID); err != nil {
 			cmd.PrintErrf("Created #%d but failed to link as sub-issue: %v\n", newIssue.Number, err)
+			failures.add(fmt.Sprintf("link #%d to #%d", newIssue.Number, parentIssue.Number), err)
 			linkFailed = append(linkFailed, newIssue.Number)
 		}
 
@@ -184,9 +189,16 @@ func runSplitWithDeps(cmd *cobra.Command, args []string, opts *splitOptions, cli
 		}
 	}
 
+	// A created issue exists whether or not it was linked, so any created issue
+	// makes a failure partial: retrying would create it again.
+	done := fmt.Sprintf("created %d sub-issue(s) under #%d", len(created), parentIssue.Number)
+
 	// Summary
 	if opts.json {
-		return outputSplitJSONCreated(cmd, parentIssue, created, failed, linkFailed)
+		if err := outputSplitJSONCreated(cmd, parentIssue, created, failed, linkFailed); err != nil {
+			return err
+		}
+		return failures.result(done, len(created))
 	}
 
 	cmd.Printf("\nSplit complete: %d sub-issue(s) created under #%d", len(created), parentIssue.Number)
@@ -198,7 +210,7 @@ func runSplitWithDeps(cmd *cobra.Command, args []string, opts *splitOptions, cli
 	}
 	cmd.Println()
 
-	return nil
+	return failures.result(done, len(created))
 }
 
 // parseChecklist extracts unchecked checklist items from markdown text
