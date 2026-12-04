@@ -2648,6 +2648,12 @@ func (c *Client) GetParentIssue(owner, repo string, number int) (*Issue, error) 
 }
 
 // ListProjects fetches all projects for an owner (user or organization)
+//
+// A network or other retryable user-path failure (IsRetryable covers network
+// errors, rate limits and transient 5xx) is returned unchanged without trying
+// the org path: the lookup never got an answer, so it says nothing about
+// whether the owner is a user, and the org query's "Could not resolve" would
+// only bury the real cause (#997, mirroring GetProject's #957 short-circuit).
 func (c *Client) ListProjects(owner string) ([]Project, error) {
 
 	// First try as user projects. A successful user query means the owner IS a
@@ -2657,6 +2663,9 @@ func (c *Client) ListProjects(owner string) ([]Project, error) {
 	projects, userErr := c.listUserProjects(owner)
 	if userErr == nil {
 		return projects, nil
+	}
+	if IsRetryable(userErr) {
+		return nil, userErr
 	}
 
 	// User path failed (owner is likely an organization); try org projects.
