@@ -9,12 +9,16 @@ import (
 	"github.com/rubrical-works/gh-pmu/internal/integrity"
 )
 
+// integrityReadHEAD reads the committed config for runIntegrityCheck. It is a
+// variable so tests can observe whether a run spawns git at all.
+var integrityReadHEAD = gitShowFile
+
 // runIntegrityCheck performs the daily config integrity check.
 // It compares the local config against the committed version in git HEAD.
 // Returns nil on success (even if drift is detected in non-strict mode).
 // Returns an error only in strict mode when drift is detected.
 // Writes warnings to w when drift is detected.
-// The daily throttle skips the check only in non-strict mode.
+// The daily throttle is recorded and honored only in non-strict mode.
 func runIntegrityCheck(configPath string, w io.Writer) error {
 	configDir := filepath.Dir(configPath)
 	configName := filepath.Base(configPath)
@@ -32,19 +36,20 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 		return nil // Can't read config — skip silently
 	}
 
-	// Read committed config via git show (cwd-relative pathspec — correct in a
-	// monorepo subdirectory, not just at the repo root)
-	committedContent, err := gitShowFile(configDir, configPathspec("HEAD", configName))
-	if err != nil {
-		// No committed version — skip check (might be new repo)
+	// The throttle only quiets warn mode (#965), and it is decided before git is
+	// spawned. A throttle is recorded only when neither HEAD nor local declares
+	// strict, so a locally removed strict key cannot reach this skip while HEAD
+	// is strict: a strict run never wrote today's throttle. A strict local config
+	// is always checked, so drift after a clean run earlier today still blocks.
+	if throttled && !isStrictMode(localContent) {
 		return nil
 	}
 
-	// The throttle only quiets warn mode (#965). Strict mode checks on every
-	// command, so drift introduced after a clean run earlier today still blocks;
-	// it is decided from HEAD-or-local so a locally removed strict key cannot
-	// turn the throttle back on.
-	if throttled && !isStrictModeEither(localContent, committedContent) {
+	// Read committed config via git show (cwd-relative pathspec — correct in a
+	// monorepo subdirectory, not just at the repo root)
+	committedContent, err := integrityReadHEAD(configDir, configPathspec("HEAD", configName))
+	if err != nil {
+		// No committed version — skip check (might be new repo)
 		return nil
 	}
 
@@ -54,9 +59,13 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 		return nil // Comparison failed — skip silently
 	}
 
+	strict := isStrictModeEither(localContent, committedContent)
+
 	if !result.Drifted {
-		// Record that we performed the check today
-		_ = integrity.RecordCheck(configDir)
+		// Record today's check, in warn mode only (see the throttle skip above)
+		if !strict {
+			_ = integrity.RecordCheck(configDir)
+		}
 		return nil
 	}
 
@@ -71,7 +80,7 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 	// the strict key locally cannot disable enforcement while HEAD still declares it.
 	// The throttle is not recorded here (#965): a recorded check would let every
 	// later command today skip the check while the drift is still present.
-	if isStrictModeEither(localContent, committedContent) {
+	if strict {
 		return fmt.Errorf("config integrity check failed (strict mode) — resolve drift before continuing")
 	}
 

@@ -329,6 +329,55 @@ func TestRunIntegrityCheck_StrictCleanThenStrictKeyRemoved_FailsSameDay(t *testi
 	}
 }
 
+// #965: once warn mode has recorded today's throttle, later runs skip the
+// check without spawning git to read HEAD.
+func TestRunIntegrityCheck_ThrottledWarnMode_DoesNotReadHEAD(t *testing.T) {
+	configPath := writeDriftedConfig(t,
+		`{"project":{"owner":"original","number":1},"repositories":["test/repo"]}`,
+		`{"project":{"owner":"changed","number":1},"repositories":["test/repo"]}`)
+
+	if err := runIntegrityCheck(configPath, new(bytes.Buffer)); err != nil {
+		t.Fatalf("first run: expected no error in warn mode, got: %v", err)
+	}
+
+	reads := 0
+	orig := integrityReadHEAD
+	integrityReadHEAD = func(dir, ref string) ([]byte, error) {
+		reads++
+		return orig(dir, ref)
+	}
+	t.Cleanup(func() { integrityReadHEAD = orig })
+
+	buf := new(bytes.Buffer)
+	if err := runIntegrityCheck(configPath, buf); err != nil {
+		t.Fatalf("throttled run: expected no error, got: %v", err)
+	}
+	if reads != 0 {
+		t.Errorf("expected a throttled warn-mode run not to read HEAD, but it read it %d time(s)", reads)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("expected no output from a throttled run, got: %q", buf.String())
+	}
+}
+
+// #965: a clean strict-mode run leaves no throttle, so a later run whose local
+// strict key was removed cannot skip the check without reading HEAD.
+func TestRunIntegrityCheck_StrictNoDrift_DoesNotRecordThrottle(t *testing.T) {
+	clean := `{"project":{"owner":"o","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`
+	configPath := writeDriftedConfig(t, clean, clean)
+
+	if err := runIntegrityCheck(configPath, new(bytes.Buffer)); err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	throttled, err := integrity.IsThrottled(filepath.Dir(configPath))
+	if err != nil {
+		t.Fatalf("IsThrottled: %v", err)
+	}
+	if throttled {
+		t.Error("expected a strict-mode run not to record the daily throttle")
+	}
+}
+
 // #965: the throttle is still recorded when no drift is found and in warn mode.
 func TestRunIntegrityCheck_RecordsThrottle_NoDriftAndWarnMode(t *testing.T) {
 	cases := []struct {
@@ -337,9 +386,9 @@ func TestRunIntegrityCheck_RecordsThrottle_NoDriftAndWarnMode(t *testing.T) {
 		{"warn-mode drift",
 			`{"project":{"owner":"original","number":1},"repositories":["test/repo"]}`,
 			`{"project":{"owner":"changed","number":1},"repositories":["test/repo"]}`},
-		{"no drift (strict config)",
-			`{"project":{"owner":"o","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`,
-			`{"project":{"owner":"o","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`},
+		{"no drift",
+			`{"project":{"owner":"o","number":1},"repositories":["test/repo"]}`,
+			`{"project":{"owner":"o","number":1},"repositories":["test/repo"]}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
