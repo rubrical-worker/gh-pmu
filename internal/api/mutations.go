@@ -762,6 +762,12 @@ func (c *Client) GetOwnerID(owner string) (string, error) {
 	if err == nil && orgQuery.Organization.ID != "" {
 		return orgQuery.Organization.ID, nil
 	}
+	// A network or other retryable failure never got an answer about the
+	// owner, so the user lookup would only replace the real cause with a
+	// misleading "Could not resolve to a User" (#957).
+	if err != nil && IsRetryable(err) {
+		return "", fmt.Errorf("failed to get owner ID for %s: %w", owner, err)
+	}
 
 	// Fall back to user
 	var userQuery struct {
