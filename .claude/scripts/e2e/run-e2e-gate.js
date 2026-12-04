@@ -20,6 +20,11 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
+// Explicit go test timeout (#942). Go's 10-minute default is shorter than the
+// suite's runtime against the live test project (killed at 607.5s on the
+// v1.7.0 run); 30m leaves headroom.
+const GO_TEST_TIMEOUT = '30m';
+
 function main() {
     const startTime = Date.now();
     const coverDir = path.join(os.tmpdir(), 'e2e-coverage-' + Date.now());
@@ -74,6 +79,7 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
         '-tags=e2e',
         '-v',
         '-count=1',
+        '-timeout', GO_TEST_TIMEOUT,
         './test/e2e/...'
     ], {
         env: {
