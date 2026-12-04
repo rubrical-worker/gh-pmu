@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -1011,14 +1012,39 @@ func TestOutputTriageJSON(t *testing.T) {
 			},
 		}
 
+		// outputTriageJSON writes through cmd.OutOrStdout() (#1004), so the
+		// document can be captured and decoded.
 		cmd := newTriageCommand()
-		// NOTE: outputTriageJSON writes to os.Stdout directly (not
-		// cmd.OutOrStdout()); JSON output not capturable/decodable here — see
-		// #871 which tracks routing this through the cobra writer so fields can
-		// be asserted via json.Unmarshal.
-		err := outputTriageJSON(cmd, issues, "dry-run", "tracked")
-		if err != nil {
+		out := new(bytes.Buffer)
+		cmd.SetOut(out)
+		if err := outputTriageJSON(cmd, issues, "dry-run", "tracked"); err != nil {
 			t.Fatalf("outputTriageJSON() error = %v", err)
+		}
+
+		var doc map[string]interface{}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("invalid JSON: %v\n%s", err, out.String())
+		}
+		if doc["status"] != "dry-run" || doc["configName"] != "tracked" || doc["count"] != float64(1) {
+			t.Errorf("unexpected header fields: %v", doc)
+		}
+		issuesOut, ok := doc["issues"].([]interface{})
+		if !ok || len(issuesOut) != 1 {
+			t.Fatalf("issues = %v, want one entry", doc["issues"])
+		}
+		first := issuesOut[0].(map[string]interface{})
+		if first["number"] != float64(1) || first["title"] != "First issue" ||
+			first["url"] != "https://github.com/test/repo/issues/1" {
+			t.Errorf("unexpected issue entry: %v", first)
+		}
+		if labels, _ := first["labels"].([]interface{}); len(labels) != 1 || labels[0] != "bug" {
+			t.Errorf("labels = %v, want [bug]", first["labels"])
+		}
+		// The post-run fields belong to the completion summary only.
+		for _, key := range []string{"processedCount", "failedCount", "failed"} {
+			if _, present := doc[key]; present {
+				t.Errorf("dry-run document must omit %q, got %v", key, doc[key])
+			}
 		}
 	})
 
@@ -1026,11 +1052,22 @@ func TestOutputTriageJSON(t *testing.T) {
 		issues := []api.Issue{}
 
 		cmd := newTriageCommand()
-		// NOTE: outputTriageJSON writes to os.Stdout directly (not
-		// cmd.OutOrStdout()); JSON output not capturable here — see #871.
-		err := outputTriageJSON(cmd, issues, "no-matches", "estimate")
-		if err != nil {
+		out := new(bytes.Buffer)
+		cmd.SetOut(out)
+		if err := outputTriageJSON(cmd, issues, "no-matches", "estimate"); err != nil {
 			t.Fatalf("outputTriageJSON() error = %v", err)
+		}
+
+		var doc map[string]interface{}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("invalid JSON: %v\n%s", err, out.String())
+		}
+		if doc["status"] != "no-matches" || doc["count"] != float64(0) {
+			t.Errorf("unexpected header fields: %v", doc)
+		}
+		// issues is an empty array, not null.
+		if issuesOut, ok := doc["issues"].([]interface{}); !ok || len(issuesOut) != 0 {
+			t.Errorf("issues = %v, want []", doc["issues"])
 		}
 	})
 
@@ -1039,15 +1076,22 @@ func TestOutputTriageJSON(t *testing.T) {
 			{Number: 1, Title: "Test", State: "OPEN"},
 		}
 
-		cmd := newTriageCommand()
-
-		// NOTE: outputTriageJSON writes to os.Stdout directly (not
-		// cmd.OutOrStdout()); JSON output not capturable here — see #871.
-		statuses := []string{"dry-run", "no-matches", "completed"}
-		for _, status := range statuses {
-			err := outputTriageJSON(cmd, issues, status, "config")
-			if err != nil {
+		for _, status := range []string{"dry-run", "no-matches"} {
+			cmd := newTriageCommand()
+			out := new(bytes.Buffer)
+			cmd.SetOut(out)
+			if err := outputTriageJSON(cmd, issues, status, "config"); err != nil {
 				t.Errorf("outputTriageJSON() with status %q error = %v", status, err)
+				continue
+			}
+			var doc struct {
+				Status string `json:"status"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+				t.Fatalf("invalid JSON for %q: %v\n%s", status, err, out.String())
+			}
+			if doc.Status != status {
+				t.Errorf("status = %q, want %q", doc.Status, status)
 			}
 		}
 	})
@@ -1678,6 +1722,123 @@ func TestRunTriageWithDeps_PerIssueFailuresSetExitCode(t *testing.T) {
 				}
 				if !strings.Contains(err.Error(), "#2") {
 					t.Errorf("expected the error to name the failed issue #2, got: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// triage --json reported status "completed" with every matched issue even
+// when some or all of them failed, contradicting the exit code (#1004). The
+// summary now reports partial/failed, names the failed numbers and lists
+// only the issues that were processed.
+func TestRunTriageWithDeps_JSONSummaryReflectsPerIssueFailures(t *testing.T) {
+	makeConfig := func() *config.Config {
+		return &config.Config{
+			Project:      config.Project{Owner: "test-owner", Number: 1},
+			Repositories: []string{"test-owner/test-repo"},
+			Triage: map[string]config.Triage{
+				"tracked": {Query: "is:open", Apply: config.TriageApply{Labels: []string{"triaged"}}},
+			},
+		}
+	}
+	modes := map[string]struct {
+		args []string
+		opts func() *triageOptions
+	}{
+		"config": {args: []string{"tracked"}, opts: func() *triageOptions { return &triageOptions{json: true} }},
+		"ad-hoc": {args: nil, opts: func() *triageOptions {
+			return &triageOptions{json: true, query: "is:open", apply: "status:backlog"}
+		}},
+	}
+	cases := map[string]struct {
+		failFor       map[string]error
+		wantStatus    string
+		wantFailed    []int
+		wantIssues    []int
+		wantProcessed int
+		wantErr       bool
+	}{
+		"no issue fails": {
+			failFor:    nil,
+			wantStatus: "completed", wantFailed: []int{}, wantIssues: []int{1, 2}, wantProcessed: 2,
+		},
+		"some issues fail": {
+			failFor:    map[string]error{"issue-2": fmt.Errorf("add failed")},
+			wantStatus: "partial", wantFailed: []int{2}, wantIssues: []int{1}, wantProcessed: 1, wantErr: true,
+		},
+		"every issue fails": {
+			failFor:    map[string]error{"issue-1": fmt.Errorf("add failed"), "issue-2": fmt.Errorf("add failed")},
+			wantStatus: "failed", wantFailed: []int{1, 2}, wantIssues: []int{}, wantProcessed: 0, wantErr: true,
+		},
+	}
+	for modeName, mode := range modes {
+		for caseName, tc := range cases {
+			t.Run(modeName+"/"+caseName, func(t *testing.T) {
+				mock := &mockTriageClient{
+					project:            &api.Project{ID: "proj-1"},
+					addToProjectItemID: "item-1",
+					addToProjectErrFor: tc.failFor,
+					issues: []api.Issue{
+						{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"},
+						{ID: "issue-2", Number: 2, Title: "Two", State: "OPEN"},
+					},
+				}
+				cmd := newTriageCommand()
+				out := new(bytes.Buffer)
+				cmd.SetOut(out)
+				cmd.SetErr(new(bytes.Buffer))
+
+				err := runTriageWithDeps(cmd, mode.args, mode.opts(), makeConfig(), mock)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("error = %v, wantErr %v", err, tc.wantErr)
+				}
+
+				// cmd.Printf progress lines share the out writer; the JSON
+				// document is the indented object that follows them.
+				raw := out.String()
+				start := strings.Index(raw, "{\n")
+				if start < 0 {
+					t.Fatalf("no JSON document in output:\n%s", raw)
+				}
+				var doc struct {
+					Status         string `json:"status"`
+					Count          int    `json:"count"`
+					ProcessedCount *int   `json:"processedCount"`
+					FailedCount    *int   `json:"failedCount"`
+					Failed         []int  `json:"failed"`
+					Issues         []struct {
+						Number int `json:"number"`
+					} `json:"issues"`
+				}
+				if err := json.Unmarshal([]byte(raw[start:]), &doc); err != nil {
+					t.Fatalf("invalid JSON: %v\n%s", err, raw[start:])
+				}
+
+				if doc.Status != tc.wantStatus {
+					t.Errorf("status = %q, want %q", doc.Status, tc.wantStatus)
+				}
+				if doc.FailedCount == nil || *doc.FailedCount != len(tc.wantFailed) {
+					t.Errorf("failedCount = %v, want %d", doc.FailedCount, len(tc.wantFailed))
+				}
+				if doc.ProcessedCount == nil || *doc.ProcessedCount != tc.wantProcessed {
+					t.Errorf("processedCount = %v, want %d", doc.ProcessedCount, tc.wantProcessed)
+				}
+				if doc.Failed == nil {
+					t.Errorf("failed must be emitted as an array, got null or missing")
+				}
+				if fmt.Sprint(doc.Failed) != fmt.Sprint(tc.wantFailed) {
+					t.Errorf("failed = %v, want %v", doc.Failed, tc.wantFailed)
+				}
+				gotIssues := make([]int, 0, len(doc.Issues))
+				for _, i := range doc.Issues {
+					gotIssues = append(gotIssues, i.Number)
+				}
+				if fmt.Sprint(gotIssues) != fmt.Sprint(tc.wantIssues) {
+					t.Errorf("issues = %v, want only processed %v", gotIssues, tc.wantIssues)
+				}
+				if doc.Count != len(tc.wantIssues) {
+					t.Errorf("count = %d, want %d", doc.Count, len(tc.wantIssues))
 				}
 			})
 		}
