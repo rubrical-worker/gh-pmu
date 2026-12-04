@@ -137,7 +137,12 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
 
         // Final summary to stderr
         process.stderr.write(`\n${'─'.repeat(50)}\n`);
-        process.stderr.write(`Results: ${passed} passed, ${failed} failed (${duration}s)\n\n`);
+        process.stderr.write(`Results: ${passed} passed, ${failed} failed (${duration}s)\n`);
+        const abort = detectAbort(output);
+        if (abort) {
+            process.stderr.write(`Aborted: ${abort.detail} while running ${abort.runningTest}\n`);
+        }
+        process.stderr.write('\n');
 
         finishWithCoverage(success, output, passed, failed, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile);
     });
