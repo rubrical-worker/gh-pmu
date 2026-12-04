@@ -611,8 +611,8 @@ func SetAtomicWriteFailpoint(fn func(tmpPath string) error) (restore func()) {
 // existing file keeps its mode, and a symlink is written through to its
 // target rather than replaced.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
-	if resolved, evalErr := filepath.EvalSymlinks(path); evalErr == nil {
-		path = resolved
+	if path, err = resolveSymlinkTarget(path); err != nil {
+		return err
 	}
 	if info, statErr := os.Stat(path); statErr == nil {
 		perm = info.Mode().Perm()
@@ -651,6 +651,32 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
 		}
 	}
 	return os.Rename(tmpPath, path)
+}
+
+// maxSymlinkHops bounds resolveSymlinkTarget so a link cycle ends in an error.
+const maxSymlinkHops = 40
+
+// resolveSymlinkTarget follows path through any chain of symlinks to the file
+// a write should replace. Unlike filepath.EvalSymlinks it does not require the
+// final target to exist, so a dangling link resolves to the file os.WriteFile
+// would create. A path that is not a symlink, or does not exist, is returned
+// unchanged.
+func resolveSymlinkTarget(path string) (string, error) {
+	for hops := 0; hops < maxSymlinkHops; hops++ {
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			return path, nil
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "", fmt.Errorf("failed to read symlink %s: %w", path, err)
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		path = target
+	}
+	return "", fmt.Errorf("too many levels of symlinks resolving %s", path)
 }
 
 // RefreshVersion stamps the running version into the config in dir, recording

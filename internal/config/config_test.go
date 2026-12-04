@@ -1183,6 +1183,61 @@ func TestWriteFileAtomic_WritesThroughSymlink(t *testing.T) {
 	}
 }
 
+func TestWriteFileAtomic_DanglingSymlinkCreatesItsTarget(t *testing.T) {
+	// os.WriteFile follows a link whose target does not exist yet and creates
+	// the target; the atomic write must not replace the link instead.
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.json")
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink("real.json", link); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+
+	if err := WriteFileAtomic(link, []byte("new"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic returned error: %v", err)
+	}
+
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatalf("failed to lstat link: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Error("expected the dangling symlink to remain a symlink")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("expected the link's target to be created: %v", err)
+	}
+	if string(got) != "new" {
+		t.Errorf("expected the link's target to hold %q, got %q", "new", got)
+	}
+}
+
+func TestWriteFileAtomic_SymlinkCycleReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.json")
+	b := filepath.Join(dir, "b.json")
+	if err := os.Symlink("b.json", a); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+	if err := os.Symlink("a.json", b); err != nil {
+		t.Fatalf("failed to create second link: %v", err)
+	}
+
+	err := WriteFileAtomic(a, []byte("new"), 0600)
+
+	if err == nil || !strings.Contains(err.Error(), "too many levels of symlinks") {
+		t.Fatalf("expected a symlink-cycle error, got %v", err)
+	}
+	entries, readErr := os.ReadDir(dir)
+	if readErr != nil {
+		t.Fatalf("failed to list %s: %v", dir, readErr)
+	}
+	if len(entries) != 2 {
+		t.Errorf("expected only the two links in the directory, found %d entries", len(entries))
+	}
+}
+
 // ============================================================================
 // AddFieldMetadata Tests
 // ============================================================================
