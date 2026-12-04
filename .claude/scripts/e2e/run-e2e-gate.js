@@ -18,6 +18,7 @@
 
 const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
+const { StringDecoder } = require('string_decoder');
 const path = require('path');
 const os = require('os');
 
@@ -85,7 +86,6 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
     let currentTest = 0;
     const counts = { passed: 0, failed: 0, skipped: 0 };
     let currentTestName = '';
-    const lineBuffer = createLineBuffer();
 
     const proc = spawn('go', buildGoTestArgs(), {
         env: {
@@ -96,10 +96,9 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
         stdio: ['pipe', 'pipe', 'pipe']
     });
 
+    const stdoutHandler = createStdoutHandler(totalTests, reportProgress);
     proc.stdout.on('data', (data) => {
-        const chunk = data.toString();
-        output += chunk;
-        processOutputChunk(lineBuffer.push(chunk), totalTests, reportProgress);
+        output += stdoutHandler.onData(data);
     });
 
     function reportProgress(info) {
@@ -134,7 +133,7 @@ function runTestsWithProgress(coverDir, totalTests, startTime, e2eCoverageFile, 
 
     proc.on('close', (code) => {
         // A last line with no trailing newline is still held in the buffer.
-        processOutputChunk(lineBuffer.flush(), totalTests, reportProgress);
+        output += stdoutHandler.onClose();
         const { passed, failed, skipped } = counts;
         const duration = ((Date.now() - startTime) / 1000).toFixed(2);
         const success = code === 0;
@@ -227,6 +226,32 @@ function createLineBuffer() {
             const rest = pending;
             pending = '';
             return rest;
+        },
+    };
+}
+
+/**
+ * The go test stdout handler runTestsWithProgress wires to proc.stdout 'data'
+ * and proc 'close' (#1003). onData(buffer) decodes the Buffer with a
+ * StringDecoder, so a multi-byte UTF-8 character split across two Buffers is
+ * kept whole, passes the complete lines to processOutputChunk and returns the
+ * decoded text; onClose() decodes any held-back bytes, flushes the last
+ * partial line and returns that text.
+ */
+function createStdoutHandler(totalTests, callback) {
+    const decoder = new StringDecoder('utf8');
+    const lineBuffer = createLineBuffer();
+    return {
+        onData(buffer) {
+            const text = decoder.write(buffer);
+            processOutputChunk(lineBuffer.push(text), totalTests, callback);
+            return text;
+        },
+        onClose() {
+            const text = decoder.end();
+            lineBuffer.push(text);
+            processOutputChunk(lineBuffer.flush(), totalTests, callback);
+            return text;
         },
     };
 }
@@ -478,4 +503,4 @@ if (require.main === module) {
     main();
 }
 
-module.exports = { detectAbort, buildMessage, buildResult, buildErrorResult, processOutputChunk, createLineBuffer, tallyTopLevel, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT };
+module.exports = { detectAbort, buildMessage, buildResult, buildErrorResult, processOutputChunk, createLineBuffer, createStdoutHandler, tallyTopLevel, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT };

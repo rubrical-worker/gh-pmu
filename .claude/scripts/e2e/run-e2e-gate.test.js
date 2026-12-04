@@ -13,7 +13,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 // Requiring the gate must not start `go test`: main() runs only as the entry point.
-const { detectAbort, buildMessage, buildResult, buildErrorResult, processOutputChunk, createLineBuffer, tallyTopLevel, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT } = require('./run-e2e-gate');
+const { detectAbort, buildMessage, buildResult, buildErrorResult, processOutputChunk, createLineBuffer, createStdoutHandler, tallyTopLevel, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT } = require('./run-e2e-gate');
 
 const TIMEOUT_OUTPUT = [
     '=== RUN   TestQuick',
@@ -199,18 +199,35 @@ test('tallyTopLevel does not count a subtest skip', () => {
 });
 
 // #1003: stdout arrives in arbitrary 'data' chunks, so a result line can be
-// split across two of them. The gate routes every chunk through a line buffer
-// that hands processOutputChunk only complete lines and flushes the rest on close.
+// split across two of them. These tests drive createStdoutHandler, the handler
+// runTestsWithProgress wires to proc.stdout 'data' and proc 'close', with raw
+// Buffers as the child process delivers them.
+function driveStdout(chunks) {
+    const infos = [];
+    const handler = createStdoutHandler(0, (info) => infos.push(info));
+    let text = '';
+    for (const chunk of chunks) {
+        text += handler.onData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8'));
+    }
+    text += handler.onClose();
+    return { infos, text };
+}
+
 function tallyChunks(chunks) {
     const counts = { passed: 0, failed: 0, skipped: 0 };
-    const tally = (info) => tallyTopLevel(counts, info);
-    const buffer = createLineBuffer();
-    for (const chunk of chunks) {
-        processOutputChunk(buffer.push(chunk), 0, tally);
+    for (const info of driveStdout(chunks).infos) {
+        tallyTopLevel(counts, info);
     }
-    processOutputChunk(buffer.flush(), 0, tally);
     return counts;
 }
+
+test('a multi-byte character split across two stdout Buffers reaches the result line intact', () => {
+    const bytes = Buffer.from('--- PASS: TestÄnderung (0.00s)\n', 'utf8');
+    const cut = bytes.indexOf(Buffer.from('Ä', 'utf8')) + 1; // inside the two-byte character
+    const { infos, text } = driveStdout([bytes.subarray(0, cut), bytes.subarray(cut)]);
+    assert.deepStrictEqual(infos.map((i) => `${i.type} ${i.name}`), ['pass TestÄnderung']);
+    assert.strictEqual(text, '--- PASS: TestÄnderung (0.00s)\n');
+});
 
 for (const [kind, expected] of [
     ['SKIP', { passed: 0, failed: 0, skipped: 1 }],
