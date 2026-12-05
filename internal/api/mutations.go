@@ -2161,6 +2161,28 @@ func (c *Client) executeBatchMutation(projectID string, updates []FieldUpdate) (
 	return parseBatchMutationResponse(output, updates)
 }
 
+// batchGraphQLError is one entry of a batched mutation response's errors array.
+type batchGraphQLError struct {
+	Message string `json:"message"`
+	// Path segments may be strings (alias names) or integers (list indices);
+	// decode as []interface{} so a numeric segment does not abort the whole
+	// response unmarshal (#861).
+	Path []interface{} `json:"path"`
+}
+
+// requestLevelError returns the first error with no path — one that concerns
+// the whole request rather than a single alias. An alias that returned no data
+// and has no error of its own is explained by such an error, never by a sibling
+// alias's path-scoped one (#949).
+func requestLevelError(errs []batchGraphQLError) (string, bool) {
+	for _, e := range errs {
+		if len(e.Path) == 0 {
+			return e.Message, true
+		}
+	}
+	return "", false
+}
+
 // parseBatchMutationResponse decodes a batch mutation response into per-update
 // results. Extracted for testability, mirroring parseIssuesBatchResponse.
 func parseBatchMutationResponse(output []byte, updates []FieldUpdate) ([]BatchUpdateResult, error) {
@@ -2512,11 +2534,7 @@ func parseBatchAddSubIssuesResponse(output []byte, childIDs []string) ([]BatchSu
 				ID string `json:"id"`
 			} `json:"subIssue"`
 		} `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-			// Segments may be strings (aliases) or integers (list indices) (#861).
-			Path []interface{} `json:"path"`
-		} `json:"errors"`
+		Errors []batchGraphQLError `json:"errors"`
 	}
 
 	if err := json.Unmarshal(output, &response); err != nil {
@@ -2540,8 +2558,8 @@ func parseBatchAddSubIssuesResponse(output []byte, childIDs []string) ([]BatchSu
 		if result.Error == "" {
 			if node := response.Data[alias]; node != nil && node.SubIssue.ID != "" {
 				result.Success = true
-			} else if len(response.Errors) > 0 {
-				result.Error = response.Errors[0].Message
+			} else if msg, ok := requestLevelError(response.Errors); ok {
+				result.Error = msg
 			} else {
 				result.Error = "no sub-issue returned"
 			}

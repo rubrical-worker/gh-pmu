@@ -4010,6 +4010,47 @@ func TestParseBatchAddSubIssuesResponse_PerAliasErrors(t *testing.T) {
 	}
 }
 
+// #949: an alias with neither data nor its own error must not inherit a
+// sibling alias's path-scoped error message.
+func TestParseBatchAddSubIssuesResponse_SiblingPathErrorNotInherited(t *testing.T) {
+	output := []byte(`{
+		"data": {"a0": null},
+		"errors": [{"message": "Issue may not contain duplicate sub-issues", "path": ["a0"]}]
+	}`)
+	results, err := parseBatchAddSubIssuesResponse(output, []string{"I_a", "I_b"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if results[0].Success || !strings.Contains(results[0].Error, "duplicate") {
+		t.Errorf("a0 = %+v, want failure with its own path-scoped error", results[0])
+	}
+	if results[1].Success || results[1].Error != "no sub-issue returned" {
+		t.Errorf("a1 = %+v, want failure %q, not a0's message", results[1], "no sub-issue returned")
+	}
+}
+
+// #949: a request-level error (no path) still explains every alias that
+// returned no data, while an alias with its own path-scoped error keeps it.
+func TestParseBatchAddSubIssuesResponse_RequestLevelErrorStillApplies(t *testing.T) {
+	output := []byte(`{
+		"data": {"a0": null},
+		"errors": [
+			{"message": "Issue may not contain duplicate sub-issues", "path": ["a0"]},
+			{"message": "Something went wrong while executing your query"}
+		]
+	}`)
+	results, err := parseBatchAddSubIssuesResponse(output, []string{"I_a", "I_b"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(results[0].Error, "duplicate") {
+		t.Errorf("a0 = %+v, want its own path-scoped error", results[0])
+	}
+	if results[1].Success || results[1].Error != "Something went wrong while executing your query" {
+		t.Errorf("a1 = %+v, want the request-level error", results[1])
+	}
+}
+
 func TestBatchAddSubIssues_OneRequestPer50AndWholeChunkFailure(t *testing.T) {
 	childIDs := make([]string, 51)
 	firstData := make([]string, 50)
