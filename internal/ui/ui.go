@@ -4,9 +4,12 @@ package ui
 import (
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mattn/go-isatty"
 )
 
 // ANSI color codes
@@ -49,25 +52,44 @@ const (
 // Spinner frames for loading animation
 var SpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
+// isTerminal reports whether w is an interactive terminal. Only a writer that
+// exposes a file descriptor (an *os.File) can be one; a pipe, a redirect to a
+// file or an in-memory buffer is not. It is a variable so tests can force a
+// terminal and observe the spinner animation in a buffer.
+var isTerminal = func(w io.Writer) bool {
+	f, ok := w.(interface{ Fd() uintptr })
+	if !ok {
+		return false
+	}
+	fd := f.Fd()
+	return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
+}
+
+// colorEnabled reports whether ANSI color codes may be written to w: only to a
+// terminal, and never when NO_COLOR is set to a non-empty value
+// (https://no-color.org).
+func colorEnabled(w io.Writer) bool {
+	return os.Getenv("NO_COLOR") == "" && isTerminal(w)
+}
+
 // UI provides styled terminal output
 type UI struct {
 	out     io.Writer
 	noColor bool
 }
 
-// New creates a new UI instance
+// New creates a new UI instance. Color is used only when out is a terminal and
+// NO_COLOR is not set.
 func New(out io.Writer) *UI {
-	return &UI{
-		out:     out,
-		noColor: false,
-	}
+	return NewWithOptions(out, false)
 }
 
-// NewWithOptions creates a new UI with options
+// NewWithOptions creates a new UI with options. noColor forces color off; color
+// is also off when out is not a terminal or NO_COLOR is set.
 func NewWithOptions(out io.Writer, noColor bool) *UI {
 	return &UI{
 		out:     out,
-		noColor: noColor,
+		noColor: noColor || !colorEnabled(out),
 	}
 }
 
@@ -287,6 +309,11 @@ type Spinner struct {
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 	frameIdx int
+	// animate is false when out is not a terminal: carriage returns and frames
+	// would land verbatim in piped or redirected output (#982).
+	animate bool
+	// color is false when NO_COLOR is set; frames are then written uncolored.
+	color bool
 }
 
 // NewSpinner creates a new spinner
@@ -296,6 +323,8 @@ func NewSpinner(out io.Writer, message string) *Spinner {
 		message: message,
 		stopCh:  make(chan struct{}),
 		doneCh:  make(chan struct{}),
+		animate: isTerminal(out),
+		color:   colorEnabled(out),
 	}
 }
 
@@ -303,7 +332,7 @@ func NewSpinner(out io.Writer, message string) *Spinner {
 // channels are created for each run so the spinner is restartable.
 func (s *Spinner) Start() {
 	s.mu.Lock()
-	if s.active {
+	if s.active || !s.animate {
 		s.mu.Unlock()
 		return
 	}
@@ -316,6 +345,7 @@ func (s *Spinner) Start() {
 	s.doneCh = make(chan struct{})
 	stopCh := s.stopCh
 	doneCh := s.doneCh
+	color := s.color
 	s.mu.Unlock()
 
 	go func() {
@@ -344,7 +374,10 @@ func (s *Spinner) Start() {
 				if w := 2 + len([]rune(msg)); w > maxWidth {
 					maxWidth = w
 				}
-				fmt.Fprintf(s.out, "\r%s %s", Cyan+frame+Reset, msg)
+				if color {
+					frame = Cyan + frame + Reset
+				}
+				fmt.Fprintf(s.out, "\r%s %s", frame, msg)
 			}
 		}
 	}()

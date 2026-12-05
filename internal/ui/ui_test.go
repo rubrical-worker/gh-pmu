@@ -3,6 +3,8 @@ package ui
 import (
 	"bytes"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -247,6 +249,113 @@ func TestUI_NoColor(t *testing.T) {
 	}
 }
 
+// unsetNoColor removes NO_COLOR for the duration of the test, restoring it after.
+func unsetNoColor(t *testing.T) {
+	t.Helper()
+	t.Setenv("NO_COLOR", "") // registers the restore
+	_ = os.Unsetenv("NO_COLOR")
+}
+
+func TestUI_OmitsColorOnNonTerminal(t *testing.T) {
+	unsetNoColor(t)
+	var buf bytes.Buffer
+	New(&buf).Success("piped")
+
+	if out := buf.String(); strings.Contains(out, "\033[") {
+		t.Errorf("output to a non-terminal writer must carry no ANSI codes, got: %q", out)
+	}
+}
+
+func TestUI_OmitsColorWhenNoColorSet(t *testing.T) {
+	forceTerminal(t)
+	t.Setenv("NO_COLOR", "1")
+	var buf bytes.Buffer
+	New(&buf).Success("no color")
+
+	if out := buf.String(); strings.Contains(out, "\033[") {
+		t.Errorf("output with NO_COLOR set must carry no ANSI codes, got: %q", out)
+	}
+}
+
+func TestUI_KeepsColorOnTerminalWithoutNoColor(t *testing.T) {
+	forceTerminal(t)
+	unsetNoColor(t)
+	var buf bytes.Buffer
+	New(&buf).Success("colored")
+
+	if out := buf.String(); !strings.Contains(out, Green) {
+		t.Errorf("output to a terminal without NO_COLOR should be colored, got: %q", out)
+	}
+}
+
+func TestSpinner_OmitsColorWhenNoColorSet(t *testing.T) {
+	forceTerminal(t)
+	t.Setenv("NO_COLOR", "1")
+	var buf bytes.Buffer
+	s := NewSpinner(&buf, "Loading")
+
+	s.Start()
+	time.Sleep(200 * time.Millisecond)
+	s.Stop()
+
+	out := buf.String()
+	if !strings.Contains(out, "Loading") {
+		t.Fatalf("spinner on a terminal should still animate, got: %q", out)
+	}
+	if strings.Contains(out, "\033[") {
+		t.Errorf("spinner frames with NO_COLOR set must carry no ANSI codes, got: %q", out)
+	}
+}
+
+// TestNonTerminalOutput_NoControlSequences is the #982 regression: piped or
+// redirected output (a non-terminal writer) must carry no carriage return and no
+// ANSI escape sequence, whether NO_COLOR is set or not.
+func TestNonTerminalOutput_NoControlSequences(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		noColor bool
+	}{
+		{"NO_COLOR set", true},
+		{"NO_COLOR unset", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.noColor {
+				t.Setenv("NO_COLOR", "1")
+			} else {
+				unsetNoColor(t)
+			}
+
+			var buf bytes.Buffer
+
+			s := NewSpinner(&buf, "Working...")
+			s.Start()
+			time.Sleep(200 * time.Millisecond) // several 80ms ticks
+			s.UpdateMessage("Still working...")
+			time.Sleep(100 * time.Millisecond)
+			s.Stop()
+
+			u := New(&buf)
+			u.Success("success")
+			u.Error("error")
+			u.Warning("warning")
+			u.Info("info")
+			u.Step(1, 2, "step")
+			u.Header("Header", "subtitle")
+			u.SummaryBox("Summary", map[string]string{"Key": "Value"}, []string{"Key"})
+			buf.WriteString(strings.Join(u.Menu([]string{"Option"}, true), "\n"))
+			buf.WriteString(u.Prompt("Label", "default"))
+
+			out := buf.String()
+			if strings.Contains(out, "\r") {
+				t.Errorf("non-terminal output must contain no carriage return, got: %q", out)
+			}
+			if strings.Contains(out, "\033") {
+				t.Errorf("non-terminal output must contain no ANSI escape sequence, got: %q", out)
+			}
+		})
+	}
+}
+
 func TestStripANSI(t *testing.T) {
 	tests := []struct {
 		input    string
@@ -308,9 +417,45 @@ func TestVisibleWidth(t *testing.T) {
 	}
 }
 
+// forceTerminal makes every writer count as a terminal for the duration of the
+// test, so the spinner animation can be observed in a bytes.Buffer (#982).
+func forceTerminal(t *testing.T) {
+	t.Helper()
+	orig := isTerminal
+	isTerminal = func(io.Writer) bool { return true }
+	t.Cleanup(func() { isTerminal = orig })
+}
+
+func TestIsTerminal_PipeIsNotATerminal(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	defer func() { _ = w.Close() }()
+
+	if isTerminal(w) {
+		t.Error("the write end of a pipe (piped command output) must not count as a terminal")
+	}
+}
+
+func TestSpinner_DoesNotAnimateOnNonTerminal(t *testing.T) {
+	var buf bytes.Buffer
+	s := NewSpinner(&buf, "Loading")
+
+	s.Start()
+	time.Sleep(200 * time.Millisecond) // several 80ms ticks
+	s.Stop()
+
+	if out := buf.String(); out != "" {
+		t.Errorf("spinner on a non-terminal writer must write nothing, got: %q", out)
+	}
+}
+
 func TestSpinner_StartStop(t *testing.T) {
 	t.Run("starts and stops without panic", func(t *testing.T) {
 		var buf bytes.Buffer
+		forceTerminal(t)
 		s := NewSpinner(&buf, "Loading...")
 
 		// This should not panic
@@ -325,6 +470,7 @@ func TestSpinner_StartStop(t *testing.T) {
 
 	t.Run("double start is safe", func(t *testing.T) {
 		var buf bytes.Buffer
+		forceTerminal(t)
 		s := NewSpinner(&buf, "Test")
 
 		s.Start()
@@ -336,6 +482,7 @@ func TestSpinner_StartStop(t *testing.T) {
 
 	t.Run("double stop is safe", func(t *testing.T) {
 		var buf bytes.Buffer
+		forceTerminal(t)
 		s := NewSpinner(&buf, "Test")
 
 		s.Start()
@@ -347,6 +494,7 @@ func TestSpinner_StartStop(t *testing.T) {
 
 	t.Run("stop without start is safe", func(t *testing.T) {
 		var buf bytes.Buffer
+		forceTerminal(t)
 		s := NewSpinner(&buf, "Never started")
 
 		// This should not panic even though we never called Start
@@ -357,6 +505,7 @@ func TestSpinner_StartStop(t *testing.T) {
 func TestSpinner_RestartAfterStop(t *testing.T) {
 	// #870 case 2: Start after Stop must not panic with "close of closed channel".
 	var buf bytes.Buffer
+	forceTerminal(t)
 	s := NewSpinner(&buf, "working")
 
 	s.Start()
@@ -374,6 +523,7 @@ func TestSpinner_NoDataRaceOnMessage(t *testing.T) {
 	// #870 case 1: the stopCh clear branch reads s.message without the mutex while
 	// UpdateMessage writes it. Run under -race to detect the race.
 	var buf bytes.Buffer
+	forceTerminal(t)
 	s := NewSpinner(&buf, "initial")
 
 	s.Start()
@@ -404,6 +554,7 @@ func TestSpinner_NoDataRaceOnMessage(t *testing.T) {
 func TestSpinner_UpdateMessage(t *testing.T) {
 	t.Run("updates message while running", func(t *testing.T) {
 		var buf bytes.Buffer
+		forceTerminal(t)
 		s := NewSpinner(&buf, "Initial message")
 
 		s.Start()
@@ -424,6 +575,7 @@ func TestSpinner_UpdateMessage(t *testing.T) {
 
 	t.Run("can update message before start", func(t *testing.T) {
 		var buf bytes.Buffer
+		forceTerminal(t)
 		s := NewSpinner(&buf, "Initial")
 
 		// Update before start - should not panic
@@ -441,6 +593,7 @@ func TestSpinner_UpdateMessage(t *testing.T) {
 
 	t.Run("can update message after stop", func(t *testing.T) {
 		var buf bytes.Buffer
+		forceTerminal(t)
 		s := NewSpinner(&buf, "Initial")
 
 		s.Start()
@@ -455,6 +608,7 @@ func TestSpinner_UpdateMessage(t *testing.T) {
 func TestSpinner_OutputFormat(t *testing.T) {
 	t.Run("clears line on stop", func(t *testing.T) {
 		var buf bytes.Buffer
+		forceTerminal(t)
 		s := NewSpinner(&buf, "Test")
 
 		s.Start()
@@ -484,6 +638,7 @@ func TestSpinner_OutputFormat(t *testing.T) {
 
 	t.Run("uses spinner frames", func(t *testing.T) {
 		var buf bytes.Buffer
+		forceTerminal(t)
 		s := NewSpinner(&buf, "Loading")
 
 		s.Start()
