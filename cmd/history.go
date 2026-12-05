@@ -570,6 +570,13 @@ func escapeMarkdown(s string) string {
 // run replaced by one "-" in a report name.
 var reservedFilenameRun = regexp.MustCompile(`[/\\.<>:"|?*\x00-\x1f]+`)
 
+// reservedDeviceStem matches a stem Windows reserves as a device name (CON, PRN,
+// AUX, NUL, COM0-COM9, LPT0-LPT9 and the superscript-digit COM/LPT forms),
+// case-insensitively. Windows reserves the name whatever extension follows it,
+// so aux.md is as invalid as aux, and ignores trailing spaces before it, so
+// "aux .md" is too.
+var reservedDeviceStem = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *$`)
+
 // outputMarkdown writes history to a markdown file in History/ directory
 func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string) error {
 	// Create History/ directory
@@ -580,12 +587,17 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 
 	// Generate filename from path. Each run of path separators, dots and the
 	// characters Windows forbids in a filename becomes one "-",
-	// so a drive-letter target such as C:\repo\cmd yields C-repo-cmd.md.
+	// so a drive-letter target such as C:\repo\cmd yields C-repo-cmd.md. A stem
+	// that is exactly a Windows reserved device name gains a "-history" suffix,
+	// so a target of aux yields aux-history.md rather than the device aux.md.
 	filename := strings.ReplaceAll(targetPath, ", ", "_")
 	filename = reservedFilenameRun.ReplaceAllString(filename, "-")
 	filename = strings.Trim(filename, "-")
 	if filename == "" {
 		filename = "history"
+	}
+	if reservedDeviceStem.MatchString(filename) {
+		filename += "-history"
 	}
 	filename = filename + ".md"
 	fullPath := filepath.Join(historyDir, filename)
