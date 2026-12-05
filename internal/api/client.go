@@ -206,6 +206,18 @@ func NewClientWithGraphQL(gql GraphQLClient) *Client {
 	return &Client{gql: gql}
 }
 
+// NewRESTClient creates a go-gh REST client resolved from the gh environment,
+// as api.DefaultRESTClient does, but with RequestTimeout applied so a stalled
+// REST call fails instead of hanging the command (#973).
+func NewRESTClient() (*api.RESTClient, error) {
+	return api.NewRESTClient(restClientOptions())
+}
+
+// restClientOptions returns the options NewRESTClient builds its client with.
+func restClientOptions() api.ClientOptions {
+	return api.ClientOptions{Timeout: RequestTimeout}
+}
+
 // rawResponseLimit is the largest raw GraphQL response body DoRawBody accepts.
 const rawResponseLimit = 10 * 1024 * 1024 // 10 MB
 

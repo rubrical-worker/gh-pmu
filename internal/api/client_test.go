@@ -40,6 +40,14 @@ func TestNewClientWithOptions_RawClientUsesRequestTimeout(t *testing.T) {
 	}
 }
 
+// The REST clients the commands build carry the same finite timeout as the
+// GraphQL clients (#973).
+func TestRESTClientOptions_UseRequestTimeout(t *testing.T) {
+	if got := restClientOptions().Timeout; got != RequestTimeout {
+		t.Errorf("expected the REST client timeout to be %v, got %v", RequestTimeout, got)
+	}
+}
+
 // hangingServer starts a test server that accepts every request and never
 // responds, and counts the requests it received. The handler is released when
 // the client gives up or the test ends.
