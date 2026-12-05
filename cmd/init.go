@@ -684,6 +684,10 @@ func writeConfig(dir string, cfg *InitConfig) error {
 	return nil
 }
 
+// initWarnOut receives writeConfigWithMetadata's non-fatal warnings; tests
+// replace it to capture them.
+var initWarnOut io.Writer = os.Stderr
+
 // writeConfigWithMetadata writes the configuration with project metadata.
 func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetadata) error {
 	// Safety check: prevent accidental writes to repo root during tests
@@ -794,9 +798,11 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 
 	// Keep the stored checksum in step with the file just written, as accept,
 	// field create and config do; otherwise config verify reports a MISMATCH
-	// after a re-init (#972).
+	// after a re-init (#972). A failure here warns rather than returns: the
+	// config is already written, and runInitPostCreate rolls back (deleting the
+	// new project) on any error from this function.
 	if err := integrity.UpdateChecksumForConfig(jsonPath); err != nil {
-		return fmt.Errorf("config was written but its checksum could not be updated: %w", err)
+		fmt.Fprintf(initWarnOut, "Warning: config was written but its checksum could not be updated: %v\n", err)
 	}
 
 	return nil

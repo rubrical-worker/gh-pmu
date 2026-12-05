@@ -331,6 +331,38 @@ func TestWriteConfigWithMetadata_UpdatesStoredChecksum(t *testing.T) {
 	}
 }
 
+// A checksum failure after the config is written must not fail the write:
+// runInitPostCreate rolls back (deleting the new project) on any error, which
+// would leave the written config pointing at a deleted project (#972).
+func TestWriteConfigWithMetadata_ChecksumFailure_WarnsWithoutFailing(t *testing.T) {
+	tmpDir := t.TempDir()
+	// A directory where the checksum file belongs makes the checksum write fail.
+	if err := os.Mkdir(filepath.Join(tmpDir, integrity.ChecksumFileName), 0755); err != nil {
+		t.Fatalf("Failed to create blocking directory: %v", err)
+	}
+	var warn bytes.Buffer
+	prev := initWarnOut
+	initWarnOut = &warn
+	t.Cleanup(func() { initWarnOut = prev })
+
+	cfg := &InitConfig{
+		ProjectOwner:  "owner",
+		ProjectNumber: 1,
+		Repositories:  []string{"owner/repo"},
+	}
+	metadata := &ProjectMetadata{ProjectID: "PVT_test123"}
+
+	if err := writeConfigWithMetadata(tmpDir, cfg, metadata); err != nil {
+		t.Fatalf("Expected a checksum failure not to fail the config write, got: %v", err)
+	}
+	if !strings.Contains(warn.String(), "checksum") {
+		t.Errorf("Expected a checksum warning, got: %q", warn.String())
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, config.ConfigFileName)); err != nil {
+		t.Errorf("Expected the config file to be written: %v", err)
+	}
+}
+
 func TestWriteConfigWithMetadata_EmptyMetadata(t *testing.T) {
 	tmpDir := t.TempDir()
 
