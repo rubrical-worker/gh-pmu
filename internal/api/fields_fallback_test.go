@@ -129,6 +129,36 @@ func TestGetProjectFields_Fallback_RefusesCacheForAnotherProject(t *testing.T) {
 	}
 }
 
+// A cache that records no project ID cannot be matched to the requested
+// project, so it is refused with 'gh pmu init' as the remedy (#990).
+func TestGetProjectFields_Fallback_RefusesCacheWithNoProjectID(t *testing.T) {
+	resetFieldsCacheWarningForTesting()
+	restore := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
+		return "", []ProjectField{{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT"}}, nil
+	})
+	defer restore()
+	restoreW := SetFieldsCacheWarningWriterForTesting(&bytes.Buffer{})
+	defer restoreW()
+
+	client := NewClientWithGraphQL(&queryMockClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			return errors.New("GraphQL: Something went wrong while executing your query")
+		},
+	})
+	fields, err := client.GetProjectFields("PVT_requested")
+
+	if err == nil {
+		t.Fatalf("expected a cache with no project ID to be refused; got %d cached fields", len(fields))
+	}
+	if !errors.Is(err, ErrFieldResolverUnavailable) {
+		t.Errorf("expected the resolver-unavailable sentinel to be kept; got: %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "records no project ID") || !strings.Contains(msg, "gh pmu init") || !strings.Contains(msg, "PVT_requested") {
+		t.Errorf("expected the error to say the cache records no project ID, name the requested project and suggest 'gh pmu init'; got: %v", err)
+	}
+}
+
 func TestRefreshCachedFields_RefreshedFieldsAreLive(t *testing.T) {
 	cached := []ProjectField{
 		{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT", FromCache: true},

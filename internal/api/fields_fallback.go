@@ -198,6 +198,11 @@ func loadCachedProjectFieldsOrError(projectID string, origErr error) ([]ProjectF
 			"ProjectV2 field resolver unavailable and no cached metadata in .gh-pmu.json — run 'gh pmu init' from a working environment or wait for GitHub to recover: %w",
 			errors.Join(ErrFieldResolverUnavailable, origErr))
 	}
+	if cachedProjectID == "" {
+		return nil, fmt.Errorf(
+			"ProjectV2 field resolver unavailable and the cached metadata in .gh-pmu.json records no project ID, so it cannot be matched to the requested project %q — run 'gh pmu init' from a working environment or wait for GitHub to recover: %w",
+			projectID, errors.Join(ErrFieldResolverUnavailable, origErr))
+	}
 	if cachedProjectID != projectID {
 		return nil, fmt.Errorf(
 			"ProjectV2 field resolver unavailable and the cached metadata in .gh-pmu.json belongs to project %q, not the requested project %q — wait for GitHub to recover: %w",
