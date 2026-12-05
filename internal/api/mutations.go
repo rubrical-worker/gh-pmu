@@ -2365,11 +2365,7 @@ func parseBatchAddResponse(output []byte, issueIDs []string) ([]BatchAddResult, 
 				ID string `json:"id"`
 			} `json:"item"`
 		} `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-			// Segments may be strings (aliases) or integers (list indices) (#861).
-			Path []interface{} `json:"path"`
-		} `json:"errors"`
+		Errors []batchGraphQLError `json:"errors"`
 	}
 
 	if err := json.Unmarshal(output, &response); err != nil {
@@ -2394,8 +2390,8 @@ func parseBatchAddResponse(output []byte, issueIDs []string) ([]BatchAddResult, 
 			if node := response.Data[alias]; node != nil && node.Item.ID != "" {
 				result.ItemID = node.Item.ID
 				result.Success = true
-			} else if len(response.Errors) > 0 {
-				result.Error = response.Errors[0].Message
+			} else if msg, ok := requestLevelError(response.Errors); ok {
+				result.Error = msg
 			} else {
 				result.Error = "no project item returned"
 			}

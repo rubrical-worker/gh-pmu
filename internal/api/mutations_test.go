@@ -3965,6 +3965,25 @@ func TestParseBatchAddResponse_MissingItemWithoutAliasError(t *testing.T) {
 	}
 }
 
+// #949: an add alias with neither data nor its own error reports
+// "no project item returned", not a sibling alias's path-scoped error.
+func TestParseBatchAddResponse_SiblingPathErrorNotInherited(t *testing.T) {
+	output := []byte(`{
+		"data": {"a0": null},
+		"errors": [{"message": "Could not resolve to a node", "path": ["a0"]}]
+	}`)
+	results, err := parseBatchAddResponse(output, []string{"I_a", "I_b"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if results[0].Success || results[0].Error != "Could not resolve to a node" {
+		t.Errorf("a0 = %+v, want failure with its own path-scoped error", results[0])
+	}
+	if results[1].Success || results[1].Error != "no project item returned" {
+		t.Errorf("a1 = %+v, want failure %q, not a0's message", results[1], "no project item returned")
+	}
+}
+
 // #945: batched addSubIssue.
 
 func TestBuildBatchAddSubIssuesRequest_Structure(t *testing.T) {
