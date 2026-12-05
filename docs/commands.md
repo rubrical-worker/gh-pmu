@@ -339,11 +339,21 @@ gh pmu move 42 --status done --recursive --yes
 
 # Specify repository
 gh pmu move 42 --status done --repo owner/other-repo
+
+# Clear a field, leaving it unset (🆕 unique)
+gh pmu move 42 --clear status
+
+# Clear fields on several issues; repeat --clear or comma-separate names
+gh pmu move 42 43 --clear status,priority --yes
+
+# Preview a clear without applying it
+gh pmu move 42 --clear status --dry-run
 ```
 
 **Flags unique to gh-pmu:**
 | Flag | Purpose |
 |------|---------|
+| `--clear` | Unset a project field (config alias, field name, or `branch`); repeatable |
 | `--recursive` | Apply changes to all sub-issues |
 | `--dry-run` | Preview what would change |
 | `--depth` | Limit recursion depth (default 10) |
@@ -352,6 +362,12 @@ gh pmu move 42 --status done --repo owner/other-repo
 **Label automation:**
 - `--branch` adds the `assigned` label to issues (auto-created if missing)
 - `--backlog` removes the `assigned` label from open issues
+
+**Clearing fields:**
+- `--clear` resolves project, item, and field IDs once for the whole call and sends `clearProjectV2ItemFieldValue` per issue
+- Clearing a field the same call also sets (`--clear status` with `--status`, or with `--backlog`, which sets Status) is refused; run the clear and the set as two calls
+- A field the project shows from an organization issue field is written through the issue, not the project item, so `--clear` refuses it and changes nothing
+- `--clear branch` does not change the `assigned` label; use `--backlog` to return an issue to backlog
 
 **Output:**
 ```

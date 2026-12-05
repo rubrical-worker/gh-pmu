@@ -3885,6 +3885,36 @@ func TestRunMoveWithDeps_ClearAndSetDifferentFieldsIsAllowed(t *testing.T) {
 	}
 }
 
+func TestRunMoveWithDeps_ClearDryRunReportsWithoutChanging(t *testing.T) {
+	for _, args := range [][]string{{"1"}, {"1", "2"}} {
+		t.Run(strings.Join(args, ","), func(t *testing.T) {
+			mock := newMultiIssueClearMock()
+			cmd := &cobra.Command{}
+			buf := new(bytes.Buffer)
+			cmd.SetOut(buf)
+
+			err := runMoveWithDeps(cmd, args, &moveOptions{clear: []string{"status"}, dryRun: true}, testMoveConfig(), mock)
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			out := buf.String()
+			if !strings.Contains(out, "Dry run - no changes will be made") || !strings.Contains(out, "* Status -> (cleared)") {
+				t.Errorf("dry run should report the clear, got:\n%s", out)
+			}
+			if len(mock.clearCalls) != 0 || len(mock.fieldUpdates) != 0 || mock.batchUpdateCalls != 0 {
+				t.Errorf("dry run must change nothing, got clears %+v updates %+v", mock.clearCalls, mock.fieldUpdates)
+			}
+		})
+	}
+}
+
+func TestMoveCommand_HelpHasClearExample(t *testing.T) {
+	cmd := newMoveCommand()
+	if !strings.Contains(cmd.Example, "gh pmu move 42 --clear status") {
+		t.Errorf("move --help should show a --clear example, got:\n%s", cmd.Example)
+	}
+}
+
 func TestValidateMoveFlags_ClearAloneIsEnough(t *testing.T) {
 	if err := validateMoveFlags(&moveOptions{clear: []string{"status"}}); err != nil {
 		t.Errorf("--clear alone should be accepted, got: %v", err)

@@ -60,6 +60,12 @@ that are already in the configured project.
 Field values are resolved through config aliases, so you can use
 shorthand values like "in_progress" which will be mapped to "In Progress".
 
+Use --clear to unset a project field, such as status. It takes a config
+field alias, a project field name, or "branch". A field the call also sets
+(for example --clear status with --status) is refused; run the two as
+separate calls. A field the project shows from an organization issue
+field cannot be cleared here.
+
 Use --recursive to update all sub-issues as well. This will traverse
 the issue tree and apply the same changes to all descendants.`,
 		Example: `  # Move a single issue to "In Progress"
@@ -79,6 +85,15 @@ the issue tree and apply the same changes to all descendants.`,
 
   # Return an issue to backlog (clears branch field)
   gh pmu move 42 --backlog
+
+  # Clear a field, such as Status, leaving it unset
+  gh pmu move 42 --clear status
+
+  # Clear fields on several issues (repeat --clear or comma-separate names)
+  gh pmu move 42 43 --clear status,priority --yes
+
+  # Preview a clear without applying it
+  gh pmu move 42 --clear status --dry-run
 
   # Recursively update an epic and all its sub-issues
   gh pmu move 10 --status in_progress --recursive
