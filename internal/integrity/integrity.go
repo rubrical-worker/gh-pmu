@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -439,7 +440,9 @@ func diffMaps(prefix string, local, committed map[string]interface{}, changes *[
 
 		if localIsMap && committedIsMap {
 			diffMaps(fullKey, localMap, committedMap, changes)
-		} else if fmt.Sprintf("%v", localVal) != fmt.Sprintf("%v", committedVal) {
+		} else if !reflect.DeepEqual(localVal, committedVal) {
+			// DeepEqual, not fmt "%v": "%v" prints the string "1" and the
+			// number 1 alike, hiding a type change (#984).
 			*changes = append(*changes, fmt.Sprintf("Changed: %s", fullKey))
 		}
 	}

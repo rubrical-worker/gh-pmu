@@ -915,3 +915,46 @@ func TestDiffJSON_ChangesAreSortedLexicographically(t *testing.T) {
 		}
 	}
 }
+
+// #984: leaf values were compared with fmt.Sprintf("%v"), which prints the
+// string "1" and the number 1 alike, so a type change went unreported.
+func TestDiffJSON_StringToNumberTypeChange_ReportedAsChanged(t *testing.T) {
+	local := []byte(`{"project":{"number":"1"}}`)
+	committed := []byte(`{"project":{"number":1}}`)
+
+	changes, _, _ := diffJSON(local, committed)
+
+	want := []string{"Changed: project.number"}
+	if strings.Join(changes, "|") != strings.Join(want, "|") {
+		t.Errorf("Expected %v for a number-to-string change, got %v", want, changes)
+	}
+}
+
+// #984 regression: several differing keys, one of which changes type from the
+// number 1 to the string "1". Every comparison must return the identical list,
+// and that list must name the type-changed key.
+func TestDiffJSON_SeveralChangesIncludingTypeChange_StableAndComplete(t *testing.T) {
+	committed := []byte(`{"project":{"owner":"old","number":1},"zeta":true,"alpha":"a","removed":1}`)
+	local := []byte(`{"project":{"owner":"new","number":"1"},"zeta":false,"alpha":"b","added":1}`)
+
+	want := []string{
+		"Added: added",
+		"Changed: alpha",
+		"Changed: project.number",
+		"Changed: project.owner",
+		"Changed: zeta",
+		"Removed: removed",
+	}
+
+	first, _, _ := diffJSON(local, committed)
+	if strings.Join(first, "|") != strings.Join(want, "|") {
+		t.Fatalf("Expected change list %v, got %v", want, first)
+	}
+
+	for i := 0; i < 20; i++ {
+		again, _, _ := diffJSON(local, committed)
+		if strings.Join(again, "|") != strings.Join(first, "|") {
+			t.Fatalf("run %d returned %v, first run returned %v", i, again, first)
+		}
+	}
+}
