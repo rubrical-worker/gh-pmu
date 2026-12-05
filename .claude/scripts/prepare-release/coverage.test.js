@@ -4,6 +4,7 @@
 // @subject .claude/scripts/prepare-release/coverage.js
 // @subject .claude/commands/prepare-release.md
 // @subject framework-config.json
+// @subject .github/workflows/ci.yml
 
 const { test } = require('node:test');
 const assert = require('node:assert');
@@ -35,6 +36,66 @@ test('coverage.js defines its threshold exactly once, as the exported COVERAGE_T
     const definitions = source.match(/\w*threshold\w*\s*[:=]\s*\d+(?:\.\d+)?/gi) || [];
     assert.deepStrictEqual(definitions, [`COVERAGE_THRESHOLD = ${coverage.COVERAGE_THRESHOLD}`],
         `expected one numeric threshold definition in coverage.js; found ${JSON.stringify(definitions)}`);
+});
+
+// A name containing "threshold" given a number: `X_THRESHOLD = 70`,
+// `THRESHOLD=15`, `threshold: 80`. Kept to ERE so git grep runs it as is.
+const THRESHOLD_DEFINITION = '[A-Za-z0-9_]*threshold[A-Za-z0-9_]*[[:space:]]*[:=][[:space:]]*[0-9]';
+const SCANNED = ['*.js', '*.json', '*.md', '*.yml', '*.yaml'];
+// Threshold definitions in tracked files that are not about coverage. A new
+// unrelated threshold elsewhere fails the scan below; add it here with a reason.
+const NOT_COVERAGE = [
+    { file: 'PRD/Implemented/PRD-Microsprint-Workflows.md', name: 'stale_threshold_hours', why: 'Microsprint staleness, in hours.' },
+    { file: 'Proposal/ParkingLot/PROPOSAL-MCP-Server.md', name: 'preflight_threshold', why: 'MCP preflight failure count.' }
+];
+const CI = '.github/workflows/ci.yml';
+const CI_STEP = 'Check coverage threshold';
+
+function gitGrep(extraArgs) {
+    const run = spawnSync('git', ['grep', ...extraArgs, '-I', '-n', '-i', '-E', THRESHOLD_DEFINITION, '--', ...SCANNED],
+        { cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000 });
+    // git grep exits 1 when nothing matches; anything else is a failure.
+    assert.ok(run.status === 0 || run.status === 1, `git grep failed (${run.status}): ${run.stderr}`);
+    // A CRLF working-tree file leaves a \r on its matched line.
+    return run.stdout.split('\n').filter(Boolean).map((l) => {
+        const m = /^([^:]+):(\d+):([^\r]*)/.exec(l);
+        return { file: m[1], line: Number(m[2]), text: m[3] };
+    });
+}
+
+// The line range of ci.yml's "Check coverage threshold" step, 1-based.
+function ciStepRange() {
+    const lines = fs.readFileSync(path.join(REPO_ROOT, CI), 'utf8').split(/\r?\n/);
+    const start = lines.findIndex((l) => new RegExp(`^\\s*- name:\\s*${CI_STEP}\\s*$`).test(l));
+    assert.ok(start >= 0, `${CI} has no "${CI_STEP}" step`);
+    let end = lines.findIndex((l, i) => i > start && /^\s*- (name|uses):/.test(l));
+    if (end < 0) end = lines.length;
+    return { first: start + 1, last: end };
+}
+
+test('the only coverage-threshold definitions are coverage.js COVERAGE_THRESHOLD and ci.yml\'s per-push floor', () => {
+    // Working-tree files, then tracked files a sparse checkout left off disk
+    // (read from the index), so the scan covers every tracked file.
+    const onDisk = gitGrep([]);
+    const offDisk = gitGrep(['--cached']).filter((h) => !fs.existsSync(path.join(REPO_ROOT, h.file)));
+    const hits = [...onDisk, ...offDisk]
+        .filter((h) => h.file !== THIS_FILE)
+        .filter((h) => !NOT_COVERAGE.some((n) => n.file === h.file && h.text.includes(n.name)));
+
+    const step = ciStepRange();
+    const isRelease = (h) => h.file === '.claude/scripts/prepare-release/coverage.js'
+        && /\bCOVERAGE_THRESHOLD\s*=\s*\d/.test(h.text);
+    const isCiFloor = (h) => h.file === CI && h.line > step.first && h.line <= step.last
+        && /\bTHRESHOLD=\d/.test(h.text);
+    const describe = (h) => `${h.file}:${h.line}: ${h.text.trim()}`;
+
+    assert.strictEqual(hits.filter(isRelease).length, 1,
+        `expected one release-gate COVERAGE_THRESHOLD definition in coverage.js; found:\n${hits.map(describe).join('\n')}`);
+    assert.strictEqual(hits.filter(isCiFloor).length, 1,
+        `expected one THRESHOLD in ${CI}'s "${CI_STEP}" step, the separate per-push CI gate; found:\n${hits.map(describe).join('\n')}`);
+    const stray = hits.filter((h) => !isRelease(h) && !isCiFloor(h));
+    assert.deepStrictEqual(stray.map(describe), [],
+        `coverage thresholds are defined only by coverage.js COVERAGE_THRESHOLD (the release gate) and ${CI}'s "${CI_STEP}" step (the separate per-push gate); found another`);
 });
 
 test('evaluateCoverage passes at the threshold and fails just below it', () => {
