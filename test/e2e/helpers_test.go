@@ -18,6 +18,9 @@ import (
 
 // CommandResult holds the result of running a command
 type CommandResult struct {
+	// Args are the gh pmu arguments that produced this result, so a failed
+	// assertion can name the command.
+	Args     []string
 	Stdout   string
 	Stderr   string
 	ExitCode int
@@ -55,6 +58,7 @@ func runPMU(t *testing.T, workDir string, args ...string) *CommandResult {
 	err := o.Err
 
 	result := &CommandResult{
+		Args:     append([]string(nil), args...),
 		Stdout:   stdout.String(),
 		Stderr:   stderr.String(),
 		ExitCode: 0,
@@ -457,5 +461,13 @@ func TestAssertHasLabelWith_GivesUpAfterFiveAttemptsReportingLastLabels(t *testi
 		if !strings.Contains(msg, want) {
 			t.Errorf("failure message missing %q: %s", want, msg)
 		}
+	}
+}
+
+func TestRunPMU_RecordsCommandArgs(t *testing.T) {
+	result := runPMU(t, t.TempDir(), "--help")
+
+	if strings.Join(result.Args, " ") != "--help" {
+		t.Errorf("want Args [--help], got %q", result.Args)
 	}
 }
