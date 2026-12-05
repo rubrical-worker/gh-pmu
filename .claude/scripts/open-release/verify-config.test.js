@@ -105,3 +105,25 @@ test('a gate suite in framework-config.json matches this file and runs it with n
     assert.strictEqual(registered.length, 1,
         `expected one gate suite matching ${THIS_FILE} with full "${RUN_COMMAND}"; found ${registered.length}`);
 });
+
+// The `test` job's steps, each as its raw text, read without a YAML parser:
+// the job runs from its `  test:` line to the next two-space-indented key.
+function ciTestJobSteps() {
+    const ci = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+    const lines = ci.split(/\r?\n/);
+    const start = lines.findIndex((l) => l === '  test:');
+    assert.notStrictEqual(start, -1, 'ci.yml has no top-level `test` job');
+    let end = lines.findIndex((l, i) => i > start && /^ {2}[A-Za-z0-9_-]+:/.test(l));
+    if (end === -1) end = lines.length;
+    const job = lines.slice(start, end).join('\n');
+    return { job, steps: job.split(/\n(?= {6}- )/) };
+}
+
+test('the CI test job runs this file with node --test on every matrix OS', () => {
+    const { job, steps } = ciTestJobSteps();
+    assert.match(job, /os: \[ubuntu-latest, macos-latest, windows-latest\]/,
+        'the test job matrix should cover ubuntu, macOS and Windows');
+    const step = steps.find((s) => s.split('\n').some((l) => l.trim() === `run: ${RUN_COMMAND}`));
+    assert.ok(step, `no step in ci.yml's test job runs "${RUN_COMMAND}"`);
+    assert.doesNotMatch(step, /^\s+if:/m, 'the step must not be limited to some OSes by an `if:`');
+});
