@@ -252,18 +252,45 @@ func getIssueLabels(t *testing.T, issueNum int) []string {
 	return strings.Split(labelsStr, "\n")
 }
 
-// assertHasLabel verifies an issue has a specific label.
-// Fails the test if the label is not found.
+// Label reads retry on the same schedule as waitForProjectSync: GitHub
+// applies labels with eventual consistency, so one just written can be missed.
+const (
+	labelReadAttempts = 5
+	labelReadInterval = 2 * time.Second
+)
+
+// assertHasLabel verifies an issue has a specific label, re-reading it up to
+// labelReadAttempts times. Every read goes through getIssueLabels and so
+// runGH, which keeps retries paced by the shared limiter (#920).
+// Fails the test if the label is still not found.
 func assertHasLabel(t *testing.T, issueNum int, expectedLabel string) {
 	t.Helper()
 
-	labels := getIssueLabels(t, issueNum)
-	for _, label := range labels {
-		if label == expectedLabel {
-			return
+	assertHasLabelWith(t, issueNum, expectedLabel,
+		func() []string { return getIssueLabels(t, issueNum) },
+		time.Sleep)
+}
+
+// assertHasLabelWith is assertHasLabel with its label reader and sleep
+// injected. It returns on the first read that has expectedLabel, and on
+// failure reports the last labels seen and how many reads were made.
+func assertHasLabelWith(t testing.TB, issueNum int, expectedLabel string, read func() []string, sleep func(time.Duration)) {
+	t.Helper()
+
+	var labels []string
+	for attempt := 1; attempt <= labelReadAttempts; attempt++ {
+		labels = read()
+		for _, label := range labels {
+			if label == expectedLabel {
+				return
+			}
+		}
+		if attempt < labelReadAttempts {
+			sleep(labelReadInterval)
 		}
 	}
-	t.Errorf("Issue #%d missing expected label %q, has: %v", issueNum, expectedLabel, labels)
+	t.Errorf("Issue #%d missing expected label %q after %d attempts, last seen: %v",
+		issueNum, expectedLabel, labelReadAttempts, labels)
 }
 
 // extractProjectNumber parses a project number from init command output.
@@ -355,5 +382,80 @@ func assignIssueToBranch(t *testing.T, cfg *TestConfig, issueNum int) {
 	result := runPMU(t, cfg.Dir, "move", fmt.Sprintf("%d", issueNum), "--branch", "current")
 	if result.ExitCode != 0 {
 		t.Fatalf("Failed to assign issue #%d to branch: %s\nStderr: %s", issueNum, result.Stdout, result.Stderr)
+	}
+}
+
+// recordingTB captures Errorf calls so an assertion helper's failure path can
+// be tested without failing the enclosing test.
+type recordingTB struct {
+	testing.TB
+	errors []string
+}
+
+func (r *recordingTB) Helper() {}
+
+func (r *recordingTB) Errorf(format string, args ...any) {
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+
+// labelReads returns a reader that yields each label set in turn, repeating
+// the last one, and counts how many times it was called.
+func labelReads(sets ...[]string) (func() []string, *int) {
+	calls := 0
+	return func() []string {
+		i := calls
+		if i >= len(sets) {
+			i = len(sets) - 1
+		}
+		calls++
+		return sets[i]
+	}, &calls
+}
+
+func TestAssertHasLabelWith_ReturnsOnFirstMatchWithoutSleeping(t *testing.T) {
+	rec := &recordingTB{TB: t}
+	read, calls := labelReads([]string{"bug", "epic"})
+	var sleeps []time.Duration
+
+	assertHasLabelWith(rec, 7, "epic", read, func(d time.Duration) { sleeps = append(sleeps, d) })
+
+	if len(rec.errors) != 0 || *calls != 1 || len(sleeps) != 0 {
+		t.Errorf("want 1 read, no sleep, no error; got reads=%d sleeps=%v errors=%v", *calls, sleeps, rec.errors)
+	}
+}
+
+func TestAssertHasLabelWith_RetriesUntilLabelAppears(t *testing.T) {
+	rec := &recordingTB{TB: t}
+	read, calls := labelReads([]string{}, []string{"bug"}, []string{"bug", "story"})
+	var sleeps []time.Duration
+
+	assertHasLabelWith(rec, 7, "story", read, func(d time.Duration) { sleeps = append(sleeps, d) })
+
+	if len(rec.errors) != 0 || *calls != 3 {
+		t.Errorf("want success on the third read; got reads=%d errors=%v", *calls, rec.errors)
+	}
+	if len(sleeps) != 2 || sleeps[0] != 2*time.Second || sleeps[1] != 2*time.Second {
+		t.Errorf("want two 2s sleeps between three reads, got %v", sleeps)
+	}
+}
+
+func TestAssertHasLabelWith_GivesUpAfterFiveAttemptsReportingLastLabels(t *testing.T) {
+	rec := &recordingTB{TB: t}
+	read, calls := labelReads([]string{}, []string{"bug"}, []string{"bug", "branch"})
+	var sleeps []time.Duration
+
+	assertHasLabelWith(rec, 42, "epic", read, func(d time.Duration) { sleeps = append(sleeps, d) })
+
+	if *calls != 5 || len(sleeps) != 4 {
+		t.Errorf("want 5 reads and 4 sleeps, got reads=%d sleeps=%d", *calls, len(sleeps))
+	}
+	if len(rec.errors) != 1 {
+		t.Fatalf("want exactly one failure, got %v", rec.errors)
+	}
+	msg := rec.errors[0]
+	for _, want := range []string{"#42", `"epic"`, "[bug branch]", "5 attempts"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("failure message missing %q: %s", want, msg)
+		}
 	}
 }
