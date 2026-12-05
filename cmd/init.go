@@ -799,7 +799,7 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 	// config is already written, and runInitPostCreate rolls back (deleting the
 	// new project) on any error from this function.
 	if err := integrity.UpdateChecksumForConfig(jsonPath); err != nil {
-		fmt.Fprintf(warn,"Warning: config was written but its checksum could not be updated: %v\n", err)
+		fmt.Fprintf(warn, "Warning: config was written but its checksum could not be updated: %v\n", err)
 	}
 
 	return nil
