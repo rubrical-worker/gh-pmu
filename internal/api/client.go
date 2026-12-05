@@ -192,6 +192,9 @@ func NewClientWithGraphQL(gql GraphQLClient) *Client {
 	return &Client{gql: gql}
 }
 
+// rawResponseLimit is the largest raw GraphQL response body DoRawBody accepts.
+const rawResponseLimit = 10 * 1024 * 1024 // 10 MB
+
 // httpRawGraphQL implements RawGraphQLDoer using go-gh's HTTP client.
 type httpRawGraphQL struct {
 	httpClient *http.Client
@@ -236,7 +239,9 @@ func (h *httpRawGraphQL) DoRawBody(body []byte, headers map[string]string) ([]by
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024)) // 10MB limit
+	// Read one byte past the limit so an oversized response is detected rather
+	// than silently truncated into a JSON parse error (#991).
+	data, err := io.ReadAll(io.LimitReader(resp.Body, rawResponseLimit+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read GraphQL response: %w", err)
 	}
@@ -247,6 +252,12 @@ func (h *httpRawGraphQL) DoRawBody(body []byte, headers map[string]string) ([]by
 	requestID := resp.Header.Get("X-Github-Request-Id")
 	if resp.StatusCode != http.StatusOK {
 		return nil, &rawHTTPError{statusCode: resp.StatusCode, requestID: requestID, body: string(data)}
+	}
+	if len(data) > rawResponseLimit {
+		if requestID == "" {
+			requestID = "none"
+		}
+		return nil, fmt.Errorf("GraphQL response exceeds the %d-byte limit (status %d, X-Github-Request-Id %s)", rawResponseLimit, resp.StatusCode, requestID)
 	}
 	if !json.Valid(data) {
 		return nil, newUndecodableResponseError(resp.StatusCode, requestID, data)
