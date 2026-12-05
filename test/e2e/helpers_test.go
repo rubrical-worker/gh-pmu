@@ -402,7 +402,11 @@ func parseInitFailureTrailer(stderr string) (fields map[string]string, ok bool) 
 }
 
 // projectNotFoundMarker is the GraphQL error gh prints for a project number
-// the owner does not have.
+// the owner does not have. Recorded from gh version 2.82.0 (2025-10-15):
+//
+//	$ gh project view 99999 --owner rubrical-worker
+//	GraphQL: Could not resolve to a ProjectV2 with the number 99999. (user.projectV2)
+//	(stderr, exit status 1)
 const projectNotFoundMarker = "Could not resolve to a ProjectV2"
 
 // projectExists reports whether project number exists under f's owner. An
@@ -658,9 +662,10 @@ func TestParseInitFailureTrailer_ReportsNoTrailer(t *testing.T) {
 }
 
 func TestClassifyProjectView_NotFoundIsAbsent(t *testing.T) {
-	exists, err := classifyProjectView(nil,
-		[]byte("GraphQL: Could not resolve to a ProjectV2 with the number 99999. (user.projectV2)\n"),
-		errors.New("exit status 1"))
+	// Recorded stderr of `gh project view 99999 --owner rubrical-worker`,
+	// gh version 2.82.0 (2025-10-15), which exited with status 1.
+	recordedStderr := "GraphQL: Could not resolve to a ProjectV2 with the number 99999. (user.projectV2)\n"
+	exists, err := classifyProjectView(nil, []byte(recordedStderr), errors.New("exit status 1"))
 	if exists || err != nil {
 		t.Errorf("want (false, nil), got (%v, %v)", exists, err)
 	}
