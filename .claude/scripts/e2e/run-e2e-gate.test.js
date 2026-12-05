@@ -302,3 +302,92 @@ for (const file of GATE_CALLERS) {
         assert.match(section, /JSON once it exits/, `${file}: does not say to read the JSON once the gate exits`);
     });
 }
+
+// #986: the coverage merge used `go tool cover -merge`, which is not a flag of
+// `go tool cover`, so the merge always failed. processCoverage is run with a
+// recording spawn; the merged profile is written by concatenation and read
+// back through `go tool cover -func`, which merges duplicate blocks.
+const os = require('node:os');
+const { spawnSync } = require('node:child_process');
+const { processCoverage, mergeCoverageProfiles } = require('./run-e2e-gate');
+
+const UNIT_PROFILE = 'mode: set\nexample.com/m/a.go:2.19,2.30 1 1\nexample.com/m/a.go:2.44,2.52 1 0\n';
+const E2E_PROFILE = 'mode: set\nexample.com/m/a.go:2.19,2.30 1 0\nexample.com/m/a.go:2.44,2.52 1 1\n';
+
+function runProcessCoverage({ unitProfile }) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-gate-cov-'));
+    const files = {
+        coverDir: path.join(dir, 'covdata'),
+        e2eCoverageFile: path.join(dir, 'e2e-coverage.out'),
+        unitCoverageFile: path.join(dir, 'coverage.out'),
+        htmlReportFile: path.join(dir, 'coverage.html'),
+    };
+    if (unitProfile) fs.writeFileSync(files.unitCoverageFile, unitProfile);
+    const calls = [];
+    const spawn = (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (args[1] === 'covdata' && args[2] === 'textfmt') {
+            const out = args.find(a => a.startsWith('-o=')).slice(3);
+            fs.writeFileSync(out, E2E_PROFILE);
+        }
+        const func = args.some(a => a.startsWith('-func='));
+        return { status: 0, stdout: func ? 'example.com/m/a.go:2:\tA\t100.0%\ntotal:\t(statements)\t100.0%\n' : '', stderr: '' };
+    };
+    try {
+        const result = processCoverage({ ...files, cwd: dir, spawn });
+        const merged = fs.existsSync(files.unitCoverageFile) ? fs.readFileSync(files.unitCoverageFile, 'utf8') : null;
+        return { result, calls, merged };
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+test('the coverage merge invokes only commands the Go toolchain provides, never go tool cover -merge (#986)', () => {
+    const { calls } = runProcessCoverage({ unitProfile: UNIT_PROFILE });
+    assert.ok(calls.length > 0, 'processCoverage ran no command');
+    for (const call of calls) {
+        assert.ok(!call.includes('-merge'), `invoked ${call.join(' ')}`);
+        assert.deepStrictEqual(call.slice(0, 2), ['go', 'tool'], `not a go tool command: ${call.join(' ')}`);
+        assert.ok(['cover', 'covdata'].includes(call[2]), `unexpected go tool: ${call.join(' ')}`);
+    }
+});
+
+test('every go tool flag the coverage merge passes is one the installed Go toolchain lists (#986)', (t) => {
+    if (spawnSync('go', ['version'], { encoding: 'utf8' }).status !== 0) {
+        t.skip('go is not on PATH');
+        return;
+    }
+    const { calls } = runProcessCoverage({ unitProfile: UNIT_PROFILE });
+    for (const call of calls) {
+        const [, , tool, ...rest] = call;
+        // covdata takes a subcommand first; its flags are listed by `<sub> -help`.
+        const helpArgs = tool === 'covdata' ? ['tool', 'covdata', rest[0], '-help'] : ['tool', 'cover', '-help'];
+        const help = spawnSync('go', helpArgs, { encoding: 'utf8' });
+        const listed = new Set(`${help.stdout}${help.stderr}`.match(/^\s+-[\w.]+/gm).map(f => f.trim()));
+        const flags = rest.filter(a => a.startsWith('-')).map(a => a.split('=')[0]);
+        for (const flag of flags) {
+            assert.ok(listed.has(flag), `go ${helpArgs.join(' ')} does not list ${flag}`);
+        }
+    }
+});
+
+test('the merged profile carries one mode line and the unit and E2E blocks (#986)', () => {
+    const { merged, result } = runProcessCoverage({ unitProfile: UNIT_PROFILE });
+    assert.strictEqual((merged.match(/^mode:/gm) || []).length, 1, merged);
+    assert.strictEqual(merged.split('\n').filter(l => /\.go:/.test(l)).length, 4, merged);
+    assert.deepStrictEqual(result, { coverageMerged: true, coveragePercentage: 100 });
+});
+
+test('with no unit profile the E2E profile becomes coverage.out (#986)', () => {
+    const { merged, result } = runProcessCoverage({ unitProfile: null });
+    assert.strictEqual(merged, E2E_PROFILE);
+    assert.strictEqual(result.coverageMerged, true);
+});
+
+test('mergeCoverageProfiles keeps the first mode line and drops the rest (#986)', () => {
+    assert.strictEqual(
+        mergeCoverageProfiles([UNIT_PROFILE, E2E_PROFILE]),
+        'mode: set\n'
+            + 'example.com/m/a.go:2.19,2.30 1 1\nexample.com/m/a.go:2.44,2.52 1 0\n'
+            + 'example.com/m/a.go:2.19,2.30 1 0\nexample.com/m/a.go:2.44,2.52 1 1\n');
+});

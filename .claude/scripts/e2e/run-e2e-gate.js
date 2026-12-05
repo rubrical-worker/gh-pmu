@@ -3,7 +3,8 @@
  * run-e2e-gate.js - Run E2E tests and report results
  *
  * Runs E2E tests via `go test -tags=e2e` and reports pass/fail status.
- * Sets GOCOVERDIR for coverage collection and merges with unit test coverage.
+ * Sets GOCOVERDIR for coverage collection and merges with unit test coverage
+ * (go tool covdata textfmt, profile concatenation, go tool cover -func; #986).
  *
  * Run via: node .claude/scripts/e2e/run-e2e-gate.js
  *
@@ -379,72 +380,9 @@ function buildResult({ success, abort, output, testsPassed, testsFailed, testsSk
 
 function finishWithCoverage(success, abort, output, testsPassed, testsFailed, testsSkipped, totalTests, duration, coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile) {
 
-    // Process coverage data
-    let coveragePercentage = null;
-    let coverageMerged = false;
-
-    try {
-        // Convert E2E coverage to text format
-        const convertResult = spawnSync('go', [
-            'tool', 'covdata', 'textfmt',
-            '-i=' + coverDir,
-            '-o=' + e2eCoverageFile
-        ], {
-            encoding: 'utf8',
-            cwd: process.cwd(),
-            stdio: ['pipe', 'pipe', 'pipe']
-        });
-
-        if (convertResult.status === 0 && fs.existsSync(e2eCoverageFile)) {
-            // Check if unit coverage exists
-            if (fs.existsSync(unitCoverageFile)) {
-                // Merge E2E coverage with unit coverage
-                const mergeResult = spawnSync('go', [
-                    'tool', 'cover',
-                    '-merge',
-                    unitCoverageFile,
-                    e2eCoverageFile,
-                    '-o', unitCoverageFile
-                ], {
-                    encoding: 'utf8',
-                    cwd: process.cwd(),
-                    stdio: ['pipe', 'pipe', 'pipe']
-                });
-
-                if (mergeResult.status === 0) {
-                    coverageMerged = true;
-                }
-            } else {
-                // No unit coverage, use E2E coverage as base
-                fs.copyFileSync(e2eCoverageFile, unitCoverageFile);
-                coverageMerged = true;
-            }
-
-            // Calculate coverage percentage
-            coveragePercentage = calculateCoverage(unitCoverageFile);
-
-            // Regenerate HTML report
-            if (coverageMerged) {
-                spawnSync('go', [
-                    'tool', 'cover',
-                    '-html=' + unitCoverageFile,
-                    '-o', htmlReportFile
-                ], {
-                    encoding: 'utf8',
-                    cwd: process.cwd(),
-                    stdio: ['pipe', 'pipe', 'pipe']
-                });
-            }
-
-            // Clean up E2E-specific coverage file
-            if (fs.existsSync(e2eCoverageFile)) {
-                fs.unlinkSync(e2eCoverageFile);
-            }
-        }
-    } catch (coverErr) {
-        // Coverage processing failed, but tests may still have passed
-        process.stderr.write(`Coverage processing warning: ${coverErr.message}\n`);
-    }
+    const { coveragePercentage, coverageMerged } = processCoverage({
+        coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile, cwd: process.cwd(), spawn: spawnSync
+    });
 
     // Clean up temp coverage directory
     try {
@@ -465,31 +403,77 @@ function finishWithCoverage(success, abort, output, testsPassed, testsFailed, te
     }
 }
 
-function calculateCoverage(coverageFile) {
-    // Parse coverage.out file to calculate total coverage percentage
-    try {
-        const data = fs.readFileSync(coverageFile, 'utf8');
-        const lines = data.split('\n').filter(l => l && !l.startsWith('mode:'));
-
-        let covered = 0;
-        let total = 0;
-
-        for (const line of lines) {
-            // Format: file:startLine.startCol,endLine.endCol statements count
-            const match = line.match(/(\d+)\.(\d+),(\d+)\.(\d+) (\d+) (\d+)/);
-            if (match) {
-                const statements = parseInt(match[5]);
-                const count = parseInt(match[6]);
-                total += statements;
-                if (count > 0) covered += statements;
+/**
+ * Concatenate text coverage profiles into one (#986): the first profile's
+ * `mode:` line, then every block line of each profile. A block both profiles
+ * cover appears twice; `go tool cover` merges duplicate blocks when it reads
+ * the profile (sums counts, or ORs them in set mode). There is no
+ * `go tool cover -merge`, and `go tool covdata merge` reads only binary
+ * coverage directories, never the text profile `go test -coverprofile` writes.
+ */
+function mergeCoverageProfiles(profiles) {
+    let mode = null;
+    const blocks = [];
+    for (const profile of profiles) {
+        for (const line of profile.split(/\r?\n/)) {
+            if (!line) continue;
+            if (line.startsWith('mode:')) {
+                mode = mode || line;
+                continue;
             }
+            blocks.push(line);
         }
-
-        if (total === 0) return null;
-        return Math.round((covered / total) * 100 * 10) / 10;
-    } catch (err) {
-        return null;
     }
+    return [mode || 'mode: set', ...blocks].join('\n') + '\n';
+}
+
+/** The total statement coverage `go tool cover -func` prints, or null. */
+function parseFuncTotal(stdout) {
+    const match = /^total:\s+\(statements\)\s+([\d.]+)%/m.exec(stdout || '');
+    return match ? parseFloat(match[1]) : null;
+}
+
+/**
+ * Convert the E2E run's binary coverage (`go tool covdata textfmt`), merge it
+ * into the unit profile (mergeCoverageProfiles), read the total back through
+ * `go tool cover -func` and regenerate the HTML report with
+ * `go tool cover -html` (#986). `spawn` is spawnSync's signature, injected so
+ * tests can record the commands.
+ */
+function processCoverage({ coverDir, e2eCoverageFile, unitCoverageFile, htmlReportFile, cwd, spawn }) {
+    let coveragePercentage = null;
+    let coverageMerged = false;
+    const opts = { encoding: 'utf8', cwd, stdio: ['pipe', 'pipe', 'pipe'] };
+
+    try {
+        // Convert E2E coverage to text format
+        const convertResult = spawn('go', [
+            'tool', 'covdata', 'textfmt',
+            '-i=' + coverDir,
+            '-o=' + e2eCoverageFile
+        ], opts);
+
+        if (convertResult.status === 0 && fs.existsSync(e2eCoverageFile)) {
+            const profiles = [unitCoverageFile, e2eCoverageFile]
+                .filter(f => fs.existsSync(f))
+                .map(f => fs.readFileSync(f, 'utf8'));
+            fs.writeFileSync(unitCoverageFile, profiles.length === 1 ? profiles[0] : mergeCoverageProfiles(profiles));
+            coverageMerged = true;
+
+            const funcResult = spawn('go', ['tool', 'cover', '-func=' + unitCoverageFile], opts);
+            if (funcResult.status === 0) {
+                coveragePercentage = parseFuncTotal(funcResult.stdout);
+            }
+
+            spawn('go', ['tool', 'cover', '-html=' + unitCoverageFile, '-o', htmlReportFile], opts);
+
+            fs.unlinkSync(e2eCoverageFile);
+        }
+    } catch (coverErr) {
+        // Coverage processing failed, but tests may still have passed
+        process.stderr.write(`Coverage processing warning: ${coverErr.message}\n`);
+    }
+    return { coveragePercentage, coverageMerged };
 }
 
 function truncateOutput(output, maxLength) {
@@ -503,4 +487,4 @@ if (require.main === module) {
     main();
 }
 
-module.exports = { detectAbort, buildMessage, buildResult, buildErrorResult, processOutputChunk, createLineBuffer, createStdoutHandler, tallyTopLevel, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT };
+module.exports = { detectAbort, buildMessage, buildResult, buildErrorResult, processOutputChunk, createLineBuffer, createStdoutHandler, tallyTopLevel, countTestsRun, buildGoTestArgs, GO_TEST_TIMEOUT, processCoverage, mergeCoverageProfiles };
