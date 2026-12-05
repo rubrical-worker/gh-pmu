@@ -1508,8 +1508,8 @@ func TestGetProjectFields_ResolverUnavailableWrapsSentinel(t *testing.T) {
 	// "resolver crashed and we couldn't recover" from other failure modes.
 	// Cache loader is stubbed to "no cache" so the fallback path can't engage.
 	resetFieldsCacheWarningForTesting()
-	restore := SetCachedFieldsLoaderForTesting(func() ([]ProjectField, error) {
-		return nil, nil
+	restore := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
+		return "proj-id", nil, nil
 	})
 	defer restore()
 

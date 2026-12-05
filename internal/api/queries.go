@@ -153,7 +153,7 @@ func (c *Client) GetProjectFields(projectID string) ([]ProjectField, error) {
 		fields, pInfo, owner, err := c.getProjectFieldsPageWithOwner(projectID, cursor)
 		if err != nil {
 			if errors.Is(err, ErrFieldResolverUnavailable) && !fallbackOptions.NoCacheFallback {
-				cached, fallbackErr := loadCachedProjectFieldsOrError(err)
+				cached, fallbackErr := loadCachedProjectFieldsOrError(projectID, err)
 				if fallbackErr != nil {
 					return nil, fallbackErr
 				}
