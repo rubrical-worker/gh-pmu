@@ -441,8 +441,19 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("project.number is required")
 	}
 
+	if c.Project.Number < 0 {
+		return fmt.Errorf("project.number must be 1 or greater, got %d", c.Project.Number)
+	}
+
 	if len(c.Repositories) == 0 {
 		return fmt.Errorf("at least one repository is required")
+	}
+
+	for _, repo := range c.Repositories {
+		parts := strings.Split(repo, "/")
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return fmt.Errorf("invalid repository format %q: must be in owner/name form", repo)
+		}
 	}
 
 	return nil
