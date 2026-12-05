@@ -34,6 +34,21 @@ const E2E_COVERAGE_MAP = {
     view: ['test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
 };
 
+// Shared cmd/ sources (#1015): flat cmd/<stem>.go files that define no command
+// of their own. Every command runs through them, so a change to one selects
+// every mapped E2E test file and is never reported as an uncovered command.
+// analyze-e2e-impact.test.js derives the same set from the commands root.go
+// registers and fails when the two disagree.
+const SHARED_CMD_SOURCES = [
+    'assignee',
+    'fieldnames',
+    'integrity_check',
+    'partial_failures',
+    'repo_resolve',
+    'root',
+    'validation',
+];
+
 /**
  * The stem of a cmd/ Go source file (cmd/<stem>.go), or null for any other
  * path and for a Go test file: a unit test change does not change the binary
@@ -56,17 +71,32 @@ function commandForFile(file) {
         .find(name => base === name || base.startsWith(name + '_')) || null;
 }
 
+/** True when file is a shared cmd/ source (SHARED_CMD_SOURCES). */
+function isSharedCmdSource(file) {
+    return SHARED_CMD_SOURCES.includes(cmdSourceStem(file));
+}
+
 /** The E2E test files and commands the changed files select. */
 function selectImpactedTests(changedFiles) {
     const impactedTests = new Set();
     const changedCommands = new Set();
+    const changedSharedSources = new Set();
     for (const file of changedFiles) {
+        if (isSharedCmdSource(file)) {
+            changedSharedSources.add(cmdSourceStem(file));
+            Object.values(E2E_COVERAGE_MAP).flat().forEach(t => impactedTests.add(t));
+            continue;
+        }
         const name = commandForFile(file);
         if (!name) continue;
         changedCommands.add(name);
         E2E_COVERAGE_MAP[name].forEach(t => impactedTests.add(t));
     }
-    return { impactedTests: Array.from(impactedTests), changedCommands: Array.from(changedCommands) };
+    return {
+        impactedTests: Array.from(impactedTests),
+        changedCommands: Array.from(changedCommands),
+        changedSharedSources: Array.from(changedSharedSources),
+    };
 }
 
 function main() {
@@ -77,7 +107,7 @@ function main() {
         const changedFiles = getChangedFiles(baseRef);
 
         // Analyze which E2E tests are impacted
-        const { impactedTests, changedCommands } = selectImpactedTests(changedFiles);
+        const { impactedTests, changedCommands, changedSharedSources } = selectImpactedTests(changedFiles);
 
         // Check for new commands without tests
         const newCommandsWithoutTests = findNewCommandsWithoutTests(changedFiles);
@@ -86,13 +116,15 @@ function main() {
         const recommendation = generateRecommendation(
             impactedTests.length,
             newCommandsWithoutTests.length,
-            changedCommands
+            changedCommands,
+            changedSharedSources
         );
 
         const result = {
             success: true,
             impactedTests,
             changedCommands,
+            changedSharedSources,
             newCommandsWithoutTests,
             recommendation,
             data: {
@@ -145,7 +177,7 @@ function findNewCommandsWithoutTests(changedFiles) {
     const newCommands = [];
     for (const file of changedFiles) {
         const stem = cmdSourceStem(file);
-        if (!stem || commandForFile(file)) continue;
+        if (!stem || commandForFile(file) || isSharedCmdSource(file)) continue;
         if (!newCommands.includes(stem)) {
             newCommands.push(stem);
         }
@@ -153,7 +185,7 @@ function findNewCommandsWithoutTests(changedFiles) {
     return newCommands;
 }
 
-function generateRecommendation(impactedCount, newCommandsCount, changedCommands) {
+function generateRecommendation(impactedCount, newCommandsCount, changedCommands, changedSharedSources = []) {
     const parts = [];
 
     if (impactedCount === 0 && newCommandsCount === 0) {
@@ -161,8 +193,10 @@ function generateRecommendation(impactedCount, newCommandsCount, changedCommands
     }
 
     if (impactedCount > 0) {
-        const cmds = Array.from(changedCommands).join(', ');
-        parts.push(`Run E2E tests for ${impactedCount} impacted test file(s). Changed commands: ${cmds}.`);
+        const changed = [];
+        if (changedCommands.length > 0) changed.push(`Changed commands: ${changedCommands.join(', ')}.`);
+        if (changedSharedSources.length > 0) changed.push(`Changed shared cmd source(s): ${changedSharedSources.join(', ')}.`);
+        parts.push([`Run E2E tests for ${impactedCount} impacted test file(s).`, ...changed].join(' '));
     }
 
     if (newCommandsCount > 0) {
@@ -176,4 +210,4 @@ if (require.main === module) {
     main();
 }
 
-module.exports = { E2E_COVERAGE_MAP, commandForFile, selectImpactedTests, findNewCommandsWithoutTests };
+module.exports = { E2E_COVERAGE_MAP, SHARED_CMD_SOURCES, commandForFile, selectImpactedTests, findNewCommandsWithoutTests, generateRecommendation };

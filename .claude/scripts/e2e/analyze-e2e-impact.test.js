@@ -12,7 +12,7 @@ const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 
 // Requiring the analyzer must not run git: main() runs only as the entry point.
-const { E2E_COVERAGE_MAP, selectImpactedTests, findNewCommandsWithoutTests } = require('./analyze-e2e-impact');
+const { E2E_COVERAGE_MAP, SHARED_CMD_SOURCES, selectImpactedTests, findNewCommandsWithoutTests, generateRecommendation } = require('./analyze-e2e-impact');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const E2E_DIR = path.join(REPO_ROOT, 'test', 'e2e');
@@ -36,8 +36,44 @@ test('a changed cmd/<name>_<part>.go selects the command\'s E2E tests (#986)', (
 
 test('a file whose name only starts with a command name is not that command (#986)', () => {
     // fieldnames.go is not field.go or field_*.go
-    const { impactedTests } = selectImpactedTests(['cmd/fieldnames.go']);
-    assert.deepStrictEqual(impactedTests, []);
+    const { changedCommands } = selectImpactedTests(['cmd/fieldnames.go']);
+    assert.ok(!changedCommands.includes('field'), JSON.stringify(changedCommands));
+});
+
+test('a changed shared cmd source selects every mapped E2E test file and is not a command without coverage (#1015)', () => {
+    const { impactedTests, changedCommands } = selectImpactedTests(['cmd/root.go']);
+    assert.deepStrictEqual([...impactedTests].sort(), [...mappedTestFiles()].sort());
+    assert.deepStrictEqual(changedCommands, []);
+    assert.deepStrictEqual(findNewCommandsWithoutTests(['cmd/root.go', 'cmd/validation.go', 'cmd/assignee.go']), []);
+});
+
+test('a changed shared cmd source is reported as a shared source, and the recommendation names it (#1015)', () => {
+    const { impactedTests, changedCommands, changedSharedSources } = selectImpactedTests(['cmd/root.go', 'cmd/root.go']);
+    assert.deepStrictEqual(changedSharedSources, ['root']);
+    const recommendation = generateRecommendation(impactedTests.length, 0, changedCommands, changedSharedSources);
+    assert.match(recommendation, /shared cmd source\(s\): root/);
+    assert.doesNotMatch(recommendation, /Changed commands: \./);
+});
+
+test('a changed command source with no E2E coverage is still reported (#1015)', () => {
+    assert.deepStrictEqual(findNewCommandsWithoutTests(['cmd/filter.go', 'cmd/root.go']), ['filter']);
+});
+
+// The shared set is derived from disk the way the coverage map is: a cmd/
+// source is a command's when its stem, or its <stem>_ prefix, names a command
+// root.go registers with AddCommand(new<Name>Command()); every other is shared.
+function deriveSharedCmdSources(cmdDir) {
+    const root = fs.readFileSync(path.join(cmdDir, 'root.go'), 'utf8');
+    const commands = [...root.matchAll(/\.AddCommand\(new(\w+)Command\(\)\)/g)].map(m => m[1].toLowerCase());
+    return fs.readdirSync(cmdDir)
+        .filter(f => f.endsWith('.go') && !f.endsWith('_test.go'))
+        .map(f => f.slice(0, -3))
+        .filter(stem => !commands.some(c => stem === c || stem.startsWith(c + '_')))
+        .sort();
+}
+
+test('SHARED_CMD_SOURCES matches the cmd/ sources root.go registers no command for (#1015)', () => {
+    assert.deepStrictEqual([...SHARED_CMD_SOURCES].sort(), deriveSharedCmdSources(path.join(REPO_ROOT, 'cmd')));
 });
 
 test('the coverage map names only E2E test files that exist (#986)', () => {
