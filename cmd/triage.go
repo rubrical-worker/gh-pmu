@@ -522,7 +522,7 @@ func ensureIssueInProject(client triageClient, projectID, issueID string) (strin
 }
 
 func outputTriageTable(cmd *cobra.Command, issues []api.Issue) error {
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "NUMBER\tTITLE\tSTATE\tLABELS")
 
 	for _, issue := range issues {

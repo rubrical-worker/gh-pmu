@@ -586,27 +586,43 @@ func TestOutputTriageTable(t *testing.T) {
 			},
 		}
 
+		buf := new(bytes.Buffer)
 		cmd := newTriageCommand()
-		// NOTE: outputTriageTable writes to os.Stdout directly (not
-		// cmd.OutOrStdout()); output content — including the "should be
-		// truncated" title above — is not capturable here. See #871 which
-		// tracks routing this through the cobra writer so content (truncated
-		// form present, full string absent) can be asserted.
+		cmd.SetOut(buf)
 		err := outputTriageTable(cmd, issues)
 		if err != nil {
 			t.Fatalf("outputTriageTable() error = %v", err)
+		}
+
+		output := buf.String()
+		for _, want := range []string{
+			"NUMBER", "TITLE", "STATE", "LABELS",
+			"#1", "First issue", "OPEN", "bug",
+			"#2", "Second issue with a very long title that s...", "CLOSED", "enhancement, help-wanted",
+		} {
+			if !strings.Contains(output, want) {
+				t.Errorf("command writer output should contain %q, got:\n%s", want, output)
+			}
+		}
+		if strings.Contains(output, "should be truncated") {
+			t.Errorf("long title should be truncated, got:\n%s", output)
 		}
 	})
 
 	t.Run("handles empty issues", func(t *testing.T) {
 		issues := []api.Issue{}
 
+		buf := new(bytes.Buffer)
 		cmd := newTriageCommand()
-		// NOTE: outputTriageTable writes to os.Stdout directly (not
-		// cmd.OutOrStdout()); output content not capturable here — see #871.
+		cmd.SetOut(buf)
 		err := outputTriageTable(cmd, issues)
 		if err != nil {
 			t.Fatalf("outputTriageTable() error = %v", err)
+		}
+
+		lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
+		if len(lines) != 1 || !strings.Contains(lines[0], "NUMBER") {
+			t.Errorf("command writer output should be the header row only, got:\n%s", buf.String())
 		}
 	})
 
@@ -620,12 +636,23 @@ func TestOutputTriageTable(t *testing.T) {
 			},
 		}
 
+		buf := new(bytes.Buffer)
 		cmd := newTriageCommand()
-		// NOTE: outputTriageTable writes to os.Stdout directly (not
-		// cmd.OutOrStdout()); output content not capturable here — see #871.
+		cmd.SetOut(buf)
 		err := outputTriageTable(cmd, issues)
 		if err != nil {
 			t.Fatalf("outputTriageTable() error = %v", err)
+		}
+
+		output := buf.String()
+		var row string
+		for _, line := range strings.Split(output, "\n") {
+			if strings.HasPrefix(line, "#1") {
+				row = line
+			}
+		}
+		if row == "" || !strings.Contains(row, "No labels issue") || !strings.HasSuffix(strings.TrimSpace(row), "-") {
+			t.Errorf("command writer output should hold row #1 with \"-\" for labels, got:\n%s", output)
 		}
 	})
 }
