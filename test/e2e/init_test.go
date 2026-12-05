@@ -353,6 +353,19 @@ func TestInitNonInteractiveConnectExisting(t *testing.T) {
 	}
 	t.Cleanup(func() { deleteTestProject(t, projNum) })
 
+	// The setup init linked f.Repo to the new project. Unlink it so the link
+	// assertion below can only pass if `init --project` itself links it.
+	_, repoName, _ := strings.Cut(f.Repo, "/")
+	if stdout, stderr, err := runGH("project", "unlink", strconv.Itoa(projNum),
+		"--owner", f.Owner, "--repo", repoName); err != nil {
+		t.Fatalf("Failed to unlink %s from project #%d: %v\n%s%s", f.Repo, projNum, err, stdout, stderr)
+	}
+	if linked, err := repoLinkedProjects(f.Repo); err != nil {
+		t.Fatalf("Could not read the projects linked to %s: %v", f.Repo, err)
+	} else if containsInt(linked, projNum) {
+		t.Fatalf("Expected %s to be unlinked from project #%d before the connect run, linked projects: %v", f.Repo, projNum, linked)
+	}
+
 	tmpDir := t.TempDir()
 	initGitRepo(t, tmpDir)
 	configPath := filepath.Join(tmpDir, ".gh-pmu.json")
