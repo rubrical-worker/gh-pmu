@@ -105,15 +105,13 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	if len(missingFlags) > 0 {
-		fmt.Fprintf(os.Stderr, "error: required flags: %s\n", strings.Join(missingFlags, ", "))
 		return fmt.Errorf("missing required flags: %s", strings.Join(missingFlags, ", "))
 	}
 
 	// Validate repo format
 	repoOwner, repoName := splitRepository(opts.repo)
 	if repoOwner == "" || repoName == "" {
-		fmt.Fprintf(os.Stderr, "error: --repo must be in owner/repo format\n")
-		return fmt.Errorf("invalid repo format: %s", opts.repo)
+		return fmt.Errorf("invalid repo format: %s (--repo must be in owner/repo format)", opts.repo)
 	}
 
 	// Determine owner (from --owner flag or infer from repo)
@@ -140,14 +138,12 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 			existingProjectNumber = existingRaw.Project.Number
 		}
 		if !opts.yes {
-			fmt.Fprintf(os.Stderr, "error: config already exists at %s (use --yes to overwrite)\n", existingPath)
-			return fmt.Errorf("config already exists")
+			return fmt.Errorf("config already exists at %s (use --yes to overwrite)", existingPath)
 		}
 	}
 
 	// Stricter guard: --source-project + existing project pointer requires --force
 	if err := sourceProjectGuard(existingProjectNumber, opts.sourceProject, opts.force); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return err
 	}
 
@@ -165,16 +161,14 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	// Get owner ID for the new project (no project created yet — no rollback needed on failure)
 	ownerID, err := client.GetOwnerID(owner)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to get owner ID for %s: %v\n", owner, err)
-		return fmt.Errorf("failed to get owner ID: %w", err)
+		return fmt.Errorf("failed to get owner ID for %s: %w", owner, err)
 	}
 
 	// Fetch source project to copy from
 	sourceProject, err := client.GetProject(owner, opts.sourceProject)
 	if err != nil {
 		printInitFailureTrailer(os.Stderr, 0, FailedStepSourceCopy, false)
-		fmt.Fprintf(os.Stderr, "error: failed to find source project %s/%d: %v\n", owner, opts.sourceProject, err)
-		return fmt.Errorf("failed to find source project: %w", err)
+		return fmt.Errorf("failed to find source project %s/%d: %w", owner, opts.sourceProject, err)
 	}
 
 	projectTitle := deriveProjectTitle(repoName)
@@ -184,7 +178,6 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	newProject, err := client.CopyProjectFromTemplate(ownerID, sourceProject.ID, projectTitle)
 	if err != nil {
 		printInitFailureTrailer(os.Stderr, 0, FailedStepCreateProject, false)
-		fmt.Fprintf(os.Stderr, "error: failed to create project from source: %v\n", err)
 		return fmt.Errorf("failed to create project from source: %w", err)
 	}
 
@@ -206,7 +199,6 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 		if delErr := client.DeleteProject(newProject.ID); delErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: rollback DeleteProject(%s) failed: %v\n", newProject.ID, delErr)
 		}
-		fmt.Fprintf(os.Stderr, "error: failed to load defaults: %v\n", err)
 		return fmt.Errorf("failed to load embedded defaults: %w", err)
 	}
 
@@ -244,15 +236,13 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	// Validate --repo is required
 	if opts.repo == "" {
-		fmt.Fprintf(os.Stderr, "error: --project requires --repo flag\n")
-		return fmt.Errorf("missing required flag: --repo")
+		return fmt.Errorf("missing required flag: --repo (--project requires --repo)")
 	}
 
 	// Validate repo format
 	repoOwner, repoName := splitRepository(opts.repo)
 	if repoOwner == "" || repoName == "" {
-		fmt.Fprintf(os.Stderr, "error: --repo must be in owner/repo format\n")
-		return fmt.Errorf("invalid repo format: %s", opts.repo)
+		return fmt.Errorf("invalid repo format: %s (--repo must be in owner/repo format)", opts.repo)
 	}
 
 	// Determine owner
@@ -276,8 +266,7 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 			existingFramework = existingCfg
 		}
 		if !opts.yes {
-			fmt.Fprintf(os.Stderr, "error: config already exists at %s (use --yes to overwrite)\n", existingPath)
-			return fmt.Errorf("config already exists")
+			return fmt.Errorf("config already exists at %s (use --yes to overwrite)", existingPath)
 		}
 	}
 
@@ -295,14 +284,12 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	// Fetch existing project
 	project, err := client.GetProject(owner, opts.project)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: project %s/%d not found: %v\n", owner, opts.project, err)
-		return fmt.Errorf("project not found: %w", err)
+		return fmt.Errorf("project %s/%d not found: %w", owner, opts.project, err)
 	}
 
 	// Load embedded defaults for field validation
 	defs, err := defaults.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to load defaults: %v\n", err)
 		return fmt.Errorf("failed to load embedded defaults: %w", err)
 	}
 
@@ -330,12 +317,10 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 					strings.Join(missing, ", "))
 			}
 			if len(recovered) == 0 {
-				fmt.Fprintf(os.Stderr, "error: could not fetch any project fields (resolver unavailable, no fields recovered)\n")
-				return fmt.Errorf("could not fetch project fields: %w", err)
+				return fmt.Errorf("could not fetch project fields (resolver unavailable, no fields recovered): %w", err)
 			}
 			projectFields = recovered
 		} else {
-			fmt.Fprintf(os.Stderr, "error: could not fetch project fields: %v\n", err)
 			return fmt.Errorf("could not fetch project fields: %w", err)
 		}
 	}
@@ -343,11 +328,9 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	// Validate required fields exist (IDPF only)
 	if framework == "IDPF" {
 		if hint, err := validateRequiredFields(projectFields, defs.Fields.Required); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v%s\n", err, hint)
-			return err
+			return fmt.Errorf("%w%s", err, hint)
 		}
 		if err := reconcileInitStatus(client, projectFields, defs.Fields.Required, cmd.ErrOrStderr()); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return err
 		}
 		reconcileInitPriority(client, projectFields, defs.Fields.CreateIfMissing, cmd.ErrOrStderr())
@@ -393,7 +376,6 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	// Write config
 	cwd, _ := os.Getwd()
 	if err := writeConfigWithMetadata(cwd, cfg, metadata); err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to write config: %v\n", err)
 		return fmt.Errorf("failed to write config: %w", err)
 	}
 
