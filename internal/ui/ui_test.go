@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -245,6 +246,64 @@ func TestUI_NoColor(t *testing.T) {
 	}
 	if !strings.Contains(output, SymbolCheck) {
 		t.Errorf("NoColor output should still contain symbol, got: %s", output)
+	}
+}
+
+// unsetNoColor removes NO_COLOR for the duration of the test, restoring it after.
+func unsetNoColor(t *testing.T) {
+	t.Helper()
+	t.Setenv("NO_COLOR", "") // registers the restore
+	_ = os.Unsetenv("NO_COLOR")
+}
+
+func TestUI_OmitsColorOnNonTerminal(t *testing.T) {
+	unsetNoColor(t)
+	var buf bytes.Buffer
+	New(&buf).Success("piped")
+
+	if out := buf.String(); strings.Contains(out, "\033[") {
+		t.Errorf("output to a non-terminal writer must carry no ANSI codes, got: %q", out)
+	}
+}
+
+func TestUI_OmitsColorWhenNoColorSet(t *testing.T) {
+	forceTerminal(t)
+	t.Setenv("NO_COLOR", "1")
+	var buf bytes.Buffer
+	New(&buf).Success("no color")
+
+	if out := buf.String(); strings.Contains(out, "\033[") {
+		t.Errorf("output with NO_COLOR set must carry no ANSI codes, got: %q", out)
+	}
+}
+
+func TestUI_KeepsColorOnTerminalWithoutNoColor(t *testing.T) {
+	forceTerminal(t)
+	unsetNoColor(t)
+	var buf bytes.Buffer
+	New(&buf).Success("colored")
+
+	if out := buf.String(); !strings.Contains(out, Green) {
+		t.Errorf("output to a terminal without NO_COLOR should be colored, got: %q", out)
+	}
+}
+
+func TestSpinner_OmitsColorWhenNoColorSet(t *testing.T) {
+	forceTerminal(t)
+	t.Setenv("NO_COLOR", "1")
+	var buf bytes.Buffer
+	s := NewSpinner(&buf, "Loading")
+
+	s.Start()
+	time.Sleep(200 * time.Millisecond)
+	s.Stop()
+
+	out := buf.String()
+	if !strings.Contains(out, "Loading") {
+		t.Fatalf("spinner on a terminal should still animate, got: %q", out)
+	}
+	if strings.Contains(out, "\033[") {
+		t.Errorf("spinner frames with NO_COLOR set must carry no ANSI codes, got: %q", out)
 	}
 }
 
