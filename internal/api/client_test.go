@@ -462,3 +462,67 @@ func TestGraphQLEndpoint(t *testing.T) {
 		})
 	}
 }
+
+// fixedBodyTransport answers every request with a 200 and the given body.
+type fixedBodyTransport struct {
+	body string
+}
+
+func (t *fixedBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(t.body)),
+		Header:     make(http.Header),
+		Request:    req,
+	}, nil
+}
+
+// jsonBodyOfSize builds a valid JSON document of exactly size bytes.
+func jsonBodyOfSize(t *testing.T, size int) string {
+	t.Helper()
+	const prefix, suffix = `{"data":"`, `"}`
+	pad := size - len(prefix) - len(suffix)
+	if pad < 0 {
+		t.Fatalf("size %d too small for a JSON document", size)
+	}
+	return prefix + strings.Repeat("a", pad) + suffix
+}
+
+// A raw GraphQL response larger than the read limit must fail with an error
+// naming the limit, not be truncated into a JSON parse error (#991).
+func TestDoRawBody_ResponseOverLimit_ReturnsSizeLimitError(t *testing.T) {
+	const limit = 10 * 1024 * 1024
+	h := &httpRawGraphQL{
+		httpClient: &http.Client{Transport: &fixedBodyTransport{body: jsonBodyOfSize(t, limit+1)}},
+		host:       "github.com",
+	}
+
+	data, err := h.DoRawBody([]byte(`{"query":"{viewer{login}}"}`), nil)
+	if err == nil {
+		t.Fatalf("expected a size-limit error, got %d bytes and no error", len(data))
+	}
+	if !strings.Contains(err.Error(), "10485760-byte limit") {
+		t.Errorf("expected the error to name the 10485760-byte limit, got: %v", err)
+	}
+	if _, isParseErr := err.(*undecodableResponseError); isParseErr {
+		t.Errorf("expected a size-limit error, not a JSON parse error, got: %v", err)
+	}
+}
+
+// A raw GraphQL response exactly at the read limit is returned unchanged (#991).
+func TestDoRawBody_ResponseAtLimit_ReturnedUnchanged(t *testing.T) {
+	const limit = 10 * 1024 * 1024
+	body := jsonBodyOfSize(t, limit)
+	h := &httpRawGraphQL{
+		httpClient: &http.Client{Transport: &fixedBodyTransport{body: body}},
+		host:       "github.com",
+	}
+
+	data, err := h.DoRawBody([]byte(`{"query":"{viewer{login}}"}`), nil)
+	if err != nil {
+		t.Fatalf("expected no error for a body at the limit, got: %v", err)
+	}
+	if string(data) != body {
+		t.Errorf("expected the %d-byte body unchanged, got %d bytes", len(body), len(data))
+	}
+}
