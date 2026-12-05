@@ -154,6 +154,19 @@
         "concurrency": "parallel",
         "note": "Node tests for the E2E impact and gate scripts (#986); test/e2e/*_test.go is matched because the coverage-map drift check reads it. The quoted glob is expanded by node itself, which requires Node 21+ (glob arguments to node --test, per the Node.js changelog; older Node not tried here). analyze-e2e-impact.test.js checks the running Node against this and runs the command to confirm it discovers both test files. On Node 24.14.0 a bare directory argument (node --test .claude/scripts/e2e/) ran as a single file and failed.",
         "execution": "gate"
+      },
+      {
+        "id": "node-test-prepare-release-scripts",
+        "role": "unit",
+        "kind": "framework",
+        "match": [
+          ".claude/scripts/prepare-release/**",
+          ".claude/commands/prepare-release.md"
+        ],
+        "full": "node --test .claude/scripts/prepare-release/coverage.test.js",
+        "concurrency": "parallel",
+        "note": "Regression tests for coverage.js's single-source threshold (#904); prepare-release.md is matched because the test checks it documents no second threshold.",
+        "execution": "gate"
       }
     ],
     "sweepScope": "all"

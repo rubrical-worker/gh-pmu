@@ -197,16 +197,7 @@ The script outputs JSON: `{"success": true/false, "message": "...", "data": {"co
 
 Coverage metrics include total percentage and threshold comparison.
 
-**Configuration** (`.gh-pmu.json`):
-```yaml
-release:
-  coverage:
-    enabled: true
-    threshold: 80
-    skip_patterns:
-      - "*_test.go"
-      - "mock_*.go"
-```
+**Threshold:** `COVERAGE_THRESHOLD` in `coverage.js` is the gate's only threshold; the script reports it as `data.threshold`. No `.gh-pmu.json` setting overrides it (#904; #902 removed the `release` section from the schema).
 
 ### E2E Gate
 

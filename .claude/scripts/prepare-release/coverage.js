@@ -11,8 +11,39 @@ const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
 
+// The release coverage gate's threshold, in percent. This is its only
+// definition (#904): /prepare-release documents no other, and no config
+// file overrides it. ci.yml's "Check coverage threshold" THRESHOLD is a
+// separate gate — the lower floor every push and PR must clear — and is not
+// a copy of this one.
+const COVERAGE_THRESHOLD = 70;
+
+/**
+ * Compute total statement coverage from a Go coverage profile and compare it
+ * with COVERAGE_THRESHOLD.
+ * @param {string} profileText - contents of a `go test -coverprofile` file
+ * @returns {{coverage: number, threshold: number, passed: boolean}}
+ */
+function evaluateCoverage(profileText) {
+    const lines = profileText.split('\n').filter(l => l && !l.startsWith('mode:'));
+
+    let covered = 0, total = 0;
+
+    for (const line of lines) {
+        const match = line.match(/(\d+)\.(\d+),(\d+)\.(\d+) (\d+) (\d+)/);
+        if (match) {
+            const statements = parseInt(match[5]);
+            const count = parseInt(match[6]);
+            total += statements;
+            if (count > 0) covered += statements;
+        }
+    }
+
+    const coverage = total > 0 ? Math.round((covered / total) * 100 * 10) / 10 : 0;
+    return { coverage, threshold: COVERAGE_THRESHOLD, passed: coverage >= COVERAGE_THRESHOLD };
+}
+
 async function main() {
-    const threshold = 70;
     const coveragePath = path.join(process.cwd(), 'coverage.out');
 
     try {
@@ -24,30 +55,14 @@ async function main() {
             });
         }
 
-        // Parse coverage
-        const coverageData = fs.readFileSync(coveragePath, 'utf8');
-        const lines = coverageData.split('\n').filter(l => l && !l.startsWith('mode:'));
+        const result = evaluateCoverage(fs.readFileSync(coveragePath, 'utf8'));
+        const { coverage: totalCoverage, threshold } = result;
 
-        let covered = 0, total = 0;
-
-        for (const line of lines) {
-            const match = line.match(/(\d+)\.(\d+),(\d+)\.(\d+) (\d+) (\d+)/);
-            if (match) {
-                const statements = parseInt(match[5]);
-                const count = parseInt(match[6]);
-                total += statements;
-                if (count > 0) covered += statements;
-            }
-        }
-
-        const totalCoverage = total > 0 ? Math.round((covered / total) * 100 * 10) / 10 : 0;
-        const passed = totalCoverage >= threshold;
-
-        if (!passed) {
+        if (!result.passed) {
             console.log(JSON.stringify({
                 success: false,
                 message: `Coverage ${totalCoverage}% is below threshold ${threshold}%`,
-                data: { coverage: totalCoverage, threshold, passed: false }
+                data: result
             }));
             process.exit(1);
         }
@@ -55,7 +70,7 @@ async function main() {
         console.log(JSON.stringify({
             success: true,
             message: `Coverage ${totalCoverage}% meets threshold ${threshold}%`,
-            data: { coverage: totalCoverage, threshold, passed: true }
+            data: result
         }));
 
     } catch (err) {
@@ -67,4 +82,8 @@ async function main() {
     }
 }
 
-main();
+if (require.main === module) {
+    main();
+}
+
+module.exports = { COVERAGE_THRESHOLD, evaluateCoverage };
