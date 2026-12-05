@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -911,6 +912,35 @@ func TestOutputMarkdown_FilenameHasNoWindowsReservedChars(t *testing.T) {
 
 	if len(names) != 1 || strings.ContainsAny(names[0], windowsReservedFilenameChars) {
 		t.Errorf("Expected one report whose name has no Windows-reserved character, got %q", names)
+	}
+}
+
+// windowsReservedDeviceStem matches a filename stem Windows reserves as a
+// device name, case-insensitively, whatever extension follows it.
+var windowsReservedDeviceStem = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$`)
+
+func TestOutputMarkdown_ReportStemIsNotWindowsReservedDeviceName(t *testing.T) {
+	targets := []string{"aux", "AUX", "con", "nul", "prn", "com1", "lpt1", "aux/"}
+	for _, target := range targets {
+		t.Run(target, func(t *testing.T) {
+			names := outputMarkdownEntries(t, target)
+
+			if len(names) != 1 {
+				t.Fatalf("Expected one report for target %q, got %q", target, names)
+			}
+			stem := strings.TrimSuffix(names[0], ".md")
+			if windowsReservedDeviceStem.MatchString(stem) {
+				t.Errorf("Report for target %q has Windows reserved device stem %q (file %q)", target, stem, names[0])
+			}
+		})
+	}
+}
+
+func TestOutputMarkdown_NonReservedNeighborStemIsUnchanged(t *testing.T) {
+	names := outputMarkdownEntries(t, "auxiliary")
+
+	if len(names) != 1 || names[0] != "auxiliary.md" {
+		t.Errorf("Expected History/auxiliary.md for a stem that only begins with a device name, got %q", names)
 	}
 }
 
