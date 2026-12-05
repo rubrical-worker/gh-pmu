@@ -316,25 +316,61 @@ type ClearProjectV2ItemFieldValueInput struct {
 	FieldID   graphql.ID `json:"fieldId"`
 }
 
+// clearItemFieldValue sends ClearProjectV2ItemFieldValue for one project item
+// field. It returns the mutation's error unwrapped; callers add their context.
+func (c *Client) clearItemFieldValue(projectID, itemID, fieldID string) error {
+	var mutation struct {
+		ClearProjectV2ItemFieldValue struct {
+			ClientMutationID string `graphql:"clientMutationId"`
+		} `graphql:"clearProjectV2ItemFieldValue(input: $input)"`
+	}
+
+	input := ClearProjectV2ItemFieldValueInput{
+		ProjectID: graphql.ID(projectID),
+		ItemID:    graphql.ID(itemID),
+		FieldID:   graphql.ID(fieldID),
+	}
+
+	return c.gql.Mutate("ClearProjectV2ItemFieldValue", &mutation, map[string]interface{}{
+		"input": input,
+	})
+}
+
+// ClearProjectItemField unsets a field on a project item using pre-fetched
+// project fields (#995). It works for any ordinary project field type. A
+// field the project shows from an organization issue field (#932) is written
+// through the issue, not the project item, so ClearProjectV2ItemFieldValue
+// cannot clear it: such a field is refused, and nothing is sent. Cached field
+// metadata never drives a mutation (#917).
+func (c *Client) ClearProjectItemField(projectID, itemID, fieldName string, fields []ProjectField) error {
+	var field *ProjectField
+	for i := range fields {
+		if fields[i].Name == fieldName {
+			field = &fields[i]
+			break
+		}
+	}
+	if field == nil {
+		return fmt.Errorf("field %q not found in project", fieldName)
+	}
+
+	if field.IssueField != nil {
+		return fmt.Errorf("cannot clear field %q: it shows organization issue field %s, which is written through the issue rather than the project item", field.Name, field.IssueField.ID)
+	}
+	if field.FromCache {
+		return fmt.Errorf("cannot clear field %q: its ID came from cached .gh-pmu.json metadata because the live field query was unavailable; cached metadata cannot drive a write — retry when GitHub is reachable", field.Name)
+	}
+
+	if err := c.clearItemFieldValue(projectID, itemID, field.ID); err != nil {
+		return fmt.Errorf("failed to clear field %q: %w", field.Name, err)
+	}
+	return nil
+}
+
 func (c *Client) setDateField(projectID, itemID, fieldID, value string) error {
 	// Handle empty value to clear the date field
 	if value == "" {
-		var mutation struct {
-			ClearProjectV2ItemFieldValue struct {
-				ClientMutationID string `graphql:"clientMutationId"`
-			} `graphql:"clearProjectV2ItemFieldValue(input: $input)"`
-		}
-
-		input := ClearProjectV2ItemFieldValueInput{
-			ProjectID: graphql.ID(projectID),
-			ItemID:    graphql.ID(itemID),
-			FieldID:   graphql.ID(fieldID),
-		}
-
-		err := c.gql.Mutate("ClearProjectV2ItemFieldValue", &mutation, map[string]interface{}{
-			"input": input,
-		})
-		if err != nil {
+		if err := c.clearItemFieldValue(projectID, itemID, fieldID); err != nil {
 			return fmt.Errorf("failed to clear date field: %w", err)
 		}
 		return nil
