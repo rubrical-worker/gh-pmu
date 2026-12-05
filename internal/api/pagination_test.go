@@ -3,6 +3,8 @@ package api
 import (
 	"errors"
 	"testing"
+
+	graphql "github.com/cli/shurcooL-graphql"
 )
 
 // Tests for the shared cursor-pagination helper (#874). GetProjectItems,
@@ -193,6 +195,38 @@ func TestNextCursor(t *testing.T) {
 				t.Fatalf("Expected no error; got %v", err)
 			}
 			if got == nil || *got != tt.end {
+				t.Errorf("Expected cursor %q; got %v", tt.end, got)
+			}
+		})
+	}
+}
+
+func TestNextGraphQLCursor(t *testing.T) {
+	prev := graphql.String("a")
+	tests := []struct {
+		name    string
+		prev    *graphql.String
+		end     string
+		wantErr bool
+	}{
+		{"first page advances", nil, "a", false},
+		{"new cursor advances", &prev, "b", false},
+		{"unchanged cursor stalls", &prev, "a", true},
+		{"empty cursor stalls", &prev, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := nextGraphQLCursor(tt.prev, tt.end)
+			if tt.wantErr {
+				if !errors.Is(err, errPaginationStalled) {
+					t.Fatalf("Expected errPaginationStalled; got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Expected no error; got %v", err)
+			}
+			if got == nil || string(*got) != tt.end {
 				t.Errorf("Expected cursor %q; got %v", tt.end, got)
 			}
 		})

@@ -3115,6 +3115,52 @@ func TestGetMilestoneID_FindsMilestoneOnSecondPage(t *testing.T) {
 	}
 }
 
+// #975: a milestone page that reports hasNextPage with an empty or unchanged
+// endCursor is a stalled connection, not a missing milestone. It returns
+// errPaginationStalled (which CreateIssue treats as fatal, before its
+// mutation) rather than looping or claiming "not found".
+func TestGetMilestoneID_StalledCursorReturnsError(t *testing.T) {
+	tests := []struct {
+		name      string
+		endCursor string
+		wantCalls int
+	}{
+		{"empty endCursor", "", 1},
+		{"unchanged endCursor", "page1", 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls int
+			mock := &mockGraphQLClient{
+				queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+					if name != "GetMilestones" {
+						return nil
+					}
+					calls++
+					if calls > 10 {
+						return errors.New("pagination loop did not stop")
+					}
+					setMilestoneNodes(query, [][3]string{{"M_1", "v1.0.0", "1"}}, true, tt.endCursor)
+					return nil
+				},
+			}
+			client := NewClientWithGraphQL(mock)
+
+			_, err := client.getMilestoneID("owner", "repo", "v2.0.0")
+			if !errors.Is(err, errPaginationStalled) {
+				t.Fatalf("expected errPaginationStalled, got %v", err)
+			}
+			var notFound *milestoneNotFoundError
+			if errors.As(err, &notFound) {
+				t.Error("a stalled connection must not be reported as a missing milestone")
+			}
+			if calls != tt.wantCalls {
+				t.Errorf("expected %d requests, got %d", tt.wantCalls, calls)
+			}
+		})
+	}
+}
+
 // ============================================================================
 // DeleteProjectField Tests
 // ============================================================================
@@ -3339,6 +3385,37 @@ func TestGetProjectItemID_Pagination_FindsItemOnPage2(t *testing.T) {
 	}
 	if callCount != 2 {
 		t.Errorf("Expected 2 API calls (pagination), got %d", callCount)
+	}
+}
+
+// #975: GetProjectItemID keeps its cursor as a *graphql.String; an unchanged
+// endCursor with hasNextPage must stop with errPaginationStalled.
+func TestGetProjectItemID_UnchangedCursorReturnsError(t *testing.T) {
+	callCount := 0
+	mock := &mockGraphQLClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name != "GetProjectItems" {
+				return nil
+			}
+			callCount++
+			if callCount > 10 {
+				return errors.New("pagination loop did not stop")
+			}
+			items := reflect.ValueOf(query).Elem().FieldByName("Node").FieldByName("ProjectV2").FieldByName("Items")
+			pageInfo := items.FieldByName("PageInfo")
+			pageInfo.FieldByName("HasNextPage").SetBool(true)
+			pageInfo.FieldByName("EndCursor").SetString("cursor-1")
+			return nil
+		},
+	}
+
+	client := NewClientWithGraphQL(mock)
+	_, err := client.GetProjectItemID("proj-123", "issue-BBB")
+	if !errors.Is(err, errPaginationStalled) {
+		t.Fatalf("Expected errPaginationStalled, got %v", err)
+	}
+	if callCount != 2 {
+		t.Errorf("Expected the loop to stop on the second page, got %d calls", callCount)
 	}
 }
 

@@ -2393,6 +2393,36 @@ func TestGetSubIssues_Pagination(t *testing.T) {
 	}
 }
 
+// #975: a sub-issue connection that keeps reporting hasNextPage with the same
+// endCursor must stop with errPaginationStalled instead of looping.
+func TestGetSubIssues_UnchangedCursorReturnsError(t *testing.T) {
+	callCount := 0
+	mock := &queryMockClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name != "GetSubIssues" {
+				return nil
+			}
+			callCount++
+			if callCount > 10 {
+				return errors.New("pagination loop did not stop")
+			}
+			pageInfo := reflect.ValueOf(query).Elem().FieldByName("Repository").FieldByName("Issue").FieldByName("SubIssues").FieldByName("PageInfo")
+			pageInfo.FieldByName("HasNextPage").SetBool(true)
+			pageInfo.FieldByName("EndCursor").SetString("cursor1")
+			return nil
+		},
+	}
+
+	client := NewClientWithGraphQL(mock)
+	_, err := client.GetSubIssues("owner", "repo", 1)
+	if !errors.Is(err, errPaginationStalled) {
+		t.Fatalf("Expected errPaginationStalled, got %v", err)
+	}
+	if callCount != 2 {
+		t.Errorf("Expected the loop to stop on the second page, got %d calls", callCount)
+	}
+}
+
 // ============================================================================
 // GetRepositoryIssues Tests - Improved Coverage
 // ============================================================================

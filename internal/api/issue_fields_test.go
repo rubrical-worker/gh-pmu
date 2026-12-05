@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -466,6 +467,25 @@ func TestGetProjectFields_OrgIssueFieldsPaginate(t *testing.T) {
 	}
 	if f := fieldByName(t, fields, "Target date"); f.IssueField == nil || f.IssueField.ID != "IFD_target" {
 		t.Errorf("Target date from page 2 not correlated: %+v", f.IssueField)
+	}
+}
+
+// #975: an org issue-field connection that repeats its endCursor with
+// hasNextPage must stop with errPaginationStalled instead of looping.
+func TestFetchOrgIssueFields_UnchangedCursorReturnsError(t *testing.T) {
+	c, transport := newScriptedClient(t, func(req scriptedRequest) string {
+		if req.Op == "GetOrganizationIssueFields" {
+			return orgIssueFieldsJSON(true, "page2", issueSingleSelectNode("IFSS_pri", "Priority", "P0"))
+		}
+		return ""
+	})
+
+	_, err := c.fetchOrgIssueFields("acme")
+	if !errors.Is(err, errPaginationStalled) {
+		t.Fatalf("expected errPaginationStalled, got %v", err)
+	}
+	if got := len(transport.requestsFor("GetOrganizationIssueFields")); got != 2 {
+		t.Errorf("issueFields pages fetched = %d, want 2", got)
 	}
 }
 
