@@ -16,6 +16,7 @@ import (
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
+	"github.com/rubrical-works/gh-pmu/internal/integrity"
 )
 
 func TestInitCommand_Exists(t *testing.T) {
@@ -295,6 +296,38 @@ func TestSplitRepository(t *testing.T) {
 				t.Errorf("splitRepository(%q) name = %q, want %q", tt.input, name, tt.expectedName)
 			}
 		})
+	}
+}
+
+// A re-init rewrites .gh-pmu.json; the stored checksum must follow it, or
+// gh pmu config verify reports a MISMATCH nothing caused (#972).
+func TestWriteConfigWithMetadata_UpdatesStoredChecksum(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := integrity.SaveChecksum(tmpDir, "stale-checksum"); err != nil {
+		t.Fatalf("Failed to seed checksum: %v", err)
+	}
+
+	cfg := &InitConfig{
+		ProjectOwner:  "owner",
+		ProjectNumber: 1,
+		Repositories:  []string{"owner/repo"},
+	}
+	metadata := &ProjectMetadata{ProjectID: "PVT_test123"}
+
+	if err := writeConfigWithMetadata(tmpDir, cfg, metadata); err != nil {
+		t.Fatalf("writeConfigWithMetadata failed: %v", err)
+	}
+
+	want, err := integrity.ComputeChecksum(filepath.Join(tmpDir, config.ConfigFileName))
+	if err != nil {
+		t.Fatalf("Failed to compute config checksum: %v", err)
+	}
+	got, err := integrity.LoadChecksum(tmpDir)
+	if err != nil {
+		t.Fatalf("Failed to load stored checksum: %v", err)
+	}
+	if got != want {
+		t.Errorf("Stored checksum not updated after init write: got %q, want %q", got, want)
 	}
 }
 

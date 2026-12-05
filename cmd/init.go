@@ -14,6 +14,7 @@ import (
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
+	"github.com/rubrical-works/gh-pmu/internal/integrity"
 	"github.com/spf13/cobra"
 )
 
@@ -789,6 +790,13 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 	jsonPath := filepath.Join(dir, config.ConfigFileName)
 	if err := config.WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
+	}
+
+	// Keep the stored checksum in step with the file just written, as accept,
+	// field create and config do; otherwise config verify reports a MISMATCH
+	// after a re-init (#972).
+	if err := integrity.UpdateChecksumForConfig(jsonPath); err != nil {
+		return fmt.Errorf("config was written but its checksum could not be updated: %w", err)
 	}
 
 	return nil
