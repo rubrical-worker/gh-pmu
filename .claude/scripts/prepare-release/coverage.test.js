@@ -1,6 +1,9 @@
 // Regression tests for coverage.js (#904): the coverage threshold is defined
 // in exactly one place, coverage.js applies it, and coverage below it fails
 // the gate. Run: node --test .claude/scripts/prepare-release/coverage.test.js
+// @subject .claude/scripts/prepare-release/coverage.js
+// @subject .claude/commands/prepare-release.md
+// @subject framework-config.json
 
 const { test } = require('node:test');
 const assert = require('node:assert');
@@ -25,10 +28,13 @@ function profile(covered) {
     return lines.join('\n') + '\n';
 }
 
-test('coverage.js exports its threshold as a single numeric constant', () => {
-    assert.strictEqual(typeof coverage.COVERAGE_THRESHOLD, 'number');
-    assert.ok(coverage.COVERAGE_THRESHOLD > 0 && coverage.COVERAGE_THRESHOLD <= 100,
-        `COVERAGE_THRESHOLD should be a percentage, got ${coverage.COVERAGE_THRESHOLD}`);
+test('coverage.js defines its threshold exactly once, as the exported COVERAGE_THRESHOLD', () => {
+    const source = fs.readFileSync(SCRIPT, 'utf8');
+    // Every numeric literal assigned to, or defaulted into, a name containing
+    // "threshold" (const x = 70, threshold: 70, threshold = 70).
+    const definitions = source.match(/\w*threshold\w*\s*[:=]\s*\d+(?:\.\d+)?/gi) || [];
+    assert.deepStrictEqual(definitions, [`COVERAGE_THRESHOLD = ${coverage.COVERAGE_THRESHOLD}`],
+        `expected one numeric threshold definition in coverage.js; found ${JSON.stringify(definitions)}`);
 });
 
 test('evaluateCoverage passes at the threshold and fails just below it', () => {
@@ -61,7 +67,9 @@ test('the coverage gate exits 0 with success true when coverage meets the thresh
         fs.writeFileSync(path.join(dir, 'coverage.out'), profile(coverage.COVERAGE_THRESHOLD * 10));
         const run = spawnSync(process.execPath, [SCRIPT], { cwd: dir, encoding: 'utf8', timeout: 30000 });
         assert.strictEqual(run.status, 0, `expected exit 0, got ${run.status}: ${run.stdout}${run.stderr}`);
-        assert.strictEqual(JSON.parse(run.stdout.trim()).success, true);
+        const out = JSON.parse(run.stdout.trim());
+        assert.strictEqual(out.success, true);
+        assert.strictEqual(out.data.threshold, coverage.COVERAGE_THRESHOLD);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
