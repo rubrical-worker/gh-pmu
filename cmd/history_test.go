@@ -855,6 +855,62 @@ func TestOutputMarkdown_HandlesMultiplePaths(t *testing.T) {
 	}
 }
 
+// windowsReservedFilenameChars are the characters Windows forbids in a filename.
+const windowsReservedFilenameChars = `<>:"/\|?*`
+
+// outputMarkdownEntries runs outputMarkdown for targetPath in a temp directory
+// and returns the names of the files it created under History/.
+func outputMarkdownEntries(t *testing.T, targetPath string) []string {
+	t.Helper()
+	tempDir := t.TempDir()
+	originalDir, _ := os.Getwd()
+	defer func() { _ = os.Chdir(originalDir) }()
+
+	if err := os.Chdir(tempDir); err != nil {
+		t.Fatalf("Failed to chdir: %v", err)
+	}
+
+	commits := []CommitInfo{
+		{
+			Hash:       "abc1234",
+			Author:     "Test",
+			Date:       time.Now(),
+			Subject:    "test commit",
+			ChangeType: "Change",
+		},
+	}
+
+	if err := outputMarkdown(commits, targetPath, "owner", "repo"); err != nil {
+		t.Fatalf("outputMarkdown(%q) failed: %v", targetPath, err)
+	}
+
+	entries, err := os.ReadDir("History")
+	if err != nil {
+		t.Fatalf("Failed to read History directory: %v", err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func TestOutputMarkdown_DriveLetterPathCreatesReportWithoutReservedChars(t *testing.T) {
+	names := outputMarkdownEntries(t, `C:\repo\cmd`)
+
+	if len(names) != 1 || names[0] != "C-repo-cmd.md" {
+		t.Errorf("Expected History/C-repo-cmd.md for a drive-letter target, got %v", names)
+	}
+}
+
+func TestOutputMarkdown_FilenameHasNoWindowsReservedChars(t *testing.T) {
+	names := outputMarkdownEntries(t, `src/a<b>c"d|e?f*g`)
+
+	if len(names) != 1 || strings.ContainsAny(names[0], windowsReservedFilenameChars) {
+		t.Errorf("Expected one report whose name has none of %s, got %v", windowsReservedFilenameChars, names)
+	}
+}
+
 // ============================================================================
 // isDirectory Additional Tests
 // ============================================================================

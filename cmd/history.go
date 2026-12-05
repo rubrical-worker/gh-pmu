@@ -565,6 +565,10 @@ func escapeMarkdown(s string) string {
 	return mdReplacer.Replace(s)
 }
 
+// reservedFilenameRun matches a run of path separators, dots and the characters
+// Windows forbids in a filename, each run replaced by one "-" in a report name.
+var reservedFilenameRun = regexp.MustCompile(`[/\\.<>:"|?*]+`)
+
 // outputMarkdown writes history to a markdown file in History/ directory
 func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string) error {
 	// Create History/ directory
@@ -573,11 +577,11 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 		return fmt.Errorf("failed to create History directory: %w", err)
 	}
 
-	// Generate filename from path
-	filename := strings.ReplaceAll(targetPath, "/", "-")
-	filename = strings.ReplaceAll(filename, "\\", "-")
-	filename = strings.ReplaceAll(filename, ".", "-")
-	filename = strings.ReplaceAll(filename, ", ", "_")
+	// Generate filename from path. Each run of path separators, dots and the
+	// characters Windows forbids in a filename (< > : " | ? *) becomes one "-",
+	// so a drive-letter target such as C:\repo\cmd yields C-repo-cmd.md.
+	filename := strings.ReplaceAll(targetPath, ", ", "_")
+	filename = reservedFilenameRun.ReplaceAllString(filename, "-")
 	filename = strings.Trim(filename, "-")
 	if filename == "" {
 		filename = "history"
