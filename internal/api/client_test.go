@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -491,9 +492,8 @@ func jsonBodyOfSize(t *testing.T, size int) string {
 // A raw GraphQL response larger than the read limit must fail with an error
 // naming the limit, not be truncated into a JSON parse error (#991).
 func TestDoRawBody_ResponseOverLimit_ReturnsSizeLimitError(t *testing.T) {
-	const limit = 10 * 1024 * 1024
 	h := &httpRawGraphQL{
-		httpClient: &http.Client{Transport: &fixedBodyTransport{body: jsonBodyOfSize(t, limit+1)}},
+		httpClient: &http.Client{Transport: &fixedBodyTransport{body: jsonBodyOfSize(t, rawResponseLimit+1)}},
 		host:       "github.com",
 	}
 
@@ -501,8 +501,8 @@ func TestDoRawBody_ResponseOverLimit_ReturnsSizeLimitError(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected a size-limit error, got %d bytes and no error", len(data))
 	}
-	if !strings.Contains(err.Error(), "10485760-byte limit") {
-		t.Errorf("expected the error to name the 10485760-byte limit, got: %v", err)
+	if !strings.Contains(err.Error(), fmt.Sprintf("%d-byte limit", rawResponseLimit)) {
+		t.Errorf("expected the error to name the %d-byte limit, got: %v", rawResponseLimit, err)
 	}
 	if _, isParseErr := err.(*undecodableResponseError); isParseErr {
 		t.Errorf("expected a size-limit error, not a JSON parse error, got: %v", err)
@@ -511,8 +511,7 @@ func TestDoRawBody_ResponseOverLimit_ReturnsSizeLimitError(t *testing.T) {
 
 // A raw GraphQL response exactly at the read limit is returned unchanged (#991).
 func TestDoRawBody_ResponseAtLimit_ReturnedUnchanged(t *testing.T) {
-	const limit = 10 * 1024 * 1024
-	body := jsonBodyOfSize(t, limit)
+	body := jsonBodyOfSize(t, rawResponseLimit)
 	h := &httpRawGraphQL{
 		httpClient: &http.Client{Transport: &fixedBodyTransport{body: body}},
 		host:       "github.com",

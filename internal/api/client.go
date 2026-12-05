@@ -257,7 +257,7 @@ func (h *httpRawGraphQL) DoRawBody(body []byte, headers map[string]string) ([]by
 		if requestID == "" {
 			requestID = "none"
 		}
-		return nil, fmt.Errorf("GraphQL response exceeds the %d-byte limit (10 MB) (status %d, X-Github-Request-Id %s)", rawResponseLimit, resp.StatusCode, requestID)
+		return nil, fmt.Errorf("GraphQL response exceeds the %d-byte limit (status %d, X-Github-Request-Id %s)", rawResponseLimit, resp.StatusCode, requestID)
 	}
 	if !json.Valid(data) {
 		return nil, newUndecodableResponseError(resp.StatusCode, requestID, data)
