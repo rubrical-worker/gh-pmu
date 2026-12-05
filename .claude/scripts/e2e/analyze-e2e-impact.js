@@ -14,22 +14,24 @@ const { execSync } = require('child_process');
 
 // E2E coverage map: command name to the E2E test files that run it (#986).
 // cmd/ is flat: command <name> lives in cmd/<name>.go and cmd/<name>_*.go.
-// Built from the runPMU calls in test/e2e/; e2e_test.go, helpers_test.go,
-// fixture_test.go and cleanup_test.go are shared harness files and test no
-// command of their own.
+// Built from the commands each test file runs through runPMU, directly or
+// through a helper (createTestIssue, setupTestBranch, assignIssueToBranch,
+// waitForProjectSync); analyze-e2e-impact.test.js derives the same mapping
+// from test/e2e/ and fails when the two disagree. e2e_test.go,
+// helpers_test.go, fixture_test.go and cleanup_test.go are shared harness
+// files and test no command of their own. No E2E test runs `filter`.
 const E2E_COVERAGE_MAP = {
     board: ['test/e2e/board_test.go'],
-    branch: ['test/e2e/branch_test.go', 'test/e2e/filter_test.go'],
+    branch: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/filter_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
     config: ['test/e2e/config_test.go'],
-    create: ['test/e2e/workflow_test.go', 'test/e2e/org_test.go'],
-    edit: ['test/e2e/workflow_test.go', 'test/e2e/board_test.go'],
+    create: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/filter_test.go', 'test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
+    edit: ['test/e2e/board_test.go', 'test/e2e/workflow_test.go'],
     field: ['test/e2e/org_test.go'],
-    filter: ['test/e2e/filter_test.go'],
     init: ['test/e2e/init_test.go', 'test/e2e/org_test.go'],
-    list: ['test/e2e/filter_test.go', 'test/e2e/workflow_test.go'],
-    move: ['test/e2e/workflow_test.go', 'test/e2e/board_test.go', 'test/e2e/filter_test.go'],
+    list: ['test/e2e/branch_test.go', 'test/e2e/filter_test.go'],
+    move: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/filter_test.go', 'test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
     sub: ['test/e2e/workflow_test.go'],
-    view: ['test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
+    view: ['test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
 };
 
 /**
