@@ -3837,6 +3837,54 @@ func TestRunMoveWithDeps_ClearMultiIssueOneFailureIsPartialSuccess(t *testing.T)
 	}
 }
 
+func TestRunMoveWithDeps_ClearAndSetSameFieldIsRefused(t *testing.T) {
+	tests := []struct {
+		name     string
+		opts     moveOptions
+		wantFlag string
+	}{
+		{"status", moveOptions{clear: []string{"status"}, status: "done"}, "--status"},
+		{"status by field name", moveOptions{clear: []string{"Status"}, status: "done"}, "--status"},
+		{"priority", moveOptions{clear: []string{"priority"}, priority: "high"}, "--priority"},
+		{"branch", moveOptions{clear: []string{"branch"}, branch: "release/v1"}, "--branch"},
+		{"backlog sets status", moveOptions{clear: []string{"status"}, backlog: true}, "--backlog"},
+		{"backlog clears branch", moveOptions{clear: []string{"release"}, backlog: true}, "--backlog"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := setupMockWithIssue(123, "Test Issue", "item-123")
+			cmd := &cobra.Command{}
+			cmd.SetOut(new(bytes.Buffer))
+
+			opts := tt.opts
+			err := runMoveWithDeps(cmd, []string{"123"}, &opts, testMoveConfig(), mock)
+			if err == nil {
+				t.Fatal("expected clearing and setting the same field to be refused")
+			}
+			if !strings.Contains(err.Error(), "--clear") || !strings.Contains(err.Error(), tt.wantFlag) {
+				t.Errorf("error should name --clear and %s, got: %v", tt.wantFlag, err)
+			}
+			if len(mock.clearCalls) != 0 || len(mock.fieldUpdates) != 0 {
+				t.Errorf("nothing may change, got clears %+v updates %+v", mock.clearCalls, mock.fieldUpdates)
+			}
+		})
+	}
+}
+
+func TestRunMoveWithDeps_ClearAndSetDifferentFieldsIsAllowed(t *testing.T) {
+	mock := setupMockWithIssue(123, "Test Issue", "item-123")
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runMoveWithDeps(cmd, []string{"123"}, &moveOptions{clear: []string{"priority"}, status: "done"}, testMoveConfig(), mock)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if len(mock.clearCalls) != 1 || mock.clearCalls[0].fieldName != "Priority" {
+		t.Errorf("expected Priority cleared, got %+v", mock.clearCalls)
+	}
+}
+
 func TestValidateMoveFlags_ClearAloneIsEnough(t *testing.T) {
 	if err := validateMoveFlags(&moveOptions{clear: []string{"status"}}); err != nil {
 		t.Errorf("--clear alone should be accepted, got: %v", err)

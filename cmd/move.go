@@ -430,6 +430,9 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 		if err != nil {
 			return err
 		}
+		if err := checkClearConflicts(opts, clearFields, ResolveBranchFieldName(projectFields)); err != nil {
+			return err
+		}
 		for _, name := range clearFields {
 			changeDescriptions = append(changeDescriptions, fmt.Sprintf("%s -> (cleared)", name))
 		}
@@ -853,6 +856,37 @@ func resolveClearFields(cfg *config.Config, names []string, fields []api.Project
 		return nil, fmt.Errorf("--clear needs a field name")
 	}
 	return resolved, nil
+}
+
+// checkClearConflicts refuses a --clear of a field another flag of the same
+// call also sets, because the order of the two writes would be ambiguous
+// (#995). The fields each flag writes match the update loop: --status writes
+// Status, --priority writes Priority, --branch writes the branch field, and
+// --backlog clears the branch field and, without --status, sets Status.
+func checkClearConflicts(opts *moveOptions, clearFields []string, branchFieldName string) error {
+	setBy := make(map[string]string) // field name -> flag that sets it
+	if opts.status != "" {
+		setBy["Status"] = "--status"
+	}
+	if opts.priority != "" {
+		setBy["Priority"] = "--priority"
+	}
+	if opts.branch != "" {
+		setBy[branchFieldName] = "--branch"
+	}
+	if opts.backlog {
+		setBy[branchFieldName] = "--backlog"
+		if opts.status == "" {
+			setBy["Status"] = "--backlog"
+		}
+	}
+
+	for _, name := range clearFields {
+		if flag, ok := setBy[name]; ok {
+			return fmt.Errorf("--clear %s cannot be combined with %s: both change %s, and their order would be ambiguous; run --clear and %s as two calls", name, flag, name, flag)
+		}
+	}
+	return nil
 }
 
 // findProjectField returns the field named name, matched exactly first and
