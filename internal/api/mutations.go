@@ -2188,13 +2188,7 @@ func requestLevelError(errs []batchGraphQLError) (string, bool) {
 func parseBatchMutationResponse(output []byte, updates []FieldUpdate) ([]BatchUpdateResult, error) {
 	var response struct {
 		Data   map[string]json.RawMessage `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-			// Path segments may be strings (alias names) or integers (list
-			// indices); decode as []interface{} so a numeric segment does not
-			// abort the whole response unmarshal (#861).
-			Path []interface{} `json:"path"`
-		} `json:"errors"`
+		Errors []batchGraphQLError        `json:"errors"`
 	}
 
 	if err := json.Unmarshal(output, &response); err != nil {
@@ -2230,8 +2224,8 @@ func parseBatchMutationResponse(output []byte, updates []FieldUpdate) ([]BatchUp
 			raw, ok := response.Data[alias]
 			if ok && len(raw) > 0 && string(raw) != "null" {
 				result.Success = true
-			} else if len(response.Errors) > 0 {
-				result.Error = response.Errors[0].Message
+			} else if msg, ok := requestLevelError(response.Errors); ok {
+				result.Error = msg
 			} else {
 				result.Error = "no result returned for update"
 			}

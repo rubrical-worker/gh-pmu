@@ -3758,6 +3758,29 @@ func TestParseBatchMutationResponse_NullOrMissingAliasIsFailure(t *testing.T) {
 	}
 }
 
+// #949: an update alias with neither data nor its own error reports
+// "no result returned for update", not a sibling alias's path-scoped error.
+func TestParseBatchMutationResponse_SiblingPathErrorNotInherited(t *testing.T) {
+	updates := []FieldUpdate{
+		{ItemID: "item-0", FieldName: "Status"},
+		{ItemID: "item-1", FieldName: "Priority"},
+	}
+	body := []byte(`{
+		"data": {"u0": null},
+		"errors": [{"message": "Field value is invalid", "path": ["u0"]}]
+	}`)
+	results, err := parseBatchMutationResponse(body, updates)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if results[0].Success || results[0].Error != "Field value is invalid" {
+		t.Errorf("u0 = %+v, want failure with its own path-scoped error", results[0])
+	}
+	if results[1].Success || results[1].Error != "no result returned for update" {
+		t.Errorf("u1 = %+v, want failure %q, not u0's message", results[1], "no result returned for update")
+	}
+}
+
 // ============================================================================
 // #917: UpdateProjectFieldOptions
 // ============================================================================
