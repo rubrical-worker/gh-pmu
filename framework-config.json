@@ -129,6 +129,18 @@
         "concurrency": "parallel",
         "note": "Checks tests did not corrupt config files (ci.yml).",
         "execution": "gate"
+      },
+      {
+        "id": "node-test-e2e-scripts",
+        "role": "unit",
+        "kind": "framework",
+        "match": [
+          ".claude/scripts/e2e/**/*.js"
+        ],
+        "full": "node --test \".claude/scripts/e2e/**/*.test.js\"",
+        "concurrency": "parallel",
+        "note": "Node tests for the E2E impact and gate scripts (#986). The quoted glob is expanded by node itself; Node 22+ runs a bare directory argument as a file and fails.",
+        "execution": "gate"
       }
     ],
     "sweepScope": "all"
