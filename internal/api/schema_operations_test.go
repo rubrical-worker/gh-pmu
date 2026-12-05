@@ -152,10 +152,10 @@ func namedOperationInvocations() []func(c *Client) {
 		func(c *Client) { _ = c.RemoveSubIssue("I_parent", "I_child") },
 		func(c *Client) { _, _ = c.GetOwnerID("owner") },
 		// getUserID sends an operation named "GetUserID" too, identical in shape to
-		// GetOwnerID's user fallback. The docs map is keyed by operation name, so
-		// GetOwnerID alone already satisfies TestNamedOperations_CoverageIsComplete
-		// for that name — coverage that holds only while the two documents stay
-		// identical. Driving getUserID directly makes the dependency explicit (#895).
+		// GetOwnerID's user fallback. GetOwnerID alone already satisfies
+		// TestNamedOperations_CoverageIsComplete for that name, so getUserID is
+		// driven directly (#895); every document sent under a name is kept and
+		// validated (#959), so the two may now diverge without losing coverage.
 		func(c *Client) { _, _ = c.getUserID("octocat") },
 		func(c *Client) { _ = c.AddLabelToIssue("owner", "repo", "I_kw1", "bug") },
 		func(c *Client) { _ = c.RemoveLabelFromIssue("owner", "repo", "I_kw1", "bug") },
@@ -201,8 +201,9 @@ func namedOperationInvocations() []func(c *Client) {
 }
 
 // captureNamedOperationDocuments drives every invocation and returns the
-// documents that reached the wire, keyed by operation name.
-func captureNamedOperationDocuments(t *testing.T) map[string]string {
+// documents that reached the wire, grouped by operation name. Every send is
+// kept, so methods sharing an operation name are each validated (#959).
+func captureNamedOperationDocuments(t *testing.T) map[string][]string {
 	t.Helper()
 
 	transport := &capturingTransport{responses: namedOperationResponses()}
@@ -220,10 +221,10 @@ func captureNamedOperationDocuments(t *testing.T) map[string]string {
 		invoke(c) // errors expected and ignored — only the sent document matters
 	}
 
-	docs := make(map[string]string)
+	docs := make(map[string][]string)
 	for _, d := range transport.captured() {
 		if name := documentOperationName(d); name != "" {
-			docs[name] = d
+			docs[name] = append(docs[name], d)
 		}
 	}
 	return docs
@@ -328,11 +329,14 @@ func TestNamedOperations_ValidateAgainstVendoredSchema(t *testing.T) {
 			continue // asserted separately by TestNamedOperations_KnownInvalidStillFail
 		}
 		t.Run(name, func(t *testing.T) {
-			if _, errs := gqlparser.LoadQueryWithRules(schema, docs[name], nil); len(errs) > 0 {
-				for _, e := range errs {
-					t.Errorf("%s does not validate against the vendored schema: %s", name, e.Message)
+			for i, doc := range docs[name] {
+				if _, errs := gqlparser.LoadQueryWithRules(schema, doc, nil); len(errs) > 0 {
+					for _, e := range errs {
+						t.Errorf("%s (document %d of %d) does not validate against the vendored schema: %s",
+							name, i+1, len(docs[name]), e.Message)
+					}
+					t.Logf("document: %s", doc)
 				}
-				t.Logf("document: %s", docs[name])
 			}
 		})
 	}
@@ -346,13 +350,22 @@ func TestNamedOperations_KnownInvalidStillFail(t *testing.T) {
 	docs := captureNamedOperationDocuments(t)
 
 	for name, reason := range knownInvalidOperations {
-		doc, ok := docs[name]
+		named, ok := docs[name]
 		if !ok {
 			t.Errorf("%s is quarantined (%s) but no invocation drives it — remove the entry or add the invocation",
 				name, reason)
 			continue
 		}
-		if _, errs := gqlparser.LoadQueryWithRules(schema, doc, nil); len(errs) == 0 {
+		// The quarantine covers every document sent under the name, so it is
+		// stale once none of them fails.
+		stillBroken := false
+		for _, doc := range named {
+			if _, errs := gqlparser.LoadQueryWithRules(schema, doc, nil); len(errs) > 0 {
+				stillBroken = true
+				break
+			}
+		}
+		if !stillBroken {
 			t.Errorf("%s is quarantined (%s) but now validates cleanly — remove it from knownInvalidOperations",
 				name, reason)
 		}
@@ -573,10 +586,11 @@ func TestFailProof_BogusFieldInNamedOperationIsRejected(t *testing.T) {
 	schema := loadVendoredSchema(t)
 	docs := captureNamedOperationDocuments(t)
 
-	doc, ok := docs["GetIssue"]
+	named, ok := docs["GetIssue"]
 	if !ok {
 		t.Fatal("GetIssue was not captured — cannot prove the validator fails")
 	}
+	doc := named[0]
 
 	// Control: the real document must pass, or the negative below proves nothing.
 	if errs := validationErrors(schema, doc); len(errs) > 0 {
@@ -661,6 +675,28 @@ func TestNamedOperations_ProjectV2MutationsAreDriven(t *testing.T) {
 	if len(missing) > 0 {
 		t.Errorf("%d ProjectV2 mutation(s) are never driven, so never validated against the vendored schema: %s",
 			len(missing), strings.Join(missing, ", "))
+	}
+}
+
+// TestCaptureNamedOperationDocuments_KeepsEveryDocumentSharingAName requires
+// one kept document per send when several methods share an operation name, so
+// each method's document is validated rather than only the last one (#959).
+func TestCaptureNamedOperationDocuments_KeepsEveryDocumentSharingAName(t *testing.T) {
+	docs := captureNamedOperationDocuments(t)
+
+	for _, tc := range []struct {
+		name  string
+		sends int // invocations in namedOperationInvocations that send it
+	}{
+		{"UpdateProjectV2ItemFieldValue", 4}, // single select, text, number, date
+		{"ClearProjectV2ItemFieldValue", 2},  // setDateField(""), ClearProjectItemField
+		{"GetUserID", 2},                     // GetOwnerID's user fallback, getUserID
+	} {
+		kept := docs[tc.name]
+		if len(kept) != tc.sends {
+			t.Errorf("%s is sent by %d invocations but %d document(s) were kept for validation",
+				tc.name, tc.sends, len(kept))
+		}
 	}
 }
 
