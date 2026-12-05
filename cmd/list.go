@@ -794,7 +794,8 @@ func parseListJSONFields(fieldsStr string) ([]string, error) {
 
 // validateJQFilter rejects a --jq value jq would read as an option. A `--`
 // terminator before the program is not an option: jq accepts it only from
-// 1.7.1, and 1.6 and 1.7.0 exit with a usage error.
+// 1.7.1, and 1.6 and 1.7.0 exit with a usage error. Source: jq NEWS.md 1.7.1,
+// "Allow passing the inline jq script after `--`" (jqlang/jq PR #2919).
 func validateJQFilter(jqExpr string) error {
 	if strings.HasPrefix(jqExpr, "-") {
 		return fmt.Errorf("invalid --jq filter: %q starts with '-'", jqExpr)

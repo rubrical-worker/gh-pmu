@@ -1037,6 +1037,10 @@ func browserCommand(goos, filePath string) *exec.Cmd {
 		// rundll32 hands FileProtocolHandler the raw rest of its command line,
 		// so the target goes as a percent-encoded file URL: one token with no
 		// space or quote, which Go's argv quoting leaves untouched.
+		// Verified by a manual launch on 2026-12-05 (Windows 11, 10.0.26300):
+		// a percent-encoded file:/// URL with spaces in both a directory and
+		// the file name opened the right file in the default browser via
+		// url.dll FileProtocolHandler. The unit tests check argv shape only.
 		return exec.Command("rundll32", "url.dll,FileProtocolHandler", windowsFileURL(filePath))
 	case "darwin":
 		return exec.Command("open", filePath)
