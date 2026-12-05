@@ -6,7 +6,35 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
+
+// Every API request carries a finite timeout, so a stalled connection fails
+// instead of hanging the command (#973).
+func TestRequestTimeout_IsThirtySeconds(t *testing.T) {
+	if RequestTimeout != 30*time.Second {
+		t.Errorf("expected RequestTimeout to be 30s, got %v", RequestTimeout)
+	}
+}
+
+// The raw GraphQL client is built with RequestTimeout when no override is given (#973).
+func TestNewClientWithOptions_RawClientUsesRequestTimeout(t *testing.T) {
+	client, err := NewClientWithOptions(ClientOptions{Transport: &headerCapturingTransport{}, AuthToken: "test-token"})
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	raw, ok := client.rawGQL.(*retryingRawGraphQL)
+	if !ok {
+		t.Fatalf("expected a retrying raw GraphQL client, got %T", client.rawGQL)
+	}
+	inner, ok := raw.inner.(*httpRawGraphQL)
+	if !ok {
+		t.Fatalf("expected an HTTP raw GraphQL client, got %T", raw.inner)
+	}
+	if inner.httpClient.Timeout != RequestTimeout {
+		t.Errorf("expected the raw HTTP client timeout to be %v, got %v", RequestTimeout, inner.httpClient.Timeout)
+	}
+}
 
 func TestNewClient_ReturnsClient(t *testing.T) {
 	// ACT: Create a new client

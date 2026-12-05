@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/cli/go-gh/v2/pkg/auth"
@@ -18,6 +19,12 @@ const FeatureSubIssues = "sub_issues"
 
 // FeatureIssueTypes is the GitHub API preview header for issue types
 const FeatureIssueTypes = "issue_types"
+
+// RequestTimeout is the time limit for each GitHub API request, so a stalled
+// connection fails with a timeout error instead of hanging the command (#973).
+// The retrying decorators treat that timeout as a network error, so an
+// idempotent request is retried under the usual policy.
+const RequestTimeout = 30 * time.Second
 
 // testClientHook is set by SetTestTransport/SetTestAuthToken to override
 // client options during testing. nil in production use.
@@ -155,6 +162,7 @@ func NewClientWithOptions(opts ClientOptions) (*Client, error) {
 	// Create GraphQL client options
 	apiOpts := api.ClientOptions{
 		Headers: headers,
+		Timeout: RequestTimeout,
 	}
 
 	if opts.Host != "" {
