@@ -268,6 +268,10 @@ func loadVendoredSchema(t *testing.T) *ast.Schema {
 	return schema
 }
 
+// sourceOperationPattern finds the operation name passed to gql.Query or
+// gql.Mutate in a production source file.
+var sourceOperationPattern = regexp.MustCompile(`gql\.(?:Query|Mutate)\("([A-Za-z0-9_]+)"`)
+
 // sourceEnumeratedOperations lists the operation names this package sends, read
 // from the production sources. Test files are excluded deliberately: they define
 // operations of their own (Test, Viewer in client_test.go) that GitHub's schema
@@ -280,7 +284,6 @@ func sourceEnumeratedOperations(t *testing.T) []string {
 		t.Fatalf("cannot read package dir: %v", err)
 	}
 
-	pattern := regexp.MustCompile(`gql\.(?:Query|Mutate)\("([A-Za-z]+)"`)
 	seen := make(map[string]bool)
 	for _, e := range entries {
 		name := e.Name()
@@ -291,7 +294,7 @@ func sourceEnumeratedOperations(t *testing.T) []string {
 		if err != nil {
 			t.Fatalf("cannot read %s: %v", name, err)
 		}
-		for _, m := range pattern.FindAllStringSubmatch(string(src), -1) {
+		for _, m := range sourceOperationPattern.FindAllStringSubmatch(string(src), -1) {
 			seen[m[1]] = true
 		}
 	}
@@ -657,6 +660,42 @@ func TestNamedOperations_ProjectV2MutationsAreDriven(t *testing.T) {
 	}
 	if len(missing) > 0 {
 		t.Errorf("%d ProjectV2 mutation(s) are never driven, so never validated against the vendored schema: %s",
+			len(missing), strings.Join(missing, ", "))
+	}
+}
+
+// TestSourceOperationPattern_MatchesWholeNameWithDigitsAndUnderscores guards the
+// enumeration's character class: a name with a digit or an underscore must be
+// captured whole, or it never reaches the coverage check (#959).
+func TestSourceOperationPattern_MatchesWholeNameWithDigitsAndUnderscores(t *testing.T) {
+	for _, want := range []string{"GetIssue", "AddProjectV2ItemById", "DeleteProjectV2", "Get_Issue_2"} {
+		src := `err := c.gql.Mutate("` + want + `", &mutation, variables)`
+		m := sourceOperationPattern.FindStringSubmatch(src)
+		if m == nil {
+			t.Errorf("%q: the pattern does not match the call at all", want)
+			continue
+		}
+		if m[1] != want {
+			t.Errorf("%q: the pattern captured %q instead of the whole name", want, m[1])
+		}
+	}
+}
+
+// TestSourceEnumeratedOperations_IncludesProjectV2Mutations checks the
+// enumeration against the real sources: every ProjectV2 mutation is found.
+func TestSourceEnumeratedOperations_IncludesProjectV2Mutations(t *testing.T) {
+	found := make(map[string]bool)
+	for _, op := range sourceEnumeratedOperations(t) {
+		found[op] = true
+	}
+	var missing []string
+	for _, op := range projectV2Mutations {
+		if !found[op] {
+			missing = append(missing, op)
+		}
+	}
+	if len(missing) > 0 {
+		t.Errorf("the source enumeration misses %d operation(s) whose names contain a digit: %s",
 			len(missing), strings.Join(missing, ", "))
 	}
 }
