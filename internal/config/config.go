@@ -737,7 +737,9 @@ func RefreshVersion(dir string, currentVersion string) (bool, error) {
 // IsIDPF returns true if the config uses IDPF framework validation.
 // Returns true for any framework value starting with "IDPF" (case-insensitive),
 // including "IDPF", "IDPF-Agile", "idpf", etc.
-// IDPF is the default framework when not specified.
+// An empty framework returns false: IsIDPF does not apply a default. Code
+// that wants a missing framework treated as IDPF loads the config through
+// LoadFromDirectoryAndNormalize, which writes "IDPF" into an empty field.
 func (c *Config) IsIDPF() bool {
 	return strings.HasPrefix(strings.ToUpper(c.Framework), "IDPF")
 }

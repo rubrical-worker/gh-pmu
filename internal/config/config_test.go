@@ -1442,10 +1442,12 @@ func TestConfig_IsIDPF_WithNone(t *testing.T) {
 	}
 }
 
+// The IsIDPF doc comment states that an empty framework returns false and
+// that defaulting to IDPF is LoadFromDirectoryAndNormalize's job (#983).
 func TestConfig_IsIDPF_WithEmpty(t *testing.T) {
 	cfg := &Config{Framework: ""}
 	if cfg.IsIDPF() {
-		t.Error("Expected IsIDPF() to return false for empty string")
+		t.Error("Expected IsIDPF() to return false for empty string, as its doc comment states")
 	}
 }
 
