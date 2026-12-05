@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
@@ -53,8 +54,8 @@ Examples:
   gh pmu edit 123 --body "Updated body" --repo owner/repo`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var issueNum int
-			if _, err := fmt.Sscanf(args[0], "%d", &issueNum); err != nil {
+			issueNum, err := strconv.Atoi(args[0])
+			if err != nil || issueNum < 1 {
 				return fmt.Errorf("invalid issue number: %s", args[0])
 			}
 			opts.issueNumber = issueNum

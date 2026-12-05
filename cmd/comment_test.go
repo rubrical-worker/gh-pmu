@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -387,4 +388,52 @@ func TestRunCommentWithDeps_BodyStdin_InjectsReader(t *testing.T) {
 	if mock.comment.Body != stdinContent {
 		t.Errorf("Expected comment body %q, got %q", stdinContent, mock.comment.Body)
 	}
+}
+
+// TestCommentCommand_RejectsMalformedIssueNumber verifies that comment parses
+// its issue-number argument strictly: "123abc", "0" and "-1" fail with an
+// invalid-issue-number error before any config or API access, while a valid
+// number still reaches runComment. The test runs from an empty temp directory,
+// so a valid number fails at config load inside runComment (#1018).
+func TestCommentCommand_RejectsMalformedIssueNumber(t *testing.T) {
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatalf("failed to chdir to temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+	for _, arg := range []string{"123abc", "0", "-1"} {
+		t.Run(arg, func(t *testing.T) {
+			root := NewRootCommand()
+			// "--" ends flag parsing, so "-1" reaches the command as an argument
+			root.SetArgs([]string{"comment", "--body", "x", "--", arg})
+			root.SetOut(&bytes.Buffer{})
+			root.SetErr(&bytes.Buffer{})
+			err := root.Execute()
+			if err == nil {
+				t.Fatalf("expected error for issue number %q, got nil", arg)
+			}
+			want := "invalid issue number: " + arg
+			if err.Error() != want {
+				t.Errorf("expected error %q, got %q", want, err.Error())
+			}
+		})
+	}
+
+	t.Run("valid number reaches runComment", func(t *testing.T) {
+		root := NewRootCommand()
+		root.SetArgs([]string{"comment", "--body", "x", "123"})
+		root.SetOut(&bytes.Buffer{})
+		root.SetErr(&bytes.Buffer{})
+		err := root.Execute()
+		if err == nil {
+			t.Fatal("expected config load error from runComment in an empty directory, got nil")
+		}
+		if !strings.Contains(err.Error(), "failed to load configuration") {
+			t.Errorf("expected runComment's config load error, got %q", err.Error())
+		}
+	})
 }

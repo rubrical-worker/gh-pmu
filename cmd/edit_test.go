@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
@@ -727,4 +728,52 @@ func TestRunEditWithDeps_CrossRepoEditing(t *testing.T) {
 	if len(mock.updateBodyCalls) != 1 || mock.updateBodyCalls[0] != "Updated body content" {
 		t.Errorf("Expected body update call, got: %v", mock.updateBodyCalls)
 	}
+}
+
+// TestEditCommand_RejectsMalformedIssueNumber verifies that edit parses its
+// issue-number argument strictly: "123abc", "0" and "-1" fail with an
+// invalid-issue-number error before any config or API access, while a valid
+// number still reaches runEdit. The test runs from an empty temp directory,
+// so a valid number fails at config load inside runEdit (#1018).
+func TestEditCommand_RejectsMalformedIssueNumber(t *testing.T) {
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatalf("failed to chdir to temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+	for _, arg := range []string{"123abc", "0", "-1"} {
+		t.Run(arg, func(t *testing.T) {
+			root := NewRootCommand()
+			// "--" ends flag parsing, so "-1" reaches the command as an argument
+			root.SetArgs([]string{"edit", "--body", "x", "--", arg})
+			root.SetOut(&bytes.Buffer{})
+			root.SetErr(&bytes.Buffer{})
+			err := root.Execute()
+			if err == nil {
+				t.Fatalf("expected error for issue number %q, got nil", arg)
+			}
+			want := "invalid issue number: " + arg
+			if err.Error() != want {
+				t.Errorf("expected error %q, got %q", want, err.Error())
+			}
+		})
+	}
+
+	t.Run("valid number reaches runEdit", func(t *testing.T) {
+		root := NewRootCommand()
+		root.SetArgs([]string{"edit", "--body", "x", "123"})
+		root.SetOut(&bytes.Buffer{})
+		root.SetErr(&bytes.Buffer{})
+		err := root.Execute()
+		if err == nil {
+			t.Fatal("expected config load error from runEdit in an empty directory, got nil")
+		}
+		if !strings.Contains(err.Error(), "failed to load configuration") {
+			t.Errorf("expected runEdit's config load error, got %q", err.Error())
+		}
+	})
 }
