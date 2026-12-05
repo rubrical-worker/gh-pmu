@@ -4445,3 +4445,94 @@ func TestBatchUpdateProjectItemFields_WholeBatchFailure_MarksOnlyBatchedResults(
 		t.Errorf("BatchFailed by item = %v, want %v (only updates lost with the whole batch)", batchFailed, want)
 	}
 }
+
+// ============================================================================
+// ClearProjectItemField (#995)
+// ============================================================================
+
+func TestClearProjectItemField_SingleSelectSendsClearMutation(t *testing.T) {
+	var sent []ClearProjectV2ItemFieldValueInput
+	mock := &mockGraphQLClient{
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			if name != "ClearProjectV2ItemFieldValue" {
+				t.Fatalf("Expected ClearProjectV2ItemFieldValue, got %s", name)
+			}
+			input, ok := variables["input"].(ClearProjectV2ItemFieldValueInput)
+			if !ok {
+				t.Fatalf("Expected input to be ClearProjectV2ItemFieldValueInput, got %T", variables["input"])
+			}
+			sent = append(sent, input)
+			return nil
+		},
+	}
+	fields := []ProjectField{{ID: "PVTSSF_status", Name: "Status", DataType: "SINGLE_SELECT"}}
+
+	client := NewClientWithGraphQL(mock)
+	if err := client.ClearProjectItemField("PVT_1", "PVTI_1", "Status", fields); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	want := []ClearProjectV2ItemFieldValueInput{{ProjectID: "PVT_1", ItemID: "PVTI_1", FieldID: "PVTSSF_status"}}
+	if !reflect.DeepEqual(sent, want) {
+		t.Errorf("Clear mutation inputs = %+v, want %+v", sent, want)
+	}
+}
+
+func TestClearProjectItemField_RefusesOrgIssueField(t *testing.T) {
+	mock := &mockGraphQLClient{
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			t.Fatalf("No mutation may be sent for an org issue field, got %s", name)
+			return nil
+		},
+	}
+	fields := []ProjectField{{ID: "PVTF_pri", Name: "Priority", DataType: "TEXT",
+		IssueField: &IssueFieldInfo{ID: "IFSS_pri", DataType: "SINGLE_SELECT"}}}
+
+	client := NewClientWithGraphQL(mock)
+	err := client.ClearProjectItemField("PVT_1", "PVTI_1", "Priority", fields)
+	if err == nil {
+		t.Fatal("Expected an error clearing an org issue field")
+	}
+	if !strings.Contains(err.Error(), `"Priority"`) || !strings.Contains(err.Error(), "IFSS_pri") {
+		t.Errorf("Error should name the field and its issue-field source, got: %v", err)
+	}
+}
+
+func TestClearProjectItemField_RefusesCachedField(t *testing.T) {
+	mock := &mockGraphQLClient{
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			t.Fatalf("Cached metadata must never drive a mutation, got %s", name)
+			return nil
+		},
+	}
+	fields := []ProjectField{{ID: "PVTSSF_status", Name: "Status", DataType: "SINGLE_SELECT", FromCache: true}}
+
+	client := NewClientWithGraphQL(mock)
+	err := client.ClearProjectItemField("PVT_1", "PVTI_1", "Status", fields)
+	if err == nil || !strings.Contains(err.Error(), "cached") {
+		t.Errorf("Expected a cached-metadata refusal, got: %v", err)
+	}
+}
+
+func TestClearProjectItemField_UnknownField(t *testing.T) {
+	client := NewClientWithGraphQL(&mockGraphQLClient{})
+	err := client.ClearProjectItemField("PVT_1", "PVTI_1", "Nope", nil)
+	if err == nil || !strings.Contains(err.Error(), `field "Nope" not found`) {
+		t.Errorf("Expected a not-found error, got: %v", err)
+	}
+}
+
+func TestClearProjectItemField_MutationErrorIsWrapped(t *testing.T) {
+	mock := &mockGraphQLClient{
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			return errors.New("boom")
+		},
+	}
+	fields := []ProjectField{{ID: "PVTSSF_status", Name: "Status", DataType: "SINGLE_SELECT"}}
+
+	client := NewClientWithGraphQL(mock)
+	err := client.ClearProjectItemField("PVT_1", "PVTI_1", "Status", fields)
+	if err == nil || !strings.Contains(err.Error(), `failed to clear field "Status"`) || !strings.Contains(err.Error(), "boom") {
+		t.Errorf("Expected a wrapped clear error, got: %v", err)
+	}
+}

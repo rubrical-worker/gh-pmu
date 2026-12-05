@@ -19,9 +19,10 @@ type moveOptions struct {
 	recursive bool
 	depth     int
 	dryRun    bool
-	force     bool   // bypass checkbox validation
-	yes       bool   // skip confirmation
-	repo      string // repository override (owner/repo format)
+	force     bool     // bypass checkbox validation
+	yes       bool     // skip confirmation
+	repo      string   // repository override (owner/repo format)
+	clear     []string // project fields to unset (#995)
 }
 
 // moveClient defines the interface for API methods used by move functions.
@@ -37,6 +38,7 @@ type moveClient interface {
 	SetProjectItemField(projectID, itemID, fieldName, value string) error
 	SetProjectItemFieldWithFields(projectID, itemID, fieldName, value string, fields []api.ProjectField) error
 	BatchUpdateProjectItemFields(projectID string, updates []api.FieldUpdate, fields []api.ProjectField) ([]api.BatchUpdateResult, error)
+	ClearProjectItemField(projectID, itemID, fieldName string, fields []api.ProjectField) error
 	GetOpenIssuesByLabel(owner, repo, label string) ([]api.Issue, error)
 	AddLabelToIssue(owner, repo, issueID, labelName string) error
 	RemoveLabelFromIssue(owner, repo, issueID, labelName string) error
@@ -58,6 +60,12 @@ that are already in the configured project.
 Field values are resolved through config aliases, so you can use
 shorthand values like "in_progress" which will be mapped to "In Progress".
 
+Use --clear to unset a project field, such as status. It takes a config
+field alias, a project field name, or "branch". A field the call also sets
+(for example --clear status with --status) is refused; run the two as
+separate calls. A field the project shows from an organization issue
+field cannot be cleared here.
+
 Use --recursive to update all sub-issues as well. This will traverse
 the issue tree and apply the same changes to all descendants.`,
 		Example: `  # Move a single issue to "In Progress"
@@ -77,6 +85,15 @@ the issue tree and apply the same changes to all descendants.`,
 
   # Return an issue to backlog (clears branch field)
   gh pmu move 42 --backlog
+
+  # Clear a field, such as Status, leaving it unset
+  gh pmu move 42 --clear status
+
+  # Clear fields on several issues (repeat --clear or comma-separate names)
+  gh pmu move 42 43 --clear status,priority --yes
+
+  # Preview a clear without applying it
+  gh pmu move 42 --clear status --dry-run
 
   # Recursively update an epic and all its sub-issues
   gh pmu move 10 --status in_progress --recursive
@@ -108,6 +125,7 @@ the issue tree and apply the same changes to all descendants.`,
 	cmd.Flags().BoolVarP(&opts.force, "force", "f", false, "Bypass checkbox validation (still requires body and branch)")
 	cmd.Flags().BoolVarP(&opts.yes, "yes", "y", false, "Skip confirmation prompts (for --recursive)")
 	cmd.Flags().StringVarP(&opts.repo, "repo", "R", "", "Repository for the issue (owner/repo format)")
+	cmd.Flags().StringSliceVar(&opts.clear, "clear", nil, "Clear a project field, such as status (repeatable or comma-separated)")
 
 	return cmd
 }
@@ -126,15 +144,25 @@ type issueInfo struct {
 	FieldValues []api.FieldValue
 }
 
-func runMove(cmd *cobra.Command, args []string, opts *moveOptions) error {
+// validateMoveFlags checks the flag combination before any configuration or
+// API work.
+func validateMoveFlags(opts *moveOptions) error {
 	// Validate at least one flag is provided
-	if opts.status == "" && opts.priority == "" && opts.branch == "" && !opts.backlog {
-		return fmt.Errorf("at least one of --status, --priority, --branch, or --backlog is required")
+	if opts.status == "" && opts.priority == "" && opts.branch == "" && !opts.backlog && len(opts.clear) == 0 {
+		return fmt.Errorf("at least one of --status, --priority, --branch, --backlog, or --clear is required")
 	}
 
 	// Validate --backlog cannot be combined with --branch
 	if opts.backlog && opts.branch != "" {
 		return fmt.Errorf("--backlog cannot be combined with --branch")
+	}
+
+	return nil
+}
+
+func runMove(cmd *cobra.Command, args []string, opts *moveOptions) error {
+	if err := validateMoveFlags(opts); err != nil {
+		return err
 	}
 
 	// Load configuration
@@ -402,6 +430,29 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 		changeDescriptions = append(changeDescriptions, fmt.Sprintf("Branch -> %s", releaseValue))
 	}
 
+	// Project fields are fetched once for the whole move. --clear needs them
+	// before any change is shown or made, to resolve and vet each field (#995).
+	var projectFields []api.ProjectField
+	fieldsFetched := false
+	var clearFields []string // resolved project field names to clear
+	if len(opts.clear) > 0 {
+		projectFields, err = client.GetProjectFields(project.ID)
+		if err != nil {
+			return fmt.Errorf("failed to get project fields: %w", err)
+		}
+		fieldsFetched = true
+		clearFields, err = resolveClearFields(cfg, opts.clear, projectFields)
+		if err != nil {
+			return err
+		}
+		if err := checkClearConflicts(opts, clearFields, ResolveBranchFieldName(projectFields)); err != nil {
+			return err
+		}
+		for _, name := range clearFields {
+			changeDescriptions = append(changeDescriptions, fmt.Sprintf("%s -> (cleared)", name))
+		}
+	}
+
 	// Validate IDPF rules before making any changes (all-or-nothing)
 	// Build validation results map for dry-run display
 	var validationErrors ValidationErrors
@@ -526,9 +577,11 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 	}
 
 	// Cache project fields once before the update loop to avoid N+1 API calls
-	projectFields, err := client.GetProjectFields(project.ID)
-	if err != nil {
-		return fmt.Errorf("failed to get project fields: %w", err)
+	if !fieldsFetched {
+		projectFields, err = client.GetProjectFields(project.ID)
+		if err != nil {
+			return fmt.Errorf("failed to get project fields: %w", err)
+		}
 	}
 
 	// Resolve branch field name (Branch for new projects, Release for legacy)
@@ -711,6 +764,25 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 			}
 		}
 
+		// Clear each --clear field once the issue's sets have succeeded (#995).
+		clearFailed := false
+		for _, name := range clearFields {
+			if err := api.WithRetry(func() error {
+				return client.ClearProjectItemField(project.ID, info.ItemID, name, projectFields)
+			}, 3); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: failed to clear %s for #%d: %v\n", name, info.Number, err)
+				moveFailures.add(fmt.Sprintf("clear %s on #%d", name, info.Number), err)
+				clearFailed = true
+			}
+		}
+		if clearFailed {
+			errorCount++
+			if multiIssueMode {
+				fmt.Fprintln(w, "failed")
+			}
+			continue
+		}
+
 		// Manage 'assigned' label based on branch field changes
 		if info.IssueID != "" {
 			if releaseValue != "" {
@@ -752,6 +824,100 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 	}
 
 	return moveFailures.result(fmt.Sprintf("updated %d issue(s)", updatedCount), updatedCount)
+}
+
+// resolveClearFields maps each --clear argument to the project field it names,
+// in order and without duplicates (#995). "branch" and "release" name the
+// project's branch field (Branch, or legacy Release); a config field alias
+// names its mapped field; anything else is matched against the project's
+// field names, exactly first, then ignoring case. A name the project lacks,
+// or a field shown from an organization issue field (#932), which
+// ClearProjectV2ItemFieldValue cannot clear, refuses the whole move before
+// anything changes.
+func resolveClearFields(cfg *config.Config, names []string, fields []api.ProjectField) ([]string, error) {
+	var resolved []string
+	seen := make(map[string]bool)
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+
+		key := strings.ToLower(name)
+		candidate := name
+		switch {
+		case key == "branch" || key == "release":
+			candidate = ResolveBranchFieldName(fields)
+		case cfg.Fields[name].Field != "":
+			candidate = cfg.Fields[name].Field
+		case cfg.Fields[key].Field != "":
+			candidate = cfg.Fields[key].Field
+		}
+
+		field := findProjectField(fields, candidate)
+		if field == nil {
+			return nil, fmt.Errorf("--clear %q: no field named %q in the project", name, candidate)
+		}
+		if field.IssueField != nil {
+			return nil, fmt.Errorf("--clear %q: field %q shows organization issue field %s, which is written through the issue rather than the project item, so it cannot be cleared here; nothing was changed", name, field.Name, field.IssueField.ID)
+		}
+
+		if !seen[field.Name] {
+			seen[field.Name] = true
+			resolved = append(resolved, field.Name)
+		}
+	}
+	if len(resolved) == 0 {
+		return nil, fmt.Errorf("--clear needs a field name")
+	}
+	return resolved, nil
+}
+
+// checkClearConflicts refuses a --clear of a field another flag of the same
+// call also sets, because the order of the two writes would be ambiguous
+// (#995). The fields each flag writes match the update loop: --status writes
+// Status, --priority writes Priority, --branch writes the branch field, and
+// --backlog clears the branch field and, without --status, sets Status.
+func checkClearConflicts(opts *moveOptions, clearFields []string, branchFieldName string) error {
+	setBy := make(map[string]string) // field name -> flag that sets it
+	if opts.status != "" {
+		setBy["Status"] = "--status"
+	}
+	if opts.priority != "" {
+		setBy["Priority"] = "--priority"
+	}
+	if opts.branch != "" {
+		setBy[branchFieldName] = "--branch"
+	}
+	if opts.backlog {
+		setBy[branchFieldName] = "--backlog"
+		if opts.status == "" {
+			setBy["Status"] = "--backlog"
+		}
+	}
+
+	for _, name := range clearFields {
+		if flag, ok := setBy[name]; ok {
+			return fmt.Errorf("--clear %s cannot be combined with %s: both change %s, and their order would be ambiguous; run --clear and %s as two calls", name, flag, name, flag)
+		}
+	}
+	return nil
+}
+
+// findProjectField returns the field named name, matched exactly first and
+// then ignoring case, or nil.
+func findProjectField(fields []api.ProjectField, name string) *api.ProjectField {
+	for i := range fields {
+		if fields[i].Name == name {
+			return &fields[i]
+		}
+	}
+	for i := range fields {
+		if strings.EqualFold(fields[i].Name, name) {
+			return &fields[i]
+		}
+	}
+	return nil
 }
 
 // subIssueCollector holds shared state for recursive sub-issue collection.

@@ -113,6 +113,8 @@ type mockMoveClient struct {
 	projectItems  []api.ProjectItem
 	subIssues     map[string][]api.SubIssue // "owner/repo#number" -> SubIssues
 	fieldUpdates  []fieldUpdate             // track field updates for verification
+	clearCalls    []fieldUpdate             // track ClearProjectItemField calls (#995)
+	clearErrFor   map[string]error          // itemID -> ClearProjectItemField error
 
 	// Microsprint support
 	openIssuesByLabel map[string][]api.Issue // label -> issues
@@ -122,6 +124,7 @@ type mockMoveClient struct {
 	removeLabelCalls []labelCall // track RemoveLabelFromIssue calls
 
 	// Call counters for caching verification
+	getProjectCalls              int
 	getProjectFieldsCalls        int
 	getProjectItemsCalls         int
 	getProjectItemsByIssuesCalls int
@@ -184,6 +187,7 @@ func (m *mockMoveClient) GetIssue(owner, repo string, number int) (*api.Issue, e
 }
 
 func (m *mockMoveClient) GetProject(owner string, number int) (*api.Project, error) {
+	m.getProjectCalls++
 	if m.getProjectErr != nil {
 		return nil, m.getProjectErr
 	}
@@ -336,6 +340,18 @@ func (m *mockMoveClient) GetProjectFields(projectID string) ([]api.ProjectField,
 		{ID: "MICROSPRINT_FIELD", Name: "Microsprint", DataType: "TEXT"},
 		{ID: "RELEASE_FIELD", Name: "Release", DataType: "TEXT"},
 	}, nil
+}
+
+func (m *mockMoveClient) ClearProjectItemField(projectID, itemID, fieldName string, fields []api.ProjectField) error {
+	if err, ok := m.clearErrFor[itemID]; ok {
+		return err
+	}
+	m.clearCalls = append(m.clearCalls, fieldUpdate{
+		projectID: projectID,
+		itemID:    itemID,
+		fieldName: fieldName,
+	})
+	return nil
 }
 
 func (m *mockMoveClient) GetOpenIssuesByLabel(owner, repo, label string) ([]api.Issue, error) {
@@ -3628,5 +3644,310 @@ func TestRunMoveWithDeps_NotInProjectWithOthersMovedIsPartialSuccess(t *testing.
 	}
 	if !strings.Contains(err.Error(), "#99") {
 		t.Errorf("expected the error to name #99, got: %v", err)
+	}
+}
+
+// ============================================================================
+// --clear (#995)
+// ============================================================================
+
+func TestRunMoveWithDeps_ClearStatusUnsetsStatusField(t *testing.T) {
+	mock := setupMockWithIssue(123, "Test Issue", "item-123")
+	cmd := &cobra.Command{}
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+
+	err := runMoveWithDeps(cmd, []string{"123"}, &moveOptions{clear: []string{"status"}}, testMoveConfig(), mock)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	want := []fieldUpdate{{projectID: "proj-1", itemID: "item-123", fieldName: "Status"}}
+	if fmt.Sprint(mock.clearCalls) != fmt.Sprint(want) {
+		t.Errorf("clear calls = %+v, want %+v", mock.clearCalls, want)
+	}
+	if len(mock.fieldUpdates) != 0 {
+		t.Errorf("--clear alone must set no field, got updates %+v", mock.fieldUpdates)
+	}
+	if !strings.Contains(buf.String(), "Status -> (cleared)") {
+		t.Errorf("output should report the clear, got:\n%s", buf.String())
+	}
+}
+
+func TestRunMoveWithDeps_ClearResolvesProjectFieldNameCaseInsensitively(t *testing.T) {
+	mock := setupMockWithIssue(123, "Test Issue", "item-123")
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runMoveWithDeps(cmd, []string{"123"}, &moveOptions{clear: []string{"microsprint"}}, testMoveConfig(), mock)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if len(mock.clearCalls) != 1 || mock.clearCalls[0].fieldName != "Microsprint" {
+		t.Errorf("expected Microsprint cleared, got %+v", mock.clearCalls)
+	}
+}
+
+func TestRunMoveWithDeps_ClearBranchResolvesLegacyReleaseField(t *testing.T) {
+	mock := setupMockWithIssue(123, "Test Issue", "item-123")
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runMoveWithDeps(cmd, []string{"123"}, &moveOptions{clear: []string{"branch"}}, testMoveConfig(), mock)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	// The default mock project has only the legacy Release field.
+	if len(mock.clearCalls) != 1 || mock.clearCalls[0].fieldName != "Release" {
+		t.Errorf("expected the branch field (Release) cleared, got %+v", mock.clearCalls)
+	}
+}
+
+func TestRunMoveWithDeps_ClearUnknownFieldIsRefused(t *testing.T) {
+	mock := setupMockWithIssue(123, "Test Issue", "item-123")
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runMoveWithDeps(cmd, []string{"123"}, &moveOptions{clear: []string{"nosuchfield"}}, testMoveConfig(), mock)
+	if err == nil || !strings.Contains(err.Error(), `"nosuchfield"`) {
+		t.Fatalf("expected an error naming the unknown field, got: %v", err)
+	}
+	if len(mock.clearCalls) != 0 {
+		t.Errorf("nothing may be cleared, got %+v", mock.clearCalls)
+	}
+}
+
+func TestRunMoveWithDeps_ClearOrgIssueFieldIsRefusedNamingSource(t *testing.T) {
+	mock := setupMockWithIssue(123, "Test Issue", "item-123")
+	mock.projectFields = []api.ProjectField{
+		{ID: "PVTF_status", Name: "Status", DataType: "TEXT",
+			IssueField: &api.IssueFieldInfo{ID: "IFSS_status", DataType: "SINGLE_SELECT"}},
+	}
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runMoveWithDeps(cmd, []string{"123"}, &moveOptions{clear: []string{"status"}}, testMoveConfig(), mock)
+	if err == nil {
+		t.Fatal("expected --clear of an org issue field to be refused")
+	}
+	if !strings.Contains(err.Error(), `"Status"`) || !strings.Contains(err.Error(), "IFSS_status") {
+		t.Errorf("error should name the field and its issue-field source, got: %v", err)
+	}
+	if len(mock.clearCalls) != 0 || len(mock.fieldUpdates) != 0 {
+		t.Errorf("nothing may change, got clears %+v updates %+v", mock.clearCalls, mock.fieldUpdates)
+	}
+}
+
+func TestRunMoveWithDeps_ClearFailureIsReported(t *testing.T) {
+	mock := setupMockWithIssue(123, "Test Issue", "item-123")
+	mock.clearErrFor = map[string]error{"item-123": fmt.Errorf("clear exploded")}
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+
+	oldErr := os.Stderr
+	_, w, _ := os.Pipe()
+	os.Stderr = w
+	err := runMoveWithDeps(cmd, []string{"123"}, &moveOptions{clear: []string{"status"}}, testMoveConfig(), mock)
+	_ = w.Close()
+	os.Stderr = oldErr
+
+	if err == nil || !strings.Contains(err.Error(), "clear exploded") {
+		t.Fatalf("expected the clear failure to be returned, got: %v", err)
+	}
+}
+
+// newMultiIssueClearMock returns a mock whose project holds issues 1, 2 and 3.
+func newMultiIssueClearMock() *mockMoveClient {
+	mock := newMockMoveClient()
+	mock.project = &api.Project{ID: "proj-1", Number: 1, Title: "Test Project"}
+	for n := 1; n <= 3; n++ {
+		mock.projectItems = append(mock.projectItems, api.ProjectItem{
+			ID: fmt.Sprintf("item-%d", n),
+			Issue: &api.Issue{Number: n, Title: fmt.Sprintf("Issue %d", n), State: "OPEN",
+				Repository: api.Repository{Owner: "testowner", Name: "testrepo"}},
+		})
+	}
+	return mock
+}
+
+func TestRunMoveWithDeps_ClearMultiIssueClearsEveryIssueWithOneMetadataFetch(t *testing.T) {
+	mock := newMultiIssueClearMock()
+	cmd := &cobra.Command{}
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+
+	err := runMoveWithDeps(cmd, []string{"1", "2", "3"}, &moveOptions{clear: []string{"status"}, yes: true}, testMoveConfig(), mock)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	var cleared []string
+	for _, c := range mock.clearCalls {
+		cleared = append(cleared, c.itemID+":"+c.fieldName)
+	}
+	if got, want := strings.Join(cleared, ","), "item-1:Status,item-2:Status,item-3:Status"; got != want {
+		t.Errorf("cleared = %s, want %s", got, want)
+	}
+	if mock.getProjectCalls != 1 || mock.getProjectFieldsCalls != 1 || mock.getProjectItemsByIssuesCalls != 1 {
+		t.Errorf("metadata must be fetched once: GetProject=%d GetProjectFields=%d GetProjectItemsByIssues=%d",
+			mock.getProjectCalls, mock.getProjectFieldsCalls, mock.getProjectItemsByIssuesCalls)
+	}
+	if !strings.Contains(buf.String(), "Summary: 3 updated, 0 skipped, 0 failed") {
+		t.Errorf("expected all three reported updated, got:\n%s", buf.String())
+	}
+}
+
+func TestRunMoveWithDeps_ClearWithSetFetchesFieldsOnce(t *testing.T) {
+	mock := newMultiIssueClearMock()
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+
+	opts := &moveOptions{clear: []string{"microsprint"}, priority: "high", yes: true}
+	if err := runMoveWithDeps(cmd, []string{"1", "2"}, opts, testMoveConfig(), mock); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if mock.getProjectFieldsCalls != 1 {
+		t.Errorf("GetProjectFields should be called once for a set and a clear, got %d", mock.getProjectFieldsCalls)
+	}
+	if len(mock.clearCalls) != 2 || len(mock.fieldUpdates) != 2 {
+		t.Errorf("expected 2 clears and 2 sets, got clears %+v sets %+v", mock.clearCalls, mock.fieldUpdates)
+	}
+}
+
+func TestRunMoveWithDeps_ClearMultiIssueOneFailureIsPartialSuccess(t *testing.T) {
+	mock := newMultiIssueClearMock()
+	mock.clearErrFor = map[string]error{"item-2": fmt.Errorf("clear exploded")}
+	cmd := &cobra.Command{}
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+
+	oldErr := os.Stderr
+	_, w, _ := os.Pipe()
+	os.Stderr = w
+	err := runMoveWithDeps(cmd, []string{"1", "2", "3"}, &moveOptions{clear: []string{"status"}, yes: true}, testMoveConfig(), mock)
+	_ = w.Close()
+	os.Stderr = oldErr
+
+	if !api.IsPartialSuccess(err) {
+		t.Fatalf("expected a partial-success error, got: %v", err)
+	}
+	if !strings.Contains(buf.String(), "Summary: 2 updated, 0 skipped, 1 failed") {
+		t.Errorf("expected one failure in the summary, got:\n%s", buf.String())
+	}
+}
+
+func TestRunMoveWithDeps_ClearAndSetSameFieldIsRefused(t *testing.T) {
+	tests := []struct {
+		name     string
+		opts     moveOptions
+		wantFlag string
+	}{
+		{"status", moveOptions{clear: []string{"status"}, status: "done"}, "--status"},
+		{"status by field name", moveOptions{clear: []string{"Status"}, status: "done"}, "--status"},
+		{"priority", moveOptions{clear: []string{"priority"}, priority: "high"}, "--priority"},
+		{"branch", moveOptions{clear: []string{"branch"}, branch: "release/v1"}, "--branch"},
+		{"backlog sets status", moveOptions{clear: []string{"status"}, backlog: true}, "--backlog"},
+		{"backlog clears branch", moveOptions{clear: []string{"release"}, backlog: true}, "--backlog"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := setupMockWithIssue(123, "Test Issue", "item-123")
+			cmd := &cobra.Command{}
+			cmd.SetOut(new(bytes.Buffer))
+
+			opts := tt.opts
+			err := runMoveWithDeps(cmd, []string{"123"}, &opts, testMoveConfig(), mock)
+			if err == nil {
+				t.Fatal("expected clearing and setting the same field to be refused")
+			}
+			if !strings.Contains(err.Error(), "--clear") || !strings.Contains(err.Error(), tt.wantFlag) {
+				t.Errorf("error should name --clear and %s, got: %v", tt.wantFlag, err)
+			}
+			if len(mock.clearCalls) != 0 || len(mock.fieldUpdates) != 0 {
+				t.Errorf("nothing may change, got clears %+v updates %+v", mock.clearCalls, mock.fieldUpdates)
+			}
+		})
+	}
+}
+
+func TestRunMoveWithDeps_ClearAndSetDifferentFieldsIsAllowed(t *testing.T) {
+	mock := setupMockWithIssue(123, "Test Issue", "item-123")
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runMoveWithDeps(cmd, []string{"123"}, &moveOptions{clear: []string{"priority"}, status: "done"}, testMoveConfig(), mock)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if len(mock.clearCalls) != 1 || mock.clearCalls[0].fieldName != "Priority" {
+		t.Errorf("expected Priority cleared, got %+v", mock.clearCalls)
+	}
+}
+
+func TestRunMoveWithDeps_ClearDryRunReportsWithoutChanging(t *testing.T) {
+	for _, args := range [][]string{{"1"}, {"1", "2"}} {
+		t.Run(strings.Join(args, ","), func(t *testing.T) {
+			mock := newMultiIssueClearMock()
+			cmd := &cobra.Command{}
+			buf := new(bytes.Buffer)
+			cmd.SetOut(buf)
+
+			err := runMoveWithDeps(cmd, args, &moveOptions{clear: []string{"status"}, dryRun: true}, testMoveConfig(), mock)
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			out := buf.String()
+			if !strings.Contains(out, "Dry run - no changes will be made") || !strings.Contains(out, "* Status -> (cleared)") {
+				t.Errorf("dry run should report the clear, got:\n%s", out)
+			}
+			if len(mock.clearCalls) != 0 || len(mock.fieldUpdates) != 0 || mock.batchUpdateCalls != 0 {
+				t.Errorf("dry run must change nothing, got clears %+v updates %+v", mock.clearCalls, mock.fieldUpdates)
+			}
+		})
+	}
+}
+
+func TestMoveCommand_HelpHasClearExample(t *testing.T) {
+	cmd := newMoveCommand()
+	if !strings.Contains(cmd.Example, "gh pmu move 42 --clear status") {
+		t.Errorf("move --help should show a --clear example, got:\n%s", cmd.Example)
+	}
+}
+
+func TestResolveClearFields_EdgeInput(t *testing.T) {
+	fields := []api.ProjectField{
+		{ID: "F1", Name: "Status", DataType: "SINGLE_SELECT"},
+		{ID: "F2", Name: "Branch", DataType: "TEXT"},
+	}
+	got, err := resolveClearFields(testMoveConfig(), []string{" status ", "STATUS", "Status", "release"}, fields)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if strings.Join(got, ",") != "Status,Branch" {
+		t.Errorf("expected trimmed, de-duplicated names with release naming Branch, got %v", got)
+	}
+	if _, err := resolveClearFields(testMoveConfig(), []string{" ", ""}, fields); err == nil || !strings.Contains(err.Error(), "--clear needs a field name") {
+		t.Errorf("blank --clear names should be refused, got: %v", err)
+	}
+}
+
+func TestValidateMoveFlags_ClearAloneIsEnough(t *testing.T) {
+	if err := validateMoveFlags(&moveOptions{clear: []string{"status"}}); err != nil {
+		t.Errorf("--clear alone should be accepted, got: %v", err)
+	}
+	if err := validateMoveFlags(&moveOptions{}); err == nil || !strings.Contains(err.Error(), "--clear") {
+		t.Errorf("no flags should be refused, naming --clear among the options, got: %v", err)
+	}
+}
+
+func TestMoveCommand_HasClearFlag(t *testing.T) {
+	cmd := newMoveCommand()
+	flag := cmd.Flags().Lookup("clear")
+	if flag == nil {
+		t.Fatal("expected --clear flag")
+	}
+	if flag.Value.Type() != "stringSlice" {
+		t.Errorf("--clear should be a string slice (repeatable, comma-separated), got %s", flag.Value.Type())
 	}
 }
