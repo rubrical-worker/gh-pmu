@@ -376,6 +376,10 @@ func diffJSON(local, committed []byte) (changes []string, unchanged []string, dr
 	}
 	changes = kept
 
+	// diffMaps ranges over Go maps, whose iteration order is random; sort so
+	// repeated comparisons report the same list in the same order (#984).
+	sort.Strings(changes)
+
 	// Bytes differ but no key does: a formatting-only edit, which has always
 	// been reported. Suppress it only when an excluded key explains the
 	// difference, otherwise real reformatting would go unreported.

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -898,5 +899,19 @@ func TestCompareConfigs_EmptyCommitted_ReportsNewFile(t *testing.T) {
 	}
 	if !result.Drifted {
 		t.Error("Expected drift when no committed version")
+	}
+}
+
+// #984: diffMaps ranges over Go maps, so without a final sort the change list
+// came back in a different order on each run.
+func TestDiffJSON_ChangesAreSortedLexicographically(t *testing.T) {
+	local := []byte(`{"zeta":2,"alpha":2,"mid":{"b":2,"a":2},"added1":1,"added2":1}`)
+	committed := []byte(`{"zeta":1,"alpha":1,"mid":{"b":1,"a":1},"gone1":1,"gone2":1}`)
+
+	for i := 0; i < 20; i++ {
+		changes, _, _ := diffJSON(local, committed)
+		if !sort.StringsAreSorted(changes) {
+			t.Fatalf("run %d: change list is not sorted: %v", i, changes)
+		}
 	}
 }
