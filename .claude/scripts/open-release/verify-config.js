@@ -19,12 +19,14 @@ async function main() {
     // and updates .gh-pmu.json version). This is expected runtime behavior,
     // not test corruption.
     // No shell: cmd.exe on Windows cannot redirect to /dev/null (#987).
-    try {
-        execFileSync('git', ['checkout', '--', '.gh-pmu.json', '.gh-pmu.yml'], {
-            stdio: 'ignore'
-        });
-    } catch (_) {
-        // Ignore — files may not exist in git
+    // One call per file: git restores nothing when any pathspec is unknown,
+    // so a missing .gh-pmu.yml must not block the .gh-pmu.json restore.
+    for (const file of ['.gh-pmu.json', '.gh-pmu.yml']) {
+        try {
+            execFileSync('git', ['checkout', '--', file], { stdio: 'ignore' });
+        } catch (_) {
+            // Ignore — file may not exist in git
+        }
     }
 
     const configPath = path.join(process.cwd(), '.gh-pmu.json');
