@@ -1608,7 +1608,7 @@ func (c *Client) GetSubIssueCounts(owner, repo string, numbers []int) (map[int]i
 		owner, repo, strings.Join(queryParts, " "))
 
 	// Execute via go-gh HTTP client
-	output, err := c.doRawGraphQL(query, map[string]string{"X-Github-Next": "sub_issues"})
+	output, err := c.doRawGraphQL(query, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute batch sub-issue query: %w", err)
 	}
@@ -1698,7 +1698,7 @@ func (c *Client) GetSubIssuesBatch(owner, repo string, numbers []int) (map[int][
 		owner, repo, strings.Join(queryParts, " "))
 
 	// Execute via go-gh HTTP client
-	output, err := c.doRawGraphQL(query, map[string]string{"X-Github-Next": "sub_issues"})
+	output, err := c.doRawGraphQL(query, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute batch sub-issue query: %w", err)
 	}
@@ -3195,7 +3195,7 @@ func (c *Client) GetParentIssueBatch(owner, repo string, numbers []int) (map[int
 		owner, repo, strings.Join(queryParts, " "))
 
 	// Execute via go-gh HTTP client
-	output, err := c.doRawGraphQL(query, map[string]string{"X-Github-Next": "sub_issues"})
+	output, err := c.doRawGraphQL(query, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute batch parent issue query: %w", err)
 	}
