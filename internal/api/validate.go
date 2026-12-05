@@ -35,6 +35,16 @@ func validateOwner(owner string) error {
 	return nil
 }
 
+// validateLogin validates a GitHub user login. Logins follow the same rules
+// as owner names, so a value with whitespace, quotes or a leading/trailing
+// hyphen is rejected before it reaches an unquoted search qualifier.
+func validateLogin(login string) error {
+	if !validOwner.MatchString(login) {
+		return fmt.Errorf("assignee contains invalid characters: %q", login)
+	}
+	return nil
+}
+
 // validateRepo validates a GitHub repository name.
 func validateRepo(repo string) error {
 	if repo == "" {
