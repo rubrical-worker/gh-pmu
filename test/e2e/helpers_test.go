@@ -4,8 +4,10 @@ package e2e
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -427,6 +429,71 @@ func classifyProjectView(stdout, stderr []byte, err error) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("gh project view: %w\nOutput: %s%s", err, stdout, stderr)
+}
+
+// readInitConfig reads the .gh-pmu.json init wrote and returns its project,
+// repositories and metadata sections, failing the test if it cannot be parsed.
+func readInitConfig(t *testing.T, path string) (project map[string]interface{}, repos []interface{}, metadata map[string]interface{}) {
+	t.Helper()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("Failed to read config: %v", err)
+	}
+	var cfg map[string]interface{}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatalf("Failed to parse config: %v\n%s", err, data)
+	}
+	project, _ = cfg["project"].(map[string]interface{})
+	repos, _ = cfg["repositories"].([]interface{})
+	metadata, _ = cfg["metadata"].(map[string]interface{})
+	return project, repos, metadata
+}
+
+// repoLinkedProjects returns the numbers of the projects linked to repo
+// (owner/name), read from the repository's projectsV2 connection.
+func repoLinkedProjects(repo string) ([]int, error) {
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok {
+		return nil, fmt.Errorf("repository %q is not owner/name", repo)
+	}
+	stdout, stderr, err := runGH("api", "graphql",
+		"-f", "query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name){projectsV2(first:100){nodes{number}}}}",
+		"-f", "owner="+owner,
+		"-f", "name="+name,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("gh api graphql: %w\nOutput: %s%s", err, stdout, stderr)
+	}
+	var resp struct {
+		Data struct {
+			Repository struct {
+				ProjectsV2 struct {
+					Nodes []struct {
+						Number int `json:"number"`
+					} `json:"nodes"`
+				} `json:"projectsV2"`
+			} `json:"repository"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout, &resp); err != nil {
+		return nil, fmt.Errorf("parse linked projects: %w\n%s", err, stdout)
+	}
+	numbers := make([]int, 0, len(resp.Data.Repository.ProjectsV2.Nodes))
+	for _, n := range resp.Data.Repository.ProjectsV2.Nodes {
+		numbers = append(numbers, n.Number)
+	}
+	return numbers, nil
+}
+
+// containsInt reports whether xs contains x.
+func containsInt(xs []int, x int) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
 }
 
 // TestBranchInfo holds information about a test branch
