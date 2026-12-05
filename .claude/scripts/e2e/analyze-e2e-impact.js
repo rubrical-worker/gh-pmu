@@ -2,7 +2,7 @@
 /**
  * analyze-e2e-impact.js - Analyze E2E test impact from commits
  *
- * Maps command directories to E2E test files and identifies which tests
+ * Maps commands (cmd/<name>.go and cmd/<name>_*.go) to E2E test files and identifies which tests
  * may be impacted by recent changes.
  *
  * Run via: node .claude/scripts/e2e/analyze-e2e-impact.js [base-ref]
@@ -11,25 +11,63 @@
  */
 
 const { execSync } = require('child_process');
-const fs = require('fs');
-const path = require('path');
 
-// E2E coverage map: command directories to test files
+// E2E coverage map: command name to the E2E test files that run it (#986).
+// cmd/ is flat: command <name> lives in cmd/<name>.go and cmd/<name>_*.go.
+// Built from the commands each test file runs through runPMU, directly or
+// through a helper (createTestIssue, setupTestBranch, assignIssueToBranch,
+// waitForProjectSync); analyze-e2e-impact.test.js derives the same mapping
+// from test/e2e/ and fails when the two disagree. e2e_test.go,
+// helpers_test.go, fixture_test.go and cleanup_test.go are shared harness
+// files and test no command of their own. No E2E test runs `filter`.
 const E2E_COVERAGE_MAP = {
-    'cmd/microsprint': 'test/e2e/microsprint_test.go',
-    'cmd/branch': 'test/e2e/branch_test.go',
-    'cmd/board': 'test/e2e/board_test.go',
-    'cmd/filter': 'test/e2e/filter_test.go',
-    'cmd/move': 'test/e2e/workflow_test.go',
-    'cmd/sub': 'test/e2e/workflow_test.go',
-    'cmd/create': 'test/e2e/workflow_test.go',
-    'cmd/list': 'test/e2e/filter_test.go',
+    board: ['test/e2e/board_test.go'],
+    branch: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/filter_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
+    config: ['test/e2e/config_test.go'],
+    create: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/filter_test.go', 'test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
+    edit: ['test/e2e/board_test.go', 'test/e2e/workflow_test.go'],
+    field: ['test/e2e/org_test.go'],
+    init: ['test/e2e/init_test.go', 'test/e2e/org_test.go'],
+    list: ['test/e2e/branch_test.go', 'test/e2e/filter_test.go'],
+    move: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/filter_test.go', 'test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
+    sub: ['test/e2e/workflow_test.go'],
+    view: ['test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
 };
 
-// Commands that should have E2E tests
-const TESTABLE_COMMANDS = [
-    'microsprint', 'branch', 'board', 'filter', 'move', 'sub', 'create', 'list'
-];
+/**
+ * The stem of a cmd/ Go source file (cmd/<stem>.go), or null for any other
+ * path and for a Go test file: a unit test change does not change the binary
+ * the E2E tests run.
+ */
+function cmdSourceStem(file) {
+    const match = file.match(/^cmd\/([^/]+)\.go$/);
+    if (!match || match[1].endsWith('_test')) return null;
+    return match[1];
+}
+
+/**
+ * The command a changed file belongs to: <name> for cmd/<name>.go or
+ * cmd/<name>_*.go when <name> is in the coverage map, otherwise null.
+ */
+function commandForFile(file) {
+    const base = cmdSourceStem(file);
+    if (!base) return null;
+    return Object.keys(E2E_COVERAGE_MAP)
+        .find(name => base === name || base.startsWith(name + '_')) || null;
+}
+
+/** The E2E test files and commands the changed files select. */
+function selectImpactedTests(changedFiles) {
+    const impactedTests = new Set();
+    const changedCommands = new Set();
+    for (const file of changedFiles) {
+        const name = commandForFile(file);
+        if (!name) continue;
+        changedCommands.add(name);
+        E2E_COVERAGE_MAP[name].forEach(t => impactedTests.add(t));
+    }
+    return { impactedTests: Array.from(impactedTests), changedCommands: Array.from(changedCommands) };
+}
 
 function main() {
     const baseRef = process.argv[2] || 'main';
@@ -39,41 +77,28 @@ function main() {
         const changedFiles = getChangedFiles(baseRef);
 
         // Analyze which E2E tests are impacted
-        const impactedTests = new Set();
-        const changedCommands = new Set();
-
-        for (const file of changedFiles) {
-            // Check if file is in a command directory
-            for (const [cmdDir, testFile] of Object.entries(E2E_COVERAGE_MAP)) {
-                if (file.startsWith(cmdDir + '/') || file === cmdDir) {
-                    impactedTests.add(testFile);
-                    // Extract command name from path
-                    const cmdName = cmdDir.replace('cmd/', '');
-                    changedCommands.add(cmdName);
-                }
-            }
-        }
+        const { impactedTests, changedCommands } = selectImpactedTests(changedFiles);
 
         // Check for new commands without tests
         const newCommandsWithoutTests = findNewCommandsWithoutTests(changedFiles);
 
         // Generate recommendation
         const recommendation = generateRecommendation(
-            impactedTests.size,
+            impactedTests.length,
             newCommandsWithoutTests.length,
             changedCommands
         );
 
         const result = {
             success: true,
-            impactedTests: Array.from(impactedTests),
-            changedCommands: Array.from(changedCommands),
+            impactedTests,
+            changedCommands,
             newCommandsWithoutTests,
             recommendation,
             data: {
                 baseRef,
                 changedFilesCount: changedFiles.length,
-                impactedTestsCount: impactedTests.size
+                impactedTestsCount: impactedTests.length
             }
         };
 
@@ -112,32 +137,19 @@ function getChangedFiles(baseRef) {
     }
 }
 
+/**
+ * Changed command source files (cmd/<name>.go, not a Go test file) that no
+ * coverage-map command covers, named by file stem.
+ */
 function findNewCommandsWithoutTests(changedFiles) {
     const newCommands = [];
-    const cmdDir = path.join(process.cwd(), 'cmd');
-
-    // Look for new command directories in changed files
     for (const file of changedFiles) {
-        if (!file.startsWith('cmd/')) continue;
-
-        const parts = file.split('/');
-        if (parts.length < 2) continue;
-
-        const cmdName = parts[1].replace('.go', '');
-
-        // Skip if already in testable commands or is a test file
-        if (cmdName.endsWith('_test')) continue;
-        if (TESTABLE_COMMANDS.includes(cmdName)) continue;
-
-        // Check if it's a new command (file exists but no E2E test)
-        const cmdPath = `cmd/${cmdName}`;
-        if (!Object.keys(E2E_COVERAGE_MAP).some(k => k.includes(cmdName))) {
-            if (!newCommands.includes(cmdName)) {
-                newCommands.push(cmdName);
-            }
+        const stem = cmdSourceStem(file);
+        if (!stem || commandForFile(file)) continue;
+        if (!newCommands.includes(stem)) {
+            newCommands.push(stem);
         }
     }
-
     return newCommands;
 }
 
@@ -160,4 +172,8 @@ function generateRecommendation(impactedCount, newCommandsCount, changedCommands
     return parts.join(' ');
 }
 
-main();
+if (require.main === module) {
+    main();
+}
+
+module.exports = { E2E_COVERAGE_MAP, commandForFile, selectImpactedTests, findNewCommandsWithoutTests };

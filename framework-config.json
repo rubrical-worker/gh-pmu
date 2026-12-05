@@ -129,6 +129,19 @@
         "concurrency": "parallel",
         "note": "Checks tests did not corrupt config files (ci.yml).",
         "execution": "gate"
+      },
+      {
+        "id": "node-test-e2e-scripts",
+        "role": "unit",
+        "kind": "framework",
+        "match": [
+          ".claude/scripts/e2e/**/*.js",
+          "test/e2e/*_test.go"
+        ],
+        "full": "node --test \".claude/scripts/e2e/**/*.test.js\"",
+        "concurrency": "parallel",
+        "note": "Node tests for the E2E impact and gate scripts (#986); test/e2e/*_test.go is matched because the coverage-map drift check reads it. The quoted glob is expanded by node itself, which requires Node 21+ (glob arguments to node --test, per the Node.js changelog; older Node not tried here). analyze-e2e-impact.test.js checks the running Node against this and runs the command to confirm it discovers both test files. On Node 24.14.0 a bare directory argument (node --test .claude/scripts/e2e/) ran as a single file and failed.",
+        "execution": "gate"
       }
     ],
     "sweepScope": "all"
