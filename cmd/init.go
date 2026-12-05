@@ -14,6 +14,7 @@ import (
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
+	"github.com/rubrical-works/gh-pmu/internal/integrity"
 	"github.com/spf13/cobra"
 )
 
@@ -375,7 +376,7 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 
 	// Write config
 	cwd, _ := os.Getwd()
-	if err := writeConfigWithMetadata(cwd, cfg, metadata); err != nil {
+	if err := writeConfigWithMetadata(cwd, cfg, metadata, cmd.ErrOrStderr()); err != nil {
 		return fmt.Errorf("failed to write config: %w", err)
 	}
 
@@ -684,7 +685,8 @@ func writeConfig(dir string, cfg *InitConfig) error {
 }
 
 // writeConfigWithMetadata writes the configuration with project metadata.
-func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetadata) error {
+// Non-fatal warnings go to warn, the caller's error stream.
+func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetadata, warn io.Writer) error {
 	// Safety check: prevent accidental writes to repo root during tests
 	if protectRepoRoot.Load() && isRepoRoot(dir) {
 		return ErrRepoRootProtected
@@ -789,6 +791,15 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 	jsonPath := filepath.Join(dir, config.ConfigFileName)
 	if err := config.WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
+	}
+
+	// Keep the stored checksum in step with the file just written, as accept,
+	// field create and config do; otherwise config verify reports a MISMATCH
+	// after a re-init (#972). A failure here warns rather than returns: the
+	// config is already written, and runInitPostCreate rolls back (deleting the
+	// new project) on any error from this function.
+	if err := integrity.UpdateChecksumForConfig(jsonPath); err != nil {
+		fmt.Fprintf(warn, "Warning: config was written but its checksum could not be updated: %v\n", err)
 	}
 
 	return nil
