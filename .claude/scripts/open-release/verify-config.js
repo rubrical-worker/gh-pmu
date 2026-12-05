@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// **Version:** 1.4.0
+// **Version:** 1.4.1
 /**
  * verify-config.js - Verify config files are not corrupted by tests
  *
@@ -11,16 +11,17 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execSync, execFileSync } = require('child_process');
 
 async function main() {
     // Restore config files to committed state before checking.
     // Tests may trigger side effects (e.g., YAML migration deletes .gh-pmu.yml
     // and updates .gh-pmu.json version). This is expected runtime behavior,
     // not test corruption.
+    // No shell: cmd.exe on Windows cannot redirect to /dev/null (#987).
     try {
-        execSync('git checkout -- .gh-pmu.json .gh-pmu.yml 2>/dev/null || true', {
-            encoding: 'utf8'
+        execFileSync('git', ['checkout', '--', '.gh-pmu.json', '.gh-pmu.yml'], {
+            stdio: 'ignore'
         });
     } catch (_) {
         // Ignore — files may not exist in git
