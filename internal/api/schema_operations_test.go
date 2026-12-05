@@ -162,6 +162,20 @@ func namedOperationInvocations() []func(c *Client) {
 		func(c *Client) { _, _ = c.getLabelID("owner", "repo", "bug") },
 		func(c *Client) { _, _ = c.getMilestoneID("owner", "repo", "v1.0") },
 		func(c *Client) { _, _, _ = c.GetProjectItemFieldValue("PVT_kw1", "PVTI_1", "Status") },
+		func(c *Client) { _, _ = c.AddIssueToProject("PVT_kw1", "I_kw1") },
+		// Four methods send UpdateProjectV2ItemFieldValue, each with a different
+		// value member; every one is driven so each document is validated (#959).
+		func(c *Client) {
+			_ = c.setSingleSelectField("PVT_kw1", "PVTI_1",
+				&ProjectField{ID: "PVTSSF_1", Name: "Status", Options: []FieldOption{{ID: "o1", Name: "Backlog"}}}, "Backlog")
+		},
+		func(c *Client) { _ = c.setTextField("PVT_kw1", "PVTI_1", "PVTF_1", "hello") },
+		func(c *Client) { _ = c.setNumberField("PVT_kw1", "PVTI_1", "PVTF_1", "3") },
+		func(c *Client) { _ = c.setDateField("PVT_kw1", "PVTI_1", "PVTF_1", "2026-01-02") },
+		func(c *Client) { _ = c.DeleteProjectField("PVTF_1") },
+		func(c *Client) { _, _ = c.CopyProjectFromTemplate("O_kw1", "PVT_kw1", "title") },
+		func(c *Client) { _ = c.LinkProjectToRepository("PVT_kw1", "R_kw1") },
+		func(c *Client) { _ = c.DeleteProject("PVT_kw1") },
 		// The DATE clear path (#960): an empty value sends ClearProjectV2ItemFieldValue.
 		func(c *Client) { _ = c.setDateField("PVT_kw1", "PVTI_1", "PVTF_1", "") },
 		// move --clear (#995) sends the same ClearProjectV2ItemFieldValue document.
@@ -612,6 +626,38 @@ func TestFailProof_BogusFieldInRawDocumentIsRejected(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(errs, " "), bogusField) {
 		t.Errorf("validation failed, but not because of the injected field. Errors: %v", errs)
+	}
+}
+
+// projectV2Mutations are the operations whose names contain a digit. The
+// enumeration once skipped them (#959), so they are named here explicitly: if
+// the pattern regresses, these still have to be driven and validated.
+var projectV2Mutations = []string{
+	"AddProjectV2ItemById",
+	"UpdateProjectV2ItemFieldValue",
+	"ClearProjectV2ItemFieldValue",
+	"CreateProjectV2Field",
+	"UpdateProjectV2Field",
+	"DeleteProjectV2Field",
+	"CopyProjectV2",
+	"LinkProjectV2ToRepository",
+	"DeleteProjectV2",
+}
+
+// TestNamedOperations_ProjectV2MutationsAreDriven requires an invocation for
+// every ProjectV2 mutation, so each reaches the schema validation above.
+func TestNamedOperations_ProjectV2MutationsAreDriven(t *testing.T) {
+	docs := captureNamedOperationDocuments(t)
+
+	var missing []string
+	for _, op := range projectV2Mutations {
+		if _, ok := docs[op]; !ok {
+			missing = append(missing, op)
+		}
+	}
+	if len(missing) > 0 {
+		t.Errorf("%d ProjectV2 mutation(s) are never driven, so never validated against the vendored schema: %s",
+			len(missing), strings.Join(missing, ", "))
 	}
 }
 
