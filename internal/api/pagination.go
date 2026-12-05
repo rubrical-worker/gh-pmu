@@ -1,5 +1,29 @@
 package api
 
+import (
+	"errors"
+	"fmt"
+)
+
+// errPaginationStalled reports a connection that claims another page but gives
+// no cursor to reach it, or the cursor it was just called with (#975). Without
+// this check such a response loops forever.
+var errPaginationStalled = errors.New("pagination stalled")
+
+// nextCursor returns the cursor for the next page of a connection whose
+// pageInfo reports hasNextPage. prev is the cursor the page was fetched with
+// (nil for the first page). An empty end, or one equal to prev, is an error
+// wrapping errPaginationStalled.
+func nextCursor(prev *string, end string) (*string, error) {
+	if end == "" {
+		return nil, fmt.Errorf("%w: hasNextPage is true but endCursor is empty", errPaginationStalled)
+	}
+	if prev != nil && *prev == end {
+		return nil, fmt.Errorf("%w: endCursor %q did not advance", errPaginationStalled, end)
+	}
+	return &end, nil
+}
+
 // Shared cursor pagination for ProjectV2 item connections (#874).
 //
 // GetProjectItems, GetProjectItemsMinimal and GetProjectItemsForBoard each
@@ -41,6 +65,10 @@ func collectPages[T any](
 		if !info.HasNextPage {
 			return all, nil
 		}
-		cursor = &info.EndCursor
+		next, err := nextCursor(cursor, info.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 }
