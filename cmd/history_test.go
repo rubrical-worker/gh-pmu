@@ -917,10 +917,10 @@ func TestOutputMarkdown_FilenameHasNoWindowsReservedChars(t *testing.T) {
 
 // windowsReservedDeviceStem matches a filename stem Windows reserves as a
 // device name, case-insensitively, whatever extension follows it.
-var windowsReservedDeviceStem = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$`)
+var windowsReservedDeviceStem = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *$`)
 
 func TestOutputMarkdown_ReportStemIsNotWindowsReservedDeviceName(t *testing.T) {
-	targets := []string{"aux", "AUX", "con", "nul", "prn", "com1", "lpt1", "aux/"}
+	targets := []string{"aux", "AUX", "con", "nul", "prn", "com1", "lpt1", "aux/", "aux "}
 	for _, target := range targets {
 		t.Run(target, func(t *testing.T) {
 			names := outputMarkdownEntries(t, target)
