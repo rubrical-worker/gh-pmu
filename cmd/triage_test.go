@@ -485,7 +485,7 @@ func TestListTriageConfigs(t *testing.T) {
 		}
 	})
 
-	t.Run("json output returns no error", func(t *testing.T) {
+	t.Run("json output writes configs to the command writer", func(t *testing.T) {
 		cfg := &config.Config{
 			Triage: map[string]config.Triage{
 				"tracked": {
@@ -497,13 +497,48 @@ func TestListTriageConfigs(t *testing.T) {
 			},
 		}
 
+		buf := new(bytes.Buffer)
 		command := newTriageCommand()
-		// NOTE: the non-empty JSON path writes to os.Stdout directly (not
-		// cmd.OutOrStdout()); output content not capturable here — see #871
-		// which tracks routing these through the cobra writer.
+		command.SetOut(buf)
 		err := listTriageConfigs(command, cfg, true)
 		if err != nil {
 			t.Fatalf("listTriageConfigs() error = %v", err)
+		}
+
+		var got struct {
+			Configs []struct {
+				Name  string `json:"name"`
+				Query string `json:"query"`
+			} `json:"configs"`
+		}
+		if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+			t.Fatalf("command output is not valid JSON: %v\noutput:\n%s", err, buf.String())
+		}
+		if len(got.Configs) != 1 || got.Configs[0].Name != "tracked" || got.Configs[0].Query != "is:open -label:triaged" {
+			t.Errorf("configs = %+v, want one entry named %q with query %q", got.Configs, "tracked", "is:open -label:triaged")
+		}
+	})
+
+	t.Run("empty configs json output writes an empty configs array to the command writer", func(t *testing.T) {
+		cfg := &config.Config{
+			Triage: map[string]config.Triage{},
+		}
+
+		buf := new(bytes.Buffer)
+		command := newTriageCommand()
+		command.SetOut(buf)
+		err := listTriageConfigs(command, cfg, true)
+		if err != nil {
+			t.Fatalf("listTriageConfigs() error = %v", err)
+		}
+
+		var got map[string][]interface{}
+		if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+			t.Fatalf("command output is not valid JSON: %v\noutput:\n%s", err, buf.String())
+		}
+		configs, ok := got["configs"]
+		if !ok || configs == nil || len(configs) != 0 {
+			t.Errorf("output = %s, want {\"configs\": []}", buf.String())
 		}
 	})
 
