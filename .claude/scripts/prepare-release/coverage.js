@@ -13,7 +13,9 @@ const { execSync } = require('child_process');
 
 // The release coverage gate's threshold, in percent. This is its only
 // definition (#904): /prepare-release documents no other, and no config
-// file overrides it.
+// file overrides it. ci.yml's "Check coverage threshold" THRESHOLD is a
+// separate gate — the lower floor every push and PR must clear — and is not
+// a copy of this one.
 const COVERAGE_THRESHOLD = 70;
 
 /**
