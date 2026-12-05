@@ -144,3 +144,19 @@ func TestRequiresReAcceptance_UnparseableVersion_ReturnsTrue(t *testing.T) {
 		}
 	}
 }
+
+func TestParseMajorMinor_LeadingV_Parses(t *testing.T) {
+	major, minor, err := parseMajorMinor("v1.8.0")
+	if err != nil {
+		t.Fatalf("parseMajorMinor(%q) returned error %v, want 1, 8", "v1.8.0", err)
+	}
+	if major != 1 || minor != 8 {
+		t.Errorf("parseMajorMinor(%q) = %d, %d, want 1, 8", "v1.8.0", major, minor)
+	}
+}
+
+func TestRequiresReAcceptance_VPrefixedSameMajor_ReturnsFalse(t *testing.T) {
+	if RequiresReAcceptance("v1.7.0", "1.8.0") {
+		t.Error("Expected no re-acceptance when a v-prefixed accepted version has the same major")
+	}
+}
