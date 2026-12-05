@@ -131,6 +131,18 @@
         "execution": "gate"
       },
       {
+        "id": "node-test-open-release-scripts",
+        "role": "unit",
+        "kind": "framework",
+        "match": [
+          ".claude/scripts/open-release/**"
+        ],
+        "full": "node --test .claude/scripts/open-release/verify-config.test.js",
+        "concurrency": "parallel",
+        "note": "Regression tests for verify-config.js's per-file config restore (#987), registered by #1014; ci.yml's test job runs the same command on every OS.",
+        "execution": "gate"
+      },
+      {
         "id": "node-test-e2e-scripts",
         "role": "unit",
         "kind": "framework",
