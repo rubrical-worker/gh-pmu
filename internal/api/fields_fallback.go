@@ -76,21 +76,22 @@ func CurrentFallbackOptions() FallbackOptions {
 }
 
 // defaultFieldsCacheLoader reads .gh-pmu.json starting from the working
-// directory (walks up the tree) and returns its metadata.fields[] converted
-// to []ProjectField. Returns nil (no error) when the config exists but has
-// no cached fields — callers treat that as "cache missing" and surface an
+// directory (walks up the tree) and returns the project ID the cache was
+// recorded for (metadata.project.id) with its metadata.fields[] converted
+// to []ProjectField. Returns nil fields (no error) when the config exists but
+// has no cached fields — callers treat that as "cache missing" and surface an
 // actionable error.
-func defaultFieldsCacheLoader() ([]ProjectField, error) {
+func defaultFieldsCacheLoader() (string, []ProjectField, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
-		return nil, fmt.Errorf("failed to resolve working directory for cache lookup: %w", err)
+		return "", nil, fmt.Errorf("failed to resolve working directory for cache lookup: %w", err)
 	}
 	cfg, err := config.LoadFromDirectory(cwd)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	if cfg == nil || cfg.Metadata == nil || len(cfg.Metadata.Fields) == 0 {
-		return nil, nil
+		return "", nil, nil
 	}
 
 	shapes := make([]cachedFieldShape, 0, len(cfg.Metadata.Fields))
@@ -105,9 +106,9 @@ func defaultFieldsCacheLoader() ([]ProjectField, error) {
 		shapes = append(shapes, s)
 	}
 	if err := checkCachedIssueFieldClassification(shapes); err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	return projectFieldsFromMetadataShape(shapes), nil
+	return cfg.Metadata.Project.ID, projectFieldsFromMetadataShape(shapes), nil
 }
 
 // checkCachedIssueFieldClassification refuses a cache whose entries are not
@@ -181,8 +182,12 @@ func emitFieldsCacheWarning(count int) {
 //
 // origErr is the original resolver error — joined into empty-cache errors so
 // the trace ID stays visible to users reporting to GitHub.
-func loadCachedProjectFieldsOrError(origErr error) ([]ProjectField, error) {
-	fields, loadErr := fieldsCacheLoader()
+//
+// The cache belongs to the project recorded in metadata.project.id; it is
+// served only when that ID matches projectID (#990), so a command aimed at
+// another board never receives this repository's field and option IDs.
+func loadCachedProjectFieldsOrError(projectID string, origErr error) ([]ProjectField, error) {
+	cachedProjectID, fields, loadErr := fieldsCacheLoader()
 	if loadErr != nil {
 		return nil, fmt.Errorf(
 			"ProjectV2 field resolver unavailable and cached metadata could not be loaded — wait for GitHub to recover or run 'gh pmu init' from a working environment: %w",
@@ -192,6 +197,11 @@ func loadCachedProjectFieldsOrError(origErr error) ([]ProjectField, error) {
 		return nil, fmt.Errorf(
 			"ProjectV2 field resolver unavailable and no cached metadata in .gh-pmu.json — run 'gh pmu init' from a working environment or wait for GitHub to recover: %w",
 			errors.Join(ErrFieldResolverUnavailable, origErr))
+	}
+	if cachedProjectID != projectID {
+		return nil, fmt.Errorf(
+			"ProjectV2 field resolver unavailable and the cached metadata in .gh-pmu.json belongs to project %q, not the requested project %q — wait for GitHub to recover: %w",
+			cachedProjectID, projectID, errors.Join(ErrFieldResolverUnavailable, origErr))
 	}
 	emitFieldsCacheWarning(len(fields))
 	for i := range fields {
@@ -272,9 +282,9 @@ func refreshCachedFields(fetcher ProjectFieldByNameFetcher, projectID string, ca
 // fallback when integration-testing commands that consume field metadata.
 // Production code should never call these.
 
-// SetCachedFieldsLoaderForTesting overrides the loader. Returns a restore
-// function (defer-friendly).
-func SetCachedFieldsLoaderForTesting(fn func() ([]ProjectField, error)) func() {
+// SetCachedFieldsLoaderForTesting overrides the loader, which returns the
+// cached project ID and its fields. Returns a restore function (defer-friendly).
+func SetCachedFieldsLoaderForTesting(fn func() (string, []ProjectField, error)) func() {
 	prev := fieldsCacheLoader
 	fieldsCacheLoader = fn
 	return func() { fieldsCacheLoader = prev }
