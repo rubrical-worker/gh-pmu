@@ -152,16 +152,30 @@ func namedOperationInvocations() []func(c *Client) {
 		func(c *Client) { _ = c.RemoveSubIssue("I_parent", "I_child") },
 		func(c *Client) { _, _ = c.GetOwnerID("owner") },
 		// getUserID sends an operation named "GetUserID" too, identical in shape to
-		// GetOwnerID's user fallback. The docs map is keyed by operation name, so
-		// GetOwnerID alone already satisfies TestNamedOperations_CoverageIsComplete
-		// for that name — coverage that holds only while the two documents stay
-		// identical. Driving getUserID directly makes the dependency explicit (#895).
+		// GetOwnerID's user fallback. GetOwnerID alone already satisfies
+		// TestNamedOperations_CoverageIsComplete for that name, so getUserID is
+		// driven directly (#895); every document sent under a name is kept and
+		// validated (#959), so the two may now diverge without losing coverage.
 		func(c *Client) { _, _ = c.getUserID("octocat") },
 		func(c *Client) { _ = c.AddLabelToIssue("owner", "repo", "I_kw1", "bug") },
 		func(c *Client) { _ = c.RemoveLabelFromIssue("owner", "repo", "I_kw1", "bug") },
 		func(c *Client) { _, _ = c.getLabelID("owner", "repo", "bug") },
 		func(c *Client) { _, _ = c.getMilestoneID("owner", "repo", "v1.0") },
 		func(c *Client) { _, _, _ = c.GetProjectItemFieldValue("PVT_kw1", "PVTI_1", "Status") },
+		func(c *Client) { _, _ = c.AddIssueToProject("PVT_kw1", "I_kw1") },
+		// Four methods send UpdateProjectV2ItemFieldValue, each with a different
+		// value member; every one is driven so each document is validated (#959).
+		func(c *Client) {
+			_ = c.setSingleSelectField("PVT_kw1", "PVTI_1",
+				&ProjectField{ID: "PVTSSF_1", Name: "Status", Options: []FieldOption{{ID: "o1", Name: "Backlog"}}}, "Backlog")
+		},
+		func(c *Client) { _ = c.setTextField("PVT_kw1", "PVTI_1", "PVTF_1", "hello") },
+		func(c *Client) { _ = c.setNumberField("PVT_kw1", "PVTI_1", "PVTF_1", "3") },
+		func(c *Client) { _ = c.setDateField("PVT_kw1", "PVTI_1", "PVTF_1", "2026-01-02") },
+		func(c *Client) { _ = c.DeleteProjectField("PVTF_1") },
+		func(c *Client) { _, _ = c.CopyProjectFromTemplate("O_kw1", "PVT_kw1", "title") },
+		func(c *Client) { _ = c.LinkProjectToRepository("PVT_kw1", "R_kw1") },
+		func(c *Client) { _ = c.DeleteProject("PVT_kw1") },
 		// The DATE clear path (#960): an empty value sends ClearProjectV2ItemFieldValue.
 		func(c *Client) { _ = c.setDateField("PVT_kw1", "PVTI_1", "PVTF_1", "") },
 		// move --clear (#995) sends the same ClearProjectV2ItemFieldValue document.
@@ -187,8 +201,9 @@ func namedOperationInvocations() []func(c *Client) {
 }
 
 // captureNamedOperationDocuments drives every invocation and returns the
-// documents that reached the wire, keyed by operation name.
-func captureNamedOperationDocuments(t *testing.T) map[string]string {
+// documents that reached the wire, grouped by operation name. Every send is
+// kept, so methods sharing an operation name are each validated (#959).
+func captureNamedOperationDocuments(t *testing.T) map[string][]string {
 	t.Helper()
 
 	transport := &capturingTransport{responses: namedOperationResponses()}
@@ -206,10 +221,10 @@ func captureNamedOperationDocuments(t *testing.T) map[string]string {
 		invoke(c) // errors expected and ignored — only the sent document matters
 	}
 
-	docs := make(map[string]string)
+	docs := make(map[string][]string)
 	for _, d := range transport.captured() {
 		if name := documentOperationName(d); name != "" {
-			docs[name] = d
+			docs[name] = append(docs[name], d)
 		}
 	}
 	return docs
@@ -254,6 +269,10 @@ func loadVendoredSchema(t *testing.T) *ast.Schema {
 	return schema
 }
 
+// sourceOperationPattern finds the operation name passed to gql.Query or
+// gql.Mutate in a production source file.
+var sourceOperationPattern = regexp.MustCompile(`gql\.(?:Query|Mutate)\("([A-Za-z0-9_]+)"`)
+
 // sourceEnumeratedOperations lists the operation names this package sends, read
 // from the production sources. Test files are excluded deliberately: they define
 // operations of their own (Test, Viewer in client_test.go) that GitHub's schema
@@ -266,7 +285,6 @@ func sourceEnumeratedOperations(t *testing.T) []string {
 		t.Fatalf("cannot read package dir: %v", err)
 	}
 
-	pattern := regexp.MustCompile(`gql\.(?:Query|Mutate)\("([A-Za-z]+)"`)
 	seen := make(map[string]bool)
 	for _, e := range entries {
 		name := e.Name()
@@ -277,7 +295,7 @@ func sourceEnumeratedOperations(t *testing.T) []string {
 		if err != nil {
 			t.Fatalf("cannot read %s: %v", name, err)
 		}
-		for _, m := range pattern.FindAllStringSubmatch(string(src), -1) {
+		for _, m := range sourceOperationPattern.FindAllStringSubmatch(string(src), -1) {
 			seen[m[1]] = true
 		}
 	}
@@ -311,11 +329,14 @@ func TestNamedOperations_ValidateAgainstVendoredSchema(t *testing.T) {
 			continue // asserted separately by TestNamedOperations_KnownInvalidStillFail
 		}
 		t.Run(name, func(t *testing.T) {
-			if _, errs := gqlparser.LoadQueryWithRules(schema, docs[name], nil); len(errs) > 0 {
-				for _, e := range errs {
-					t.Errorf("%s does not validate against the vendored schema: %s", name, e.Message)
+			for i, doc := range docs[name] {
+				if _, errs := gqlparser.LoadQueryWithRules(schema, doc, nil); len(errs) > 0 {
+					for _, e := range errs {
+						t.Errorf("%s (document %d of %d) does not validate against the vendored schema: %s",
+							name, i+1, len(docs[name]), e.Message)
+					}
+					t.Logf("document: %s", doc)
 				}
-				t.Logf("document: %s", docs[name])
 			}
 		})
 	}
@@ -329,13 +350,22 @@ func TestNamedOperations_KnownInvalidStillFail(t *testing.T) {
 	docs := captureNamedOperationDocuments(t)
 
 	for name, reason := range knownInvalidOperations {
-		doc, ok := docs[name]
+		named, ok := docs[name]
 		if !ok {
 			t.Errorf("%s is quarantined (%s) but no invocation drives it — remove the entry or add the invocation",
 				name, reason)
 			continue
 		}
-		if _, errs := gqlparser.LoadQueryWithRules(schema, doc, nil); len(errs) == 0 {
+		// The quarantine covers every document sent under the name, so it is
+		// stale once none of them fails.
+		stillBroken := false
+		for _, doc := range named {
+			if _, errs := gqlparser.LoadQueryWithRules(schema, doc, nil); len(errs) > 0 {
+				stillBroken = true
+				break
+			}
+		}
+		if !stillBroken {
 			t.Errorf("%s is quarantined (%s) but now validates cleanly — remove it from knownInvalidOperations",
 				name, reason)
 		}
@@ -556,10 +586,11 @@ func TestFailProof_BogusFieldInNamedOperationIsRejected(t *testing.T) {
 	schema := loadVendoredSchema(t)
 	docs := captureNamedOperationDocuments(t)
 
-	doc, ok := docs["GetIssue"]
+	named, ok := docs["GetIssue"]
 	if !ok {
 		t.Fatal("GetIssue was not captured — cannot prove the validator fails")
 	}
+	doc := named[0]
 
 	// Control: the real document must pass, or the negative below proves nothing.
 	if errs := validationErrors(schema, doc); len(errs) > 0 {
@@ -612,6 +643,96 @@ func TestFailProof_BogusFieldInRawDocumentIsRejected(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(errs, " "), bogusField) {
 		t.Errorf("validation failed, but not because of the injected field. Errors: %v", errs)
+	}
+}
+
+// projectV2Mutations are the operations whose names contain a digit. The
+// enumeration once skipped them (#959), so they are named here explicitly: if
+// the pattern regresses, these still have to be driven and validated.
+var projectV2Mutations = []string{
+	"AddProjectV2ItemById",
+	"UpdateProjectV2ItemFieldValue",
+	"ClearProjectV2ItemFieldValue",
+	"CreateProjectV2Field",
+	"UpdateProjectV2Field",
+	"DeleteProjectV2Field",
+	"CopyProjectV2",
+	"LinkProjectV2ToRepository",
+	"DeleteProjectV2",
+}
+
+// TestNamedOperations_ProjectV2MutationsAreDriven requires an invocation for
+// every ProjectV2 mutation, so each reaches the schema validation above.
+func TestNamedOperations_ProjectV2MutationsAreDriven(t *testing.T) {
+	docs := captureNamedOperationDocuments(t)
+
+	var missing []string
+	for _, op := range projectV2Mutations {
+		if _, ok := docs[op]; !ok {
+			missing = append(missing, op)
+		}
+	}
+	if len(missing) > 0 {
+		t.Errorf("%d ProjectV2 mutation(s) are never driven, so never validated against the vendored schema: %s",
+			len(missing), strings.Join(missing, ", "))
+	}
+}
+
+// TestCaptureNamedOperationDocuments_KeepsEveryDocumentSharingAName requires
+// one kept document per send when several methods share an operation name, so
+// each method's document is validated rather than only the last one (#959).
+func TestCaptureNamedOperationDocuments_KeepsEveryDocumentSharingAName(t *testing.T) {
+	docs := captureNamedOperationDocuments(t)
+
+	for _, tc := range []struct {
+		name  string
+		sends int // invocations in namedOperationInvocations that send it
+	}{
+		{"UpdateProjectV2ItemFieldValue", 4}, // single select, text, number, date
+		{"ClearProjectV2ItemFieldValue", 2},  // setDateField(""), ClearProjectItemField
+		{"GetUserID", 2},                     // GetOwnerID's user fallback, getUserID
+	} {
+		kept := docs[tc.name]
+		if len(kept) != tc.sends {
+			t.Errorf("%s is sent by %d invocations but %d document(s) were kept for validation",
+				tc.name, tc.sends, len(kept))
+		}
+	}
+}
+
+// TestSourceOperationPattern_MatchesWholeNameWithDigitsAndUnderscores guards the
+// enumeration's character class: a name with a digit or an underscore must be
+// captured whole, or it never reaches the coverage check (#959).
+func TestSourceOperationPattern_MatchesWholeNameWithDigitsAndUnderscores(t *testing.T) {
+	for _, want := range []string{"GetIssue", "AddProjectV2ItemById", "DeleteProjectV2", "Get_Issue_2"} {
+		src := `err := c.gql.Mutate("` + want + `", &mutation, variables)`
+		m := sourceOperationPattern.FindStringSubmatch(src)
+		if m == nil {
+			t.Errorf("%q: the pattern does not match the call at all", want)
+			continue
+		}
+		if m[1] != want {
+			t.Errorf("%q: the pattern captured %q instead of the whole name", want, m[1])
+		}
+	}
+}
+
+// TestSourceEnumeratedOperations_IncludesProjectV2Mutations checks the
+// enumeration against the real sources: every ProjectV2 mutation is found.
+func TestSourceEnumeratedOperations_IncludesProjectV2Mutations(t *testing.T) {
+	found := make(map[string]bool)
+	for _, op := range sourceEnumeratedOperations(t) {
+		found[op] = true
+	}
+	var missing []string
+	for _, op := range projectV2Mutations {
+		if !found[op] {
+			missing = append(missing, op)
+		}
+	}
+	if len(missing) > 0 {
+		t.Errorf("the source enumeration misses %d operation(s) whose names contain a digit: %s",
+			len(missing), strings.Join(missing, ", "))
 	}
 }
 
