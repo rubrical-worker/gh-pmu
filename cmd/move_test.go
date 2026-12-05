@@ -124,6 +124,7 @@ type mockMoveClient struct {
 	removeLabelCalls []labelCall // track RemoveLabelFromIssue calls
 
 	// Call counters for caching verification
+	getProjectCalls              int
 	getProjectFieldsCalls        int
 	getProjectItemsCalls         int
 	getProjectItemsByIssuesCalls int
@@ -186,6 +187,7 @@ func (m *mockMoveClient) GetIssue(owner, repo string, number int) (*api.Issue, e
 }
 
 func (m *mockMoveClient) GetProject(owner string, number int) (*api.Project, error) {
+	m.getProjectCalls++
 	if m.getProjectErr != nil {
 		return nil, m.getProjectErr
 	}
@@ -3752,6 +3754,86 @@ func TestRunMoveWithDeps_ClearFailureIsReported(t *testing.T) {
 
 	if err == nil || !strings.Contains(err.Error(), "clear exploded") {
 		t.Fatalf("expected the clear failure to be returned, got: %v", err)
+	}
+}
+
+// newMultiIssueClearMock returns a mock whose project holds issues 1, 2 and 3.
+func newMultiIssueClearMock() *mockMoveClient {
+	mock := newMockMoveClient()
+	mock.project = &api.Project{ID: "proj-1", Number: 1, Title: "Test Project"}
+	for n := 1; n <= 3; n++ {
+		mock.projectItems = append(mock.projectItems, api.ProjectItem{
+			ID: fmt.Sprintf("item-%d", n),
+			Issue: &api.Issue{Number: n, Title: fmt.Sprintf("Issue %d", n), State: "OPEN",
+				Repository: api.Repository{Owner: "testowner", Name: "testrepo"}},
+		})
+	}
+	return mock
+}
+
+func TestRunMoveWithDeps_ClearMultiIssueClearsEveryIssueWithOneMetadataFetch(t *testing.T) {
+	mock := newMultiIssueClearMock()
+	cmd := &cobra.Command{}
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+
+	err := runMoveWithDeps(cmd, []string{"1", "2", "3"}, &moveOptions{clear: []string{"status"}, yes: true}, testMoveConfig(), mock)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	var cleared []string
+	for _, c := range mock.clearCalls {
+		cleared = append(cleared, c.itemID+":"+c.fieldName)
+	}
+	if got, want := strings.Join(cleared, ","), "item-1:Status,item-2:Status,item-3:Status"; got != want {
+		t.Errorf("cleared = %s, want %s", got, want)
+	}
+	if mock.getProjectCalls != 1 || mock.getProjectFieldsCalls != 1 || mock.getProjectItemsByIssuesCalls != 1 {
+		t.Errorf("metadata must be fetched once: GetProject=%d GetProjectFields=%d GetProjectItemsByIssues=%d",
+			mock.getProjectCalls, mock.getProjectFieldsCalls, mock.getProjectItemsByIssuesCalls)
+	}
+	if !strings.Contains(buf.String(), "Summary: 3 updated, 0 skipped, 0 failed") {
+		t.Errorf("expected all three reported updated, got:\n%s", buf.String())
+	}
+}
+
+func TestRunMoveWithDeps_ClearWithSetFetchesFieldsOnce(t *testing.T) {
+	mock := newMultiIssueClearMock()
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+
+	opts := &moveOptions{clear: []string{"microsprint"}, priority: "high", yes: true}
+	if err := runMoveWithDeps(cmd, []string{"1", "2"}, opts, testMoveConfig(), mock); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if mock.getProjectFieldsCalls != 1 {
+		t.Errorf("GetProjectFields should be called once for a set and a clear, got %d", mock.getProjectFieldsCalls)
+	}
+	if len(mock.clearCalls) != 2 || len(mock.fieldUpdates) != 2 {
+		t.Errorf("expected 2 clears and 2 sets, got clears %+v sets %+v", mock.clearCalls, mock.fieldUpdates)
+	}
+}
+
+func TestRunMoveWithDeps_ClearMultiIssueOneFailureIsPartialSuccess(t *testing.T) {
+	mock := newMultiIssueClearMock()
+	mock.clearErrFor = map[string]error{"item-2": fmt.Errorf("clear exploded")}
+	cmd := &cobra.Command{}
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+
+	oldErr := os.Stderr
+	_, w, _ := os.Pipe()
+	os.Stderr = w
+	err := runMoveWithDeps(cmd, []string{"1", "2", "3"}, &moveOptions{clear: []string{"status"}, yes: true}, testMoveConfig(), mock)
+	_ = w.Close()
+	os.Stderr = oldErr
+
+	if !api.IsPartialSuccess(err) {
+		t.Fatalf("expected a partial-success error, got: %v", err)
+	}
+	if !strings.Contains(buf.String(), "Summary: 2 updated, 0 skipped, 1 failed") {
+		t.Errorf("expected one failure in the summary, got:\n%s", buf.String())
 	}
 }
 
