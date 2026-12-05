@@ -55,9 +55,10 @@ func RequiresReAcceptance(acceptedVersion, currentVersion string) bool {
 
 // parseMajorMinor extracts major and minor version numbers from a semver string.
 // Both components must be numeric for the version to count as parseable, even
-// though only the major is compared.
+// though only the major is compared. A single leading "v" (as in a git tag
+// such as v1.8.0) is ignored.
 func parseMajorMinor(version string) (int, int, error) {
-	parts := strings.SplitN(version, ".", 3)
+	parts := strings.SplitN(strings.TrimPrefix(version, "v"), ".", 3)
 	if len(parts) < 2 {
 		return 0, 0, fmt.Errorf("invalid version: %s", version)
 	}

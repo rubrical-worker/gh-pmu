@@ -178,6 +178,42 @@ func TestValidate_MissingRepositories_ReturnsError(t *testing.T) {
 	}
 }
 
+func TestValidate_NegativeNumber_ReturnsError(t *testing.T) {
+	cfg := &Config{
+		Project:      Project{Owner: "rubrical-works", Number: -1},
+		Repositories: []string{"rubrical-works/gh-pm-test"},
+	}
+
+	err := cfg.Validate()
+
+	if err == nil {
+		t.Fatal("Expected validation error for project number -1, got nil")
+	}
+	if !strings.Contains(err.Error(), "project.number") {
+		t.Errorf("Expected error to name project.number, got: %v", err)
+	}
+}
+
+func TestValidate_RepositoryNotOwnerName_ReturnsError(t *testing.T) {
+	for _, repo := range []string{"gh-pm-test", "/gh-pm-test", "rubrical-works/", "a/b/c", "", " rubrical-works/gh-pm-test", "rubrical-works/gh-pm-test\r"} {
+		t.Run(repo, func(t *testing.T) {
+			cfg := &Config{
+				Project:      Project{Owner: "rubrical-works", Number: 13},
+				Repositories: []string{"rubrical-works/gh-pm-test", repo},
+			}
+
+			err := cfg.Validate()
+
+			if err == nil {
+				t.Fatalf("Expected validation error for repository %q, got nil", repo)
+			}
+			if !strings.Contains(err.Error(), "owner/name") {
+				t.Errorf("Expected error to name the owner/name form, got: %v", err)
+			}
+		})
+	}
+}
+
 func TestValidate_ValidConfig_ReturnsNil(t *testing.T) {
 	// ARRANGE: Valid config
 	cfg := &Config{
@@ -1406,10 +1442,12 @@ func TestConfig_IsIDPF_WithNone(t *testing.T) {
 	}
 }
 
+// The IsIDPF doc comment states that an empty framework returns false and
+// that defaulting to IDPF is LoadFromDirectoryAndNormalize's job (#983).
 func TestConfig_IsIDPF_WithEmpty(t *testing.T) {
 	cfg := &Config{Framework: ""}
 	if cfg.IsIDPF() {
-		t.Error("Expected IsIDPF() to return false for empty string")
+		t.Error("Expected IsIDPF() to return false for empty string, as its doc comment states")
 	}
 }
 
