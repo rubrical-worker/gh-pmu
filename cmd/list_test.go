@@ -2840,18 +2840,35 @@ func TestEnrichIssuesWithProjectFields_NoFieldValues(t *testing.T) {
 	}
 }
 
-// TestApplyListJQFilter_DashPrefixedExpressionIsData (#979): a jq expression
-// that starts with a dash must reach jq as the program, not an option. Without
-// the `--` terminator, `jq -length` fails with "Unknown option -l".
-func TestApplyListJQFilter_DashPrefixedExpressionIsData(t *testing.T) {
+// TestApplyListJQFilter_RejectsDashPrefixedFilter (#979): a --jq value that
+// starts with '-' would be read by jq as an option, and `--` before the
+// program is rejected by jq 1.6 and 1.7.0, so the value is refused before jq
+// runs. PATH is emptied so that running jq would fail with a different error.
+func TestApplyListJQFilter_RejectsDashPrefixedFilter(t *testing.T) {
+	t.Setenv("PATH", "")
+	for _, expr := range []string{"-n", "--arg", "-length"} {
+		_, err := applyListJQFilter([]byte(`[1,2,3]`), expr)
+		if err == nil {
+			t.Errorf("applyListJQFilter(%q) should have returned an error", expr)
+			continue
+		}
+		if !strings.Contains(err.Error(), "invalid --jq filter") || !strings.Contains(err.Error(), "starts with '-'") {
+			t.Errorf("applyListJQFilter(%q): expected invalid --jq filter error before jq runs, got: %v", expr, err)
+		}
+	}
+}
+
+// TestApplyListJQFilter_NormalFilterRuns (#979): the dash check leaves an
+// ordinary filter to jq, passed without a `--` terminator.
+func TestApplyListJQFilter_NormalFilterRuns(t *testing.T) {
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("Skipping: jq not on PATH")
 	}
-	out, err := applyListJQFilter([]byte(`[1,2,3]`), "-length")
+	out, err := applyListJQFilter([]byte(`[1,2,3]`), "length")
 	if err != nil {
-		t.Fatalf("applyListJQFilter(\"-length\") returned error (expression read as an option?): %v", err)
+		t.Fatalf("applyListJQFilter(\"length\") returned error: %v", err)
 	}
-	if got := strings.TrimSpace(string(out)); got != "-3" {
-		t.Errorf("Expected jq to evaluate -length to -3, got %q", got)
+	if got := strings.TrimSpace(string(out)); got != "3" {
+		t.Errorf("Expected jq to evaluate length to 3, got %q", got)
 	}
 }

@@ -1137,9 +1137,12 @@ func parseJSONFields(input string, available []string) []string {
 
 // applyJQFilter applies a jq expression to JSON input and outputs the result
 func applyJQFilter(jsonBytes []byte, jqExpr string) error {
+	if err := validateJQFilter(jqExpr); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "jq", "--", jqExpr)
+	cmd := exec.CommandContext(ctx, "jq", jqExpr)
 	cmd.Stdin = strings.NewReader(string(jsonBytes))
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

@@ -792,9 +792,22 @@ func parseListJSONFields(fieldsStr string) ([]string, error) {
 	return fields, nil
 }
 
+// validateJQFilter rejects a --jq value jq would read as an option. A `--`
+// terminator before the program is not an option: jq accepts it only from
+// 1.7.1, and 1.6 and 1.7.0 exit with a usage error.
+func validateJQFilter(jqExpr string) error {
+	if strings.HasPrefix(jqExpr, "-") {
+		return fmt.Errorf("invalid --jq filter: %q starts with '-'", jqExpr)
+	}
+	return nil
+}
+
 // applyListJQFilter applies a jq filter to JSON data
 func applyListJQFilter(data []byte, jqExpr string) ([]byte, error) {
-	jqCmd := exec.Command("jq", "--", jqExpr)
+	if err := validateJQFilter(jqExpr); err != nil {
+		return nil, err
+	}
+	jqCmd := exec.Command("jq", jqExpr)
 	jqCmd.Stdin = strings.NewReader(string(data))
 
 	output, err := jqCmd.Output()
