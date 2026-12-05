@@ -1437,6 +1437,57 @@ func TestInitNonInteractive_ExistingConfigWithoutYes(t *testing.T) {
 	}
 }
 
+// #994: a failing init reports its error once. The process stderr is captured
+// alongside the command's error output, so a direct os.Stderr write made in
+// addition to the returned error (which Cobra prints) shows up as a duplicate.
+func TestInit_ExistingConfigWithoutYes_ReportsErrorOnce(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, ".gh-pmu.json")
+	if err := os.WriteFile(configPath, []byte(`{"project":{"owner":"test"}}`), 0644); err != nil {
+		t.Fatalf("Failed to write existing config: %v", err)
+	}
+
+	oldWd, _ := os.Getwd()
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("Failed to change directory: %v", err)
+	}
+	defer func() { _ = os.Chdir(oldWd) }()
+
+	cmd := NewRootCommand()
+	cmd.SetArgs([]string{"init", "--source-project", "5", "--repo", "owner/repo"})
+	errBuf := new(bytes.Buffer)
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(errBuf)
+
+	oldStderr := os.Stderr
+	r, w, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		t.Fatalf("Failed to create stderr pipe: %v", pipeErr)
+	}
+	os.Stderr = w
+	err := cmd.Execute()
+	_ = w.Close()
+	os.Stderr = oldStderr
+	var processStderr bytes.Buffer
+	_, _ = processStderr.ReadFrom(r)
+	_ = r.Close()
+
+	if err == nil {
+		t.Fatal("Expected error when config exists without --yes flag")
+	}
+	combined := processStderr.String() + errBuf.String()
+	if n := strings.Count(combined, "already exists"); n != 1 {
+		t.Errorf("Expected the failure reported exactly once, got %d times in:\n%s", n, combined)
+	}
+	if !strings.Contains(errBuf.String(), "--yes") {
+		t.Errorf("Expected error output to name the --yes remedy, got: %s", errBuf.String())
+	}
+	resolved, _ := config.FindConfigFile(".")
+	if !strings.Contains(errBuf.String(), resolved) {
+		t.Errorf("Expected error output to name the config path %q, got: %s", resolved, errBuf.String())
+	}
+}
+
 // #865 Gap 3 (AC3/AC4): running init from a subdirectory of an initialized project
 // detects the parent config (via config.FindConfigFile walking up) and refuses to
 // silently create a shadowing nested config.
