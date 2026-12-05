@@ -11,6 +11,9 @@ const { spawnSync } = require('child_process');
 
 const SCRIPT = path.join(__dirname, 'coverage.js');
 const SPEC = path.join(__dirname, '..', '..', 'commands', 'prepare-release.md');
+const REPO_ROOT = path.join(__dirname, '..', '..', '..');
+const THIS_FILE = '.claude/scripts/prepare-release/coverage.test.js';
+const RUN_COMMAND = `node --test ${THIS_FILE}`;
 
 const coverage = require('./coverage.js');
 
@@ -70,4 +73,32 @@ test('prepare-release.md states no second coverage threshold', () => {
         'prepare-release.md documents a threshold: setting that coverage.js never reads');
     assert.doesNotMatch(spec, /^release:\s*$/m,
         'prepare-release.md documents a .gh-pmu.json release: block removed from the schema (#902)');
+});
+
+// A framework-config.json match glob as a RegExp: `**/` spans directories,
+// `*` stays within one segment.
+function globToRegex(glob) {
+    let re = '';
+    for (let i = 0; i < glob.length; i++) {
+        const c = glob[i];
+        if (c === '*' && glob[i + 1] === '*') {
+            if (glob[i + 2] === '/') { re += '(?:.*/)?'; i += 2; } else { re += '.*'; i += 1; }
+        } else if (c === '*') {
+            re += '[^/]*';
+        } else {
+            re += c.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+        }
+    }
+    return new RegExp(`^${re}$`);
+}
+
+test('a gate suite in framework-config.json matches this file and runs it with node --test', () => {
+    const config = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'framework-config.json'), 'utf8'));
+    const suites = (config.testing && config.testing.suites) || [];
+    const registered = suites.filter((s) =>
+        s.execution === 'gate'
+        && (s.match || []).some((g) => globToRegex(g).test(THIS_FILE))
+        && s.full === RUN_COMMAND);
+    assert.strictEqual(registered.length, 1,
+        `expected one gate suite matching ${THIS_FILE} with full "${RUN_COMMAND}"; found ${registered.length}`);
 });
