@@ -9,6 +9,7 @@ import (
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
+	"github.com/rubrical-works/gh-pmu/internal/integrity"
 	pkgversion "github.com/rubrical-works/gh-pmu/internal/version"
 	"github.com/spf13/cobra"
 )
@@ -205,8 +206,23 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 		return
 	}
 
-	if _, err := config.RefreshVersion(dir, currentVersion); err != nil {
+	wrote, err := config.RefreshVersion(dir, currentVersion)
+	if err != nil {
 		fmt.Fprintf(w, "Warning: config version refresh failed: %v\n", err)
+		return
+	}
+	if !wrote {
+		return
+	}
+
+	// Keep an existing stored checksum in step with the rewritten file, or
+	// config verify reports a MISMATCH after an upgrade (#972). A project with
+	// no checksum file does not gain one from an ordinary command.
+	if _, err := os.Stat(filepath.Join(dir, integrity.ChecksumFileName)); err != nil {
+		return
+	}
+	if err := integrity.UpdateChecksumForConfig(filepath.Join(dir, config.ConfigFileName)); err != nil {
+		fmt.Fprintf(w, "Warning: could not update checksum: %v\n", err)
 	}
 }
 

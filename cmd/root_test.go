@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/rubrical-works/gh-pmu/internal/config"
+	"github.com/rubrical-works/gh-pmu/internal/integrity"
 	"github.com/spf13/cobra"
 )
 
@@ -29,6 +30,49 @@ func TestRefreshConfigVersionInDir_StaleVersion_Rewrites(t *testing.T) {
 	}
 	if buf.Len() != 0 {
 		t.Errorf("Expected no warning on the success path, got: %s", buf.String())
+	}
+}
+
+// The version refresh rewrites .gh-pmu.json; a stored checksum must follow it,
+// or gh pmu config verify reports a MISMATCH after a binary upgrade (#972).
+func TestRefreshConfigVersionInDir_StaleVersion_UpdatesStoredChecksum(t *testing.T) {
+	dir := t.TempDir()
+	cfg := baseConfig()
+	cfg.Version = "1.1.0"
+	path := writeTestConfig(t, dir, cfg)
+	if err := integrity.UpdateChecksumForConfig(path); err != nil {
+		t.Fatalf("Failed to seed checksum: %v", err)
+	}
+
+	var buf bytes.Buffer
+	refreshConfigVersionInDir(dir, "1.5.3", &buf)
+
+	want, err := integrity.ComputeChecksum(path)
+	if err != nil {
+		t.Fatalf("Failed to compute config checksum: %v", err)
+	}
+	got, err := integrity.LoadChecksum(dir)
+	if err != nil {
+		t.Fatalf("Failed to load stored checksum: %v", err)
+	}
+	if got != want {
+		t.Errorf("Stored checksum not updated after version refresh: got %q, want %q", got, want)
+	}
+}
+
+// A project that never stored a checksum must not gain one as a side effect of
+// running an ordinary command.
+func TestRefreshConfigVersionInDir_NoChecksumFile_CreatesNone(t *testing.T) {
+	dir := t.TempDir()
+	cfg := baseConfig()
+	cfg.Version = "1.1.0"
+	writeTestConfig(t, dir, cfg)
+
+	var buf bytes.Buffer
+	refreshConfigVersionInDir(dir, "1.5.3", &buf)
+
+	if _, err := os.Stat(filepath.Join(dir, integrity.ChecksumFileName)); !os.IsNotExist(err) {
+		t.Errorf("Expected no checksum file to be created by the refresh, stat err: %v", err)
 	}
 }
 
