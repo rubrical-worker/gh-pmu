@@ -1,10 +1,14 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -33,6 +37,122 @@ func TestNewClientWithOptions_RawClientUsesRequestTimeout(t *testing.T) {
 	}
 	if inner.httpClient.Timeout != RequestTimeout {
 		t.Errorf("expected the raw HTTP client timeout to be %v, got %v", RequestTimeout, inner.httpClient.Timeout)
+	}
+}
+
+// hangingServer starts a test server that accepts every request and never
+// responds, and counts the requests it received. The handler is released when
+// the client gives up or the test ends.
+func hangingServer(t *testing.T) (*httptest.Server, *int32) {
+	t.Helper()
+	var hits int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	return srv, &hits
+}
+
+// redirectTransport sends every request to the test server instead of GitHub.
+type redirectTransport struct {
+	target string
+}
+
+func (rt *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.URL.Scheme = "http"
+	req.URL.Host = rt.target
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+// newHangingClient builds a client whose requests go to a server that never
+// responds, with a short request timeout so the test does not wait 30s.
+func newHangingClient(t *testing.T, timeout time.Duration) (*Client, *int32) {
+	t.Helper()
+	srv, hits := hangingServer(t)
+	client, err := NewClientWithOptions(ClientOptions{
+		Host:      "github.com",
+		AuthToken: "test-token",
+		Transport: &redirectTransport{target: srv.Listener.Addr().String()},
+		Timeout:   timeout,
+	})
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	return client, hits
+}
+
+// assertTimeoutError fails unless err is a request timeout that the retry
+// policy classifies as a retryable network error.
+func assertTimeoutError(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected a timeout error from a server that never responds, got nil")
+	}
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatalf("expected a timeout error, got: %v", err)
+	}
+	if !IsRetryable(err) {
+		t.Errorf("expected the timeout to be retryable as a network error, got: %v", err)
+	}
+}
+
+// A typed GraphQL request to a server that never responds returns a timeout
+// error instead of blocking (#973).
+func TestClient_TypedQueryToHangingServer_ReturnsTimeoutError(t *testing.T) {
+	client, _ := newHangingClient(t, 200*time.Millisecond)
+	inner := client.gql.(*retryingGraphQL).inner
+
+	done := make(chan error, 1)
+	go func() {
+		var query struct{}
+		done <- inner.Query("Test", &query, nil)
+	}()
+	select {
+	case err := <-done:
+		assertTimeoutError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("typed GraphQL request blocked on a server that never responds")
+	}
+}
+
+// A raw GraphQL request to a server that never responds returns a timeout
+// error instead of blocking (#973).
+func TestClient_RawQueryToHangingServer_ReturnsTimeoutError(t *testing.T) {
+	client, _ := newHangingClient(t, 200*time.Millisecond)
+	inner := client.rawGQL.(*retryingRawGraphQL).inner
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := inner.DoRaw("{viewer{login}}", nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		assertTimeoutError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("raw GraphQL request blocked on a server that never responds")
+	}
+}
+
+// An idempotent query that times out is retried under the existing policy:
+// the initial attempt plus defaultClientMaxRetries retries (#973).
+func TestClient_QueryTimeout_RetriedUnderExistingPolicy(t *testing.T) {
+	client, hits := newHangingClient(t, 100*time.Millisecond)
+	retrying := newRetryingGraphQL(client.gql.(*retryingGraphQL).inner, defaultClientMaxRetries, []time.Duration{time.Millisecond})
+
+	var query struct{}
+	err := retrying.Query("Test", &query, nil)
+	assertTimeoutError(t, err)
+	if got, want := atomic.LoadInt32(hits), int32(defaultClientMaxRetries+1); got != want {
+		t.Errorf("expected %d attempts for a timed-out query, got %d", want, got)
 	}
 }
 

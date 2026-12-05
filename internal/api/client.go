@@ -124,6 +124,10 @@ type ClientOptions struct {
 
 	// AuthToken is the authorization token (for testing)
 	AuthToken string
+
+	// Timeout overrides RequestTimeout for each request (for testing);
+	// zero means RequestTimeout.
+	Timeout time.Duration
 }
 
 // NewClient creates a new API client with default options
@@ -173,6 +177,9 @@ func NewClientWithOptions(opts ClientOptions) (*Client, error) {
 	}
 	if opts.AuthToken != "" {
 		apiOpts.AuthToken = opts.AuthToken
+	}
+	if opts.Timeout > 0 {
+		apiOpts.Timeout = opts.Timeout
 	}
 
 	// Create the GraphQL client
