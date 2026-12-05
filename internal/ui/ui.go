@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mattn/go-isatty"
 )
 
 // ANSI color codes
@@ -48,6 +50,19 @@ const (
 
 // Spinner frames for loading animation
 var SpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+// isTerminal reports whether w is an interactive terminal. Only a writer that
+// exposes a file descriptor (an *os.File) can be one; a pipe, a redirect to a
+// file or an in-memory buffer is not. It is a variable so tests can force a
+// terminal and observe the spinner animation in a buffer.
+var isTerminal = func(w io.Writer) bool {
+	f, ok := w.(interface{ Fd() uintptr })
+	if !ok {
+		return false
+	}
+	fd := f.Fd()
+	return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
+}
 
 // UI provides styled terminal output
 type UI struct {
@@ -287,6 +302,9 @@ type Spinner struct {
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 	frameIdx int
+	// animate is false when out is not a terminal: carriage returns and frames
+	// would land verbatim in piped or redirected output (#982).
+	animate bool
 }
 
 // NewSpinner creates a new spinner
@@ -296,6 +314,7 @@ func NewSpinner(out io.Writer, message string) *Spinner {
 		message: message,
 		stopCh:  make(chan struct{}),
 		doneCh:  make(chan struct{}),
+		animate: isTerminal(out),
 	}
 }
 
@@ -303,7 +322,7 @@ func NewSpinner(out io.Writer, message string) *Spinner {
 // channels are created for each run so the spinner is restartable.
 func (s *Spinner) Start() {
 	s.mu.Lock()
-	if s.active {
+	if s.active || !s.animate {
 		s.mu.Unlock()
 		return
 	}
