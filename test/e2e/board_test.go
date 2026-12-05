@@ -53,19 +53,19 @@ func TestBoardRendering(t *testing.T) {
 	})
 
 	// Step 2: Run board command
-	var boardOutput string
+	boardResult := &CommandResult{}
 	t.Run("run board command", func(t *testing.T) {
 		result := runPMU(t, cfg.Dir, "board")
 		assertExitCode(t, result, 0)
-		boardOutput = result.Stdout
+		boardResult = result
 	})
 
 	// Step 3: Verify all status column headers appear in output
 	t.Run("verify status columns", func(t *testing.T) {
 		// Check for key status column headers
-		assertContains(t, boardOutput, "Backlog")
-		assertContains(t, boardOutput, "In progress")
-		assertContains(t, boardOutput, "Done")
+		assertResultContains(t, boardResult, "Backlog")
+		assertResultContains(t, boardResult, "In progress")
+		assertResultContains(t, boardResult, "Done")
 	})
 
 	// Step 4: Verify issues appear under correct columns
@@ -73,12 +73,12 @@ func TestBoardRendering(t *testing.T) {
 		// Verify our test issues appear in the board output
 		// We check for issue numbers and key content, not exact formatting
 		for _, num := range issueNums {
-			assertContains(t, boardOutput, fmt.Sprintf("#%d", num))
+			assertResultContains(t, boardResult, fmt.Sprintf("#%d", num))
 		}
 
 		// Verify the issue titles contain our test markers
 		// Note: Board truncates titles, so we only check for [E2E] prefix
-		assertContains(t, boardOutput, "[E2E]")
+		assertResultContains(t, boardResult, "[E2E]")
 	})
 }
 
@@ -122,7 +122,7 @@ func TestBoardWithFilter(t *testing.T) {
 	assertExitCode(t, result, 0)
 
 	// Verify the backlog issue appears...
-	assertContains(t, result.Stdout, fmt.Sprintf("#%d", backlogIssue))
+	assertResultContains(t, result, fmt.Sprintf("#%d", backlogIssue))
 	// ...and the in_progress contrast issue does NOT (proves --status actually filters).
-	assertNotContains(t, result.Stdout, fmt.Sprintf("#%d", inProgressIssue))
+	assertResultNotContains(t, result, fmt.Sprintf("#%d", inProgressIssue))
 }

@@ -50,10 +50,10 @@ func TestFilterByStatus(t *testing.T) {
 		assertExitCode(t, result, 0)
 
 		// Verify backlog issue appears
-		assertContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[0]))
+		assertResultContains(t, result, fmt.Sprintf("#%d", issueNums[0]))
 
 		// Verify in_progress issue does NOT appear
-		assertNotContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[1]))
+		assertResultNotContains(t, result, fmt.Sprintf("#%d", issueNums[1]))
 	})
 
 	// Step 3: Run filter command for in_progress status
@@ -66,10 +66,10 @@ func TestFilterByStatus(t *testing.T) {
 		assertExitCode(t, result, 0)
 
 		// Verify in_progress issue appears
-		assertContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[1]))
+		assertResultContains(t, result, fmt.Sprintf("#%d", issueNums[1]))
 
 		// Verify backlog issue does NOT appear
-		assertNotContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[0]))
+		assertResultNotContains(t, result, fmt.Sprintf("#%d", issueNums[0]))
 	})
 }
 
@@ -110,9 +110,9 @@ func TestFilterByPriority(t *testing.T) {
 		assertExitCode(t, result, 0)
 
 		// Verify P0 issue appears...
-		assertContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[1]))
+		assertResultContains(t, result, fmt.Sprintf("#%d", issueNums[1]))
 		// ...and the P2 contrast issue does NOT (a no-op --priority would leak it).
-		assertNotContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[0]))
+		assertResultNotContains(t, result, fmt.Sprintf("#%d", issueNums[0]))
 	})
 
 	// Step 3: Run filter command for P2 priority
@@ -125,9 +125,9 @@ func TestFilterByPriority(t *testing.T) {
 		assertExitCode(t, result, 0)
 
 		// Verify P2 issue appears...
-		assertContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[0]))
+		assertResultContains(t, result, fmt.Sprintf("#%d", issueNums[0]))
 		// ...and the P0 contrast issue does NOT.
-		assertNotContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[1]))
+		assertResultNotContains(t, result, fmt.Sprintf("#%d", issueNums[1]))
 	})
 }
 
@@ -179,9 +179,9 @@ func TestFilterCombined(t *testing.T) {
 	assertExitCode(t, result, 0)
 
 	// AND semantics: the matching issue is present, single-criterion contrasts absent.
-	assertContains(t, result.Stdout, fmt.Sprintf("#%d", issue))
-	assertNotContains(t, result.Stdout, fmt.Sprintf("#%d", statusOnly))
-	assertNotContains(t, result.Stdout, fmt.Sprintf("#%d", priorityOnly))
+	assertResultContains(t, result, fmt.Sprintf("#%d", issue))
+	assertResultNotContains(t, result, fmt.Sprintf("#%d", statusOnly))
+	assertResultNotContains(t, result, fmt.Sprintf("#%d", priorityOnly))
 }
 
 // TestFilterByBranch tests filtering issues by branch field using --branch flag.
@@ -238,10 +238,10 @@ func TestFilterByBranch(t *testing.T) {
 		assertExitCode(t, result, 0)
 
 		// Verify branch-assigned issue appears
-		assertContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[0]))
+		assertResultContains(t, result, fmt.Sprintf("#%d", issueNums[0]))
 
 		// Verify non-branch issue does NOT appear
-		assertNotContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[1]))
+		assertResultNotContains(t, result, fmt.Sprintf("#%d", issueNums[1]))
 	})
 
 	// Step 4: Filter by branch using "current" keyword
@@ -253,9 +253,9 @@ func TestFilterByBranch(t *testing.T) {
 		assertExitCode(t, result, 0)
 
 		// Verify branch-assigned issue appears...
-		assertContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[0]))
+		assertResultContains(t, result, fmt.Sprintf("#%d", issueNums[0]))
 		// ...and the unassigned issue does NOT (a no-op --branch current would leak it).
-		assertNotContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[1]))
+		assertResultNotContains(t, result, fmt.Sprintf("#%d", issueNums[1]))
 	})
 }
 
@@ -313,9 +313,9 @@ func TestFilterByNoBranch(t *testing.T) {
 		assertExitCode(t, result, 0)
 
 		// Verify non-branch issue appears
-		assertContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[1]))
+		assertResultContains(t, result, fmt.Sprintf("#%d", issueNums[1]))
 
 		// Verify branch-assigned issue does NOT appear
-		assertNotContains(t, result.Stdout, fmt.Sprintf("#%d", issueNums[0]))
+		assertResultNotContains(t, result, fmt.Sprintf("#%d", issueNums[0]))
 	})
 }

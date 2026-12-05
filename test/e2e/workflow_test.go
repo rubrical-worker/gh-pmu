@@ -53,28 +53,28 @@ func TestCreateToCloseWorkflow(t *testing.T) {
 	t.Run("move to in_progress", func(t *testing.T) {
 		result := runPMU(t, cfg.Dir, "move", fmt.Sprintf("%d", issueNum), "--status", "in_progress")
 		assertExitCode(t, result, 0)
-		assertContains(t, result.Stdout, "In progress")
+		assertResultContains(t, result, "In progress")
 	})
 
 	// in_progress -> in_review
 	t.Run("move to in_review", func(t *testing.T) {
 		result := runPMU(t, cfg.Dir, "move", fmt.Sprintf("%d", issueNum), "--status", "in_review")
 		assertExitCode(t, result, 0)
-		assertContains(t, result.Stdout, "In review")
+		assertResultContains(t, result, "In review")
 	})
 
 	// in_review -> done
 	t.Run("move to done", func(t *testing.T) {
 		result := runPMU(t, cfg.Dir, "move", fmt.Sprintf("%d", issueNum), "--status", "done")
 		assertExitCode(t, result, 0)
-		assertContains(t, result.Stdout, "Done")
+		assertResultContains(t, result, "Done")
 	})
 
 	// Step 3: Verify final state shows "Done" status
 	t.Run("verify final state", func(t *testing.T) {
 		result := runPMU(t, cfg.Dir, "view", fmt.Sprintf("%d", issueNum))
 		assertExitCode(t, result, 0)
-		assertContains(t, result.Stdout, "Done")
+		assertResultContains(t, result, "Done")
 	})
 }
 
@@ -116,7 +116,7 @@ func TestSubIssueWorkflow(t *testing.T) {
 	t.Run("verify sub list", func(t *testing.T) {
 		result := runPMU(t, cfg.Dir, "sub", "list", fmt.Sprintf("%d", parentIssueNum))
 		assertExitCode(t, result, 0)
-		assertContains(t, result.Stdout, fmt.Sprintf("#%d", subIssueNum))
+		assertResultContains(t, result, fmt.Sprintf("#%d", subIssueNum))
 	})
 
 	// Step 4: Remove sub-issue via sub remove
@@ -133,7 +133,7 @@ func TestSubIssueWorkflow(t *testing.T) {
 		result := runPMU(t, cfg.Dir, "sub", "list", fmt.Sprintf("%d", parentIssueNum))
 		// Either the list is empty or the sub-issue is not present
 		if result.ExitCode == 0 {
-			assertNotContains(t, result.Stdout, fmt.Sprintf("#%d", subIssueNum))
+			assertResultNotContains(t, result, fmt.Sprintf("#%d", subIssueNum))
 		}
 	})
 }
@@ -187,7 +187,7 @@ func TestMultiIssueMoveWorkflow(t *testing.T) {
 
 		// Verify all issues mentioned in output
 		for _, num := range issueNums {
-			assertContains(t, result.Stdout, fmt.Sprintf("#%d", num))
+			assertResultContains(t, result, fmt.Sprintf("#%d", num))
 		}
 	})
 
@@ -201,7 +201,7 @@ func TestMultiIssueMoveWorkflow(t *testing.T) {
 				"In progress",
 			)
 			assertExitCode(t, result, 0)
-			assertContains(t, result.Stdout, "In progress")
+			assertResultContains(t, result, "In progress")
 		}
 	})
 }
@@ -372,7 +372,7 @@ func TestForceYesWorkflowWarning(t *testing.T) {
 		}
 		result := runPMU(t, cfg.Dir, "move", fmt.Sprintf("%d", issueNum), "--status", "in_progress")
 		assertExitCode(t, result, 0)
-		assertContains(t, result.Stdout, "In progress")
+		assertResultContains(t, result, "In progress")
 	})
 
 	// Step 4: Try to move to done with --force --yes (should succeed with warning)
@@ -385,12 +385,12 @@ func TestForceYesWorkflowWarning(t *testing.T) {
 		assertExitCode(t, result, 0)
 
 		// Should show warning about bypassing checkbox validation
-		assertContains(t, result.Stdout, "Warning: --force bypasses checkbox validation")
+		assertResultContains(t, result, "Warning: --force bypasses checkbox validation")
 
 		// Should show IDPF workflow warning (test config now has framework: IDPF-Agile)
-		assertContains(t, result.Stdout, "WARNING: Workflow rules may have been violated")
+		assertResultContains(t, result, "WARNING: Workflow rules may have been violated")
 
 		// Should have updated the status
-		assertContains(t, result.Stdout, "Done")
+		assertResultContains(t, result, "Done")
 	})
 }

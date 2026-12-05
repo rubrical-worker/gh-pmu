@@ -134,7 +134,7 @@ func TestConfigVerifyResolveView_PersistsViewNumber(t *testing.T) {
 	if parsed.Project.View < 1 {
 		t.Errorf("Expected a resolved view number >= 1, got %d\noutput: %s", parsed.Project.View, result.Stdout)
 	}
-	assertContains(t, result.Stdout, "Resolved project.view")
+	assertResultContains(t, result, "Resolved project.view")
 }
 
 // A second run must not re-resolve: the value is now the config's, and only an
@@ -187,8 +187,8 @@ func TestConfigVerify_ResolvedViewDoesNotReportDrift(t *testing.T) {
 	// the dead release block was removed (#902), so a resolved view is the only
 	// difference from HEAD — and it is excluded from the comparison.
 	assertExitCode(t, result, 0)
-	assertNotContains(t, result.Stdout, "project.view")
-	assertContains(t, result.Stdout, "No drift detected")
+	assertResultNotContains(t, result, "project.view")
+	assertResultContains(t, result, "No drift detected")
 }
 
 // initGitRepo initializes a git repository in the given directory

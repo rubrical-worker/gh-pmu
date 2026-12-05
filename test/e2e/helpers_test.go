@@ -118,6 +118,43 @@ func assertNotContains(t *testing.T, output, notExpected string) {
 	}
 }
 
+// describeResult renders the command that produced result with its exit code,
+// stdout and stderr, so a failed assertion can be diagnosed without a re-run.
+func describeResult(result *CommandResult) string {
+	return fmt.Sprintf("Command: gh pmu %s\nExit code: %d\nStdout: %s\nStderr: %s",
+		strings.Join(result.Args, " "), result.ExitCode, result.Stdout, result.Stderr)
+}
+
+// assertResultContains checks that the command's stdout contains expected.
+// Unlike assertContains, a failure names the command and its stderr.
+func assertResultContains(t testing.TB, result *CommandResult, expected string) {
+	t.Helper()
+
+	if !strings.Contains(result.Stdout, expected) {
+		t.Errorf("Expected stdout to contain %q\n%s", expected, describeResult(result))
+	}
+}
+
+// assertResultNotContains checks that the command's stdout does not contain
+// notExpected. A failure names the command and its stderr.
+func assertResultNotContains(t testing.TB, result *CommandResult, notExpected string) {
+	t.Helper()
+
+	if strings.Contains(result.Stdout, notExpected) {
+		t.Errorf("Expected stdout to NOT contain %q\n%s", notExpected, describeResult(result))
+	}
+}
+
+// assertResultStderrContains checks that the command's stderr contains
+// expected. A failure names the command and its stdout.
+func assertResultStderrContains(t testing.TB, result *CommandResult, expected string) {
+	t.Helper()
+
+	if !strings.Contains(result.Stderr, expected) {
+		t.Errorf("Expected stderr to contain %q\n%s", expected, describeResult(result))
+	}
+}
+
 // assertExitCode checks that the command result has the expected exit code.
 func assertExitCode(t *testing.T, result *CommandResult, expected int) {
 	t.Helper()
@@ -461,6 +498,74 @@ func TestAssertHasLabelWith_GivesUpAfterFiveAttemptsReportingLastLabels(t *testi
 		if !strings.Contains(msg, want) {
 			t.Errorf("failure message missing %q: %s", want, msg)
 		}
+	}
+}
+
+// failedResult is a CommandResult whose every part is distinguishable in a
+// failure message.
+func failedResult() *CommandResult {
+	return &CommandResult{
+		Args:     []string{"list", "--status", "backlog"},
+		Stdout:   "#12 First issue",
+		Stderr:   "warning: slow response",
+		ExitCode: 0,
+	}
+}
+
+// assertFailureNamesCommand fails t unless rec holds exactly one failure that
+// names the args, stdout and stderr of failedResult and the wanted substring.
+func assertFailureNamesCommand(t *testing.T, rec *recordingTB, substring string) {
+	t.Helper()
+	if len(rec.errors) != 1 {
+		t.Fatalf("want exactly one failure, got %v", rec.errors)
+	}
+	msg := rec.errors[0]
+	for _, want := range []string{"gh pmu list --status backlog", "#12 First issue", "warning: slow response", strconv.Quote(substring)} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("failure message missing %q: %s", want, msg)
+		}
+	}
+}
+
+func TestAssertResultContains_FailureNamesArgsStdoutAndStderr(t *testing.T) {
+	rec := &recordingTB{TB: t}
+	assertResultContains(rec, failedResult(), "#99")
+	assertFailureNamesCommand(t, rec, "#99")
+}
+
+func TestAssertResultContains_PassesWhenStdoutHasSubstring(t *testing.T) {
+	rec := &recordingTB{TB: t}
+	assertResultContains(rec, failedResult(), "#12")
+	if len(rec.errors) != 0 {
+		t.Errorf("want no failure, got %v", rec.errors)
+	}
+}
+
+func TestAssertResultNotContains_FailureNamesArgsStdoutAndStderr(t *testing.T) {
+	rec := &recordingTB{TB: t}
+	assertResultNotContains(rec, failedResult(), "#12")
+	assertFailureNamesCommand(t, rec, "#12")
+}
+
+func TestAssertResultNotContains_PassesWhenStdoutLacksSubstring(t *testing.T) {
+	rec := &recordingTB{TB: t}
+	assertResultNotContains(rec, failedResult(), "#99")
+	if len(rec.errors) != 0 {
+		t.Errorf("want no failure, got %v", rec.errors)
+	}
+}
+
+func TestAssertResultStderrContains_FailureNamesArgsStdoutAndStderr(t *testing.T) {
+	rec := &recordingTB{TB: t}
+	assertResultStderrContains(rec, failedResult(), "--repo")
+	assertFailureNamesCommand(t, rec, "--repo")
+}
+
+func TestAssertResultStderrContains_PassesWhenStderrHasSubstring(t *testing.T) {
+	rec := &recordingTB{TB: t}
+	assertResultStderrContains(rec, failedResult(), "slow response")
+	if len(rec.errors) != 0 {
+		t.Errorf("want no failure, got %v", rec.errors)
 	}
 }
 
