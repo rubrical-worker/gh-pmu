@@ -74,6 +74,11 @@ jobs:
       - name: Verify config not corrupted by tests
         run: node .claude/scripts/open-release/verify-config.js
 
+      # Regression tests for verify-config.js's per-file restore (#987), on
+      # every OS: Windows is where that restore regressed (#1014).
+      - name: Test verify-config restore
+        run: node --test .claude/scripts/open-release/verify-config.test.js
+
       - name: Upload coverage reports to Codecov
         if: runner.os == 'Linux'
         uses: codecov/codecov-action@v5
