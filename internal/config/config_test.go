@@ -195,7 +195,7 @@ func TestValidate_NegativeNumber_ReturnsError(t *testing.T) {
 }
 
 func TestValidate_RepositoryNotOwnerName_ReturnsError(t *testing.T) {
-	for _, repo := range []string{"gh-pm-test", "/gh-pm-test", "rubrical-works/", "a/b/c", ""} {
+	for _, repo := range []string{"gh-pm-test", "/gh-pm-test", "rubrical-works/", "a/b/c", "", " rubrical-works/gh-pm-test", "rubrical-works/gh-pm-test\r"} {
 		t.Run(repo, func(t *testing.T) {
 			cfg := &Config{
 				Project:      Project{Owner: "rubrical-works", Number: 13},

@@ -451,7 +451,7 @@ func (c *Config) Validate() error {
 
 	for _, repo := range c.Repositories {
 		parts := strings.Split(repo, "/")
-		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(repo, " \t\r\n") {
 			return fmt.Errorf("invalid repository format %q: must be in owner/name form", repo)
 		}
 	}
