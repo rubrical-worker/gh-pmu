@@ -836,6 +836,9 @@ func (c *Client) GetOwnerID(owner string) (string, error) {
 	}
 
 	if userQuery.User.ID == "" {
+		if orgErr != nil {
+			return "", fmt.Errorf("owner not found: %s: %w", owner, orgErr)
+		}
 		return "", fmt.Errorf("owner not found: %s", owner)
 	}
 

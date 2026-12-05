@@ -4921,6 +4921,33 @@ func TestGetOwnerID_BothLookupsFailJoinsBothCauses(t *testing.T) {
 	}
 }
 
+// TestGetOwnerID_EmptyUserResultKeepsOrgCause covers #977's sibling branch:
+// when the user fallback answers without error but with no ID, the "owner not
+// found" error still carries the org lookup's failure.
+func TestGetOwnerID_EmptyUserResultKeepsOrgCause(t *testing.T) {
+	orgErr := &httpStatusError{code: 401, msg: "Bad credentials"}
+	mock := &queryMockClient{
+		queryFunc: func(qname string, query interface{}, variables map[string]interface{}) error {
+			if qname == "GetOrganizationID" {
+				return orgErr
+			}
+			return nil
+		},
+	}
+	client := NewClientWithGraphQL(mock)
+
+	_, err := client.GetOwnerID("someone")
+	if err == nil {
+		t.Fatal("expected an owner-not-found error")
+	}
+	if !errors.Is(err, orgErr) {
+		t.Errorf("expected the org-lookup 401 to be preserved, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "owner not found: someone") {
+		t.Errorf("expected the owner-not-found message, got: %v", err)
+	}
+}
+
 // TestGetOwnerID_OrgNotFoundFallsBackToUser covers #977: an org lookup that
 // cannot resolve the login still falls back to the user lookup, and a user
 // hit is returned without error.
