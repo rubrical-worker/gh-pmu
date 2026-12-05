@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -235,6 +236,98 @@ func TestInitNonInteractiveOverwrite(t *testing.T) {
 	}
 	if !strings.Contains(string(configData), f.Owner) {
 		t.Error("Expected new config to contain repo owner")
+	}
+}
+
+// TestInitRollbackOnPostCreateFailure checks against real GitHub that init
+// deletes the project it created when a later step fails (#847, #1009).
+//
+// The failure is natural, with no product hook (approach (a) of #1009): the
+// pre-existing .gh-pmu.json is made read-only, so the write-config step — the
+// last one, after the project is created — fails when config.WriteFileAtomic
+// opens the file for writing. Read-only blocks that open on Windows (the
+// read-only attribute) and on Linux/macOS (mode 0444) alike; only a process
+// that bypasses permissions, such as root, can still open it, and the test
+// skips there. write-config sets configRewritten=true defensively
+// (cmd/init_atomic.go), although the refused open leaves the file unchanged.
+func TestInitRollbackOnPostCreateFailure(t *testing.T) {
+	f := requireFixture(t, userFixture)
+	tmpDir := t.TempDir()
+	initGitRepo(t, tmpDir)
+
+	// The existing config names a project, so --source-project needs --force
+	// as well as --yes (sourceProjectGuard).
+	existingConfig := []byte(`{"project":{"name":"existing","owner":"test","number":999}}`)
+	configPath := filepath.Join(tmpDir, ".gh-pmu.json")
+	if err := os.WriteFile(configPath, existingConfig, 0644); err != nil {
+		t.Fatalf("Failed to write existing config: %v", err)
+	}
+	if err := os.Chmod(configPath, 0444); err != nil {
+		t.Fatalf("Failed to make config read-only: %v", err)
+	}
+	// Registered after t.TempDir, so it runs first: a read-only file can
+	// block the temp directory's removal on Windows.
+	t.Cleanup(func() { _ = os.Chmod(configPath, 0644) })
+	if probe, err := os.OpenFile(configPath, os.O_WRONLY, 0); err == nil {
+		_ = probe.Close()
+		t.Skip("read-only config is still writable by this process (running as root?); write-config cannot be made to fail")
+	}
+
+	result := runPMU(t, tmpDir, "init",
+		"--non-interactive",
+		"--source-project", strconv.Itoa(f.TemplateProject),
+		"--repo", f.Repo,
+		"--yes",
+		"--force",
+	)
+
+	trailer, ok := parseInitFailureTrailer(result.Stderr)
+	// The trailer names the project on failure; stdout names it if init
+	// unexpectedly succeeded.
+	projNum := extractProjectNumber(t, result.Stdout)
+	if ok {
+		projNum, _ = strconv.Atoi(trailer["destinationProjectNumber"])
+	}
+	// Backstop: a project left behind is deleted however the test fails.
+	t.Cleanup(func() {
+		if projNum <= 0 {
+			return
+		}
+		if exists, err := projectExists(f, projNum); err != nil || exists {
+			deleteTestProject(t, projNum)
+		}
+	})
+
+	if result.ExitCode == 0 {
+		t.Fatalf("Expected init to fail at write-config, got exit 0\n%s", describeResult(result))
+	}
+	if !ok {
+		t.Fatalf("Expected the init failure trailer on stderr\n%s", describeResult(result))
+	}
+	if projNum <= 0 {
+		t.Fatalf("Expected a positive destinationProjectNumber, got %q\n%s", trailer["destinationProjectNumber"], describeResult(result))
+	}
+	if trailer["failedStep"] != "write-config" {
+		t.Errorf("Expected failedStep=write-config, got %q", trailer["failedStep"])
+	}
+	if trailer["configRewritten"] != "true" {
+		t.Errorf("Expected configRewritten=true (set defensively when write-config fails), got %q", trailer["configRewritten"])
+	}
+
+	exists, err := projectExists(f, projNum)
+	if err != nil {
+		t.Fatalf("Could not check whether project #%d was rolled back: %v", projNum, err)
+	}
+	if exists {
+		t.Errorf("Expected rollback to delete project #%d under %s, but it still exists", projNum, f.Owner)
+	}
+
+	after, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("Failed to read config after the failed init: %v", err)
+	}
+	if !bytes.Equal(after, existingConfig) {
+		t.Errorf("Expected the refused write to leave the config unchanged, got: %s", after)
 	}
 }
 

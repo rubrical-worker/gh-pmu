@@ -60,6 +60,7 @@ Multi-layer testing with emphasis on table-driven unit tests against mocked API 
 - **Location:** `test/e2e/`
 - **Scope:** Live workflows against a real GitHub project; requires `gh` auth
 - **When:** Locally before release (`go test -tags e2e ./test/e2e/ -v`)
+- **Failure injection:** The suite runs the built binary as a subprocess, so it makes a command fail with a natural cause, not a product hook or proxy. `TestInitRollbackOnPostCreateFailure` makes a pre-existing `.gh-pmu.json` read-only: init creates the project, then its `write-config` step cannot open the file, so init rolls back. The test checks the stderr trailer (`failedStep=write-config`, `configRewritten=true`), that the project named by `destinationProjectNumber` no longer exists under the fixture owner, and that the config is unchanged. Read-only blocks the write on Windows and on Linux/macOS; where the process can still open the file (root), the test skips. A project left behind by a failing run is deleted in cleanup.
 
 ---
 

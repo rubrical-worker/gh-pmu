@@ -375,6 +375,60 @@ func deleteFixtureProject(t *testing.T, f Fixture, projectNumber int) {
 	}
 }
 
+// initFailureTrailerHeader opens the structured trailer init writes to stderr
+// when it fails (cmd/init_failure.go printInitFailureTrailer).
+const initFailureTrailerHeader = "gh-pmu init failed:"
+
+// parseInitFailureTrailer returns the key=value pairs of the init failure
+// trailer in stderr (destinationProjectNumber, failedStep, configRewritten).
+// ok is false when stderr holds no trailer.
+func parseInitFailureTrailer(stderr string) (fields map[string]string, ok bool) {
+	lines := strings.Split(strings.ReplaceAll(stderr, "\r\n", "\n"), "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != initFailureTrailerHeader {
+			continue
+		}
+		fields = map[string]string{}
+		for _, entry := range lines[i+1:] {
+			key, value, found := strings.Cut(strings.TrimSpace(entry), "=")
+			if !found || !strings.HasPrefix(entry, "  ") {
+				break
+			}
+			fields[key] = value
+		}
+		return fields, true
+	}
+	return nil, false
+}
+
+// projectNotFoundMarker is the GraphQL error gh prints for a project number
+// the owner does not have. Recorded from gh version 2.82.0 (2025-10-15):
+//
+//	$ gh project view 99999 --owner rubrical-worker
+//	GraphQL: Could not resolve to a ProjectV2 with the number 99999. (user.projectV2)
+//	(stderr, exit status 1)
+const projectNotFoundMarker = "Could not resolve to a ProjectV2"
+
+// projectExists reports whether project number exists under f's owner. An
+// error that is not gh's not-found error is returned, never read as absent.
+func projectExists(f Fixture, number int) (bool, error) {
+	stdout, stderr, err := runGH("project", "view", strconv.Itoa(number),
+		"--owner", f.Owner, "--format", "json")
+	if err == nil {
+		return true, nil
+	}
+	return classifyProjectView(stdout, stderr, err)
+}
+
+// classifyProjectView turns a failed gh project view into projectExists'
+// answer: not found is (false, nil), anything else an error.
+func classifyProjectView(stdout, stderr []byte, err error) (bool, error) {
+	if strings.Contains(string(stderr), projectNotFoundMarker) {
+		return false, nil
+	}
+	return false, fmt.Errorf("gh project view: %w\nOutput: %s%s", err, stdout, stderr)
+}
+
 // TestBranchInfo holds information about a test branch
 type TestBranchInfo struct {
 	Name         string
@@ -574,5 +628,52 @@ func TestRunPMU_RecordsCommandArgs(t *testing.T) {
 
 	if strings.Join(result.Args, " ") != "--help" {
 		t.Errorf("want Args [--help], got %q", result.Args)
+	}
+}
+
+func TestParseInitFailureTrailer_ReadsEveryKeyAfterOtherStderr(t *testing.T) {
+	stderr := "warning: could not link repository: boom\r\n" +
+		"gh-pmu init failed:\r\n" +
+		"  destinationProjectNumber=123\r\n" +
+		"  failedStep=write-config\r\n" +
+		"  configRewritten=true\r\n" +
+		"Error: failed to write config: access denied\r\n"
+
+	fields, ok := parseInitFailureTrailer(stderr)
+
+	if !ok {
+		t.Fatalf("want a trailer, got none from %q", stderr)
+	}
+	want := map[string]string{"destinationProjectNumber": "123", "failedStep": "write-config", "configRewritten": "true"}
+	if len(fields) != len(want) {
+		t.Errorf("want exactly %v, got %v", want, fields)
+	}
+	for k, v := range want {
+		if fields[k] != v {
+			t.Errorf("%s: want %q, got %q", k, v, fields[k])
+		}
+	}
+}
+
+func TestParseInitFailureTrailer_ReportsNoTrailer(t *testing.T) {
+	if fields, ok := parseInitFailureTrailer("Error: config already exists\n"); ok {
+		t.Errorf("want no trailer, got %v", fields)
+	}
+}
+
+func TestClassifyProjectView_NotFoundIsAbsent(t *testing.T) {
+	// Recorded stderr of `gh project view 99999 --owner rubrical-worker`,
+	// gh version 2.82.0 (2025-10-15), which exited with status 1.
+	recordedStderr := "GraphQL: Could not resolve to a ProjectV2 with the number 99999. (user.projectV2)\n"
+	exists, err := classifyProjectView(nil, []byte(recordedStderr), errors.New("exit status 1"))
+	if exists || err != nil {
+		t.Errorf("want (false, nil), got (%v, %v)", exists, err)
+	}
+}
+
+func TestClassifyProjectView_OtherFailureIsAnError(t *testing.T) {
+	exists, err := classifyProjectView(nil, []byte("HTTP 502: Bad Gateway\n"), errors.New("exit status 1"))
+	if exists || err == nil || !strings.Contains(err.Error(), "Bad Gateway") {
+		t.Errorf("want (false, error naming the output), got (%v, %v)", exists, err)
 	}
 }
