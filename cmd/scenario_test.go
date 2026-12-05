@@ -174,9 +174,9 @@ func projectFieldsFixture() map[string]interface{} {
 //
 // Assertions are on the mutation payloads rather than rendered output:
 // runCreate reports via fmt.Printf to os.Stdout (create.go), not
-// cmd.OutOrStdout(), so its output is not capturable through the cobra writer
-// — the same limitation #871 tracks for triage. The payloads are the stronger
-// assertion regardless: they are what actually reaches GitHub.
+// cmd.OutOrStdout(), so its output is not capturable through the cobra writer.
+// The payloads are the stronger assertion regardless: they are what actually
+// reaches GitHub.
 func TestScenario_Create_CreatesIssueAndAppliesProjectFields(t *testing.T) {
 	handler := newMockGraphQLHandler()
 	handler.respondTo("GetRepositoryID", gqlData(map[string]interface{}{
