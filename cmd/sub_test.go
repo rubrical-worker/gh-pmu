@@ -1974,22 +1974,24 @@ func TestOutputSubListTableExtended_NoParent(t *testing.T) {
 // Sub Remove Command Enhancement Tests (#121-122)
 // ============================================================================
 
-func TestSubRemoveCommand_HasForceFlag(t *testing.T) {
-	cmd := NewRootCommand()
-	subCmd, _, err := cmd.Find([]string{"sub", "remove"})
-	if err != nil {
-		t.Fatalf("sub remove command not found: %v", err)
-	}
+func TestSubRemoveCommand_RejectsForceAsUnknownFlag(t *testing.T) {
+	for _, flagArg := range []string{"--force", "-f"} {
+		t.Run(flagArg, func(t *testing.T) {
+			cmd := NewRootCommand()
+			cmd.SetArgs([]string{"sub", "remove", "10", "15", flagArg})
 
-	flag := subCmd.Flags().Lookup("force")
-	if flag == nil {
-		t.Fatal("Expected --force flag to exist")
-	}
-	if flag.Shorthand != "f" {
-		t.Errorf("Expected --force shorthand 'f', got '%s'", flag.Shorthand)
-	}
-	if flag.DefValue != "false" {
-		t.Errorf("Expected --force default 'false', got '%s'", flag.DefValue)
+			buf := new(bytes.Buffer)
+			cmd.SetOut(buf)
+			cmd.SetErr(buf)
+
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatalf("Expected sub remove %s to be rejected, got no error", flagArg)
+			}
+			if !strings.Contains(err.Error(), "unknown") {
+				t.Errorf("Expected unknown flag error for %s, got: %v", flagArg, err)
+			}
+		})
 	}
 }
 
@@ -2063,10 +2065,6 @@ func TestSubRemoveCommand_HelpDocumentsBatchRemoval(t *testing.T) {
 		t.Error("Expected help to show batch removal example with multiple issues")
 	}
 
-	// Check that --force flag is documented
-	if !strings.Contains(output, "-f, --force") {
-		t.Error("Expected help to document --force flag")
-	}
 }
 
 func TestSubRemoveCommand_UsageDescription(t *testing.T) {
@@ -2089,25 +2087,7 @@ func TestSubRemoveCommand_UsageDescription(t *testing.T) {
 
 // Additional newSubRemoveCommand Flag Tests (IT-3.3)
 
-func TestSubRemoveCommand_ForceFlagType(t *testing.T) {
-	cmd := NewRootCommand()
-	subCmd, _, err := cmd.Find([]string{"sub", "remove"})
-	if err != nil {
-		t.Fatalf("sub remove command not found: %v", err)
-	}
-
-	flag := subCmd.Flags().Lookup("force")
-	if flag == nil {
-		t.Fatal("Expected --force flag to exist")
-	}
-
-	// Verify it's a boolean flag
-	if flag.Value.Type() != "bool" {
-		t.Errorf("Expected --force to be bool, got %s", flag.Value.Type())
-	}
-}
-
-func TestSubRemoveCommand_ForceFlagInHelp(t *testing.T) {
+func TestSubRemoveCommand_HelpOmitsForceFlag(t *testing.T) {
 	cmd := NewRootCommand()
 	cmd.SetArgs([]string{"sub", "remove", "--help"})
 
@@ -2121,17 +2101,11 @@ func TestSubRemoveCommand_ForceFlagInHelp(t *testing.T) {
 	}
 
 	output := buf.String()
-	// Verify --force is documented
-	if !strings.Contains(output, "--force") {
-		t.Error("Expected help to mention --force flag")
+	if strings.Contains(output, "--force") {
+		t.Errorf("Expected sub remove help not to list --force, got:\n%s", output)
 	}
-	// Verify shorthand is documented
-	if !strings.Contains(output, "-f") {
-		t.Error("Expected help to mention -f shorthand")
-	}
-	// Verify description mentions confirmation
-	if !strings.Contains(output, "confirmation") || !strings.Contains(output, "Skip") {
-		t.Error("Expected help to mention skipping confirmation prompts")
+	if strings.Contains(output, "confirmation prompts") {
+		t.Errorf("Expected sub remove help not to mention confirmation prompts, got:\n%s", output)
 	}
 }
 
