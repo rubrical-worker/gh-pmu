@@ -4557,6 +4557,41 @@ func TestDoRawGraphQL_WithHeaders(t *testing.T) {
 	}
 }
 
+// TestSubIssueQueries_SendClientDefaultFeatureHeader guards #978: the sub-issue
+// raw queries must not replace the client's default X-Github-Next value with a
+// narrower one, so a client that enables both features sends both on each.
+func TestSubIssueQueries_SendClientDefaultFeatureHeader(t *testing.T) {
+	calls := map[string]func(c *Client){
+		"GetSubIssueCounts":   func(c *Client) { _, _ = c.GetSubIssueCounts("o", "r", []int{1}) },
+		"GetSubIssuesBatch":   func(c *Client) { _, _ = c.GetSubIssuesBatch("o", "r", []int{1}) },
+		"GetParentIssueBatch": func(c *Client) { _, _ = c.GetParentIssueBatch("o", "r", []int{1}) },
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			transport := &headerCapturingTransport{}
+			client, err := NewClientWithOptions(ClientOptions{
+				EnableSubIssues:  true,
+				EnableIssueTypes: true,
+				Transport:        transport,
+				AuthToken:        "test-token",
+			})
+			if err != nil {
+				t.Fatalf("NewClientWithOptions: %v", err)
+			}
+
+			call(client)
+
+			if !transport.called {
+				t.Fatal("expected the query to reach the transport")
+			}
+			ghNext := transport.capturedHeaders.Get("X-Github-Next")
+			if !strings.Contains(ghNext, FeatureSubIssues) || !strings.Contains(ghNext, FeatureIssueTypes) {
+				t.Errorf("X-Github-Next must carry both %q and %q, got %q", FeatureSubIssues, FeatureIssueTypes, ghNext)
+			}
+		})
+	}
+}
+
 func TestDoRawGraphQL_Error(t *testing.T) {
 	mock := &mockRawGraphQL{
 		err: fmt.Errorf("network error"),
