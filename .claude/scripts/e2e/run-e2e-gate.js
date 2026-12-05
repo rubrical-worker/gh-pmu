@@ -4,7 +4,7 @@
  *
  * Runs E2E tests via `go test -tags=e2e` and reports pass/fail status.
  * Sets GOCOVERDIR for coverage collection and merges with unit test coverage
- * (go tool covdata textfmt, profile concatenation, go tool cover -func; #986).
+ * (go tool covdata textfmt, a block-by-block profile merge, go tool cover -func; #986).
  *
  * Run via: node .claude/scripts/e2e/run-e2e-gate.js
  *
@@ -404,27 +404,52 @@ function finishWithCoverage(success, abort, output, testsPassed, testsFailed, te
 }
 
 /**
- * Concatenate text coverage profiles into one (#986): the first profile's
- * `mode:` line, then every block line of each profile. A block both profiles
- * cover appears twice; `go tool cover` merges duplicate blocks when it reads
- * the profile (sums counts, or ORs them in set mode). There is no
- * `go tool cover -merge`, and `go tool covdata merge` reads only binary
+ * Merge text coverage profiles into one (#986), one line per block, so every
+ * reader of coverage.out agrees: `go tool cover` and
+ * prepare-release/coverage.js, which sums block lines as they stand. There is
+ * no `go tool cover -merge`, and `go tool covdata merge` reads only binary
  * coverage directories, never the text profile `go test -coverprofile` writes.
+ *
+ * A block is keyed on `file:start,end`. When every profile has the same mode,
+ * that mode is kept; count and atomic mixed keep the first one's. In those
+ * modes counts are summed. When any profile is in set mode while another is
+ * not, the result is set mode, because set counts are 0/1 flags, not
+ * executions. In set mode a block is covered (1) when any profile covers it. A
+ * block whose statement count differs between profiles comes from different
+ * source and throws, as `go tool cover` would reject it.
  */
 function mergeCoverageProfiles(profiles) {
-    let mode = null;
-    const blocks = [];
+    const modes = [];
+    const blocks = new Map();
     for (const profile of profiles) {
         for (const line of profile.split(/\r?\n/)) {
             if (!line) continue;
-            if (line.startsWith('mode:')) {
-                mode = mode || line;
+            const mode = /^mode:\s*(\S+)/.exec(line);
+            if (mode) {
+                modes.push(mode[1]);
                 continue;
             }
-            blocks.push(line);
+            const block = /^(.+:\d+\.\d+,\d+\.\d+) (\d+) (\d+)$/.exec(line);
+            if (!block) {
+                throw new Error(`unparseable coverage profile line: ${line}`);
+            }
+            const [, key, numStmt, count] = block;
+            const seen = blocks.get(key);
+            if (seen && seen.numStmt !== numStmt) {
+                throw new Error(`block ${key} has statement count ${seen.numStmt} in one profile and ${numStmt} in another`);
+            }
+            blocks.set(key, { numStmt, counts: [...(seen ? seen.counts : []), Number(count)] });
         }
     }
-    return [mode || 'mode: set', ...blocks].join('\n') + '\n';
+    const mode = modes.includes('set') && modes.some(m => m !== 'set') ? 'set' : (modes[0] || 'set');
+    const lines = [`mode: ${mode}`];
+    for (const [key, { numStmt, counts }] of blocks) {
+        const count = mode === 'set'
+            ? (counts.some(c => c > 0) ? 1 : 0)
+            : counts.reduce((a, b) => a + b, 0);
+        lines.push(`${key} ${numStmt} ${count}`);
+    }
+    return lines.join('\n') + '\n';
 }
 
 /** The total statement coverage `go tool cover -func` prints, or null. */

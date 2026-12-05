@@ -305,8 +305,8 @@ for (const file of GATE_CALLERS) {
 
 // #986: the coverage merge used `go tool cover -merge`, which is not a flag of
 // `go tool cover`, so the merge always failed. processCoverage is run with a
-// recording spawn; the merged profile is written by concatenation and read
-// back through `go tool cover -func`, which merges duplicate blocks.
+// recording spawn. mergeCoverageProfiles writes one line per block, and the
+// total is read back through `go tool cover -func`.
 const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 const { processCoverage, mergeCoverageProfiles } = require('./run-e2e-gate');
@@ -371,11 +371,17 @@ test('every go tool flag the coverage merge passes is one the installed Go toolc
     }
 });
 
-test('the merged profile carries one mode line and the unit and E2E blocks (#986)', () => {
+test('coverage.out holds the merged profile: one mode line, one line per block (#986)', () => {
     const { merged, result } = runProcessCoverage({ unitProfile: UNIT_PROFILE });
-    assert.strictEqual((merged.match(/^mode:/gm) || []).length, 1, merged);
-    assert.strictEqual(merged.split('\n').filter(l => /\.go:/.test(l)).length, 4, merged);
+    assert.strictEqual(merged, mergeCoverageProfiles([UNIT_PROFILE, E2E_PROFILE]));
     assert.deepStrictEqual(result, { coverageMerged: true, coveragePercentage: 100 });
+});
+
+test('a profile pair that cannot merge leaves coverage.out unchanged and reports no merge (#986)', () => {
+    const stale = 'mode: set\nexample.com/m/a.go:2.19,2.30 2 1\n';
+    const { merged, result } = runProcessCoverage({ unitProfile: stale });
+    assert.strictEqual(merged, stale);
+    assert.deepStrictEqual(result, { coverageMerged: false, coveragePercentage: null });
 });
 
 test('with no unit profile the E2E profile becomes coverage.out (#986)', () => {
@@ -384,10 +390,54 @@ test('with no unit profile the E2E profile becomes coverage.out (#986)', () => {
     assert.strictEqual(result.coverageMerged, true);
 });
 
-test('mergeCoverageProfiles keeps the first mode line and drops the rest (#986)', () => {
+test('mergeCoverageProfiles writes each block once, covered when either set-mode profile covers it (#986)', () => {
     assert.strictEqual(
         mergeCoverageProfiles([UNIT_PROFILE, E2E_PROFILE]),
-        'mode: set\n'
-            + 'example.com/m/a.go:2.19,2.30 1 1\nexample.com/m/a.go:2.44,2.52 1 0\n'
-            + 'example.com/m/a.go:2.19,2.30 1 0\nexample.com/m/a.go:2.44,2.52 1 1\n');
+        'mode: set\nexample.com/m/a.go:2.19,2.30 1 1\nexample.com/m/a.go:2.44,2.52 1 1\n');
+});
+
+test('mergeCoverageProfiles sums counts in count and atomic mode (#986)', () => {
+    assert.strictEqual(
+        mergeCoverageProfiles([
+            'mode: atomic\nm/a.go:1.1,1.9 2 3\nm/a.go:2.1,2.9 1 0\n',
+            'mode: atomic\r\nm/a.go:1.1,1.9 2 4\r\nm/a.go:3.1,3.9 1 5\r\n',
+        ]),
+        'mode: atomic\nm/a.go:1.1,1.9 2 7\nm/a.go:2.1,2.9 1 0\nm/a.go:3.1,3.9 1 5\n');
+});
+
+test('mergeCoverageProfiles writes set mode when a set profile meets a count profile (#986)', () => {
+    // Set-mode counts are 0/1 flags, so a sum would be no count at all; set keeps the coverage exact.
+    assert.strictEqual(
+        mergeCoverageProfiles(['mode: atomic\nm/a.go:1.1,1.9 2 3\nm/a.go:2.1,2.9 1 0\n', 'mode: set\nm/a.go:2.1,2.9 1 0\n']),
+        'mode: set\nm/a.go:1.1,1.9 2 1\nm/a.go:2.1,2.9 1 0\n');
+});
+
+test('mergeCoverageProfiles rejects a block whose statement count differs between profiles (#986)', () => {
+    assert.throws(
+        () => mergeCoverageProfiles(['mode: set\nm/a.go:1.1,1.9 2 1\n', 'mode: set\nm/a.go:1.1,1.9 3 1\n']),
+        /m\/a\.go:1\.1,1\.9.*statement count/);
+});
+
+test('go tool cover -func reads the merged profile and reports what a line-by-line reader computes (#986)', (t) => {
+    if (spawnSync('go', ['version'], { encoding: 'utf8' }).status !== 0) {
+        t.skip('go is not on PATH');
+        return;
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-gate-gomod-'));
+    try {
+        fs.writeFileSync(path.join(dir, 'go.mod'), 'module example.com/m\n\ngo 1.21\n');
+        // UNIT_PROFILE/E2E_PROFILE blocks sit on line 2: A's condition and its fall-through return.
+        fs.writeFileSync(path.join(dir, 'a.go'), 'package m\nfunc A(x int) int { if x > 0 { return 1 }; return 2 }\n');
+        const merged = mergeCoverageProfiles([UNIT_PROFILE, E2E_PROFILE]);
+        fs.writeFileSync(path.join(dir, 'coverage.out'), merged);
+        const func = spawnSync('go', ['tool', 'cover', '-func=coverage.out'], { cwd: dir, encoding: 'utf8' });
+        assert.strictEqual(func.status, 0, func.stderr);
+        // A reader that sums every block line itself (prepare-release/coverage.js) agrees.
+        const blocks = merged.split('\n').filter(l => /\.go:/.test(l)).map(l => l.split(' ').map(Number));
+        const lineByLine = 100 * blocks.reduce((n, b) => n + (b[2] > 0 ? b[1] : 0), 0) / blocks.reduce((n, b) => n + b[1], 0);
+        assert.match(func.stdout, /^total:\s+\(statements\)\s+100\.0%/m, func.stdout);
+        assert.strictEqual(lineByLine, 100);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
