@@ -460,7 +460,7 @@ func TestDescribeTriageActions(t *testing.T) {
 }
 
 func TestListTriageConfigs(t *testing.T) {
-	t.Run("table output with configs returns no error", func(t *testing.T) {
+	t.Run("table output with configs writes the table to the command writer", func(t *testing.T) {
 		cfg := &config.Config{
 			Triage: map[string]config.Triage{
 				"tracked": {
@@ -475,13 +475,19 @@ func TestListTriageConfigs(t *testing.T) {
 			},
 		}
 
+		buf := new(bytes.Buffer)
 		cmd := newTriageCommand()
-		// NOTE: the non-empty table path writes to os.Stdout directly (not
-		// cmd.OutOrStdout()); output content not capturable here — see #871
-		// which tracks routing these through the cobra writer.
+		cmd.SetOut(buf)
 		err := listTriageConfigs(cmd, cfg, false)
 		if err != nil {
 			t.Fatalf("listTriageConfigs() error = %v", err)
+		}
+
+		output := buf.String()
+		for _, want := range []string{"NAME", "QUERY", "ACTIONS", "tracked", "estimate"} {
+			if !strings.Contains(output, want) {
+				t.Errorf("command writer output should contain %q, got:\n%s", want, output)
+			}
 		}
 	})
 

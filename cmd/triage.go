@@ -232,7 +232,7 @@ func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) 
 		return encoder.Encode(map[string]interface{}{"configs": configs})
 	}
 
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "NAME\tQUERY\tACTIONS")
 
 	for name, tc := range cfg.Triage {
