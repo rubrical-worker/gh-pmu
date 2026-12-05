@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -1023,6 +1024,58 @@ func TestCountFilesInPath_DashPrefixedPathIsData(t *testing.T) {
 	}
 	if count != 0 {
 		t.Errorf("Expected 0 files for an untracked dash-prefixed path, got %d", count)
+	}
+}
+
+// TestBrowserCommand_WindowsBypassesCmdParsing (#979): `cmd /c start` makes
+// cmd.exe parse the report path, so & | ^ in it run as shell syntax. The
+// Windows launcher must hand the path to the file handler without cmd.exe.
+func TestBrowserCommand_WindowsBypassesCmdParsing(t *testing.T) {
+	path := `C:\proj\tmp\a&calc^|b.html`
+	cmd := browserCommand("windows", path)
+
+	want := []string{"rundll32", "url.dll,FileProtocolHandler", path}
+	if strings.Join(cmd.Args, "\x00") != strings.Join(want, "\x00") {
+		t.Errorf("Windows browser command args = %q, want %q", cmd.Args, want)
+	}
+	for _, arg := range cmd.Args {
+		if strings.EqualFold(arg, "cmd") || strings.EqualFold(arg, "/c") {
+			t.Errorf("Windows browser command routes through cmd.exe: %q", cmd.Args)
+		}
+	}
+}
+
+// TestOpenHistoryInBrowser_ClosesReportBeforeLaunch (#979): the report file
+// must be closed (fully flushed, no handle held) before the browser starts.
+func TestOpenHistoryInBrowser_ClosesReportBeforeLaunch(t *testing.T) {
+	dir := t.TempDir()
+	var created *os.File
+	origCreate, origStart := createHistoryTempFile, startBrowserCommand
+	t.Cleanup(func() { createHistoryTempFile, startBrowserCommand = origCreate, origStart })
+
+	createHistoryTempFile = func(pattern string) (*os.File, error) {
+		f, err := os.CreateTemp(dir, pattern)
+		created = f
+		return f, err
+	}
+	started := false
+	startBrowserCommand = func(cmd *exec.Cmd) error {
+		started = true
+		if _, err := created.Stat(); err == nil {
+			t.Error("report file is still open when the browser command starts")
+		}
+		if got := cmd.Args[len(cmd.Args)-1]; got != created.Name() {
+			t.Errorf("browser command opens %q, want the report %q", got, created.Name())
+		}
+		return nil
+	}
+
+	commits := []CommitInfo{{Hash: "abc1234", Author: "a", Date: time.Now(), Subject: "Fix: x"}}
+	if err := openHistoryInBrowser(commits, "cmd", "owner", "repo"); err != nil {
+		t.Fatalf("openHistoryInBrowser returned error: %v", err)
+	}
+	if !started {
+		t.Fatal("browser command was never started")
 	}
 }
 

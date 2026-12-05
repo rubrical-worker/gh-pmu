@@ -1021,35 +1021,49 @@ func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
 	fmt.Println()
 }
 
+// Seams for openHistoryInBrowser: tests replace them to keep the report out of
+// the project tmp directory and to inspect the launch without starting a browser.
+var (
+	createHistoryTempFile = config.CreateTempFile
+	startBrowserCommand   = func(cmd *exec.Cmd) error { return cmd.Start() }
+)
+
+// browserCommand builds the command that opens filePath in the default browser on goos.
+func browserCommand(goos, filePath string) *exec.Cmd {
+	switch goos {
+	case "windows":
+		// rundll32 passes the path straight to the default file handler;
+		// `cmd /c start` would let cmd.exe parse & | ^ in it as shell syntax.
+		return exec.Command("rundll32", "url.dll,FileProtocolHandler", filePath)
+	case "darwin":
+		return exec.Command("open", filePath)
+	default: // linux, etc.
+		return exec.Command("xdg-open", filePath)
+	}
+}
+
 // openHistoryInBrowser generates HTML and opens it in the default browser
 func openHistoryInBrowser(commits []CommitInfo, targetPath, repoOwner, repoName string) error {
 	htmlContent := generateHistoryHTML(commits, targetPath, repoOwner, repoName)
 
 	// Create temp file in project tmp directory
-	tmpFile, err := config.CreateTempFile("gh-pmu-history-*.html")
+	tmpFile, err := createHistoryTempFile("gh-pmu-history-*.html")
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)
 	}
-	defer tmpFile.Close()
+	filePath := tmpFile.Name()
 
 	if _, err := tmpFile.WriteString(htmlContent); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to write HTML: %w", err)
+	}
+	// Close before launch so the browser reads a complete file no handle holds.
+	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("failed to write HTML: %w", err)
 	}
 
-	filePath := tmpFile.Name()
-
-	// Open in browser based on OS
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("cmd", "/c", "start", "", filePath)
-	case "darwin":
-		cmd = exec.Command("open", filePath)
-	default: // linux, etc.
-		cmd = exec.Command("xdg-open", filePath)
-	}
-
-	if err := cmd.Start(); err != nil {
+	cmd := browserCommand(runtime.GOOS, filePath)
+	if err := startBrowserCommand(cmd); err != nil {
 		return fmt.Errorf("failed to open browser: %w", err)
 	}
 
