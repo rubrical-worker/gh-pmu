@@ -490,7 +490,10 @@ function processCoverage({ coverDir, e2eCoverageFile, unitCoverageFile, htmlRepo
                 coveragePercentage = parseFuncTotal(funcResult.stdout);
             }
 
-            spawn('go', ['tool', 'cover', '-html=' + unitCoverageFile, '-o', htmlReportFile], opts);
+            const htmlResult = spawn('go', ['tool', 'cover', '-html=' + unitCoverageFile, '-o', htmlReportFile], opts);
+            if (htmlResult.status !== 0) {
+                process.stderr.write(`Coverage HTML warning: go tool cover -html exited ${htmlResult.status}; ${htmlReportFile} may be stale: ${(htmlResult.stderr || '').trim()}\n`);
+            }
         }
     } catch (coverErr) {
         // Coverage processing failed, but tests may still have passed
