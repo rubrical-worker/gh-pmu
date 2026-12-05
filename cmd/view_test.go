@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -2724,5 +2725,50 @@ func TestRunView_NoCommentFetchWhenCommentsNotRequested(t *testing.T) {
 				t.Errorf("expected no comment fetch, got fetches for %v", mock.commentFetchNums)
 			}
 		})
+	}
+}
+
+// TestApplyJQFilter_RejectsDashPrefixedFilter (#979): a --jq value that starts
+// with '-' would be read by jq as an option, and `--` before the program is
+// rejected by jq 1.6 and 1.7.0, so the value is refused before jq runs. PATH is
+// emptied so that running jq would fail with a different error.
+func TestApplyJQFilter_RejectsDashPrefixedFilter(t *testing.T) {
+	t.Setenv("PATH", "")
+	for _, expr := range []string{"-n", "--arg", "-length"} {
+		err := applyJQFilter([]byte(`[1,2,3]`), expr)
+		if err == nil {
+			t.Errorf("applyJQFilter(%q) should have returned an error", expr)
+			continue
+		}
+		if !strings.Contains(err.Error(), "invalid --jq filter") || !strings.Contains(err.Error(), "starts with '-'") {
+			t.Errorf("applyJQFilter(%q): expected invalid --jq filter error before jq runs, got: %v", expr, err)
+		}
+	}
+}
+
+// TestApplyJQFilter_NormalFilterRuns (#979): the dash check leaves an ordinary
+// filter to jq, passed without a `--` terminator.
+func TestApplyJQFilter_NormalFilterRuns(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("Skipping: jq not on PATH")
+	}
+
+	oldOut := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = w
+	runErr := applyJQFilter([]byte(`[1,2,3]`), "length")
+	_ = w.Close()
+	os.Stdout = oldOut
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+
+	if runErr != nil {
+		t.Fatalf("applyJQFilter(\"length\") returned error: %v", runErr)
+	}
+	if got := strings.TrimSpace(buf.String()); got != "3" {
+		t.Errorf("Expected jq to evaluate length to 3, got %q", got)
 	}
 }

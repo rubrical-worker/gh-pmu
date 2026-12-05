@@ -1916,6 +1916,11 @@ func (c *Client) SearchRepositoryIssues(owner, repo string, filters SearchFilter
 			return nil, fmt.Errorf("filters.Labels[%d]: %w", i, err)
 		}
 	}
+	if filters.Assignee != "" {
+		if err := validateLogin(filters.Assignee); err != nil {
+			return nil, fmt.Errorf("filters.Assignee: %w", err)
+		}
+	}
 
 	// Build the search query string
 	queryParts := []string{

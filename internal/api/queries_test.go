@@ -3063,6 +3063,35 @@ func TestSearchRepositoryIssues_RejectsInvalidRepo(t *testing.T) {
 	}
 }
 
+// TestSearchRepositoryIssues_RejectsInvalidAssignee (#979): the assignee is
+// interpolated unquoted after "assignee:", so a value that is not a GitHub
+// login (a space adds a qualifier) must be rejected before any search runs.
+func TestSearchRepositoryIssues_RejectsInvalidAssignee(t *testing.T) {
+	for _, assignee := range []string{"alice is:closed", "alice\tlabel:x", "-alice", "alice-", "a\"b"} {
+		t.Run(assignee, func(t *testing.T) {
+			searched := false
+			mock := &queryMockClient{
+				queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+					searched = true
+					return nil
+				},
+			}
+			client := NewClientWithGraphQL(mock)
+
+			_, err := client.SearchRepositoryIssues("owner", "repo", SearchFilters{Assignee: assignee}, 0)
+			if err == nil {
+				t.Fatalf("expected assignee %q to be rejected", assignee)
+			}
+			if !strings.Contains(err.Error(), "assignee contains invalid characters") {
+				t.Errorf("expected validator error mentioning assignee, got: %v", err)
+			}
+			if searched {
+				t.Error("search ran with an invalid assignee")
+			}
+		})
+	}
+}
+
 func TestSearchRepositoryIssues_EmptyResult(t *testing.T) {
 	mock := &queryMockClient{
 		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {

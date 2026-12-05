@@ -1361,6 +1361,22 @@ func TestValidateGitRef_DashDashPrefix(t *testing.T) {
 	}
 }
 
+// TestValidateGitRef_SingleDashPrefix (#979): a ref with one leading dash is
+// read by git as an option (`git tag -a -f ...`, `git checkout -b -q`), so it
+// must be rejected like the `--` case.
+func TestValidateGitRef_SingleDashPrefix(t *testing.T) {
+	for _, ref := range []string{"-f", "-option", "-"} {
+		err := validateGitRef(ref)
+		if err == nil {
+			t.Errorf("validateGitRef(%q) should have returned error", ref)
+			continue
+		}
+		if !strings.Contains(err.Error(), "cannot start with '-'") {
+			t.Errorf("validateGitRef(%q): expected error about '-' prefix, got: %v", ref, err)
+		}
+	}
+}
+
 func TestValidateGitRef_EmptyString(t *testing.T) {
 	err := validateGitRef("")
 	if err == nil {
