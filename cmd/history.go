@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
-	ghapi "github.com/cli/go-gh/v2/pkg/api"
+	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
 )
@@ -803,7 +803,7 @@ func getCommitComments(hash, owner, repo string) []CommitComment {
 		return nil
 	}
 
-	restClient, err := ghapi.DefaultRESTClient()
+	restClient, err := api.NewRESTClient()
 	if err != nil {
 		return nil
 	}

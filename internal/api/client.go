@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/cli/go-gh/v2/pkg/auth"
@@ -18,6 +19,12 @@ const FeatureSubIssues = "sub_issues"
 
 // FeatureIssueTypes is the GitHub API preview header for issue types
 const FeatureIssueTypes = "issue_types"
+
+// RequestTimeout is the time limit for each GitHub API request, so a stalled
+// connection fails with a timeout error instead of hanging the command (#973).
+// The retrying decorators treat that timeout as a network error, so an
+// idempotent request is retried under the usual policy.
+const RequestTimeout = 30 * time.Second
 
 // testClientHook is set by SetTestTransport/SetTestAuthToken to override
 // client options during testing. nil in production use.
@@ -117,6 +124,10 @@ type ClientOptions struct {
 
 	// AuthToken is the authorization token (for testing)
 	AuthToken string
+
+	// Timeout overrides RequestTimeout for each request (for testing);
+	// zero means RequestTimeout.
+	Timeout time.Duration
 }
 
 // NewClient creates a new API client with default options
@@ -155,6 +166,7 @@ func NewClientWithOptions(opts ClientOptions) (*Client, error) {
 	// Create GraphQL client options
 	apiOpts := api.ClientOptions{
 		Headers: headers,
+		Timeout: RequestTimeout,
 	}
 
 	if opts.Host != "" {
@@ -165,6 +177,9 @@ func NewClientWithOptions(opts ClientOptions) (*Client, error) {
 	}
 	if opts.AuthToken != "" {
 		apiOpts.AuthToken = opts.AuthToken
+	}
+	if opts.Timeout > 0 {
+		apiOpts.Timeout = opts.Timeout
 	}
 
 	// Create the GraphQL client
@@ -189,6 +204,18 @@ func NewClientWithOptions(opts ClientOptions) (*Client, error) {
 // NewClientWithGraphQL creates a Client with a custom GraphQL client (for testing)
 func NewClientWithGraphQL(gql GraphQLClient) *Client {
 	return &Client{gql: gql}
+}
+
+// NewRESTClient creates a go-gh REST client resolved from the gh environment,
+// as api.DefaultRESTClient does, but with RequestTimeout applied so a stalled
+// REST call fails instead of hanging the command (#973).
+func NewRESTClient() (*api.RESTClient, error) {
+	return api.NewRESTClient(restClientOptions())
+}
+
+// restClientOptions returns the options NewRESTClient builds its client with.
+func restClientOptions() api.ClientOptions {
+	return api.ClientOptions{Timeout: RequestTimeout}
 }
 
 // rawResponseLimit is the largest raw GraphQL response body DoRawBody accepts.

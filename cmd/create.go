@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 
-	ghapi "github.com/cli/go-gh/v2/pkg/api"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -821,7 +820,7 @@ func loadIssueTemplate(owner, repo, templateName string) (string, error) {
 	}
 
 	// Fall back to fetching from GitHub via go-gh REST client
-	restClient, err := ghapi.DefaultRESTClient()
+	restClient, err := api.NewRESTClient()
 	if err != nil {
 		return "", fmt.Errorf("template '%s' not found (failed to create REST client: %w)", templateName, err)
 	}
