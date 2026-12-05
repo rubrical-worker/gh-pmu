@@ -41,7 +41,7 @@ test('the coverage gate exits 1 with success false when coverage is below the th
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coverage-test-'));
     try {
         fs.writeFileSync(path.join(dir, 'coverage.out'), profile(coverage.COVERAGE_THRESHOLD * 10 - 1));
-        const run = spawnSync(process.execPath, [SCRIPT], { cwd: dir, encoding: 'utf8' });
+        const run = spawnSync(process.execPath, [SCRIPT], { cwd: dir, encoding: 'utf8', timeout: 30000 });
         assert.strictEqual(run.status, 1, `expected exit 1, got ${run.status}: ${run.stdout}${run.stderr}`);
         const out = JSON.parse(run.stdout.trim());
         assert.strictEqual(out.success, false);
@@ -56,7 +56,7 @@ test('the coverage gate exits 0 with success true when coverage meets the thresh
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coverage-test-'));
     try {
         fs.writeFileSync(path.join(dir, 'coverage.out'), profile(coverage.COVERAGE_THRESHOLD * 10));
-        const run = spawnSync(process.execPath, [SCRIPT], { cwd: dir, encoding: 'utf8' });
+        const run = spawnSync(process.execPath, [SCRIPT], { cwd: dir, encoding: 'utf8', timeout: 30000 });
         assert.strictEqual(run.status, 0, `expected exit 0, got ${run.status}: ${run.stdout}${run.stderr}`);
         assert.strictEqual(JSON.parse(run.stdout.trim()).success, true);
     } finally {
