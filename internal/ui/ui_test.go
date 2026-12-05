@@ -307,6 +307,55 @@ func TestSpinner_OmitsColorWhenNoColorSet(t *testing.T) {
 	}
 }
 
+// TestNonTerminalOutput_NoControlSequences is the #982 regression: piped or
+// redirected output (a non-terminal writer) must carry no carriage return and no
+// ANSI escape sequence, whether NO_COLOR is set or not.
+func TestNonTerminalOutput_NoControlSequences(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		noColor bool
+	}{
+		{"NO_COLOR set", true},
+		{"NO_COLOR unset", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.noColor {
+				t.Setenv("NO_COLOR", "1")
+			} else {
+				unsetNoColor(t)
+			}
+
+			var buf bytes.Buffer
+
+			s := NewSpinner(&buf, "Working...")
+			s.Start()
+			time.Sleep(200 * time.Millisecond) // several 80ms ticks
+			s.UpdateMessage("Still working...")
+			time.Sleep(100 * time.Millisecond)
+			s.Stop()
+
+			u := New(&buf)
+			u.Success("success")
+			u.Error("error")
+			u.Warning("warning")
+			u.Info("info")
+			u.Step(1, 2, "step")
+			u.Header("Header", "subtitle")
+			u.SummaryBox("Summary", map[string]string{"Key": "Value"}, []string{"Key"})
+			buf.WriteString(strings.Join(u.Menu([]string{"Option"}, true), "\n"))
+			buf.WriteString(u.Prompt("Label", "default"))
+
+			out := buf.String()
+			if strings.Contains(out, "\r") {
+				t.Errorf("non-terminal output must contain no carriage return, got: %q", out)
+			}
+			if strings.Contains(out, "\033") {
+				t.Errorf("non-terminal output must contain no ANSI escape sequence, got: %q", out)
+			}
+		})
+	}
+}
+
 func TestStripANSI(t *testing.T) {
 	tests := []struct {
 		input    string
