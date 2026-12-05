@@ -11,12 +11,14 @@ const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
 
-// The release coverage gate's threshold, in percent. This is its only
-// definition (#904): /prepare-release documents no other, and no config
-// file overrides it. ci.yml's "Check coverage threshold" THRESHOLD is a
-// separate gate — the lower floor every push and PR must clear — and is not
-// a copy of this one.
+// Both coverage gates' thresholds, in percent, defined here and nowhere else
+// (#904, #1017). COVERAGE_THRESHOLD is the release gate this script applies:
+// /prepare-release documents no other, and no config file overrides it.
+// CI_COVERAGE_THRESHOLD is the lower floor every push and PR must clear;
+// ci.yml's "Check coverage threshold" step reads it from this module rather
+// than carrying its own number. They differ on purpose and are not copies.
 const COVERAGE_THRESHOLD = 70;
+const CI_COVERAGE_THRESHOLD = 15;
 
 /**
  * Compute total statement coverage from a Go coverage profile and compare it
@@ -86,4 +88,4 @@ if (require.main === module) {
     main();
 }
 
-module.exports = { COVERAGE_THRESHOLD, evaluateCoverage };
+module.exports = { COVERAGE_THRESHOLD, CI_COVERAGE_THRESHOLD, evaluateCoverage };

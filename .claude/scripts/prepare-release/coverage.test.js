@@ -1,6 +1,7 @@
-// Regression tests for coverage.js (#904): the coverage threshold is defined
-// in exactly one place, coverage.js applies it, and coverage below it fails
-// the gate. Run: node --test .claude/scripts/prepare-release/coverage.test.js
+// Regression tests for coverage.js (#904, #1017): both coverage thresholds —
+// the release gate and ci.yml's per-push floor — are defined in coverage.js
+// and nowhere else, coverage.js applies the release one, and coverage below it
+// fails the gate. Run: node --test .claude/scripts/prepare-release/coverage.test.js
 // @subject .claude/scripts/prepare-release/coverage.js
 // @subject .claude/commands/prepare-release.md
 // @subject framework-config.json
@@ -29,13 +30,15 @@ function profile(covered) {
     return lines.join('\n') + '\n';
 }
 
-test('coverage.js defines its threshold exactly once, as the exported COVERAGE_THRESHOLD', () => {
+test('coverage.js defines each threshold exactly once, as the exported COVERAGE_THRESHOLD and CI_COVERAGE_THRESHOLD', () => {
     const source = fs.readFileSync(SCRIPT, 'utf8');
     // Every numeric literal assigned to, or defaulted into, a name containing
     // "threshold" (const x = 70, threshold: 70, threshold = 70).
     const definitions = source.match(/\w*threshold\w*\s*[:=]\s*\d+(?:\.\d+)?/gi) || [];
-    assert.deepStrictEqual(definitions, [`COVERAGE_THRESHOLD = ${coverage.COVERAGE_THRESHOLD}`],
-        `expected one numeric threshold definition in coverage.js; found ${JSON.stringify(definitions)}`);
+    assert.deepStrictEqual(definitions, [
+        `COVERAGE_THRESHOLD = ${coverage.COVERAGE_THRESHOLD}`,
+        `CI_COVERAGE_THRESHOLD = ${coverage.CI_COVERAGE_THRESHOLD}`
+    ], `expected the two numeric threshold definitions in coverage.js; found ${JSON.stringify(definitions)}`);
 });
 
 // A name containing "threshold" given a number: `X_THRESHOLD = 70`,
@@ -73,7 +76,9 @@ function ciStepRange() {
     return { first: start + 1, last: end };
 }
 
-test('the only coverage-threshold definitions are coverage.js COVERAGE_THRESHOLD and ci.yml\'s per-push floor', () => {
+const COVERAGE_JS = '.claude/scripts/prepare-release/coverage.js';
+
+test('the only numeric coverage-threshold definitions are coverage.js COVERAGE_THRESHOLD and CI_COVERAGE_THRESHOLD', () => {
     // Working-tree files, then tracked files a sparse checkout left off disk
     // (read from the index), so the scan covers every tracked file.
     const onDisk = gitGrep([]);
@@ -82,20 +87,30 @@ test('the only coverage-threshold definitions are coverage.js COVERAGE_THRESHOLD
         .filter((h) => h.file !== THIS_FILE)
         .filter((h) => !NOT_COVERAGE.some((n) => n.file === h.file && h.text.includes(n.name)));
 
-    const step = ciStepRange();
-    const isRelease = (h) => h.file === '.claude/scripts/prepare-release/coverage.js'
-        && /\bCOVERAGE_THRESHOLD\s*=\s*\d/.test(h.text);
-    const isCiFloor = (h) => h.file === CI && h.line > step.first && h.line <= step.last
-        && /\bTHRESHOLD=\d/.test(h.text);
+    const isDefinition = (name) => (h) => h.file === COVERAGE_JS
+        && new RegExp(`(?:^|[^A-Za-z0-9_])${name}\\s*=\\s*\\d`).test(h.text);
+    const isRelease = isDefinition('COVERAGE_THRESHOLD');
+    const isCiFloor = isDefinition('CI_COVERAGE_THRESHOLD');
     const describe = (h) => `${h.file}:${h.line}: ${h.text.trim()}`;
 
     assert.strictEqual(hits.filter(isRelease).length, 1,
-        `expected one release-gate COVERAGE_THRESHOLD definition in coverage.js; found:\n${hits.map(describe).join('\n')}`);
+        `expected one release-gate COVERAGE_THRESHOLD definition in ${COVERAGE_JS}; found:\n${hits.map(describe).join('\n')}`);
     assert.strictEqual(hits.filter(isCiFloor).length, 1,
-        `expected one THRESHOLD in ${CI}'s "${CI_STEP}" step, the separate per-push CI gate; found:\n${hits.map(describe).join('\n')}`);
+        `expected one per-push CI_COVERAGE_THRESHOLD definition in ${COVERAGE_JS}; found:\n${hits.map(describe).join('\n')}`);
     const stray = hits.filter((h) => !isRelease(h) && !isCiFloor(h));
     assert.deepStrictEqual(stray.map(describe), [],
-        `coverage thresholds are defined only by coverage.js COVERAGE_THRESHOLD (the release gate) and ${CI}'s "${CI_STEP}" step (the separate per-push gate); found another`);
+        `coverage thresholds are defined only in ${COVERAGE_JS} (COVERAGE_THRESHOLD, the release gate; CI_COVERAGE_THRESHOLD, the per-push floor); found a numeric threshold elsewhere`);
+});
+
+test('ci.yml\'s "Check coverage threshold" step reads its threshold from coverage.js CI_COVERAGE_THRESHOLD', () => {
+    const lines = fs.readFileSync(path.join(REPO_ROOT, CI), 'utf8').split(/\r?\n/);
+    const step = ciStepRange();
+    const body = lines.slice(step.first, step.last);
+    const reads = body.filter((l) => /\bTHRESHOLD=\$\(\s*node\b/.test(l)
+        && l.includes(`require('./${COVERAGE_JS}')`)
+        && /\.CI_COVERAGE_THRESHOLD\b/.test(l));
+    assert.strictEqual(reads.length, 1,
+        `expected ${CI}'s "${CI_STEP}" step to set THRESHOLD from node reading ${COVERAGE_JS} CI_COVERAGE_THRESHOLD; step body:\n${body.join('\n')}`);
 });
 
 test('evaluateCoverage passes at the threshold and fails just below it', () => {
