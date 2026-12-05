@@ -118,10 +118,10 @@ func TestViewJSONFieldsList(t *testing.T) {
 		assertExitCode(t, result, 0)
 
 		// Verify some expected fields are listed
-		assertContains(t, result.Stdout, "number")
-		assertContains(t, result.Stdout, "title")
-		assertContains(t, result.Stdout, "state")
-		assertContains(t, result.Stdout, "fieldValues")
+		assertResultContains(t, result, "number")
+		assertResultContains(t, result, "title")
+		assertResultContains(t, result, "state")
+		assertResultContains(t, result, "fieldValues")
 	})
 }
 

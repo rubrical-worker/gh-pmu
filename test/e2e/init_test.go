@@ -246,8 +246,8 @@ func TestInitNonInteractiveMissingFlags(t *testing.T) {
 	t.Run("missing_both_flags", func(t *testing.T) {
 		result := runPMU(t, tmpDir, "init", "--non-interactive")
 		assertExitCode(t, result, 1)
-		assertContains(t, result.Stderr, "--source-project")
-		assertContains(t, result.Stderr, "--repo")
+		assertResultStderrContains(t, result, "--source-project")
+		assertResultStderrContains(t, result, "--repo")
 	})
 
 	t.Run("missing_project", func(t *testing.T) {
@@ -256,7 +256,7 @@ func TestInitNonInteractiveMissingFlags(t *testing.T) {
 			"--repo", "owner/repo",
 		)
 		assertExitCode(t, result, 1)
-		assertContains(t, result.Stderr, "--source-project")
+		assertResultStderrContains(t, result, "--source-project")
 	})
 
 	t.Run("missing_repo", func(t *testing.T) {
@@ -265,7 +265,7 @@ func TestInitNonInteractiveMissingFlags(t *testing.T) {
 			"--source-project", strconv.Itoa(f.TemplateProject),
 		)
 		assertExitCode(t, result, 1)
-		assertContains(t, result.Stderr, "--repo")
+		assertResultStderrContains(t, result, "--repo")
 	})
 }
 

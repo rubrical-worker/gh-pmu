@@ -36,7 +36,7 @@ func TestBranchLifecycle(t *testing.T) {
 	t.Run("start branch", func(t *testing.T) {
 		result := runPMU(t, cfg.Dir, "branch", "start", "--name", branchName)
 		assertExitCode(t, result, 0)
-		assertContains(t, result.Stdout, branchName)
+		assertResultContains(t, result, branchName)
 		// Extract tracker issue number for label verification and cleanup
 		trackerIssueNum = extractIssueNumber(t, result.Stdout)
 	})
@@ -53,7 +53,7 @@ func TestBranchLifecycle(t *testing.T) {
 	t.Run("verify current branch", func(t *testing.T) {
 		result := runPMU(t, cfg.Dir, "branch", "current")
 		assertExitCode(t, result, 0)
-		assertContains(t, result.Stdout, branchName)
+		assertResultContains(t, result, branchName)
 	})
 
 	// Step 3: Create test issue and add to branch
@@ -78,14 +78,14 @@ func TestBranchLifecycle(t *testing.T) {
 			fmt.Sprintf("#%d", testIssueNum),
 		)
 		assertExitCode(t, result, 0)
-		assertContains(t, result.Stdout, fmt.Sprintf("#%d", testIssueNum))
+		assertResultContains(t, result, fmt.Sprintf("#%d", testIssueNum))
 	})
 
 	// Step 4: Verify branch list shows the branch
 	t.Run("verify branch list", func(t *testing.T) {
 		result := runPMU(t, cfg.Dir, "branch", "list")
 		assertExitCode(t, result, 0)
-		assertContains(t, result.Stdout, branchName)
+		assertResultContains(t, result, branchName)
 	})
 
 	// Step 5: Close the branch
@@ -102,8 +102,8 @@ func TestBranchLifecycle(t *testing.T) {
 		// guard let an errored command pass this subtest with zero assertions.
 		assertExitCode(t, result, 0)
 		// The just-closed branch must no longer be reported as current...
-		assertNotContains(t, result.Stdout, branchName)
+		assertResultNotContains(t, result, branchName)
 		// ...and current must positively report that no branch is active.
-		assertContains(t, result.Stdout, "No active release")
+		assertResultContains(t, result, "No active release")
 	})
 }
