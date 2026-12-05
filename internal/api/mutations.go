@@ -1622,6 +1622,9 @@ func validateGitRef(name string) error {
 	if strings.HasPrefix(name, "--") {
 		return fmt.Errorf("git ref name cannot start with '--': %s", name)
 	}
+	if strings.HasPrefix(name, "-") {
+		return fmt.Errorf("git ref name cannot start with '-': %s", name)
+	}
 	if !validGitRef.MatchString(name) {
 		return fmt.Errorf("git ref name contains invalid characters: %s", name)
 	}
