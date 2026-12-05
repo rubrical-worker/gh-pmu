@@ -3915,6 +3915,23 @@ func TestMoveCommand_HelpHasClearExample(t *testing.T) {
 	}
 }
 
+func TestResolveClearFields_EdgeInput(t *testing.T) {
+	fields := []api.ProjectField{
+		{ID: "F1", Name: "Status", DataType: "SINGLE_SELECT"},
+		{ID: "F2", Name: "Branch", DataType: "TEXT"},
+	}
+	got, err := resolveClearFields(testMoveConfig(), []string{" status ", "STATUS", "Status", "release"}, fields)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if strings.Join(got, ",") != "Status,Branch" {
+		t.Errorf("expected trimmed, de-duplicated names with release naming Branch, got %v", got)
+	}
+	if _, err := resolveClearFields(testMoveConfig(), []string{" ", ""}, fields); err == nil || !strings.Contains(err.Error(), "--clear needs a field name") {
+		t.Errorf("blank --clear names should be refused, got: %v", err)
+	}
+}
+
 func TestValidateMoveFlags_ClearAloneIsEnough(t *testing.T) {
 	if err := validateMoveFlags(&moveOptions{clear: []string{"status"}}); err != nil {
 		t.Errorf("--clear alone should be accepted, got: %v", err)
