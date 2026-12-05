@@ -9,6 +9,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const { spawnSync } = require('node:child_process');
 
 // Requiring the analyzer must not run git: main() runs only as the entry point.
 const { E2E_COVERAGE_MAP, selectImpactedTests, findNewCommandsWithoutTests } = require('./analyze-e2e-impact');
@@ -149,6 +150,41 @@ test('deriveCommandMap follows waitForProjectSync slices and cross-file helpers 
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
+});
+
+// The node-test-e2e-scripts suite in framework-config.json runs this file and
+// run-e2e-gate.test.js. Its command passes node --test a quoted glob, which
+// node itself expands; the suite's note states the Node version that needs.
+const SUITE_ID = 'node-test-e2e-scripts';
+const SELFTEST_GUARD = 'E2E_SCRIPTS_SUITE_SELFTEST';
+const e2eScriptsSuite = () => JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'framework-config.json'), 'utf8'))
+    .testing.suites.find(s => s.id === SUITE_ID);
+
+test('the node-test-e2e-scripts command, run as declared, discovers and passes both E2E script test files (#986)', (t) => {
+    if (process.env[SELFTEST_GUARD]) {
+        t.skip('running inside the suite self-test; not recursing');
+        return;
+    }
+    const suite = e2eScriptsSuite();
+    assert.ok(suite, `${SUITE_ID} is not declared in framework-config.json`);
+    const required = /requires Node (\d+)\+/.exec(suite.note || '');
+    assert.ok(required, `${SUITE_ID} note states no "requires Node N+"`);
+    const major = Number(process.versions.node.split('.')[0]);
+    assert.ok(major >= Number(required[1]), `Node ${process.versions.node} is below the stated Node ${required[1]}+`);
+
+    const env = { ...process.env, [SELFTEST_GUARD]: '1' };
+    delete env.NODE_TEST_CONTEXT; // a top-level run, not a child of this runner
+    const run = spawnSync(suite.full, { shell: true, cwd: REPO_ROOT, env, encoding: 'utf8' });
+    const out = `${run.stdout}${run.stderr}`;
+    assert.strictEqual(run.status, 0, out);
+    assert.match(out, /a changed cmd\/board\.go selects test\/e2e\/board_test\.go/, 'analyze-e2e-impact.test.js was not run');
+    assert.match(out, /never go tool cover -merge/, 'run-e2e-gate.test.js was not run');
+});
+
+test('the node-test-e2e-scripts suite matches the test/e2e/ Go files the map drift check reads (#986)', () => {
+    const { match } = e2eScriptsSuite();
+    assert.ok(match.includes('test/e2e/*_test.go'), JSON.stringify(match));
+    assert.ok(match.includes('.claude/scripts/e2e/**/*.js'), JSON.stringify(match));
 });
 
 test('findNewCommandsWithoutTests names changed cmd sources no mapped command covers (#986)', () => {
