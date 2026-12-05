@@ -259,8 +259,8 @@ func newBranchAddCommand() *cobra.Command {
 		Long:  `Assigns an issue to the active branch by setting its Branch field.`,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var issueNum int
-			if _, err := fmt.Sscanf(args[0], "%d", &issueNum); err != nil {
+			issueNum, err := strconv.Atoi(args[0])
+			if err != nil || issueNum < 1 {
 				return fmt.Errorf("invalid issue number: %s", args[0])
 			}
 			opts.issueNumber = issueNum
@@ -294,8 +294,8 @@ func newBranchRemoveCommand() *cobra.Command {
 		Long:  `Clears the Branch field from an issue.`,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var issueNum int
-			if _, err := fmt.Sscanf(args[0], "%d", &issueNum); err != nil {
+			issueNum, err := strconv.Atoi(args[0])
+			if err != nil || issueNum < 1 {
 				return fmt.Errorf("invalid issue number: %s", args[0])
 			}
 			opts.issueNumber = issueNum
