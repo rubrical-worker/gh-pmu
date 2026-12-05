@@ -1204,6 +1204,7 @@ func (c *Client) getMilestoneID(owner, repo, milestone string) (string, error) {
 		"cursor": (*graphql.String)(nil),
 	}
 
+	var cursor *string
 	for {
 		err := c.gql.Query("GetMilestones", &query, variables)
 		if err != nil {
@@ -1218,10 +1219,15 @@ func (c *Client) getMilestoneID(owner, repo, milestone string) (string, error) {
 		}
 
 		page := query.Repository.Milestones.PageInfo
-		if !page.HasNextPage || page.EndCursor == "" {
+		if !page.HasNextPage {
 			break
 		}
-		variables["cursor"] = graphql.String(page.EndCursor)
+		next, err := nextCursor(cursor, page.EndCursor)
+		if err != nil {
+			return "", err
+		}
+		cursor = next
+		variables["cursor"] = graphql.String(*next)
 	}
 
 	return "", &milestoneNotFoundError{milestone: milestone}
@@ -1512,8 +1518,11 @@ func (c *Client) GetProjectItemID(projectID, issueID string) (string, error) {
 		if !query.Node.ProjectV2.Items.PageInfo.HasNextPage {
 			break
 		}
-		next := graphql.String(query.Node.ProjectV2.Items.PageInfo.EndCursor)
-		cursor = &next
+		next, err := nextGraphQLCursor(cursor, query.Node.ProjectV2.Items.PageInfo.EndCursor)
+		if err != nil {
+			return "", err
+		}
+		cursor = next
 	}
 
 	return "", fmt.Errorf("issue not found in project")
@@ -1533,7 +1542,11 @@ func (c *Client) GetProjectItemFieldValue(projectID, itemID, fieldName string) (
 		if !pi.HasNextPage {
 			return "", false, nil
 		}
-		cursor = &pi.EndCursor
+		next, err := nextCursor(cursor, pi.EndCursor)
+		if err != nil {
+			return "", false, err
+		}
+		cursor = next
 	}
 }
 

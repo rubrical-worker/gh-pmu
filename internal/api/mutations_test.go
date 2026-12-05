@@ -4375,6 +4375,44 @@ func TestGetProjectItemFieldValue_Pagination(t *testing.T) {
 	}
 }
 
+// A response that keeps reporting hasNextPage with the same endCursor must end
+// in an error, not an endless loop (#975). The mock fails after 10 calls so a
+// missing guard fails the test instead of hanging it.
+func TestGetProjectItemFieldValue_UnchangedCursorReturnsError(t *testing.T) {
+	calls := 0
+	mock := &mockGraphQLClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name != "GetProjectItemFieldValue" {
+				return nil
+			}
+			calls++
+			if calls > 10 {
+				return errors.New("pagination loop did not stop")
+			}
+			conn := fieldValuesConn(query)
+			nodes := conn.FieldByName("Nodes")
+			nodes.Set(reflect.MakeSlice(nodes.Type(), 1, 1))
+			setFieldValueNode(nodes.Index(0), "Other", "v")
+			pi := conn.FieldByName("PageInfo")
+			pi.FieldByName("HasNextPage").SetBool(true)
+			pi.FieldByName("EndCursor").SetString("c1")
+			return nil
+		},
+	}
+	client := NewClientWithGraphQL(mock)
+
+	_, found, err := client.GetProjectItemFieldValue("PVT", "PVTI", "Status")
+	if !errors.Is(err, errPaginationStalled) {
+		t.Fatalf("expected errPaginationStalled, got %v", err)
+	}
+	if found {
+		t.Error("expected found=false on error")
+	}
+	if calls != 2 {
+		t.Errorf("expected the loop to stop on the second page, got %d calls", calls)
+	}
+}
+
 // ============================================================================
 // Undecodable batch mutation responses (#956)
 // ============================================================================

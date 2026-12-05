@@ -228,8 +228,11 @@ func (c *Client) fetchOrgIssueFields(orgLogin string) ([]orgIssueField, error) {
 		if !query.Organization.IssueFields.PageInfo.HasNextPage {
 			break
 		}
-		next := query.Organization.IssueFields.PageInfo.EndCursor
-		cursor = &next
+		next, err := nextCursor(cursor, query.Organization.IssueFields.PageInfo.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 	return all, nil
 }

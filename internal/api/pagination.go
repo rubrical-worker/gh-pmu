@@ -3,6 +3,8 @@ package api
 import (
 	"errors"
 	"fmt"
+
+	graphql "github.com/cli/shurcooL-graphql"
 )
 
 // errPaginationStalled reports a connection that claims another page but gives
@@ -22,6 +24,21 @@ func nextCursor(prev *string, end string) (*string, error) {
 		return nil, fmt.Errorf("%w: endCursor %q did not advance", errPaginationStalled, end)
 	}
 	return &end, nil
+}
+
+// nextGraphQLCursor is nextCursor for loops that keep their cursor as a
+// *graphql.String query variable.
+func nextGraphQLCursor(prev *graphql.String, end string) (*graphql.String, error) {
+	var p *string
+	if prev != nil {
+		s := string(*prev)
+		p = &s
+	}
+	if _, err := nextCursor(p, end); err != nil {
+		return nil, err
+	}
+	next := graphql.String(end)
+	return &next, nil
 }
 
 // Shared cursor pagination for ProjectV2 item connections (#874).

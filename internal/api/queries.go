@@ -182,7 +182,11 @@ func (c *Client) GetProjectFields(projectID string) ([]ProjectField, error) {
 		if !pInfo.HasNextPage {
 			break
 		}
-		cursor = &pInfo.EndCursor
+		next, err := nextCursor(cursor, pInfo.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 
 	// Only organization-owned projects can display org issue fields (#932);
@@ -1573,8 +1577,11 @@ func (c *Client) GetSubIssues(owner, repo string, number int) ([]SubIssue, error
 			break
 		}
 
-		endCursor := graphql.String(query.Repository.Issue.SubIssues.PageInfo.EndCursor)
-		cursor = &endCursor
+		next, err := nextGraphQLCursor(cursor, query.Repository.Issue.SubIssues.PageInfo.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 
 		// Warn if we're fetching many pages (performance awareness)
 		if pageCount >= 2 {
@@ -1842,7 +1849,11 @@ func (c *Client) GetRepositoryIssues(owner, repo, state string) ([]Issue, error)
 		if !pi.HasNextPage {
 			break
 		}
-		cursor = &pi.EndCursor
+		next, err := nextCursor(cursor, pi.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 
 	return allIssues, nil
@@ -1986,7 +1997,11 @@ func (c *Client) SearchRepositoryIssues(owner, repo string, filters SearchFilter
 		if !pageInfo.HasNextPage {
 			break
 		}
-		cursor = &pageInfo.EndCursor
+		next, err := nextCursor(cursor, pageInfo.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 
 	return allIssues, nil
@@ -2328,8 +2343,11 @@ func (c *Client) SearchIntakeCandidates(owner, repo string, labels []string, pro
 		if !page.HasNextPage {
 			break
 		}
-		endCursor := page.EndCursor
-		cursor = &endCursor
+		next, err := nextCursor(cursor, page.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 
 	return candidates, nil
@@ -2436,7 +2454,11 @@ func (c *Client) GetOpenIssuesByLabels(owner, repo string, labels []string) ([]I
 		if !pi.HasNextPage {
 			break
 		}
-		cursor = &pi.EndCursor
+		next, err := nextCursor(cursor, pi.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 
 	return allIssues, nil
@@ -2532,7 +2554,11 @@ func (c *Client) getIssuesByLabelPaginated(owner, repo, label string, states []I
 		if !pi.HasNextPage {
 			break
 		}
-		cursor = &pi.EndCursor
+		next, err := nextCursor(cursor, pi.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 
 	return allIssues, nil
@@ -2708,7 +2734,11 @@ func (c *Client) listUserProjects(owner string) ([]Project, error) {
 		if !pi.HasNextPage {
 			break
 		}
-		cursor = &pi.EndCursor
+		next, err := nextCursor(cursor, pi.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 	return projects, nil
 }
@@ -2802,7 +2832,11 @@ func (c *Client) GetIssueComments(owner, repo string, number int) ([]Comment, er
 		if !pi.HasNextPage {
 			break
 		}
-		cursor = &pi.EndCursor
+		next, err := nextCursor(cursor, pi.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 
 	return comments, nil
@@ -2877,7 +2911,11 @@ func (c *Client) listOrgProjects(owner string) ([]Project, error) {
 		if !pi.HasNextPage {
 			break
 		}
-		cursor = &pi.EndCursor
+		next, err := nextCursor(cursor, pi.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 	return projects, nil
 }
@@ -3315,8 +3353,11 @@ func (c *Client) ListLabels(owner, repo string) ([]RepoLabel, error) {
 		if !query.Repository.Labels.PageInfo.HasNextPage {
 			break
 		}
-		endCursor := query.Repository.Labels.PageInfo.EndCursor
-		cursor = &endCursor
+		next, err := nextCursor(cursor, query.Repository.Labels.PageInfo.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 
 	return allLabels, nil
