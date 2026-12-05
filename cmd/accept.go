@@ -83,7 +83,7 @@ func runAccept(cmd *cobra.Command, opts *acceptOptions) error {
 	}
 
 	// Record acceptance
-	user := detectGitUser()
+	user := detectGitUser(dir)
 	cfg.Acceptance = &config.Acceptance{
 		Accepted: true,
 		User:     user,
@@ -104,9 +104,12 @@ func runAccept(cmd *cobra.Command, opts *acceptOptions) error {
 	return nil
 }
 
-// detectGitUser returns the git user name, or "unknown" if not configured.
-func detectGitUser() string {
-	out, err := exec.Command("git", "config", "user.name").Output()
+// detectGitUser returns the git user name configured for dir, or "unknown"
+// if not configured.
+func detectGitUser(dir string) string {
+	gitCmd := exec.Command("git", "config", "user.name")
+	gitCmd.Dir = dir
+	out, err := gitCmd.Output()
 	if err != nil {
 		return "unknown"
 	}
