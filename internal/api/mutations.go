@@ -809,15 +809,15 @@ func (c *Client) GetOwnerID(owner string) (string, error) {
 		"login": graphql.String(owner),
 	}
 
-	err := c.gql.Query("GetOrganizationID", &orgQuery, variables)
-	if err == nil && orgQuery.Organization.ID != "" {
+	orgErr := c.gql.Query("GetOrganizationID", &orgQuery, variables)
+	if orgErr == nil && orgQuery.Organization.ID != "" {
 		return orgQuery.Organization.ID, nil
 	}
 	// A network or other retryable failure never got an answer about the
 	// owner, so the user lookup would only replace the real cause with a
 	// misleading "Could not resolve to a User" (#957).
-	if err != nil && IsRetryable(err) {
-		return "", fmt.Errorf("failed to get owner ID for %s: %w", owner, err)
+	if orgErr != nil && IsRetryable(orgErr) {
+		return "", fmt.Errorf("failed to get owner ID for %s: %w", owner, orgErr)
 	}
 
 	// Fall back to user
@@ -827,9 +827,12 @@ func (c *Client) GetOwnerID(owner string) (string, error) {
 		} `graphql:"user(login: $login)"`
 	}
 
-	err = c.gql.Query("GetUserID", &userQuery, variables)
-	if err != nil {
-		return "", fmt.Errorf("failed to get owner ID for %s: %w", owner, err)
+	// If both lookups fail, both errors are preserved (errors.Join) so an org
+	// failure such as a 401 is not hidden behind the user lookup's
+	// "Could not resolve to a User" (#977).
+	userErr := c.gql.Query("GetUserID", &userQuery, variables)
+	if userErr != nil {
+		return "", fmt.Errorf("failed to get owner ID for %s: %w", owner, errors.Join(orgErr, userErr))
 	}
 
 	if userQuery.User.ID == "" {
