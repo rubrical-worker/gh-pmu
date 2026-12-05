@@ -201,7 +201,7 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) error {
 	if len(cfg.Triage) == 0 {
 		if jsonOutput {
-			encoder := json.NewEncoder(os.Stdout)
+			encoder := json.NewEncoder(cmd.OutOrStdout())
 			encoder.SetIndent("", "  ")
 			return encoder.Encode(map[string]interface{}{"configs": []interface{}{}})
 		}
@@ -227,7 +227,7 @@ func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) 
 			})
 		}
 
-		encoder := json.NewEncoder(os.Stdout)
+		encoder := json.NewEncoder(cmd.OutOrStdout())
 		encoder.SetIndent("", "  ")
 		return encoder.Encode(map[string]interface{}{"configs": configs})
 	}
