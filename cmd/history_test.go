@@ -3,10 +3,12 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1034,14 +1036,37 @@ func TestBrowserCommand_WindowsBypassesCmdParsing(t *testing.T) {
 	path := `C:\proj\tmp\a&calc^|b.html`
 	cmd := browserCommand("windows", path)
 
-	want := []string{"rundll32", "url.dll,FileProtocolHandler", path}
-	if strings.Join(cmd.Args, "\x00") != strings.Join(want, "\x00") {
-		t.Errorf("Windows browser command args = %q, want %q", cmd.Args, want)
+	if len(cmd.Args) != 3 || cmd.Args[0] != "rundll32" || cmd.Args[1] != "url.dll,FileProtocolHandler" {
+		t.Fatalf("Windows browser command args = %q, want [rundll32 url.dll,FileProtocolHandler <file URL>]", cmd.Args)
 	}
 	for _, arg := range cmd.Args {
 		if strings.EqualFold(arg, "cmd") || strings.EqualFold(arg, "/c") {
 			t.Errorf("Windows browser command routes through cmd.exe: %q", cmd.Args)
 		}
+	}
+}
+
+// TestBrowserCommand_WindowsTargetIsOneUnquotedToken (#979): rundll32 hands
+// the raw rest of its command line to FileProtocolHandler, so the target must
+// reach it as one token Go never wraps in quotes (no space, tab or quote).
+// A percent-encoded file URL does that and still names the same file.
+func TestBrowserCommand_WindowsTargetIsOneUnquotedToken(t *testing.T) {
+	path := `C:\My Projects\gh pmu\tmp\gh-pmu-history-1.html`
+	cmd := browserCommand("windows", path)
+	target := cmd.Args[len(cmd.Args)-1]
+
+	if strings.ContainsAny(target, " \t\"") {
+		t.Fatalf("Windows browser target %q contains a character Go's argv quoting would wrap in quotes", target)
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		t.Fatalf("Windows browser target %q is not a URL: %v", target, err)
+	}
+	if u.Scheme != "file" {
+		t.Errorf("Windows browser target scheme = %q, want file", u.Scheme)
+	}
+	if want := "/C:/My Projects/gh pmu/tmp/gh-pmu-history-1.html"; u.Path != want {
+		t.Errorf("Windows browser target decodes to %q, want %q", u.Path, want)
 	}
 }
 
@@ -1064,8 +1089,9 @@ func TestOpenHistoryInBrowser_ClosesReportBeforeLaunch(t *testing.T) {
 		if _, err := created.Stat(); err == nil {
 			t.Error("report file is still open when the browser command starts")
 		}
-		if got := cmd.Args[len(cmd.Args)-1]; got != created.Name() {
-			t.Errorf("browser command opens %q, want the report %q", got, created.Name())
+		want := browserCommand(runtime.GOOS, created.Name()).Args
+		if got := cmd.Args[len(cmd.Args)-1]; got != want[len(want)-1] {
+			t.Errorf("browser command opens %q, want the report %q", got, want[len(want)-1])
 		}
 		return nil
 	}

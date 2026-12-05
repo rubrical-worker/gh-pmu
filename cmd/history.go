@@ -1032,14 +1032,25 @@ var (
 func browserCommand(goos, filePath string) *exec.Cmd {
 	switch goos {
 	case "windows":
-		// rundll32 passes the path straight to the default file handler;
+		// rundll32 passes its target straight to the default file handler;
 		// `cmd /c start` would let cmd.exe parse & | ^ in it as shell syntax.
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", filePath)
+		// rundll32 hands FileProtocolHandler the raw rest of its command line,
+		// so the target goes as a percent-encoded file URL: one token with no
+		// space or quote, which Go's argv quoting leaves untouched.
+		return exec.Command("rundll32", "url.dll,FileProtocolHandler", windowsFileURL(filePath))
 	case "darwin":
 		return exec.Command("open", filePath)
 	default: // linux, etc.
 		return exec.Command("xdg-open", filePath)
 	}
+}
+
+// windowsFileURL converts a Windows path (C:\dir\f.html) to a file URL
+// (file:///C:/dir/f.html) with spaces and other unsafe characters
+// percent-encoded.
+func windowsFileURL(path string) string {
+	u := url.URL{Scheme: "file", Path: "/" + strings.ReplaceAll(path, `\`, "/")}
+	return u.String()
 }
 
 // openHistoryInBrowser generates HTML and opens it in the default browser
