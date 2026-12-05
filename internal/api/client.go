@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os/exec"
 	"strings"
 	"sync"
 
@@ -335,14 +334,4 @@ func (e *rawHTTPError) HTTPStatusCode() int {
 // joinFeatures joins feature names with commas
 func joinFeatures(features []string) string {
 	return strings.Join(features, ",")
-}
-
-// GetLatestGitTag returns the latest git tag using git describe
-func (c *Client) GetLatestGitTag() (string, error) {
-	cmd := exec.Command("git", "describe", "--tags", "--abbrev=0")
-	output, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("no git tags found: %w", err)
-	}
-	return strings.TrimSpace(string(output)), nil
 }

@@ -1628,17 +1628,6 @@ func validateGitRef(name string) error {
 	return nil
 }
 
-// GitAdd stages files to git
-func (c *Client) GitAdd(paths ...string) error {
-	args := append([]string{"add"}, paths...)
-	cmd := exec.Command("git", args...)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("git add failed: %s", strings.TrimSpace(string(output)))
-	}
-	return nil
-}
-
 // GitTag creates an annotated git tag
 func (c *Client) GitTag(tag, message string) error {
 	if err := validateGitRef(tag); err != nil {
@@ -1648,22 +1637,6 @@ func (c *Client) GitTag(tag, message string) error {
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("git tag failed: %s", strings.TrimSpace(string(output)))
-	}
-	return nil
-}
-
-// GitCommit creates a git commit with the given message in the given working
-// directory. When dir is empty the command runs in the process's current
-// directory (the historical behavior). Passing an explicit dir lets callers and
-// tests target a specific repository without mutating the process cwd.
-func (c *Client) GitCommit(dir, message string) error {
-	cmd := exec.Command("git", "commit", "-m", message)
-	if dir != "" {
-		cmd.Dir = dir
-	}
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("git commit failed: %s", strings.TrimSpace(string(output)))
 	}
 	return nil
 }

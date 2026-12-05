@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -1287,36 +1286,6 @@ func TestCreateProjectField_MutationError(t *testing.T) {
 // Git Command Error Message Tests
 // ============================================================================
 
-func TestGitAdd_ErrorMessageIncludesGitOutput(t *testing.T) {
-	client, cErr := NewClient()
-	if cErr != nil {
-		t.Skipf("Skipping - requires auth: %v", cErr)
-	}
-
-	// Try to add a non-existent file - this will fail
-	err := client.GitAdd("/nonexistent/path/that/does/not/exist.txt")
-
-	if err == nil {
-		t.Fatal("Expected error when adding non-existent file")
-	}
-
-	// Verify error message includes "git add failed:" prefix
-	if !strings.Contains(err.Error(), "git add failed:") {
-		t.Errorf("Expected error to contain 'git add failed:', got: %v", err)
-	}
-
-	// Verify error message includes git's actual output
-	// Different git versions may say "pathspec", "Invalid path", or "No such file"
-	errMsg := err.Error()
-	hasGitOutput := strings.Contains(errMsg, "pathspec") ||
-		strings.Contains(errMsg, "Invalid path") ||
-		strings.Contains(errMsg, "No such file") ||
-		strings.Contains(errMsg, "fatal:")
-	if !hasGitOutput {
-		t.Errorf("Expected error to contain git's error output, got: %v", err)
-	}
-}
-
 func TestGitTag_ErrorMessageIncludesGitOutput(t *testing.T) {
 	client, cErr := NewClient()
 	if cErr != nil {
@@ -1334,43 +1303,6 @@ func TestGitTag_ErrorMessageIncludesGitOutput(t *testing.T) {
 	// Verify error message includes validation failure
 	if !strings.Contains(err.Error(), "invalid tag name:") {
 		t.Errorf("Expected error to contain 'invalid tag name:', got: %v", err)
-	}
-}
-
-func TestGitCommit_ErrorMessageIncludesGitOutput(t *testing.T) {
-	// Hermetic repo: git init into a TempDir and point GitCommit at it via its
-	// explicit working-directory argument, so the commit can never run in the
-	// developer's working repo — even if they have staged changes when running the
-	// suite. GitCommit shells out to git and uses no API, so construct the client
-	// directly rather than NewClient() (which may fail/skip without credentials).
-	dir := t.TempDir()
-	gitInDir(t, dir, "init")
-	// Configure identity so `git commit` reaches the deterministic "nothing to
-	// commit" failure rather than erroring earlier on a missing user.name/email.
-	gitInDir(t, dir, "config", "user.email", "test@example.com")
-	gitInDir(t, dir, "config", "user.name", "gh-pmu test")
-
-	client := &Client{}
-
-	// Nothing is staged in the hermetic repo, so the commit must fail. Assert
-	// unconditionally — the old `if err != nil` guard made success a silent pass,
-	// which is exactly the path that would have committed the developer's work.
-	err := client.GitCommit(dir, "test commit message")
-	if err == nil {
-		t.Fatal("expected git commit to fail with nothing staged, got nil")
-	}
-	if !strings.Contains(err.Error(), "git commit failed:") {
-		t.Errorf("expected error to contain 'git commit failed:', got: %v", err)
-	}
-}
-
-// gitInDir runs a git command in dir and fails the test if it errors.
-func gitInDir(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git %s failed in %s: %v\nOutput: %s", strings.Join(args, " "), dir, err, out)
 	}
 }
 
