@@ -120,7 +120,18 @@ func RequireTestEnv(t *testing.T) *TestEnv {
 func SetupTestClient(t *testing.T) *api.Client {
 	t.Helper()
 
-	client, err := api.NewClient()
+	var client *api.Client
+	var err error
+	if token := os.Getenv("TEST_GH_TOKEN"); token != "" {
+		// Same feature previews as api.NewClient, with the token pinned.
+		client, err = api.NewClientWithOptions(api.ClientOptions{
+			EnableSubIssues:  true,
+			EnableIssueTypes: true,
+			AuthToken:        token,
+		})
+	} else {
+		client, err = api.NewClient()
+	}
 	if err != nil {
 		t.Fatalf("failed to create API client: %v", err)
 	}
