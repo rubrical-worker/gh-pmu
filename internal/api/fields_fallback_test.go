@@ -129,6 +129,28 @@ func TestGetProjectFields_Fallback_RefusesCacheForAnotherProject(t *testing.T) {
 	}
 }
 
+// The production loader reports the project the cache was recorded for
+// (metadata.project.id) alongside its fields (#990).
+func TestDefaultFieldsCacheLoader_ReturnsCachedProjectIDAndFields(t *testing.T) {
+	withConfigFixture(t, `
+    {"name": "Status", "id": "PVTSSF_status", "data_type": "SINGLE_SELECT", "kind": "PROJECT_FIELD",
+     "options": [{"name": "Backlog", "id": "opt_backlog"}]}`)
+
+	projectID, fields, err := defaultFieldsCacheLoader()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if projectID != "PVT_org" {
+		t.Errorf("expected the cached project ID %q from metadata.project.id; got %q", "PVT_org", projectID)
+	}
+	if len(fields) != 1 || fields[0].ID != "PVTSSF_status" || fields[0].Name != "Status" {
+		t.Fatalf("expected the cached Status field; got %+v", fields)
+	}
+	if len(fields[0].Options) != 1 || fields[0].Options[0].ID != "opt_backlog" {
+		t.Errorf("expected the cached Backlog option; got %+v", fields[0].Options)
+	}
+}
+
 // A cache that records no project ID cannot be matched to the requested
 // project, so it is refused with 'gh pmu init' as the remedy (#990).
 func TestGetProjectFields_Fallback_RefusesCacheWithNoProjectID(t *testing.T) {
