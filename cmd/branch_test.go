@@ -4008,3 +4008,44 @@ func TestSortBranchesByVersionDesc_SingleElement(t *testing.T) {
 		t.Errorf("expected 1.0.0, got %s", releases[0].version)
 	}
 }
+
+// TestBranchAddRemove_RejectNonPositiveIntegerIssueNumber verifies that
+// `branch add` and `branch remove` reject an argument that is not entirely a
+// positive integer (#985). The parse error is returned before configuration
+// is loaded or an API client is created, so no API call is made. The test runs
+// from an empty temp directory, so a regression fails at config load instead
+// of reaching the live API.
+func TestBranchAddRemove_RejectNonPositiveIntegerIssueNumber(t *testing.T) {
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatalf("failed to chdir to temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+	commands := map[string]func() *cobra.Command{
+		"add":    newBranchAddCommand,
+		"remove": newBranchRemoveCommand,
+	}
+	for name, newCmd := range commands {
+		for _, arg := range []string{"123abc", "0", "-1"} {
+			t.Run(name+"_"+arg, func(t *testing.T) {
+				cmd := newCmd()
+				// "--" ends flag parsing, so "-1" reaches the command as an argument
+				cmd.SetArgs([]string{"--", arg})
+				cmd.SetOut(&bytes.Buffer{})
+				cmd.SetErr(&bytes.Buffer{})
+				err := cmd.Execute()
+				if err == nil {
+					t.Fatalf("expected error for issue number %q, got nil", arg)
+				}
+				want := "invalid issue number: " + arg
+				if err.Error() != want {
+					t.Errorf("expected error %q (returned before any config or API access), got %q", want, err.Error())
+				}
+			})
+		}
+	}
+}
