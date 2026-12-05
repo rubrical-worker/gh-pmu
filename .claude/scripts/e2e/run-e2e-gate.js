@@ -488,6 +488,8 @@ function processCoverage({ coverDir, e2eCoverageFile, unitCoverageFile, htmlRepo
             const funcResult = spawn('go', ['tool', 'cover', '-func=' + unitCoverageFile], opts);
             if (funcResult.status === 0) {
                 coveragePercentage = parseFuncTotal(funcResult.stdout);
+            } else {
+                process.stderr.write(`Coverage total warning: go tool cover -func exited ${funcResult.status}; no coverage percentage: ${(funcResult.stderr || '').trim()}\n`);
             }
 
             const htmlResult = spawn('go', ['tool', 'cover', '-html=' + unitCoverageFile, '-o', htmlReportFile], opts);

@@ -314,7 +314,7 @@ const { processCoverage, mergeCoverageProfiles } = require('./run-e2e-gate');
 const UNIT_PROFILE = 'mode: set\nexample.com/m/a.go:2.19,2.30 1 1\nexample.com/m/a.go:2.44,2.52 1 0\n';
 const E2E_PROFILE = 'mode: set\nexample.com/m/a.go:2.19,2.30 1 0\nexample.com/m/a.go:2.44,2.52 1 1\n';
 
-function runProcessCoverage({ unitProfile, htmlResult }) {
+function runProcessCoverage({ unitProfile, htmlResult, funcResult }) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-gate-cov-'));
     const files = {
         coverDir: path.join(dir, 'covdata'),
@@ -331,6 +331,7 @@ function runProcessCoverage({ unitProfile, htmlResult }) {
             fs.writeFileSync(out, E2E_PROFILE);
         }
         if (htmlResult && args.some(a => a.startsWith('-html='))) return htmlResult;
+        if (funcResult && args.some(a => a.startsWith('-func='))) return funcResult;
         const func = args.some(a => a.startsWith('-func='));
         return { status: 0, stdout: func ? 'example.com/m/a.go:2:\tA\t100.0%\ntotal:\t(statements)\t100.0%\n' : '', stderr: '' };
     };
@@ -408,6 +409,20 @@ test('a failed go tool cover -html is reported on stderr, not discarded (#986)',
     assert.match(warning, /coverage\.html/, `no warning naming the HTML report: ${JSON.stringify(warning)}`);
     assert.match(warning, /permission denied/, 'the warning does not carry go tool cover\'s stderr');
     assert.deepStrictEqual(result, { coverageMerged: true, coveragePercentage: 100 });
+});
+
+test('a failed go tool cover -func is reported on stderr, not a silent null percentage (#986)', (t) => {
+    const written = [];
+    t.mock.method(process.stderr, 'write', (chunk) => { written.push(String(chunk)); return true; });
+    const { result } = runProcessCoverage({
+        unitProfile: UNIT_PROFILE,
+        funcResult: { status: 1, stdout: '', stderr: 'cover: inconsistent NumStmt\n' },
+    });
+    t.mock.restoreAll();
+    const warning = written.join('');
+    assert.match(warning, /-func/, `no warning naming go tool cover -func: ${JSON.stringify(warning)}`);
+    assert.match(warning, /inconsistent NumStmt/, 'the warning does not carry go tool cover\'s stderr');
+    assert.deepStrictEqual(result, { coverageMerged: true, coveragePercentage: null });
 });
 
 test('a successful go tool cover -html writes no warning (#986)', (t) => {
