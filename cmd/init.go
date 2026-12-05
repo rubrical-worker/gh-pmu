@@ -376,7 +376,7 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 
 	// Write config
 	cwd, _ := os.Getwd()
-	if err := writeConfigWithMetadata(cwd, cfg, metadata); err != nil {
+	if err := writeConfigWithMetadata(cwd, cfg, metadata, cmd.ErrOrStderr()); err != nil {
 		return fmt.Errorf("failed to write config: %w", err)
 	}
 
@@ -684,12 +684,9 @@ func writeConfig(dir string, cfg *InitConfig) error {
 	return nil
 }
 
-// initWarnOut receives writeConfigWithMetadata's non-fatal warnings; tests
-// replace it to capture them.
-var initWarnOut io.Writer = os.Stderr
-
 // writeConfigWithMetadata writes the configuration with project metadata.
-func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetadata) error {
+// Non-fatal warnings go to warn, the caller's error stream.
+func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetadata, warn io.Writer) error {
 	// Safety check: prevent accidental writes to repo root during tests
 	if protectRepoRoot.Load() && isRepoRoot(dir) {
 		return ErrRepoRootProtected
@@ -802,7 +799,7 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 	// config is already written, and runInitPostCreate rolls back (deleting the
 	// new project) on any error from this function.
 	if err := integrity.UpdateChecksumForConfig(jsonPath); err != nil {
-		fmt.Fprintf(initWarnOut, "Warning: config was written but its checksum could not be updated: %v\n", err)
+		fmt.Fprintf(warn,"Warning: config was written but its checksum could not be updated: %v\n", err)
 	}
 
 	return nil

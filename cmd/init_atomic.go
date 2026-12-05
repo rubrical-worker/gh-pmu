@@ -99,7 +99,7 @@ func runInitPostCreate(client initPostCreateClient, in *initPostCreateInputs) er
 		metadata.Fields = append(metadata.Fields, fieldMetadataFromProjectField(f))
 	}
 
-	if err := writeConfigWithMetadata(in.Cwd, in.Cfg, metadata); err != nil {
+	if err := writeConfigWithMetadata(in.Cwd, in.Cfg, metadata, in.ErrOut); err != nil {
 		// File may be partially written on error — flag configRewritten=true defensively.
 		return rollback(FailedStepWriteConfig, fmt.Errorf("failed to write config: %w", err), true)
 	}

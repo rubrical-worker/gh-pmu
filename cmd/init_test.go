@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -215,7 +216,7 @@ func TestWriteConfigWithMetadata_IncludesFields(t *testing.T) {
 		},
 	}
 
-	err := writeConfigWithMetadata(tmpDir, cfg, metadata)
+	err := writeConfigWithMetadata(tmpDir, cfg, metadata, io.Discard)
 	if err != nil {
 		t.Fatalf("writeConfigWithMetadata failed: %v", err)
 	}
@@ -314,7 +315,7 @@ func TestWriteConfigWithMetadata_UpdatesStoredChecksum(t *testing.T) {
 	}
 	metadata := &ProjectMetadata{ProjectID: "PVT_test123"}
 
-	if err := writeConfigWithMetadata(tmpDir, cfg, metadata); err != nil {
+	if err := writeConfigWithMetadata(tmpDir, cfg, metadata, io.Discard); err != nil {
 		t.Fatalf("writeConfigWithMetadata failed: %v", err)
 	}
 
@@ -340,10 +341,9 @@ func TestWriteConfigWithMetadata_ChecksumFailure_WarnsWithoutFailing(t *testing.
 	if err := os.Mkdir(filepath.Join(tmpDir, integrity.ChecksumFileName), 0755); err != nil {
 		t.Fatalf("Failed to create blocking directory: %v", err)
 	}
+	// The warning must land on the writer the caller passes (runInitPostCreate
+	// passes in.ErrOut), not on a process-wide stream.
 	var warn bytes.Buffer
-	prev := initWarnOut
-	initWarnOut = &warn
-	t.Cleanup(func() { initWarnOut = prev })
 
 	cfg := &InitConfig{
 		ProjectOwner:  "owner",
@@ -352,11 +352,11 @@ func TestWriteConfigWithMetadata_ChecksumFailure_WarnsWithoutFailing(t *testing.
 	}
 	metadata := &ProjectMetadata{ProjectID: "PVT_test123"}
 
-	if err := writeConfigWithMetadata(tmpDir, cfg, metadata); err != nil {
+	if err := writeConfigWithMetadata(tmpDir, cfg, metadata, &warn); err != nil {
 		t.Fatalf("Expected a checksum failure not to fail the config write, got: %v", err)
 	}
-	if !strings.Contains(warn.String(), "checksum") {
-		t.Errorf("Expected a checksum warning, got: %q", warn.String())
+	if !strings.Contains(warn.String(), "checksum could not be updated") {
+		t.Errorf("Expected the checksum warning on the writer passed in, got: %q", warn.String())
 	}
 	if _, err := os.Stat(filepath.Join(tmpDir, config.ConfigFileName)); err != nil {
 		t.Errorf("Expected the config file to be written: %v", err)
@@ -379,7 +379,7 @@ func TestWriteConfigWithMetadata_EmptyMetadata(t *testing.T) {
 		Fields:    []FieldMetadata{},
 	}
 
-	err := writeConfigWithMetadata(tmpDir, cfg, metadata)
+	err := writeConfigWithMetadata(tmpDir, cfg, metadata, io.Discard)
 	if err != nil {
 		t.Fatalf("writeConfigWithMetadata failed with empty fields: %v", err)
 	}
@@ -425,7 +425,7 @@ func TestWriteConfigWithMetadata_FieldOptions(t *testing.T) {
 		},
 	}
 
-	err := writeConfigWithMetadata(tmpDir, cfg, metadata)
+	err := writeConfigWithMetadata(tmpDir, cfg, metadata, io.Discard)
 	if err != nil {
 		t.Fatalf("writeConfigWithMetadata failed: %v", err)
 	}
@@ -567,7 +567,7 @@ func TestWriteConfigWithMetadata_InvalidDirectory(t *testing.T) {
 		Fields:    []FieldMetadata{},
 	}
 
-	err := writeConfigWithMetadata(nonExistentDir, cfg, metadata)
+	err := writeConfigWithMetadata(nonExistentDir, cfg, metadata, io.Discard)
 	if err == nil {
 		t.Error("Expected error when writing to non-existent directory")
 	}
@@ -671,7 +671,7 @@ func TestWriteConfigWithMetadata_IncludesVersion(t *testing.T) {
 		Fields:    []FieldMetadata{},
 	}
 
-	err := writeConfigWithMetadata(tmpDir, cfg, meta)
+	err := writeConfigWithMetadata(tmpDir, cfg, meta, io.Discard)
 	if err != nil {
 		t.Fatalf("writeConfigWithMetadata failed: %v", err)
 	}
@@ -703,7 +703,7 @@ func TestWriteConfigWithMetadata_NilMetadataPanics(t *testing.T) {
 
 	// This should panic because metadata is nil
 	// Note: In production, metadata is always provided by the caller
-	_ = writeConfigWithMetadata(tmpDir, cfg, nil)
+	_ = writeConfigWithMetadata(tmpDir, cfg, nil, io.Discard)
 }
 
 // ============================================================================
@@ -879,7 +879,7 @@ func TestWriteConfigWithMetadata_RepoRootProtection(t *testing.T) {
 		Fields:    []FieldMetadata{},
 	}
 
-	err := writeConfigWithMetadata(tmpDir, cfg, metadata)
+	err := writeConfigWithMetadata(tmpDir, cfg, metadata, io.Discard)
 	if err != ErrRepoRootProtected {
 		t.Errorf("Expected ErrRepoRootProtected, got: %v", err)
 	}
@@ -1151,7 +1151,7 @@ func TestWriteConfigWithMetadata_IncludesParkingLot(t *testing.T) {
 		},
 	}
 
-	err := writeConfigWithMetadata(tmpDir, cfg, metadata)
+	err := writeConfigWithMetadata(tmpDir, cfg, metadata, io.Discard)
 	if err != nil {
 		t.Fatalf("writeConfigWithMetadata failed: %v", err)
 	}
@@ -1611,7 +1611,7 @@ func TestInitNonInteractive_ConfigUsesNewProjectNumber(t *testing.T) {
 		ProjectID: "PVT_new99",
 	}
 
-	err := writeConfigWithMetadata(tmpDir, cfg, metadata)
+	err := writeConfigWithMetadata(tmpDir, cfg, metadata, io.Discard)
 	if err != nil {
 		t.Fatalf("writeConfigWithMetadata failed: %v", err)
 	}
@@ -1805,7 +1805,7 @@ func TestWriteConfigWithMetadata_PreservesAcceptance_PatchVersion(t *testing.T) 
 		Fields:    []FieldMetadata{},
 	}
 
-	err := writeConfigWithMetadata(tmpDir, cfg, meta)
+	err := writeConfigWithMetadata(tmpDir, cfg, meta, io.Discard)
 	if err != nil {
 		t.Fatalf("writeConfigWithMetadata failed: %v", err)
 	}
@@ -1855,7 +1855,7 @@ func TestWriteConfigWithMetadata_ClearsAcceptance_MajorVersion(t *testing.T) {
 		Fields:    []FieldMetadata{},
 	}
 
-	err := writeConfigWithMetadata(tmpDir, cfg, meta)
+	err := writeConfigWithMetadata(tmpDir, cfg, meta, io.Discard)
 	if err != nil {
 		t.Fatalf("writeConfigWithMetadata failed: %v", err)
 	}
@@ -1906,7 +1906,7 @@ func TestWriteConfigWithMetadata_PreservesAcceptance_MinorVersion(t *testing.T) 
 		Fields:    []FieldMetadata{},
 	}
 
-	err := writeConfigWithMetadata(tmpDir, cfg, meta)
+	err := writeConfigWithMetadata(tmpDir, cfg, meta, io.Discard)
 	if err != nil {
 		t.Fatalf("writeConfigWithMetadata failed: %v", err)
 	}
@@ -1944,7 +1944,7 @@ func TestWriteConfigWithMetadata_PreservesAcceptance_SameVersion(t *testing.T) {
 		Fields:    []FieldMetadata{},
 	}
 
-	err := writeConfigWithMetadata(tmpDir, cfg, meta)
+	err := writeConfigWithMetadata(tmpDir, cfg, meta, io.Discard)
 	if err != nil {
 		t.Fatalf("writeConfigWithMetadata failed: %v", err)
 	}
@@ -2163,7 +2163,7 @@ func TestWriteConfigWithMetadata_EmitsBranchAlias(t *testing.T) {
 		},
 	}
 
-	if err := writeConfigWithMetadata(tmpDir, cfg, metadata); err != nil {
+	if err := writeConfigWithMetadata(tmpDir, cfg, metadata, io.Discard); err != nil {
 		t.Fatalf("writeConfigWithMetadata failed: %v", err)
 	}
 
@@ -2208,7 +2208,7 @@ func TestWriteConfigWithMetadata_PreservesExistingBranchAlias(t *testing.T) {
 		},
 	}
 
-	if err := writeConfigWithMetadata(tmpDir, cfg, metadata); err != nil {
+	if err := writeConfigWithMetadata(tmpDir, cfg, metadata, io.Discard); err != nil {
 		t.Fatalf("writeConfigWithMetadata failed: %v", err)
 	}
 
