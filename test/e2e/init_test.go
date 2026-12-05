@@ -34,8 +34,24 @@ func TestInitNonInteractiveMode(t *testing.T) {
 		assertExitCode(t, result, 0)
 
 		// Clean up the created project
-		if projNum := extractProjectNumber(t, result.Stdout); projNum > 0 {
+		projNum := extractProjectNumber(t, result.Stdout)
+		if projNum > 0 {
 			t.Cleanup(func() { deleteTestProject(t, projNum) })
+		}
+
+		// The link step warns rather than fails, so check it explicitly (#1007).
+		if strings.Contains(result.Stderr, "could not link repository") {
+			t.Errorf("Expected no link warning on stderr\n%s", describeResult(result))
+		}
+		if projNum <= 0 {
+			t.Fatalf("Expected a new project number in init output\n%s", describeResult(result))
+		}
+		linked, err := repoLinkedProjects(f.Repo)
+		if err != nil {
+			t.Fatalf("Could not read the projects linked to %s: %v", f.Repo, err)
+		}
+		if !containsInt(linked, projNum) {
+			t.Errorf("Expected %s to be linked to new project #%d, linked projects: %v", f.Repo, projNum, linked)
 		}
 
 		// Verify config file was created
