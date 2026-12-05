@@ -70,7 +70,6 @@ type mockBranchClient struct {
 	setFieldCalls                []setFieldCall
 	updateIssueBodyCalls         []updateIssueBodyCall
 	writeFileCalls               []writeFileCall
-	gitAddCalls                  []gitAddCall
 	closeIssueCalls              []closeIssueCall
 	gitTagCalls                  []gitTagCall
 	getProjectItemsCalls         []getProjectItemsCall
@@ -151,10 +150,6 @@ type updateIssueBodyCall struct {
 type writeFileCall struct {
 	path    string
 	content string
-}
-
-type gitAddCall struct {
-	paths []string
 }
 
 type gitTagCall struct {
@@ -389,13 +384,6 @@ func (m *mockBranchClient) WriteFile(path, content string) error {
 }
 
 func (m *mockBranchClient) MkdirAll(path string) error {
-	return nil
-}
-
-func (m *mockBranchClient) GitAdd(paths ...string) error {
-	m.gitAddCalls = append(m.gitAddCalls, gitAddCall{
-		paths: paths,
-	})
 	return nil
 }
 

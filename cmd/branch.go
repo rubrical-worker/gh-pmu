@@ -137,8 +137,6 @@ type branchClient interface {
 	WriteFile(path, content string) error
 	// MkdirAll creates a directory and all parents
 	MkdirAll(path string) error
-	// GitAdd stages files to git
-	GitAdd(paths ...string) error
 	// CloseIssue closes an issue
 	CloseIssue(issueID string, stateReason string) error
 	// ReopenIssue reopens a closed issue
