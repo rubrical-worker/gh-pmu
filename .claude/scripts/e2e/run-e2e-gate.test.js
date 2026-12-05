@@ -336,7 +336,7 @@ function runProcessCoverage({ unitProfile }) {
     try {
         const result = processCoverage({ ...files, cwd: dir, spawn });
         const merged = fs.existsSync(files.unitCoverageFile) ? fs.readFileSync(files.unitCoverageFile, 'utf8') : null;
-        return { result, calls, merged };
+        return { result, calls, merged, e2eFileLeft: fs.existsSync(files.e2eCoverageFile) };
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -382,6 +382,17 @@ test('a profile pair that cannot merge leaves coverage.out unchanged and reports
     const { merged, result } = runProcessCoverage({ unitProfile: stale });
     assert.strictEqual(merged, stale);
     assert.deepStrictEqual(result, { coverageMerged: false, coveragePercentage: null });
+});
+
+test('a merge that throws still removes e2e-coverage.out (#986)', () => {
+    const stale = 'mode: set\nexample.com/m/a.go:2.19,2.30 2 1\n';
+    const { merged, e2eFileLeft } = runProcessCoverage({ unitProfile: stale });
+    assert.strictEqual(e2eFileLeft, false, 'e2e-coverage.out was left behind');
+    assert.strictEqual(merged, stale);
+});
+
+test('a successful merge removes e2e-coverage.out (#986)', () => {
+    assert.strictEqual(runProcessCoverage({ unitProfile: UNIT_PROFILE }).e2eFileLeft, false);
 });
 
 test('with no unit profile the E2E profile becomes coverage.out (#986)', () => {

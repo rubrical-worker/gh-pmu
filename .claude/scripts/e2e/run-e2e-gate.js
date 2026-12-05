@@ -491,12 +491,18 @@ function processCoverage({ coverDir, e2eCoverageFile, unitCoverageFile, htmlRepo
             }
 
             spawn('go', ['tool', 'cover', '-html=' + unitCoverageFile, '-o', htmlReportFile], opts);
-
-            fs.unlinkSync(e2eCoverageFile);
         }
     } catch (coverErr) {
         // Coverage processing failed, but tests may still have passed
         process.stderr.write(`Coverage processing warning: ${coverErr.message}\n`);
+    } finally {
+        // The intermediate E2E profile goes on every path: it sits at the
+        // repository root, and .gitignore does not cover it.
+        try {
+            if (fs.existsSync(e2eCoverageFile)) fs.unlinkSync(e2eCoverageFile);
+        } catch (cleanupErr) {
+            process.stderr.write(`Coverage cleanup warning: ${cleanupErr.message}\n`);
+        }
     }
     return { coveragePercentage, coverageMerged };
 }
