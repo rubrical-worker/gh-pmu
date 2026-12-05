@@ -1010,6 +1010,22 @@ func TestCountFilesInPath_NonexistentPath(t *testing.T) {
 	}
 }
 
+// TestCountFilesInPath_DashPrefixedPathIsData (#979): a path that starts with
+// a dash must reach git as a pathspec, not an option. Without the `--`
+// terminator, `git ls-files -dash-path-979` fails with "unknown switch".
+func TestCountFilesInPath_DashPrefixedPathIsData(t *testing.T) {
+	if _, err := getRepoRoot(); err != nil {
+		t.Skipf("Skipping: not in git repo: %v", err)
+	}
+	count, err := countFilesInPath("-dash-path-979")
+	if err != nil {
+		t.Fatalf("countFilesInPath(\"-dash-path-979\") returned error (path read as an option?): %v", err)
+	}
+	if count != 0 {
+		t.Errorf("Expected 0 files for an untracked dash-prefixed path, got %d", count)
+	}
+}
+
 // ============================================================================
 // getRepoRoot Tests
 // ============================================================================

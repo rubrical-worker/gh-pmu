@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -2724,5 +2725,33 @@ func TestRunView_NoCommentFetchWhenCommentsNotRequested(t *testing.T) {
 				t.Errorf("expected no comment fetch, got fetches for %v", mock.commentFetchNums)
 			}
 		})
+	}
+}
+
+// TestApplyJQFilter_DashPrefixedExpressionIsData (#979): a jq expression that
+// starts with a dash must reach jq as the program, not an option. Without the
+// `--` terminator, `jq -length` fails with "Unknown option -l".
+func TestApplyJQFilter_DashPrefixedExpressionIsData(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("Skipping: jq not on PATH")
+	}
+
+	oldOut := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = w
+	runErr := applyJQFilter([]byte(`[1,2,3]`), "-length")
+	_ = w.Close()
+	os.Stdout = oldOut
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+
+	if runErr != nil {
+		t.Fatalf("applyJQFilter(\"-length\") returned error (expression read as an option?): %v", runErr)
+	}
+	if got := strings.TrimSpace(buf.String()); got != "-3" {
+		t.Errorf("Expected jq to evaluate -length to -3, got %q", got)
 	}
 }

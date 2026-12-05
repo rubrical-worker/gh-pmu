@@ -794,7 +794,7 @@ func parseListJSONFields(fieldsStr string) ([]string, error) {
 
 // applyListJQFilter applies a jq filter to JSON data
 func applyListJQFilter(data []byte, jqExpr string) ([]byte, error) {
-	jqCmd := exec.Command("jq", jqExpr)
+	jqCmd := exec.Command("jq", "--", jqExpr)
 	jqCmd.Stdin = strings.NewReader(string(data))
 
 	output, err := jqCmd.Output()

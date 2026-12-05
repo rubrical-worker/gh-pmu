@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -2836,5 +2837,21 @@ func TestEnrichIssuesWithProjectFields_NoFieldValues(t *testing.T) {
 	}
 	if len(items[0].FieldValues) != 0 {
 		t.Errorf("Expected 0 field values, got %d", len(items[0].FieldValues))
+	}
+}
+
+// TestApplyListJQFilter_DashPrefixedExpressionIsData (#979): a jq expression
+// that starts with a dash must reach jq as the program, not an option. Without
+// the `--` terminator, `jq -length` fails with "Unknown option -l".
+func TestApplyListJQFilter_DashPrefixedExpressionIsData(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("Skipping: jq not on PATH")
+	}
+	out, err := applyListJQFilter([]byte(`[1,2,3]`), "-length")
+	if err != nil {
+		t.Fatalf("applyListJQFilter(\"-length\") returned error (expression read as an option?): %v", err)
+	}
+	if got := strings.TrimSpace(string(out)); got != "-3" {
+		t.Errorf("Expected jq to evaluate -length to -3, got %q", got)
 	}
 }

@@ -293,7 +293,7 @@ func getRepoRoot() (string, error) {
 
 // countFilesInPath counts tracked files in a path
 func countFilesInPath(path string) (int, error) {
-	cmd := exec.Command("git", "ls-files", path)
+	cmd := exec.Command("git", "ls-files", "--", path)
 	output, err := cmd.Output()
 	if err != nil {
 		return 0, err
