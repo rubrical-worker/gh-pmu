@@ -426,6 +426,19 @@ func forceTerminal(t *testing.T) {
 	t.Cleanup(func() { isTerminal = orig })
 }
 
+func TestIsTerminal_PipeIsNotATerminal(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	defer func() { _ = w.Close() }()
+
+	if isTerminal(w) {
+		t.Error("the write end of a pipe (piped command output) must not count as a terminal")
+	}
+}
+
 func TestSpinner_DoesNotAnimateOnNonTerminal(t *testing.T) {
 	var buf bytes.Buffer
 	s := NewSpinner(&buf, "Loading")
