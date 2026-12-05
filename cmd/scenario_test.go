@@ -1006,7 +1006,7 @@ const branchTestConfig = `{
 // with only the local side-effect methods of branchClient overridden.
 //
 // branchClient mixes API calls with git and filesystem work
-// (GitCheckoutNewBranch, GitTag, GitAdd, WriteFile, MkdirAll). Those are the
+// (GitCheckoutNewBranch, GitTag, WriteFile, MkdirAll). Those are the
 // one part of the interface that must not run for real in a test: they would
 // touch the working tree rather than the httptest server. Every method that
 // talks to GitHub is left to the embedded client, which is the entire point of
@@ -1025,7 +1025,6 @@ func (c *scenarioBranchClient) GitTag(tag, message string) error {
 	c.gitTags = append(c.gitTags, tag)
 	return nil
 }
-func (c *scenarioBranchClient) GitAdd(paths ...string) error         { return nil }
 func (c *scenarioBranchClient) WriteFile(path, content string) error { return nil }
 func (c *scenarioBranchClient) MkdirAll(path string) error           { return nil }
 
