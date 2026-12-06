@@ -3552,3 +3552,229 @@ func TestInit_YesWithUnreadableConfig_RefusesWithoutForce(t *testing.T) {
 		})
 	}
 }
+
+// idpfReconcileFields is a project whose required fields validate and whose
+// Priority field lacks P3: the IDPF branch of init sends exactly one options
+// update (P3 appended), and a non-IDPF run sends none. That update is how a
+// test sees whether the IDPF branch ran.
+func idpfReconcileFields(t *testing.T) []api.ProjectField {
+	t.Helper()
+	var status []api.FieldOption
+	for i, def := range canonicalStatusDefs(t) {
+		status = append(status, api.FieldOption{ID: fmt.Sprintf("s%d", i), Name: def.Name, Color: def.Color})
+	}
+	return []api.ProjectField{
+		{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: status},
+		priorityP0ToP2(),
+	}
+}
+
+// initRun is what one runInitInDir call observed.
+type initRun struct {
+	fake        *fakeInitClient
+	clientCalls int // how many times init built a client
+	err         error
+	stderr      string
+}
+
+// runInitInDir runs init with args from dir against a fake client serving
+// idpfReconcileFields. existingConfig, when not empty, is written as the
+// directory's .gh-pmu.json first.
+func runInitInDir(t *testing.T, dir, existingConfig string, args []string) initRun {
+	t.Helper()
+	if existingConfig != "" {
+		if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(existingConfig), 0644); err != nil {
+			t.Fatalf("Failed to write config: %v", err)
+		}
+	}
+	oldWd, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("Failed to chdir: %v", err)
+	}
+	defer func() { _ = os.Chdir(oldWd) }()
+
+	run := initRun{fake: &fakeInitClient{getFieldsResult: idpfReconcileFields(t)}}
+	oldNewClient := newInitClient
+	newInitClient = func() (initClient, error) {
+		run.clientCalls++
+		return &fakeInitCommandClient{
+			fakeInitClient: run.fake,
+			project:        &api.Project{ID: "PVT_new99", Number: 99, Title: "repo"},
+		}, nil
+	}
+	defer func() { newInitClient = oldNewClient }()
+
+	cmd := NewRootCommand()
+	cmd.SetArgs(args)
+	errBuf := new(bytes.Buffer)
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(errBuf)
+	run.err = cmd.Execute()
+	run.stderr = errBuf.String()
+	return run
+}
+
+// assertIDPFReconcileRan fails unless the fake saw the one options update the
+// IDPF branch sends for idpfReconcileFields: P0-P2 kept and P3 appended.
+func assertIDPFReconcileRan(t *testing.T, fake *fakeInitClient) {
+	t.Helper()
+	if len(fake.updateOptionsCalls) != 1 {
+		t.Fatalf("Expected the IDPF branch to send one Priority options update, got %d", len(fake.updateOptionsCalls))
+	}
+	if sent := fake.updateOptionsCalls[0]; len(sent) != 4 || sent[3].Name != "P3" {
+		t.Errorf("Expected P0-P2 kept and P3 appended, got %+v", sent)
+	}
+}
+
+// The shared predicate reads a framework string case-insensitively, IDPF-prefixed
+// values included, empty and none excluded, and Config.IsIDPF answers the same.
+func TestIsIDPFFramework_MatchesConfigIsIDPF(t *testing.T) {
+	cases := map[string]bool{
+		"IDPF": true, "idpf": true, "Idpf": true, "IDPF-Agile": true, "idpf-agile": true,
+		"": false, "none": false, "None": false, "scrum": false,
+	}
+	for framework, want := range cases {
+		if got := config.IsIDPFFramework(framework); got != want {
+			t.Errorf("IsIDPFFramework(%q) = %v, want %v", framework, got, want)
+		}
+		if got := (&config.Config{Framework: framework}).IsIDPF(); got != want {
+			t.Errorf("Config{Framework: %q}.IsIDPF() = %v, want %v", framework, got, want)
+		}
+	}
+}
+
+// --framework is matched case-insensitively: a non-canonical spelling of IDPF
+// runs the IDPF branch on both init paths and is written as "IDPF" (#1033).
+func TestInit_FrameworkFlagNonCanonicalIDPF_RunsIDPFBranchAndWritesCanonicalSpelling(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo"},
+	}
+	for name, args := range paths {
+		for _, value := range []string{"idpf", "Idpf"} {
+			t.Run(name+"/"+value, func(t *testing.T) {
+				dir := t.TempDir()
+
+				run := runInitInDir(t, dir, "", append(append([]string{}, args...), "--framework", value))
+				if run.err != nil {
+					t.Fatalf("init --framework %s failed: %v\n%s", value, run.err, run.stderr)
+				}
+				assertIDPFReconcileRan(t, run.fake)
+
+				cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+				if err != nil {
+					t.Fatalf("Failed to load written config: %v", err)
+				}
+				if cfg.Framework != "IDPF" {
+					t.Errorf("Expected --framework %s written as IDPF, got %q", value, cfg.Framework)
+				}
+			})
+		}
+	}
+}
+
+// A non-canonical spelling of none is accepted too: the IDPF branch is skipped
+// and the config carries "none".
+func TestInit_FrameworkFlagNonCanonicalNone_SkipsIDPFBranchAndWritesCanonicalSpelling(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--framework", "NONE"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--framework", "NONE"},
+	}
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+
+			run := runInitInDir(t, dir, "", args)
+			if run.err != nil {
+				t.Fatalf("init --framework NONE failed: %v\n%s", run.err, run.stderr)
+			}
+			if len(run.fake.updateOptionsCalls) != 0 {
+				t.Errorf("Expected no IDPF reconcile for --framework NONE, got %d option updates", len(run.fake.updateOptionsCalls))
+			}
+
+			cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+			if err != nil {
+				t.Fatalf("Failed to load written config: %v", err)
+			}
+			if cfg.Framework != "none" {
+				t.Errorf("Expected --framework NONE written as none, got %q", cfg.Framework)
+			}
+		})
+	}
+}
+
+// A --framework value outside the accepted set is rejected on both init paths
+// before any API call: an IDPF-prefixed value such as IDPF-Agile included, and
+// also when an existing config's framework would have replaced it. The refusal
+// names the value and the accepted set, and nothing is written.
+func TestInit_FrameworkFlagUnknown_RejectedBeforeAnyAPICall(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force"},
+	}
+	existing := `{"project":{"owner":"test","number":46},"repositories":["test/repo"],"framework":"IDPF"}`
+	for name, args := range paths {
+		for _, value := range []string{"bogus", "IDPF-Agile", "idpf-agile", " IDPF"} {
+			for seedName, seed := range map[string]string{"no config": "", "existing config": existing} {
+				t.Run(name+"/"+value+"/"+seedName, func(t *testing.T) {
+					dir := t.TempDir()
+					configPath := filepath.Join(dir, ".gh-pmu.json")
+
+					run := runInitInDir(t, dir, seed, append(append([]string{}, args...), "--framework", value))
+					if run.err == nil {
+						t.Fatalf("Expected init --framework %q to be rejected", value)
+					}
+					if !strings.Contains(run.stderr, fmt.Sprintf("%q", value)) {
+						t.Errorf("Expected the refusal to name the value %q, got: %s", value, run.stderr)
+					}
+					if !strings.Contains(run.stderr, "IDPF or none") {
+						t.Errorf("Expected the refusal to name the accepted set, got: %s", run.stderr)
+					}
+					if run.clientCalls != 0 {
+						t.Errorf("Expected no client built before the refusal, got %d", run.clientCalls)
+					}
+					after, err := os.ReadFile(configPath)
+					if seed == "" {
+						if !os.IsNotExist(err) {
+							t.Errorf("Expected no config written by a rejected run, stat returned: %v", err)
+						}
+					} else if err != nil || string(after) != seed {
+						t.Errorf("Expected the existing config untouched, got %q (err %v)", after, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A re-init preserves the framework of the existing config. When that framework
+// is a non-canonical IDPF spelling, both init paths still run the IDPF branch,
+// as every other command reading that config through Config.IsIDPF does (#1033).
+func TestInit_ReinitWithNonCanonicalIDPFFramework_RunsIDPFBranchOnBothPaths(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force"},
+	}
+	for name, args := range paths {
+		for _, framework := range []string{"idpf", "Idpf", "IDPF-Agile"} {
+			t.Run(name+"/"+framework, func(t *testing.T) {
+				dir := t.TempDir()
+				body := `{"project":{"owner":"test","number":46},"repositories":["test/repo"],"framework":"` + framework + `"}`
+
+				run := runInitInDir(t, dir, body, args)
+				if run.err != nil {
+					t.Fatalf("init failed: %v\n%s", run.err, run.stderr)
+				}
+				assertIDPFReconcileRan(t, run.fake)
+
+				cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+				if err != nil {
+					t.Fatalf("Failed to load rewritten config: %v", err)
+				}
+				if cfg.Framework != framework {
+					t.Errorf("Expected the existing framework %q preserved, got %q", framework, cfg.Framework)
+				}
+			})
+		}
+	}
+}

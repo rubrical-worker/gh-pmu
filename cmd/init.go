@@ -143,10 +143,11 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 		owner = repoOwner
 	}
 
-	// Determine framework (defaults to IDPF)
-	framework := opts.framework
-	if framework == "" {
-		framework = "IDPF"
+	// Determine framework (defaults to IDPF); an unknown value is rejected here,
+	// before any API call.
+	framework, err := normalizeInitFramework(opts.framework)
+	if err != nil {
+		return err
 	}
 
 	// Resolve the directory init writes to, once. A config in a parent directory
@@ -270,10 +271,11 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		owner = repoOwner
 	}
 
-	// Determine framework
-	framework := opts.framework
-	if framework == "" {
-		framework = "IDPF"
+	// Determine framework (defaults to IDPF); an unknown value is rejected here,
+	// before any API call.
+	framework, err := normalizeInitFramework(opts.framework)
+	if err != nil {
+		return err
 	}
 
 	// Resolve the directory init writes to, once. A config in a parent directory
@@ -343,7 +345,7 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Validate required fields exist (IDPF only)
-	if framework == "IDPF" {
+	if config.IsIDPFFramework(framework) {
 		if hint, err := validateRequiredFields(projectFields, defs.Fields.Required); err != nil {
 			return fmt.Errorf("%w%s", err, hint)
 		}
@@ -399,6 +401,29 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		project.Title, project.Number)
 
 	return nil
+}
+
+// initFrameworks is the set of values --framework accepts, in their canonical
+// spelling. The first is the default.
+var initFrameworks = []string{"IDPF", "none"}
+
+// normalizeInitFramework maps a --framework value to its canonical spelling,
+// matching the accepted set case-insensitively. An empty value takes the
+// default, IDPF. Anything else is an error, an IDPF-prefixed value such as
+// IDPF-Agile included: config.IsIDPFFramework would read such a value as IDPF,
+// but init only ever writes the spellings it documents (#1033). A framework
+// preserved from an existing config on re-init does not pass through here and
+// is written back as found.
+func normalizeInitFramework(value string) (string, error) {
+	if value == "" {
+		return initFrameworks[0], nil
+	}
+	for _, accepted := range initFrameworks {
+		if strings.EqualFold(value, accepted) {
+			return accepted, nil
+		}
+	}
+	return "", fmt.Errorf("invalid --framework value %q: must be %s", value, strings.Join(initFrameworks, " or "))
 }
 
 // existingConfigRaw is used for JSON unmarshaling to get framework + project number
