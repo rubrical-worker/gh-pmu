@@ -24,6 +24,10 @@ const MaxRetryAfter = 60 * time.Second
 // without waiting for it.
 var retrySleep = time.Sleep
 
+// retryNow is the clock the reset time in an over-cap error is computed from;
+// tests pin it.
+var retryNow = time.Now
+
 // WithRetry executes a function with automatic retry on retryable errors.
 // Retryable errors are rate limits (429, rate-limited 403), transient
 // 5xx responses (502/503/504) and connection-level network failures; see
@@ -70,7 +74,7 @@ func withRetryPredicate(fn func() error, maxRetries int, delays []time.Duration,
 			// Retry-After header overrides default delay (no jitter on server-mandated delay)
 			if retryAfter := GetRetryAfter(err); retryAfter > 0 {
 				if retryAfter > MaxRetryAfter {
-					return retryAfterExceededError(err, retryAfter, time.Now())
+					return retryAfterExceededError(err, retryAfter, retryNow())
 				}
 				delay = retryAfter
 			} else {
@@ -90,12 +94,13 @@ func withRetryPredicate(fn func() error, maxRetries int, delays []time.Duration,
 	return err
 }
 
-// retryAfterExceededError wraps err, the server's own error, with the time its
-// Retry-After expires, for a wait longer than MaxRetryAfter. Wrapping keeps
+// retryAfterExceededError wraps err, the server's own error, with the date and
+// time its Retry-After expires, for a wait longer than MaxRetryAfter. The date
+// is always given: a wait of a day or more must not read as today. Wrapping keeps
 // IsRateLimited and errors.Is / errors.As working on the result.
 func retryAfterExceededError(err error, retryAfter time.Duration, now time.Time) error {
 	return fmt.Errorf("%w: the server asked to wait %v, longer than the %v this command waits; retry after %s",
-		err, retryAfter, MaxRetryAfter, now.Add(retryAfter).Format("15:04:05 MST"))
+		err, retryAfter, MaxRetryAfter, now.Add(retryAfter).Format("2006-01-02 15:04:05 MST"))
 }
 
 // applyJitter returns a duration in [d, d*1.25]. The positive-only bias

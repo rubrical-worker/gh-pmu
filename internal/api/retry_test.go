@@ -182,6 +182,46 @@ func recordRetrySleeps(t *testing.T) *[]time.Duration {
 	return &slept
 }
 
+// fixRetryClock pins the retry loop's clock for the test, so the reset time in
+// an over-cap error is a known value.
+func fixRetryClock(t *testing.T, now time.Time) {
+	t.Helper()
+	orig := retryNow
+	retryNow = func() time.Time { return now }
+	t.Cleanup(func() { retryNow = orig })
+}
+
+func TestWithRetryDelays_RetryAfterAboveCapErrorCarriesResetTime(t *testing.T) {
+	recordRetrySleeps(t)
+	fixRetryClock(t, time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC))
+	retryAfterErr := &httpStatusRetryAfterError{code: 429, msg: "Too Many Requests", retryAfter: "61"}
+
+	err := WithRetryDelays(func() error { return retryAfterErr }, 3, []time.Duration{1 * time.Millisecond})
+
+	if err == nil {
+		t.Fatal("Expected the rate-limit error for a Retry-After above the cap, got nil")
+	}
+	if want := "2026-12-06 10:01:01 UTC"; !strings.Contains(err.Error(), want) {
+		t.Errorf("Expected the returned error to carry the reset time %q, got: %v", want, err)
+	}
+}
+
+func TestWithRetryDelays_RetryAfterOfDaysCarriesResetDate(t *testing.T) {
+	recordRetrySleeps(t)
+	fixRetryClock(t, time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC))
+	// 2 days and 1 hour: the same clock time on another day must not read as today.
+	retryAfterErr := &httpStatusRetryAfterError{code: 429, msg: "Too Many Requests", retryAfter: "176400"}
+
+	err := WithRetryDelays(func() error { return retryAfterErr }, 3, []time.Duration{1 * time.Millisecond})
+
+	if err == nil {
+		t.Fatal("Expected the rate-limit error for a Retry-After above the cap, got nil")
+	}
+	if want := "2026-12-08 11:00:00 UTC"; !strings.Contains(err.Error(), want) {
+		t.Errorf("Expected the returned error to carry the reset date and time %q, got: %v", want, err)
+	}
+}
+
 func TestWithRetryDelays_RetryAfterAboveCapReturnsRateLimitErrorWithoutSleeping(t *testing.T) {
 	slept := recordRetrySleeps(t)
 	callCount := 0
@@ -244,7 +284,7 @@ func TestRetryAfterExceededError_MessageCarriesResetTime(t *testing.T) {
 	err := retryAfterExceededError(cause, time.Hour, now)
 
 	msg := err.Error()
-	for _, want := range []string{"Too Many Requests", "11:00:00 UTC", "1h0m0s", "1m0s"} {
+	for _, want := range []string{"Too Many Requests", "2026-12-06 11:00:00 UTC", "1h0m0s", "1m0s"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("Expected message to contain %q, got: %s", want, msg)
 		}
