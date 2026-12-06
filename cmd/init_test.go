@@ -3160,6 +3160,16 @@ func TestInit_FromSubdirectoryWithoutYes_DoesNotSuggestYes(t *testing.T) {
 	if err := cmd.Execute(); err == nil {
 		t.Fatal("Expected init to refuse from a subdirectory of an initialized project")
 	}
+	if !strings.Contains(errBuf.String(), "parent directory") {
+		t.Errorf("Expected the parent-directory refusal, got: %s", errBuf.String())
+	}
+	parentConfig, findErr := config.FindConfigFile(".")
+	if findErr != nil {
+		t.Fatalf("Failed to resolve the parent config: %v", findErr)
+	}
+	if !strings.Contains(errBuf.String(), parentConfig) {
+		t.Errorf("Expected the refusal to name the parent config %q, got: %s", parentConfig, errBuf.String())
+	}
 	if strings.Contains(errBuf.String(), "--yes") {
 		t.Errorf("Expected no --yes remedy for a parent-directory config, got: %s", errBuf.String())
 	}
