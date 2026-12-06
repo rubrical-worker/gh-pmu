@@ -1154,6 +1154,22 @@ func (c *Client) doRawGraphQLBodyNonIdempotent(body []byte, extraHeaders map[str
 	return c.rawGQL.DoRawBody(body, extraHeaders)
 }
 
+// rawFieldValueSelection is the selection the raw (string-built) queries make
+// on each node of a project item's fieldValues connection: the type name plus
+// the single-select and text values with their field names. The typed queries
+// select the same through typedFieldValueNode. Each raw query follows it with
+// issueFieldValueSelection(), which is empty once the server has rejected it
+// and so stays out of the constant.
+const rawFieldValueSelection = `__typename
+... on ProjectV2ItemFieldSingleSelectValue {
+	name
+	field { ... on ProjectV2SingleSelectField { name } }
+}
+... on ProjectV2ItemFieldTextValue {
+	text
+	field { ... on ProjectV2Field { name } }
+}`
+
 // GetProjectItemsByIssues fetches project items for specific issues using a targeted query.
 // This is more efficient than GetProjectItems when you know which issues you need,
 // as it only fetches the specified issues rather than the entire project.
@@ -1209,15 +1225,7 @@ func (c *Client) GetProjectItemsByIssues(projectID string, refs []IssueRef) ([]P
 						project { id }
 						fieldValues(first: 20) {
 							nodes {
-								__typename
-								... on ProjectV2ItemFieldSingleSelectValue {
-									name
-									field { ... on ProjectV2SingleSelectField { name } }
-								}
-								... on ProjectV2ItemFieldTextValue {
-									text
-									field { ... on ProjectV2Field { name } }
-								}
+								`+rawFieldValueSelection+`
 								`+c.issueFieldValueSelection()+`
 							}
 						}
@@ -2063,15 +2071,7 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 						project { id }
 						fieldValues(first: 20) {
 							nodes {
-								__typename
-								... on ProjectV2ItemFieldSingleSelectValue {
-									name
-									field { ... on ProjectV2SingleSelectField { name } }
-								}
-								... on ProjectV2ItemFieldTextValue {
-									text
-									field { ... on ProjectV2Field { name } }
-								}
+								`+rawFieldValueSelection+`
 								`+c.issueFieldValueSelection()+`
 							}
 						}
@@ -2966,15 +2966,7 @@ func (c *Client) GetIssuesWithProjectFieldsBatch(projectID, owner, repo string, 
 					project { id }
 					fieldValues(first: 20) {
 						nodes {
-							__typename
-							... on ProjectV2ItemFieldSingleSelectValue {
-								name
-								field { ... on ProjectV2SingleSelectField { name } }
-							}
-							... on ProjectV2ItemFieldTextValue {
-								text
-								field { ... on ProjectV2Field { name } }
-							}
+							`+rawFieldValueSelection+`
 							`+c.issueFieldValueSelection()+`
 						}
 					}
