@@ -1296,7 +1296,7 @@ func TestFetchCommitComments_Success(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if mock.calledPath != "repos/test-org/test-repo/commits/abc123/comments" {
+	if mock.calledPath != "repos/test-org/test-repo/commits/abc123/comments?per_page=100&page=1" {
 		t.Errorf("unexpected endpoint: %s", mock.calledPath)
 	}
 	if len(comments) != 2 {
@@ -1400,6 +1400,91 @@ func useCommentClient(t *testing.T, client commitCommentFetcher, clientErr error
 	}
 	t.Cleanup(func() { newCommitCommentClient = orig })
 	return &built
+}
+
+// commentPages returns a responder serving the given pages of one commit's
+// comments in order (page=1 first) and an empty page past the last.
+func commentPages(pages ...[]commitCommentAPI) func(path string) ([]commitCommentAPI, error) {
+	return func(path string) ([]commitCommentAPI, error) {
+		for i, page := range pages {
+			if strings.HasSuffix(path, fmt.Sprintf("&page=%d", i+1)) {
+				return page, nil
+			}
+		}
+		return nil, nil
+	}
+}
+
+// numberedComments builds count comments whose bodies run from first upward.
+func numberedComments(first, count int) []commitCommentAPI {
+	comments := make([]commitCommentAPI, 0, count)
+	for i := 0; i < count; i++ {
+		comments = append(comments, apiComment("alice", fmt.Sprintf("comment %d", first+i)))
+	}
+	return comments
+}
+
+func TestFetchCommitComments_ReturnsEveryCommentAcrossPages(t *testing.T) {
+	client := &fakeCommentClient{respond: commentPages(
+		numberedComments(1, commitCommentsPerPage),
+		numberedComments(commitCommentsPerPage+1, 3),
+	)}
+
+	comments, err := fetchCommitComments(client, "abc123", "test-org", "test-repo")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := commitCommentsPerPage + 3
+	if len(comments) != want {
+		t.Fatalf("expected all %d comments from both pages, got %d (requests: %v)", want, len(comments), client.calls)
+	}
+	for i, c := range comments {
+		if wantBody := fmt.Sprintf("comment %d", i+1); c.Body != wantBody {
+			t.Fatalf("comment %d: expected body %q, got %q", i, wantBody, c.Body)
+		}
+	}
+	wantCalls := []string{
+		"repos/test-org/test-repo/commits/abc123/comments?per_page=100&page=1",
+		"repos/test-org/test-repo/commits/abc123/comments?per_page=100&page=2",
+	}
+	if strings.Join(client.calls, "\n") != strings.Join(wantCalls, "\n") {
+		t.Errorf("expected requests %v, got %v", wantCalls, client.calls)
+	}
+}
+
+func TestFetchCommitComments_FullLastPageIsFollowedByOneEmptyPage(t *testing.T) {
+	client := &fakeCommentClient{respond: commentPages(numberedComments(1, commitCommentsPerPage))}
+
+	comments, err := fetchCommitComments(client, "abc123", "test-org", "test-repo")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(comments) != commitCommentsPerPage {
+		t.Errorf("expected %d comments, got %d", commitCommentsPerPage, len(comments))
+	}
+	if len(client.calls) != 2 {
+		t.Errorf("expected the full page and one empty page to be requested, got %v", client.calls)
+	}
+}
+
+func TestFetchCommitComments_FailureOnLaterPageReturnsErrorNotPartialList(t *testing.T) {
+	client := &fakeCommentClient{respond: func(path string) ([]commitCommentAPI, error) {
+		if strings.HasSuffix(path, "&page=2") {
+			return nil, fmt.Errorf("HTTP 502: Bad Gateway")
+		}
+		return numberedComments(1, commitCommentsPerPage), nil
+	}}
+
+	comments, err := fetchCommitComments(client, "abc123", "test-org", "test-repo")
+
+	if err == nil || !strings.Contains(err.Error(), "HTTP 502: Bad Gateway") {
+		t.Fatalf("expected the page-2 failure to be returned, got %v", err)
+	}
+	if comments != nil {
+		t.Errorf("expected no comments when a page fails, got %d", len(comments))
+	}
 }
 
 func TestLoadCommitComments_FailedRequestWarnsAndRecordsFailure(t *testing.T) {

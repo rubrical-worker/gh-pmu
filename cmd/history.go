@@ -811,6 +811,10 @@ type commitCommentFetcher interface {
 	Get(path string, response interface{}) error
 }
 
+// commitCommentsPerPage is the page size asked of the commit comments
+// endpoint: the largest GitHub's REST API serves (its default is 30).
+const commitCommentsPerPage = 100
+
 // newCommitCommentClient builds the REST client the comments requests go
 // through. Tests replace it.
 var newCommitCommentClient = func() (commitCommentFetcher, error) {
@@ -856,28 +860,37 @@ func getCommitComments(hash, owner, repo string) ([]CommitComment, error) {
 }
 
 // fetchCommitComments is the testable implementation that uses a commitCommentFetcher.
+// It requests the comments a page at a time until a page comes back short, so
+// a commit with more comments than one page holds returns all of them. A page
+// that fails returns the error and no comments: a partial list would read as
+// the whole of it.
 func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) ([]CommitComment, error) {
-	endpoint := fmt.Sprintf("repos/%s/%s/commits/%s/comments", owner, repo, hash)
-
-	var apiComments []commitCommentAPI
-	if err := client.Get(endpoint, &apiComments); err != nil {
-		return nil, err
-	}
-
 	var comments []CommitComment
-	for _, c := range apiComments {
-		date, parseErr := time.Parse(time.RFC3339, c.CreatedAt)
-		if parseErr != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to parse comment date %q: %v\n", c.CreatedAt, parseErr)
-		}
-		comments = append(comments, CommitComment{
-			Author: c.User.Login,
-			Body:   c.Body,
-			Date:   date,
-		})
-	}
+	for page := 1; ; page++ {
+		endpoint := fmt.Sprintf("repos/%s/%s/commits/%s/comments?per_page=%d&page=%d",
+			owner, repo, hash, commitCommentsPerPage, page)
 
-	return comments, nil
+		var apiComments []commitCommentAPI
+		if err := client.Get(endpoint, &apiComments); err != nil {
+			return nil, err
+		}
+
+		for _, c := range apiComments {
+			date, parseErr := time.Parse(time.RFC3339, c.CreatedAt)
+			if parseErr != nil {
+				fmt.Fprintf(os.Stderr, "Warning: failed to parse comment date %q: %v\n", c.CreatedAt, parseErr)
+			}
+			comments = append(comments, CommitComment{
+				Author: c.User.Login,
+				Body:   c.Body,
+				Date:   date,
+			})
+		}
+
+		if len(apiComments) < commitCommentsPerPage {
+			return comments, nil
+		}
+	}
 }
 
 // getCommitFiles returns the list of files changed in a commit, filtered by paths
