@@ -1254,7 +1254,9 @@ func TestParseCommitLog_EmptyInput(t *testing.T) {
 // fetchCommitComments Tests
 // ============================================================================
 
-// mockRESTClient implements commitCommentFetcher for testing
+// mockRESTClient implements commitCommentFetcher for testing. It serves
+// response as the first page and an empty list for every later page, and
+// records the first path requested.
 type mockRESTClient struct {
 	response   interface{}
 	err        error
@@ -1262,9 +1264,14 @@ type mockRESTClient struct {
 }
 
 func (m *mockRESTClient) Get(path string, response interface{}) error {
-	m.calledPath = path
+	if m.calledPath == "" {
+		m.calledPath = path
+	}
 	if m.err != nil {
 		return m.err
+	}
+	if !strings.HasSuffix(path, "&page=1") {
+		return json.Unmarshal([]byte("[]"), response)
 	}
 	// Marshal then unmarshal to simulate REST client behavior
 	data, _ := json.Marshal(m.response)
@@ -1438,9 +1445,36 @@ func TestFetchCommitComments_ReturnsEveryCommentAcrossPages(t *testing.T) {
 	wantCalls := []string{
 		"repos/test-org/test-repo/commits/abc123/comments?per_page=100&page=1",
 		"repos/test-org/test-repo/commits/abc123/comments?per_page=100&page=2",
+		"repos/test-org/test-repo/commits/abc123/comments?per_page=100&page=3",
 	}
 	if strings.Join(client.calls, "\n") != strings.Join(wantCalls, "\n") {
 		t.Errorf("expected requests %v, got %v", wantCalls, client.calls)
+	}
+}
+
+func TestFetchCommitComments_ReturnsEveryCommentWhenServerPagesAreSmallerThanAsked(t *testing.T) {
+	// A server that serves fewer comments per page than the request asks for.
+	client := &fakeCommentClient{respond: commentPages(
+		numberedComments(1, 30),
+		numberedComments(31, 30),
+		numberedComments(61, 5),
+	)}
+
+	comments, err := fetchCommitComments(client, "abc123", "test-org", "test-repo")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(comments) != 65 {
+		t.Fatalf("expected all 65 comments from three short pages, got %d (requests: %v)", len(comments), client.calls)
+	}
+	for i, c := range comments {
+		if wantBody := fmt.Sprintf("comment %d", i+1); c.Body != wantBody {
+			t.Fatalf("comment %d: expected body %q, got %q", i, wantBody, c.Body)
+		}
+	}
+	if len(client.calls) != 4 {
+		t.Errorf("expected three pages of comments and the empty page that ends them to be requested, got %v", client.calls)
 	}
 }
 
@@ -1483,6 +1517,9 @@ func TestLoadCommitComments_FailedRequestWarnsAndRecordsFailure(t *testing.T) {
 		if strings.Contains(path, "/commits/bad1/") {
 			return nil, fmt.Errorf("HTTP 502: Bad Gateway")
 		}
+		if !strings.HasSuffix(path, "&page=1") {
+			return nil, nil
+		}
 		return []commitCommentAPI{apiComment("alice", "Looks good")}, nil
 	}}
 	useCommentClient(t, client, nil)
@@ -1515,6 +1552,9 @@ func TestLoadCommitComments_FailedRequestWarnsAndRecordsFailure(t *testing.T) {
 
 func TestLoadCommitComments_BuildsRESTClientOnceForSeveralCommits(t *testing.T) {
 	client := &fakeCommentClient{respond: func(path string) ([]commitCommentAPI, error) {
+		if !strings.HasSuffix(path, "&page=1") {
+			return nil, nil
+		}
 		return []commitCommentAPI{apiComment("alice", path)}, nil
 	}}
 	built := useCommentClient(t, client, nil)
@@ -1612,16 +1652,14 @@ func TestRunHistory_FailedCommentsRequestReturnsPartialFailure(t *testing.T) {
 
 func TestRunHistory_SucceedsWhenCommentsLoad(t *testing.T) {
 	setupHistoryRepo(t)
-	client := &fakeCommentClient{respond: func(string) ([]commitCommentAPI, error) {
-		return []commitCommentAPI{apiComment("alice", "Looks good")}, nil
-	}}
+	client := &fakeCommentClient{respond: commentPages([]commitCommentAPI{apiComment("alice", "Looks good")})}
 	built := useCommentClient(t, client, nil)
 
 	if err := runHistory(newHistoryCommand(), []string{"notes.txt"}, &historyOptions{limit: 50}); err != nil {
 		t.Fatalf("expected no error when the comments load, got: %v", err)
 	}
-	if *built != 1 || len(client.calls) != 1 {
-		t.Errorf("expected one REST client and one comments request for one commit, got %d clients and requests %v",
+	if *built != 1 || len(client.calls) != 2 {
+		t.Errorf("expected one REST client and, for one commit, its page of comments and the empty page that ends them; got %d clients and requests %v",
 			*built, client.calls)
 	}
 }

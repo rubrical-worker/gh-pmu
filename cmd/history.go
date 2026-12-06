@@ -812,7 +812,8 @@ type commitCommentFetcher interface {
 }
 
 // commitCommentsPerPage is the page size asked of the commit comments
-// endpoint: the largest GitHub's REST API serves (its default is 30).
+// endpoint, to keep the number of requests down. It is a request only:
+// fetchCommitComments does not rely on the server serving pages this large.
 const commitCommentsPerPage = 100
 
 // newCommitCommentClient builds the REST client the comments requests go
@@ -855,10 +856,11 @@ func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer
 }
 
 // fetchCommitComments is the testable implementation that uses a commitCommentFetcher.
-// It requests the comments a page at a time until a page comes back short, so
-// a commit with more comments than one page holds returns all of them. A page
-// that fails returns the error and no comments: a partial list would read as
-// the whole of it.
+// It requests the comments a page at a time until a page comes back empty, so
+// a commit with more comments than one page holds returns all of them however
+// many the server puts on a page, at the cost of one extra request per commit.
+// A page that fails returns the error and no comments: a partial list would
+// read as the whole of it.
 func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) ([]CommitComment, error) {
 	var comments []CommitComment
 	for page := 1; ; page++ {
@@ -882,7 +884,7 @@ func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) 
 			})
 		}
 
-		if len(apiComments) < commitCommentsPerPage {
+		if len(apiComments) == 0 {
 			return comments, nil
 		}
 	}
