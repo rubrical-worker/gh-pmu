@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -167,6 +168,86 @@ func TestWithRetryDelays_429WithRetryAfterUsesHeaderValue(t *testing.T) {
 	// Retry-After says 1s, which should override the 100ms default delay
 	if elapsed < 900*time.Millisecond {
 		t.Errorf("Expected at least ~1s delay from Retry-After, got %v", elapsed)
+	}
+}
+
+// recordRetrySleeps replaces the retry sleep with a recorder for the test, so a
+// Retry-After near the cap is observed without waiting for it.
+func recordRetrySleeps(t *testing.T) *[]time.Duration {
+	t.Helper()
+	var slept []time.Duration
+	orig := retrySleep
+	retrySleep = func(d time.Duration) { slept = append(slept, d) }
+	t.Cleanup(func() { retrySleep = orig })
+	return &slept
+}
+
+func TestWithRetryDelays_RetryAfterAboveCapReturnsRateLimitErrorWithoutSleeping(t *testing.T) {
+	slept := recordRetrySleeps(t)
+	callCount := 0
+	retryAfterErr := &httpStatusRetryAfterError{code: 429, msg: "Too Many Requests", retryAfter: "61"}
+	err := WithRetryDelays(func() error {
+		callCount++
+		return retryAfterErr
+	}, 3, []time.Duration{1 * time.Millisecond})
+
+	if err == nil {
+		t.Fatal("Expected the rate-limit error for a Retry-After above the cap, got nil")
+	}
+	if !IsRateLimited(err) {
+		t.Errorf("Expected a rate-limited error, got: %v", err)
+	}
+	if !errors.Is(err, retryAfterErr) {
+		t.Errorf("Expected the error to wrap the server's error, got: %v", err)
+	}
+	if callCount != 1 {
+		t.Errorf("Expected 1 call (no retry past the cap), got %d", callCount)
+	}
+	if len(*slept) != 0 {
+		t.Errorf("Expected no sleep for a Retry-After above the cap, slept %v", *slept)
+	}
+}
+
+func TestWithRetryDelays_RetryAfterAtCapIsHonored(t *testing.T) {
+	slept := recordRetrySleeps(t)
+	callCount := 0
+	retryAfterErr := &httpStatusRetryAfterError{code: 429, msg: "Too Many Requests", retryAfter: "60"}
+	err := WithRetryDelays(func() error {
+		callCount++
+		if callCount < 2 {
+			return retryAfterErr
+		}
+		return nil
+	}, 3, []time.Duration{1 * time.Millisecond})
+
+	if err != nil {
+		t.Errorf("Expected nil error after honoring a Retry-After at the cap, got: %v", err)
+	}
+	if callCount != 2 {
+		t.Errorf("Expected 2 calls, got %d", callCount)
+	}
+	if len(*slept) != 1 || (*slept)[0] != MaxRetryAfter {
+		t.Errorf("Expected one sleep of %v, slept %v", MaxRetryAfter, *slept)
+	}
+}
+
+func TestMaxRetryAfter_IsSixtySeconds(t *testing.T) {
+	if MaxRetryAfter != 60*time.Second {
+		t.Errorf("MaxRetryAfter = %v, want 60s", MaxRetryAfter)
+	}
+}
+
+func TestRetryAfterExceededError_MessageCarriesResetTime(t *testing.T) {
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	cause := &httpStatusRetryAfterError{code: 429, msg: "Too Many Requests", retryAfter: "3600"}
+
+	err := retryAfterExceededError(cause, time.Hour, now)
+
+	msg := err.Error()
+	for _, want := range []string{"Too Many Requests", "11:00:00 UTC", "1h0m0s", "1m0s"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("Expected message to contain %q, got: %s", want, msg)
+		}
 	}
 }
 

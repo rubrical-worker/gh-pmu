@@ -15,6 +15,15 @@ var DefaultRetryDelays = []time.Duration{
 	8 * time.Second,
 }
 
+// MaxRetryAfter is the longest server Retry-After the retry loop sleeps for. A
+// longer one is not waited out: the call returns the server's error with the
+// reset time, so a command never blocks for as long as a server asks (#1041).
+const MaxRetryAfter = 60 * time.Second
+
+// retrySleep is the sleep between attempts; tests replace it to observe a delay
+// without waiting for it.
+var retrySleep = time.Sleep
+
 // WithRetry executes a function with automatic retry on retryable errors.
 // Retryable errors are rate limits (429, rate-limited 403), transient
 // 5xx responses (502/503/504) and connection-level network failures; see
@@ -28,7 +37,9 @@ func WithRetry(fn func() error, maxRetries int) error {
 // WithRetryDelays executes a function with automatic retry using custom delays.
 // This variant is primarily for testing to allow faster tests.
 // If the error carries a Retry-After header, that value overrides the default
-// delay (and is not jittered — server-mandated delay is honored exactly).
+// delay (and is not jittered — server-mandated delay is honored exactly), up to
+// MaxRetryAfter; a longer one returns the error with the reset time instead of
+// sleeping.
 // Retryability is decided by IsRetryable (rate limits + transient 5xx +
 // network errors).
 func WithRetryDelays(fn func() error, maxRetries int, delays []time.Duration) error {
@@ -50,6 +61,9 @@ func withRetryPredicate(fn func() error, maxRetries int, delays []time.Duration,
 			delay := delays[min(attempt, len(delays)-1)]
 			// Retry-After header overrides default delay (no jitter on server-mandated delay)
 			if retryAfter := GetRetryAfter(err); retryAfter > 0 {
+				if retryAfter > MaxRetryAfter {
+					return retryAfterExceededError(err, retryAfter, time.Now())
+				}
 				delay = retryAfter
 			} else {
 				delay = applyJitter(delay)
@@ -62,10 +76,18 @@ func withRetryPredicate(fn func() error, maxRetries int, delays []time.Duration,
 				reason = fmt.Sprintf("network error (%s)", networkErrorCause(err))
 			}
 			fmt.Fprintf(os.Stderr, "Warning: %s, retrying in %v...\n", reason, delay)
-			time.Sleep(delay)
+			retrySleep(delay)
 		}
 	}
 	return err
+}
+
+// retryAfterExceededError wraps err, the server's own error, with the time its
+// Retry-After expires, for a wait longer than MaxRetryAfter. Wrapping keeps
+// IsRateLimited and errors.Is / errors.As working on the result.
+func retryAfterExceededError(err error, retryAfter time.Duration, now time.Time) error {
+	return fmt.Errorf("%w: the server asked to wait %v, longer than the %v this command waits; retry after %s",
+		err, retryAfter, MaxRetryAfter, now.Add(retryAfter).Format("15:04:05 MST"))
 }
 
 // applyJitter returns a duration in [d, d*1.25]. The positive-only bias
