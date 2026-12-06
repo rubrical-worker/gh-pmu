@@ -4690,3 +4690,106 @@ func TestClearProjectItemField_MutationErrorIsWrapped(t *testing.T) {
 		t.Errorf("Expected a wrapped clear error, got: %v", err)
 	}
 }
+
+// ============================================================================
+// Empty DATE values in a batch update (#967)
+// ============================================================================
+
+// capturingBatchTransport records each request body and answers every alias
+// u0..u<n-1> with a non-null projectV2Item, standing in for a GraphQL endpoint
+// that accepts the whole batch.
+type capturingBatchTransport struct {
+	bodies []string
+}
+
+func (s *capturingBatchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	raw, _ := io.ReadAll(req.Body)
+	s.bodies = append(s.bodies, string(raw))
+	var sent struct {
+		Variables map[string]interface{} `json:"variables"`
+	}
+	_ = json.Unmarshal(raw, &sent)
+	data := map[string]interface{}{}
+	for name := range sent.Variables {
+		data["u"+strings.TrimPrefix(name, "input")] = map[string]interface{}{"projectV2Item": map[string]string{"id": "x"}}
+	}
+	body, _ := json.Marshal(map[string]interface{}{"data": data})
+	header := make(http.Header)
+	header.Set("Content-Type", "application/json")
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Status:     "200 OK",
+		Header:     header,
+		Body:       io.NopCloser(bytes.NewReader(body)),
+		Request:    req,
+	}, nil
+}
+
+func TestBatchUpdateProjectItemFields_EmptyDateValue_SendsClearMutationNotEmptyDate(t *testing.T) {
+	transport := &capturingBatchTransport{}
+	c, err := NewClientWithOptions(ClientOptions{Host: "github.com", Transport: transport, AuthToken: "test-token"})
+	if err != nil {
+		t.Fatalf("NewClientWithOptions: %v", err)
+	}
+	fields := []ProjectField{{ID: "field-due", Name: "Due", DataType: "DATE"}}
+
+	results, err := c.BatchUpdateProjectItemFields("PVT_1", []FieldUpdate{
+		{ItemID: "PVTI_set", FieldName: "Due", Value: "2026-01-02"},
+		{ItemID: "PVTI_clear", FieldName: "Due", Value: ""},
+	}, fields)
+	if err != nil {
+		t.Fatalf("BatchUpdateProjectItemFields: %v", err)
+	}
+	if len(transport.bodies) != 1 {
+		t.Fatalf("sent %d requests, want 1", len(transport.bodies))
+	}
+
+	var sent struct {
+		Query     string                            `json:"query"`
+		Variables map[string]map[string]interface{} `json:"variables"`
+	}
+	if err := json.Unmarshal([]byte(transport.bodies[0]), &sent); err != nil {
+		t.Fatalf("unmarshal sent body: %v", err)
+	}
+
+	// No update input may carry an empty date.
+	for name, input := range sent.Variables {
+		if value, ok := input["value"].(map[string]interface{}); ok {
+			if d, ok := value["date"]; ok && d == "" {
+				t.Errorf("variable %s sends an empty date: %v", name, input)
+			}
+		}
+	}
+
+	// The cleared item rides a clearProjectV2ItemFieldValue alias, the set one an update alias.
+	var clearVar, setVar string
+	for name, input := range sent.Variables {
+		switch input["itemId"] {
+		case "PVTI_clear":
+			clearVar = name
+		case "PVTI_set":
+			setVar = name
+		}
+	}
+	if clearVar == "" || setVar == "" {
+		t.Fatalf("variables = %v, want one input per item", sent.Variables)
+	}
+	if _, hasValue := sent.Variables[clearVar]["value"]; hasValue {
+		t.Errorf("clear input %s carries a value: %v", clearVar, sent.Variables[clearVar])
+	}
+	if !strings.Contains(sent.Query, "clearProjectV2ItemFieldValue(input: $"+clearVar+")") {
+		t.Errorf("query does not clear via $%s: %s", clearVar, sent.Query)
+	}
+	if !strings.Contains(sent.Query, "$"+clearVar+": ClearProjectV2ItemFieldValueInput!") {
+		t.Errorf("query does not declare $%s as ClearProjectV2ItemFieldValueInput!: %s", clearVar, sent.Query)
+	}
+	if !strings.Contains(sent.Query, "updateProjectV2ItemFieldValue(input: $"+setVar+")") {
+		t.Errorf("query does not update via $%s: %s", setVar, sent.Query)
+	}
+
+	for _, r := range results {
+		if !r.Success {
+			t.Errorf("result %+v, want success", r)
+		}
+	}
+}
