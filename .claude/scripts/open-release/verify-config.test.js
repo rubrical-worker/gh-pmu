@@ -1,5 +1,6 @@
 // Regression tests for verify-config.js config restore (#987).
 // Run: node --test .claude/scripts/open-release/verify-config.test.js
+// @subject .github/workflows/ci.yml
 const { test, afterEach } = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
@@ -126,4 +127,52 @@ test('the CI test job runs this file with node --test on every matrix OS', () =>
     const step = steps.find((s) => s.split('\n').some((l) => l.trim() === `run: ${RUN_COMMAND}`));
     assert.ok(step, `no step in ci.yml's test job runs "${RUN_COMMAND}"`);
     assert.doesNotMatch(step, /^\s+if:/m, 'the step must not be limited to some OSes by an `if:`');
+});
+
+// Token permissions (#1045): read-only at workflow level; only the release
+// job, which publishes the GitHub release through GoReleaser, may write.
+// A `permissions:` block as { scope: value }, read from the lines indented
+// `indent` spaces below the `permissions:` key at lines[at]. An inline value
+// (`permissions: write-all`) is returned as { '*': value }.
+function permissionsBlock(lines, at, indent) {
+    const inline = lines[at].split('permissions:')[1].trim();
+    if (inline) return { '*': inline };
+    const block = {};
+    const entry = new RegExp(`^ {${indent}}([A-Za-z-]+):\\s*(\\S+)`);
+    for (let i = at + 1; i < lines.length; i++) {
+        const m = lines[i].match(entry);
+        if (!m) break;
+        block[m[1]] = m[2];
+    }
+    return block;
+}
+
+function ciPermissions() {
+    const ci = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+    const lines = ci.split(/\r?\n/);
+    const top = lines.findIndex((l) => /^permissions:/.test(l));
+    const workflow = top === -1 ? null : permissionsBlock(lines, top, 2);
+    const jobsAt = lines.findIndex((l) => l === 'jobs:');
+    assert.notStrictEqual(jobsAt, -1, 'ci.yml has no `jobs:` key');
+    const jobs = {};
+    let current = null;
+    for (let i = jobsAt + 1; i < lines.length; i++) {
+        const job = lines[i].match(/^ {2}([A-Za-z0-9_-]+):\s*$/);
+        if (job) { current = job[1]; jobs[current] = null; continue; }
+        if (/^\S/.test(lines[i])) break;
+        if (current && /^ {4}permissions:/.test(lines[i])) jobs[current] = permissionsBlock(lines, i, 6);
+    }
+    return { workflow, jobs };
+}
+
+test('ci.yml grants the workflow token contents: read and nothing else', () => {
+    assert.deepStrictEqual(ciPermissions().workflow, { contents: 'read' });
+});
+
+test('only the release job grants write access, and it grants contents: write', () => {
+    const { jobs } = ciPermissions();
+    const writers = Object.keys(jobs).filter((name) =>
+        jobs[name] && Object.values(jobs[name]).some((v) => /write/.test(v)));
+    assert.deepStrictEqual(writers, ['release']);
+    assert.strictEqual(jobs.release.contents, 'write');
 });
