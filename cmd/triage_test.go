@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1343,6 +1344,47 @@ func TestSearchIssuesForTriage_FallbackReportsTheSearchError(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "owner/repo") || !strings.Contains(stderr, "search API error") {
 		t.Errorf("expected a stderr warning naming the repository and the search error, got %q", stderr)
+	}
+}
+
+// #1029: input the search rejects is not an outage to route around. The
+// validation error is returned as it is, for every query shape, with no
+// listing call — also when another repository could have been searched.
+func TestSearchIssuesForTriage_ValidationErrorIsReturnedWithoutFallback(t *testing.T) {
+	queries := map[string]string{
+		"state only":    "is:open",
+		"label":         "is:open label:bug",
+		"negated label": "is:open -label:triaged",
+		"search only":   "is:open assignee:alice",
+	}
+	for name, query := range queries {
+		t.Run(name, func(t *testing.T) {
+			validationErr := fmt.Errorf("filters.Labels[0]: %w", api.ErrInvalidInput)
+			mock := &mockTriageClient{
+				searchIssuesError: validationErr,
+				issues:            []api.Issue{{Number: 1, Title: "Open", State: "OPEN"}},
+			}
+			cfg := &config.Config{Repositories: []string{"owner/repo", "owner/other"}}
+
+			var issues []api.Issue
+			var err error
+			captureTriageStderr(t, func() {
+				issues, err = searchIssuesForTriage(mock, cfg, query, "")
+			})
+
+			if !errors.Is(err, api.ErrInvalidInput) {
+				t.Errorf("expected the validation error to be returned, got err %v", err)
+			}
+			if err != nil && !strings.Contains(err.Error(), "owner/repo") {
+				t.Errorf("expected the error to name the repository, got %v", err)
+			}
+			if len(issues) != 0 {
+				t.Errorf("expected no issues alongside a validation error, got %v", issues)
+			}
+			if mock.getIssuesCalled {
+				t.Error("GetRepositoryIssues was called after the search rejected its input")
+			}
+		})
 	}
 }
 

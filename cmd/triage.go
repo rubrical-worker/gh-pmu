@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -467,6 +468,13 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 
 		issues, err := client.SearchRepositoryIssues(owner, repo, searchFilters, 0)
 		if err != nil {
+			if errors.Is(err, api.ErrInvalidInput) {
+				// Rejected input, not an outage: it fails the same way on
+				// every attempt, and the listing would run on a query or a
+				// repository the search refused. The command fails with it.
+				return nil, fmt.Errorf("cannot search issues in %s/%s: %w", owner, repo, err)
+			}
+
 			// Reported whether or not the listing below stands in for it.
 			fmt.Fprintf(os.Stderr, "Warning: failed to search issues in %s/%s: %v\n", owner, repo, err)
 			if !queryFilters.listingCanEvaluate() {
