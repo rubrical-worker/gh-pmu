@@ -1862,8 +1862,7 @@ func TestRunTriageWithDeps_JSONSummaryReflectsPerIssueFailures(t *testing.T) {
 					t.Fatalf("error = %v, wantErr %v", err, tc.wantErr)
 				}
 
-				// cmd.Printf progress lines share the out writer; the JSON
-				// document is the indented object that follows them.
+				// The JSON document is the indented object on the out writer.
 				raw := out.String()
 				start := strings.Index(raw, "{\n")
 				if start < 0 {
@@ -1910,5 +1909,49 @@ func TestRunTriageWithDeps_JSONSummaryReflectsPerIssueFailures(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// With --json, stdout carries the JSON document and nothing else: the
+// per-issue "Processed #N" progress lines must not precede it (#963).
+func TestRunTriageWithDeps_JSONWithMatchesWritesOnlyJSONToStdout(t *testing.T) {
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-owner", Number: 1},
+		Repositories: []string{"test-owner/test-repo"},
+		Triage: map[string]config.Triage{
+			"tracked": {Query: "is:open", Apply: config.TriageApply{Labels: []string{"triaged"}}},
+		},
+	}
+	modes := map[string]struct {
+		args []string
+		opts *triageOptions
+	}{
+		"config": {args: []string{"tracked"}, opts: &triageOptions{json: true}},
+		"ad-hoc": {args: nil, opts: &triageOptions{json: true, query: "is:open", apply: "status:backlog"}},
+	}
+	for name, mode := range modes {
+		t.Run(name, func(t *testing.T) {
+			mock := &mockTriageClient{
+				project:            &api.Project{ID: "proj-1"},
+				addToProjectItemID: "item-1",
+				issues: []api.Issue{
+					{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"},
+					{ID: "issue-2", Number: 2, Title: "Two", State: "OPEN"},
+				},
+			}
+			cmd := newTriageCommand()
+			out := new(bytes.Buffer)
+			cmd.SetOut(out)
+			cmd.SetErr(new(bytes.Buffer))
+
+			if err := runTriageWithDeps(cmd, mode.args, mode.opts, cfg, mock); err != nil {
+				t.Fatalf("runTriageWithDeps() error = %v", err)
+			}
+
+			var doc map[string]interface{}
+			if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+				t.Errorf("stdout is not a single JSON document: %v\n%s", err, out.String())
+			}
+		})
 	}
 }

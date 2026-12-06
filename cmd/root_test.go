@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -491,5 +492,43 @@ func TestRootCommandUsageLinePrefix(t *testing.T) {
 	output := buf.String()
 	if !strings.Contains(output, "gh pmu [command]") {
 		t.Errorf("Expected root usage to contain 'gh pmu [command]', got:\n%s", output)
+	}
+}
+
+// A built binary never calls SetOut, so cobra's Println/Printf fall back to
+// OutOrStderr; NewRootCommand must route them to os.Stdout itself (#963).
+func TestNewRootCommand_NoWriterOverride_PrintlnReachesStdout(t *testing.T) {
+	oldStdout, oldStderr := os.Stdout, os.Stderr
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error = %v", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error = %v", err)
+	}
+	os.Stdout, os.Stderr = outW, errW
+	restored := false
+	restore := func() {
+		if !restored {
+			os.Stdout, os.Stderr = oldStdout, oldStderr
+			restored = true
+		}
+	}
+	defer restore()
+
+	root := NewRootCommand()
+	probe := &cobra.Command{Use: "probe"}
+	root.AddCommand(probe)
+	probe.Println("probe-output")
+
+	restore()
+	_ = outW.Close()
+	_ = errW.Close()
+	stdout, _ := io.ReadAll(outR)
+	stderr, _ := io.ReadAll(errR)
+
+	if !strings.Contains(string(stdout), "probe-output") {
+		t.Errorf("cmd.Println output did not reach os.Stdout; stdout=%q stderr=%q", stdout, stderr)
 	}
 }
