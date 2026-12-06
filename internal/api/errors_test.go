@@ -163,6 +163,24 @@ func TestIsAuthError_NonAuthHTTPError(t *testing.T) {
 	}
 }
 
+// shurcooL-graphql surfaces a 429 on the typed client as a plain string; it
+// must still classify as rate-limited (#961).
+func TestIsRateLimited_Non200Status429String(t *testing.T) {
+	err := errors.New("non-200 OK status code: 429 Too Many Requests body: \"\"")
+	if !IsRateLimited(err) {
+		t.Error("Expected IsRateLimited to return true for 'non-200 OK status code: 429'")
+	}
+}
+
+// Rate-limit message detection is case-insensitive (#961).
+func TestIsRateLimited_MixedCaseMessage(t *testing.T) {
+	for _, msg := range []string{"API Rate Limit exceeded", "type: Rate_Limited"} {
+		if !IsRateLimited(errors.New(msg)) {
+			t.Errorf("Expected IsRateLimited to return true for %q", msg)
+		}
+	}
+}
+
 func TestWrapError_WithNil(t *testing.T) {
 	err := WrapError("get", "project", nil)
 	if err != nil {

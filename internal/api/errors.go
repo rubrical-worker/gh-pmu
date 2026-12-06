@@ -158,10 +158,13 @@ func IsRateLimited(err error) bool {
 		}
 	}
 
-	// Fallback: string-based detection for non-HTTP errors
-	msg := err.Error()
-	return strings.Contains(msg, "rate limit") ||
-		strings.Contains(msg, "RATE_LIMITED")
+	// Fallback: string-based detection for non-HTTP errors. shurcooL-graphql
+	// surfaces a typed-client 429 as "non-200 OK status code: 429 ..." (#961),
+	// and message checks ignore case.
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "non-200 ok status code: 429") ||
+		strings.Contains(msg, "rate limit") ||
+		strings.Contains(msg, "rate_limited")
 }
 
 // IsTransient5xx checks if an error indicates a transient server-side failure
