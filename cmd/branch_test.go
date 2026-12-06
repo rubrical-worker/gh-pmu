@@ -3978,6 +3978,32 @@ func TestSortBranchesByVersionDesc_SortedOrder(t *testing.T) {
 	}
 }
 
+// TestCompareVersions_ReleasePrefixOrdersHigherAbove verifies that a version
+// behind a "release/" prefix is compared on its version segment (#970).
+func TestCompareVersions_ReleasePrefixOrdersHigherAbove(t *testing.T) {
+	if got := compareVersions("release/v2.0.0", "release/v1.0.0"); got <= 0 {
+		t.Errorf("compareVersions(%q, %q) = %d, want > 0", "release/v2.0.0", "release/v1.0.0", got)
+	}
+}
+
+// TestSortBranchesByVersionDesc_PrefixedVersions verifies descending order for
+// tracker versions that carry a "release/" prefix (#970).
+func TestSortBranchesByVersionDesc_PrefixedVersions(t *testing.T) {
+	releases := []branchInfo{
+		{version: "release/v1.0.0"},
+		{version: "release/v3.0.0"},
+		{version: "release/v2.0.0"},
+		{version: "release/v1.5.0"},
+	}
+	sortBranchesByVersionDesc(releases)
+	expected := []string{"release/v3.0.0", "release/v2.0.0", "release/v1.5.0", "release/v1.0.0"}
+	for i, r := range releases {
+		if r.version != expected[i] {
+			t.Errorf("index %d: got %s, want %s", i, r.version, expected[i])
+		}
+	}
+}
+
 func TestSortBranchesByVersionDesc_EqualVersions(t *testing.T) {
 	releases := []branchInfo{
 		{version: "1.0.0", codename: "alpha"},

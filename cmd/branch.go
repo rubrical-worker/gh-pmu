@@ -39,9 +39,13 @@ func validateVersion(version string) error {
 }
 
 // compareVersions compares two semver versions
-// Returns: positive if v1 > v2, negative if v1 < v2, zero if equal
+// Returns: positive if v1 > v2, negative if v1 < v2, zero if equal.
+// A path prefix such as "release/" is ignored: only the segment after the
+// last "/" is compared (#970).
 func compareVersions(v1, v2 string) int {
-	// Strip 'v' prefix
+	// Keep only the segment after the last '/', then strip 'v' prefix
+	v1 = v1[strings.LastIndex(v1, "/")+1:]
+	v2 = v2[strings.LastIndex(v2, "/")+1:]
 	v1 = strings.TrimPrefix(v1, "v")
 	v2 = strings.TrimPrefix(v2, "v")
 
