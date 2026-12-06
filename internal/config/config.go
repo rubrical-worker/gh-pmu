@@ -707,13 +707,23 @@ func RefreshVersion(dir string, currentVersion string) (bool, error) {
 	return true, nil
 }
 
-// IsIDPF returns true if the config uses IDPF framework validation.
-// Returns true for any framework value starting with "IDPF" (case-insensitive),
-// including "IDPF", "IDPF-Agile", "idpf", etc.
-// An empty framework returns false: IsIDPF does not apply a default, and
-// nothing writes "IDPF" into an empty field on load.
+// IsIDPFFramework reports whether a framework value selects IDPF behavior. It
+// is true for any value starting with "IDPF" (case-insensitive), including
+// "IDPF", "IDPF-Agile", "idpf", etc., and false for an empty value: no default
+// is applied here.
+//
+// It is the one place that comparison is made. Config.IsIDPF and both init
+// paths call it, so a framework read from an existing config means the same
+// thing to init as to every command that loads the config (#1033).
+func IsIDPFFramework(framework string) bool {
+	return strings.HasPrefix(strings.ToUpper(framework), "IDPF")
+}
+
+// IsIDPF returns true if the config uses IDPF framework validation, as decided
+// by IsIDPFFramework. An empty framework returns false: IsIDPF does not apply a
+// default, and nothing writes "IDPF" into an empty field on load.
 func (c *Config) IsIDPF() bool {
-	return strings.HasPrefix(strings.ToUpper(c.Framework), "IDPF")
+	return IsIDPFFramework(c.Framework)
 }
 
 // AddFieldMetadata adds or updates field metadata in the config

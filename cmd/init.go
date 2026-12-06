@@ -343,7 +343,7 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Validate required fields exist (IDPF only)
-	if framework == "IDPF" {
+	if config.IsIDPFFramework(framework) {
 		if hint, err := validateRequiredFields(projectFields, defs.Fields.Required); err != nil {
 			return fmt.Errorf("%w%s", err, hint)
 		}

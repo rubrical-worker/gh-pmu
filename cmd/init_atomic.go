@@ -5,6 +5,7 @@ import (
 	"io"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
+	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
 )
 
@@ -55,7 +56,7 @@ func runInitPostCreate(client initPostCreateClient, in *initPostCreateInputs) er
 		return rollback(FailedStepGetFields, fmt.Errorf("could not fetch project fields: %w", err), false)
 	}
 
-	if in.Framework == "IDPF" {
+	if config.IsIDPFFramework(in.Framework) {
 		// The stderr hint is intentionally discarded: this path reports failures
 		// through the rollback trailer, not a bare stderr line (#874).
 		if _, err := validateRequiredFields(projectFields, in.Defs.Fields.Required); err != nil {
