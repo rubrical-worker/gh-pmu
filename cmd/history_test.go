@@ -1346,15 +1346,6 @@ func TestFetchCommitComments_EmptyResponse(t *testing.T) {
 	}
 }
 
-func TestGetCommitComments_EmptyOwnerOrRepo(t *testing.T) {
-	if comments, err := getCommitComments("abc123", "", "test-repo"); comments != nil || err != nil {
-		t.Errorf("expected nil, nil for empty owner, got %v, %v", comments, err)
-	}
-	if comments, err := getCommitComments("abc123", "test-org", ""); comments != nil || err != nil {
-		t.Errorf("expected nil, nil for empty repo, got %v, %v", comments, err)
-	}
-}
-
 // fakeCommentClient implements commitCommentFetcher with a per-request
 // responder, and records every path requested.
 type fakeCommentClient struct {
@@ -1522,19 +1513,116 @@ func TestLoadCommitComments_FailedRequestWarnsAndRecordsFailure(t *testing.T) {
 	}
 }
 
-func TestLoadCommitComments_ClientCreationFailureIsReported(t *testing.T) {
-	useCommentClient(t, nil, fmt.Errorf("no gh auth token"))
+func TestLoadCommitComments_BuildsRESTClientOnceForSeveralCommits(t *testing.T) {
+	client := &fakeCommentClient{respond: func(path string) ([]commitCommentAPI, error) {
+		return []commitCommentAPI{apiComment("alice", path)}, nil
+	}}
+	built := useCommentClient(t, client, nil)
 
-	commits := []CommitInfo{{Hash: "abc123"}}
+	commits := []CommitInfo{{Hash: "aaa111"}, {Hash: "bbb222"}, {Hash: "ccc333"}}
 	var warn bytes.Buffer
 	var failures partialFailures
 	loadCommitComments(commits, "test-org", "test-repo", &warn, &failures)
 
-	if !strings.Contains(warn.String(), "no gh auth token") {
-		t.Errorf("expected a warning carrying the client error, got: %q", warn.String())
+	if *built != 1 {
+		t.Errorf("expected the REST client to be built once for %d commits, got %d builds", len(commits), *built)
 	}
-	if err := failures.err("showed 1 commits"); !api.IsPartialSuccess(err) {
-		t.Errorf("expected a partial-failure result when the REST client cannot be created, got %v", err)
+	for _, commit := range commits {
+		if len(commit.Comments) != 1 || !strings.Contains(commit.Comments[0].Body, "/commits/"+commit.Hash+"/") {
+			t.Errorf("expected commit %s to carry the comment requested for it, got %v", commit.Hash, commit.Comments)
+		}
+	}
+}
+
+func TestLoadCommitComments_ClientCreationFailureIsReportedOnce(t *testing.T) {
+	built := useCommentClient(t, nil, fmt.Errorf("no gh auth token"))
+
+	commits := []CommitInfo{{Hash: "aaa111"}, {Hash: "bbb222"}}
+	var warn bytes.Buffer
+	var failures partialFailures
+	loadCommitComments(commits, "test-org", "test-repo", &warn, &failures)
+
+	if *built != 1 {
+		t.Errorf("expected one attempt to build the REST client, got %d", *built)
+	}
+	if got := strings.Count(warn.String(), "Warning:"); got != 1 {
+		t.Errorf("expected one warning for the client failure, got %d: %q", got, warn.String())
+	}
+	var partial *api.PartialSuccessError
+	if err := failures.err("showed 2 commits"); !errors.As(err, &partial) || len(partial.Steps) != 1 {
+		t.Errorf("expected one failed step for the client failure, got %v", err)
+	}
+}
+
+// setupHistoryRepo creates a git repository holding a project config and one
+// committed file, notes.txt, and makes it the working directory for the test.
+func setupHistoryRepo(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	// Registered after TempDir, so it runs before the directory is removed.
+	t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(defaultTestConfig), 0600); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("notes\n"), 0600); err != nil {
+		t.Fatalf("failed to write notes.txt: %v", err)
+	}
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "notes.txt"},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+			"commit", "-q", "-m", "Add: notes"},
+	} {
+		gitCmd := exec.Command("git", args...)
+		gitCmd.Dir = dir
+		if out, err := gitCmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("failed to chdir: %v", err)
+	}
+}
+
+func TestRunHistory_FailedCommentsRequestReturnsPartialFailure(t *testing.T) {
+	setupHistoryRepo(t)
+	client := &fakeCommentClient{respond: func(string) ([]commitCommentAPI, error) {
+		return nil, fmt.Errorf("HTTP 502: Bad Gateway")
+	}}
+	useCommentClient(t, client, nil)
+
+	err := runHistory(newHistoryCommand(), []string{"notes.txt"}, &historyOptions{limit: 50})
+
+	var partial *api.PartialSuccessError
+	if !errors.As(err, &partial) {
+		t.Fatalf("expected a *api.PartialSuccessError when the comments request fails, got %T: %v", err, err)
+	}
+	if partial.Done != "showed 1 commits" {
+		t.Errorf("expected the result to say the history was shown, got Done=%q", partial.Done)
+	}
+	if len(partial.Steps) != 1 || !strings.HasPrefix(partial.Steps[0], "fetch comments for commit ") {
+		t.Errorf("expected one failed fetch-comments step, got %v", partial.Steps)
+	}
+}
+
+func TestRunHistory_SucceedsWhenCommentsLoad(t *testing.T) {
+	setupHistoryRepo(t)
+	client := &fakeCommentClient{respond: func(string) ([]commitCommentAPI, error) {
+		return []commitCommentAPI{apiComment("alice", "Looks good")}, nil
+	}}
+	built := useCommentClient(t, client, nil)
+
+	if err := runHistory(newHistoryCommand(), []string{"notes.txt"}, &historyOptions{limit: 50}); err != nil {
+		t.Fatalf("expected no error when the comments load, got: %v", err)
+	}
+	if *built != 1 || len(client.calls) != 1 {
+		t.Errorf("expected one REST client and one comments request for one commit, got %d clients and requests %v",
+			*built, client.calls)
 	}
 }
 

@@ -825,17 +825,26 @@ var newCommitCommentClient = func() (commitCommentFetcher, error) {
 	return client, nil
 }
 
-// loadCommitComments fills in the GitHub comments of each commit. A request
-// that fails leaves that commit without comments, so it is reported rather
-// than passed off as a commit nobody commented on: a warning on warn and a
-// step in failures. Without a configured repository there is nothing to ask.
+// loadCommitComments fills in the GitHub comments of each commit, through one
+// REST client built for the whole run. A request that fails leaves that commit
+// without comments, so it is reported rather than passed off as a commit
+// nobody commented on: a warning on warn and a step in failures. A client that
+// cannot be built is reported once, for every commit. Without a configured
+// repository there is nothing to ask.
 func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer, failures *partialFailures) {
-	if owner == "" || repo == "" {
+	if owner == "" || repo == "" || len(commits) == 0 {
+		return
+	}
+
+	client, err := newCommitCommentClient()
+	if err != nil {
+		fmt.Fprintf(warn, "Warning: failed to fetch commit comments: could not create REST client: %v\n", err)
+		failures.add("create REST client for commit comments", err)
 		return
 	}
 
 	for i := range commits {
-		comments, err := getCommitComments(commits[i].Hash, owner, repo)
+		comments, err := fetchCommitComments(client, commits[i].Hash, owner, repo)
 		if err != nil {
 			fmt.Fprintf(warn, "Warning: failed to fetch comments for commit %s: %v\n", commits[i].Hash, err)
 			failures.add(fmt.Sprintf("fetch comments for commit %s", commits[i].Hash), err)
@@ -843,20 +852,6 @@ func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer
 		}
 		commits[i].Comments = comments
 	}
-}
-
-// getCommitComments fetches GitHub comments on a commit via go-gh REST client.
-func getCommitComments(hash, owner, repo string) ([]CommitComment, error) {
-	if owner == "" || repo == "" {
-		return nil, nil
-	}
-
-	restClient, err := newCommitCommentClient()
-	if err != nil {
-		return nil, fmt.Errorf("create REST client: %w", err)
-	}
-
-	return fetchCommitComments(restClient, hash, owner, repo)
 }
 
 // fetchCommitComments is the testable implementation that uses a commitCommentFetcher.
