@@ -154,18 +154,33 @@ func IsRateLimited(err error) bool {
 			return true
 		}
 		if code == 403 {
-			msg := strings.ToLower(err.Error())
-			return strings.Contains(msg, "rate limit") || strings.Contains(msg, "rate_limited")
+			return mentionsRateLimit(err.Error())
 		}
 	}
 
 	// Fallback: string-based detection for non-HTTP errors. shurcooL-graphql
 	// surfaces a typed-client 429 as "non-200 OK status code: 429 ..." (#961),
 	// and message checks ignore case.
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "non-200 ok status code: 429") ||
-		strings.Contains(msg, "rate limit") ||
-		strings.Contains(msg, "rate_limited")
+	return strings.Contains(strings.ToLower(err.Error()), "non-200 ok status code: 429") ||
+		mentionsRateLimit(err.Error())
+}
+
+// rateLimitWordings are the lowercase phrases that mark a message as reporting
+// a rate limit. It is the one list: IsRateLimited and the note rawHTTPError
+// adds when it truncates a body both match through mentionsRateLimit, so a
+// wording added here reaches both (#1038).
+var rateLimitWordings = []string{"rate limit", "rate_limited"}
+
+// mentionsRateLimit reports whether s carries any of rateLimitWordings,
+// ignoring case.
+func mentionsRateLimit(s string) bool {
+	s = strings.ToLower(s)
+	for _, wording := range rateLimitWordings {
+		if strings.Contains(s, wording) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsTransient5xx checks if an error indicates a transient server-side failure

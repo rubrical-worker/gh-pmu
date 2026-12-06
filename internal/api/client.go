@@ -398,13 +398,6 @@ func (e *rawHTTPError) boundedBody() string {
 	return fmt.Sprintf("%s... [truncated: first %d bytes shown%s]", shown, cut, note)
 }
 
-// mentionsRateLimit reports whether s carries the rate-limit wording
-// IsRateLimited matches in a 403's message.
-func mentionsRateLimit(s string) bool {
-	s = strings.ToLower(s)
-	return strings.Contains(s, "rate limit") || strings.Contains(s, "rate_limited")
-}
-
 func (e *rawHTTPError) HTTPStatusCode() int {
 	return e.statusCode
 }

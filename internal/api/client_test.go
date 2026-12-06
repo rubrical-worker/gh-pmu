@@ -829,6 +829,30 @@ func TestDoRawBody_403RateLimitBody_StillRateLimitedOnceMessageIsBounded(t *test
 	}
 }
 
+// The truncation note and IsRateLimited must agree on what counts as
+// rate-limit wording: every wording IsRateLimited matches, in a body cut off
+// before it, still classifies the 403 as rate limited. Driven by the shared
+// list, so wording added for IsRateLimited is checked here too (#1038).
+func TestDoRawBody_403EveryRateLimitWordingPastTheBound_StillRateLimited(t *testing.T) {
+	if len(rateLimitWordings) == 0 {
+		t.Fatal("expected at least one rate-limit wording")
+	}
+	for _, wording := range rateLimitWordings {
+		t.Run(wording, func(t *testing.T) {
+			if !IsRateLimited(errors.New(wording)) {
+				t.Fatalf("expected IsRateLimited to match the wording %q on its own", wording)
+			}
+			err := raw403(t, strings.Repeat("x", 4*rawErrorBodyLimit)+strings.ToUpper(wording))
+			if strings.Contains(err.Error(), strings.ToUpper(wording)) {
+				t.Fatalf("expected the wording %q to be cut from the message, got: %v", wording, err)
+			}
+			if !IsRateLimited(err) {
+				t.Errorf("expected a 403 whose truncated body carries %q to be classified rate-limited, got: %v", wording, err)
+			}
+		})
+	}
+}
+
 // A large 403 body with no rate-limit notice stays a plain permission failure:
 // the truncation mark itself must not read as rate limiting (#1038).
 func TestDoRawBody_Large403WithoutRateLimitNotice_NotRateLimited(t *testing.T) {
