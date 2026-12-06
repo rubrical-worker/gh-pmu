@@ -379,33 +379,6 @@ func LoadFromDirectory(dir string) (*Config, error) {
 	return Load(configPath)
 }
 
-// LoadFromDirectoryAndNormalize loads the config and normalizes the framework field.
-// If the framework field is empty, it sets it to "IDPF" and saves the config.
-// This ensures the config file is self-documenting about which framework is in use.
-func LoadFromDirectoryAndNormalize(dir string) (*Config, error) {
-	configPath, err := FindConfigFile(dir)
-	if err != nil {
-		return nil, err
-	}
-
-	cfg, err := Load(configPath)
-	if err != nil {
-		return nil, err
-	}
-
-	// Normalize: missing framework defaults to IDPF
-	if cfg.Framework == "" {
-		cfg.Framework = "IDPF"
-		if err := cfg.Save(filepath.Dir(configPath)); err != nil {
-			// Log warning but don't fail - config is still usable
-			// The next save operation will include the framework
-			return cfg, nil
-		}
-	}
-
-	return cfg, nil
-}
-
 // FindConfigFile searches for .gh-pmu.json starting from dir and walking up
 // the directory tree until found or filesystem root is reached.
 func FindConfigFile(startDir string) (string, error) {
@@ -737,9 +710,8 @@ func RefreshVersion(dir string, currentVersion string) (bool, error) {
 // IsIDPF returns true if the config uses IDPF framework validation.
 // Returns true for any framework value starting with "IDPF" (case-insensitive),
 // including "IDPF", "IDPF-Agile", "idpf", etc.
-// An empty framework returns false: IsIDPF does not apply a default. Code
-// that wants a missing framework treated as IDPF loads the config through
-// LoadFromDirectoryAndNormalize, which writes "IDPF" into an empty field.
+// An empty framework returns false: IsIDPF does not apply a default, and
+// nothing writes "IDPF" into an empty field on load.
 func (c *Config) IsIDPF() bool {
 	return strings.HasPrefix(strings.ToUpper(c.Framework), "IDPF")
 }

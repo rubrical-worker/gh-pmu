@@ -411,43 +411,17 @@ func TestSave_OutputIsUnchangedWhenNoUnmodeledKeysArePresent(t *testing.T) {
 	}
 }
 
-// The five call sites of Save must all behave the same way (#910). They do,
+// The call sites of Save must all behave the same way (#910). They do,
 // because preservation is a property of Save itself rather than of any caller —
 // so what these tests cover is the two conditions that could break that:
-// a caller saving a Config it built rather than one it loaded, and a sixth
+// a caller saving a Config it built rather than one it loaded, and a new
 // caller appearing that does neither.
 //
-// The two in-package call sites are exercised directly below. The three in cmd/
-// share one shape — load, mutate, save — which TestLoadMutateSave_... pins down
-// at the package boundary, since reaching them for real would mean standing up
-// command plumbing to test a property that is not theirs.
-
-func TestLoadFromDirectoryAndNormalize_PreservesUnmodeledKeysWhenItSavesUnasked(t *testing.T) {
-	// ARRANGE: an unmodeled key and no framework key. The missing framework is
-	// what makes this path write at all — it normalises to IDPF and saves. This
-	// is the worst of the five triggers, because it is a load function that
-	// writes: no command the user typed reads as a write, and before this change
-	// the key was gone by the time anything else ran.
-	dir, path := seedConfigFile(t, `{
-  "version": "1.5.2",
-  "project": {"number": 11, "owner": "test-owner"},
-  "repositories": ["test-owner/test-repo"],
-  "customField": "value"
-}
-`)
-
-	// ACT
-	cfg, err := LoadFromDirectoryAndNormalize(dir)
-	if err != nil {
-		t.Fatalf("Expected the config to load; got %v", err)
-	}
-
-	// ASSERT: the normalisation happened, and it did not cost the unmodeled key.
-	if cfg.Framework != "IDPF" {
-		t.Errorf("Expected framework to normalise to IDPF, got %q", cfg.Framework)
-	}
-	assertRawKeyValue(t, path, "customField", `"value"`)
-}
+// The in-package call site (RefreshVersion) is exercised directly below. The
+// ones in cmd/ share one shape — load, mutate, save — which
+// TestLoadMutateSave_... pins down at the package boundary, since reaching them
+// for real would mean standing up command plumbing to test a property that is
+// not theirs.
 
 func TestRefreshVersion_PreservesUnmodeledKeys(t *testing.T) {
 	// ARRANGE: a stale version, so the refresh writes.
@@ -544,7 +518,7 @@ func TestSaveCallSiteInventoryIsUnchanged(t *testing.T) {
 		"cmd/field.go":              1, // gh pmu field mutations
 		"cmd/config.go":             1, // resolveAndPersistView
 		"cmd/status.go":             1, // gh pmu status --update (saves the Config runStatus loaded, #917)
-		"internal/config/config.go": 2, // LoadFromDirectoryAndNormalize, RefreshVersion
+		"internal/config/config.go": 1, // RefreshVersion
 	}
 
 	got := findSaveCallSites(t, filepath.Join("..", ".."))
