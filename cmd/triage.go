@@ -287,7 +287,7 @@ func describeTriageActions(cmd *cobra.Command, cfg *config.Config, tc *config.Tr
 type triageQueryFilters struct {
 	state         string   // "open", "closed", or "all"; "open" when the query names none
 	stateSet      bool     // true when a whole state token set state (the last one wins)
-	labels       []string // positive label filters (label:X)
+	labels        []string // positive label filters (label:X)
 	negatedLabels []string // negative label filters (-label:X)
 	// search holds, in query order, the tokens sent as SearchFilters.Search:
 	// the -label:X tokens (SearchFilters has no field for them) and every
