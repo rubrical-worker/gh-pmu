@@ -1020,6 +1020,50 @@ func TestRunIntakeWithDeps_FilterByAssigneeAtMe(t *testing.T) {
 	}
 }
 
+// An --assignee value that cannot be resolved must abort intake with an error
+// naming the login, never fall through to the filter and report a false-clean
+// "nothing untracked" result (#895, #897).
+func TestRunIntakeWithDeps_UnresolvableAssigneeAborts(t *testing.T) {
+	const unknownLogin = "no-such-user"
+
+	for _, jsonMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("json=%v", jsonMode), func(t *testing.T) {
+			mock := newMockIntakeClient()
+			mock.unknown = map[string]bool{unknownLogin: true}
+			mock.repositoryIssues = []api.Issue{
+				{ID: "issue-1", Number: 1, Title: "Untracked", Assignees: []api.Actor{{Login: "bob"}}},
+			}
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+			}
+
+			cmd := newIntakeCommand()
+			var stdout bytes.Buffer
+			cmd.SetOut(&stdout)
+			cmd.SetErr(io.Discard)
+			opts := &intakeOptions{assignee: []string{unknownLogin}, json: jsonMode}
+
+			err := runIntakeWithDeps(cmd, opts, cfg, mock)
+			if err == nil {
+				t.Errorf("expected an error for unresolvable assignee %q, got nil", unknownLogin)
+			} else if !strings.Contains(err.Error(), unknownLogin) {
+				t.Errorf("error should name the login %q, got: %v", unknownLogin, err)
+			}
+			if strings.Contains(stdout.String(), "All issues are already tracked in the project") {
+				t.Errorf("must not report a false-clean result, got stdout:\n%s", stdout.String())
+			}
+			var empty struct {
+				Count  *int          `json:"count"`
+				Issues []interface{} `json:"issues"`
+			}
+			if json.Unmarshal(stdout.Bytes(), &empty) == nil && empty.Count != nil && *empty.Count == 0 {
+				t.Errorf("must not print an empty JSON result, got stdout:\n%s", stdout.String())
+			}
+		})
+	}
+}
+
 func TestRunIntakeWithDeps_AllIssuesTracked(t *testing.T) {
 	mock := newMockIntakeClient()
 	mock.projectItems = []api.ProjectItem{
