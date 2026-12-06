@@ -286,7 +286,7 @@ func describeTriageActions(cmd *cobra.Command, cfg *config.Config, tc *config.Tr
 // triageQueryFilters holds parsed query components for triage searches
 type triageQueryFilters struct {
 	state         string   // "open", "closed", or "all"; "open" when the query names none
-	stateSet      bool     // true when a whole state token set state (the last one wins)
+	stateSet      bool     // true when a state token (see triageStateToken) set state; the last one wins
 	labels        []string // positive label filters (label:X)
 	negatedLabels []string // negative label filters (-label:X)
 	// search holds, in query order, the tokens sent as SearchFilters.Search:
@@ -296,6 +296,9 @@ type triageQueryFilters struct {
 	// searchOnly is true when the query has a token only the Search API can
 	// evaluate, so no client-side filter can stand in for a failed search.
 	searchOnly bool
+	// unappliedRepo holds the query's repo: tokens. They are neither forwarded
+	// nor evaluated: the repositories searched are the configured ones.
+	unappliedRepo []string
 }
 
 // splitTriageQuery splits a query on whitespace, keeping a double-quoted
@@ -332,10 +335,37 @@ func isPlainTriageLabel(name string) bool {
 	return name != "" && !strings.ContainsAny(name, "\"\\,")
 }
 
+// triageStateToken returns the state a whole token names: is:/state: with
+// open, closed or all, in any letter case, and the negations -is:open (closed)
+// and -is:closed (open). SearchRepositoryIssues adds its own is:open or
+// is:closed from SearchFilters.State, so every such token is resolved here
+// and none is forwarded, where it would contradict the one the search adds.
+// "-is:all" and "-state:all" name no state ("all" is this command's own word,
+// not GitHub's) and are not state tokens.
+func triageStateToken(token string) (string, bool) {
+	switch strings.ToLower(token) {
+	case "is:open", "state:open", "-is:closed", "-state:closed":
+		return "open", true
+	case "is:closed", "state:closed", "-is:open", "-state:open":
+		return "closed", true
+	case "is:all", "state:all":
+		return "all", true
+	}
+	return "", false
+}
+
+// isTriageRepoToken reports whether a token is a repo: qualifier, negated or
+// not, in any letter case.
+func isTriageRepoToken(token string) bool {
+	lower := strings.ToLower(strings.TrimPrefix(token, "-"))
+	return strings.HasPrefix(lower, "repo:")
+}
+
 // parseTriageQuery splits a triage query into the parts this command
-// evaluates itself (state, label:X, -label:X) and the parts it hands to the
-// Search API. Each part is recognized as a whole token, never as a substring
-// of the query: "-is:closed" and "is:closedish" are not the state "closed".
+// evaluates itself (state, label:X, -label:X), the repo: qualifiers it does
+// not apply, and the parts it hands to the Search API. Each part is
+// recognized as a whole token, never as a substring of the query:
+// "is:closedish" and "author:is:all" are not states.
 func parseTriageQuery(query string) triageQueryFilters {
 	filters := triageQueryFilters{
 		state:         "open",
@@ -344,13 +374,16 @@ func parseTriageQuery(query string) triageQueryFilters {
 	}
 
 	for _, token := range splitTriageQuery(query) {
+		state, isState := triageStateToken(token)
 		switch {
-		case token == "is:open" || token == "state:open":
-			filters.state, filters.stateSet = "open", true
-		case token == "is:closed" || token == "state:closed":
-			filters.state, filters.stateSet = "closed", true
-		case token == "is:all":
-			filters.state, filters.stateSet = "all", true
+		case isState:
+			filters.state, filters.stateSet = state, true
+		case isTriageRepoToken(token):
+			// Not forwarded: the search adds repo:<owner>/<name> for each
+			// repository it searches, and GitHub reads two repo: qualifiers
+			// as "either", which would select issues from a repository
+			// outside the configured ones. searchIssuesForTriage reports it.
+			filters.unappliedRepo = append(filters.unappliedRepo, token)
 		case strings.HasPrefix(token, "-label:") && isPlainTriageLabel(strings.TrimPrefix(token, "-label:")):
 			filters.negatedLabels = append(filters.negatedLabels, strings.TrimPrefix(token, "-label:"))
 			filters.search = append(filters.search, token)
@@ -358,8 +391,18 @@ func parseTriageQuery(query string) triageQueryFilters {
 			filters.labels = append(filters.labels, strings.TrimPrefix(token, "label:"))
 		default:
 			// Everything else — another qualifier (assignee:, -has:, is:issue,
-			// repo:, ...) or free text — is not evaluated here. It goes to the
-			// Search API unchanged, and GitHub decides what it means.
+			// ...) or free text — is not evaluated here. It goes to the Search
+			// API unchanged, and GitHub decides what it means.
+			//
+			// That includes a qualifier GitHub does not act on. The default
+			// query init writes is "is:issue is:open -has:estimate"; checked
+			// live, read-only, on 2026-12-06 during the review of #1028,
+			// GitHub issue search (REST search/issues and GraphQL search)
+			// returned the same count, 35, for "is:issue is:open",
+			// "is:issue is:open -has:estimate" and "is:issue is:open
+			// has:estimate": it accepts has:estimate without error and
+			// ignores it, so forwarding it neither fails the search nor
+			// changes what that query selects.
 			filters.search = append(filters.search, token)
 			filters.searchOnly = true
 		}
@@ -381,6 +424,13 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 
 	// Parse query to extract filters
 	queryFilters := parseTriageQuery(query)
+
+	// A repo: qualifier does not choose the repositories; say so once, rather
+	// than drop it silently.
+	if len(queryFilters.unappliedRepo) > 0 {
+		fmt.Fprintf(os.Stderr, "Warning: query qualifier %s is not applied; searching %s (use --repo to target one repository)\n",
+			strings.Join(queryFilters.unappliedRepo, " "), strings.Join(repos, ", "))
+	}
 
 	var allIssues []api.Issue
 	// Track per-repo outcomes so a total failure is surfaced instead of silently

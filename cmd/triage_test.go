@@ -1105,6 +1105,13 @@ func TestSearchIssuesForTriage_UnevaluatedQueryPartsReachSearchUnchanged(t *test
 		wantLabels []string
 	}{
 		{
+			// Forwarding -has:estimate is safe: checked live, read-only, on
+			// 2026-12-06 during the review of #1028, GitHub issue search (REST
+			// search/issues and GraphQL search) returned the same count, 35,
+			// for "is:issue is:open", "is:issue is:open -has:estimate" and
+			// "is:issue is:open has:estimate". It accepts the qualifier
+			// without error and ignores it, so this query selects what it
+			// selected before it was forwarded.
 			name:       "the default query init writes",
 			query:      "is:issue is:open -has:estimate",
 			wantSearch: "is:issue -has:estimate",
@@ -1721,7 +1728,7 @@ func TestParseTriageQuery_StateIsReadFromWholeTokens(t *testing.T) {
 		wantState  string
 		wantSearch string
 	}{
-		{"negated closed is not closed", "-is:closed", "open", "-is:closed"},
+		{"negated closed is open, not closed", "-is:closed", "open", ""},
 		{"longer token starting with is:closed", "is:closedish", "open", "is:closedish"},
 		{"longer token starting with is:all", "is:allowed", "open", "is:allowed"},
 		{"state text inside another qualifier", "author:is:all", "open", "author:is:all"},
@@ -1748,6 +1755,93 @@ func TestParseTriageQuery_StateIsReadFromWholeTokens(t *testing.T) {
 	}
 }
 
+// SearchRepositoryIssues adds its own is:open / is:closed from
+// SearchFilters.State, so a state token that reached SearchFilters.Search as
+// well would contradict it ("is:open -is:open" matches nothing). Every
+// spelling of a state — negated, upper-case, state: — is resolved into State
+// and never forwarded.
+func TestSearchIssuesForTriage_StateTokensSetStateAndAreNotForwarded(t *testing.T) {
+	tests := []struct {
+		query      string
+		wantState  string
+		wantSearch string
+	}{
+		{"-is:open", "closed", ""},
+		{"-is:closed", "open", ""},
+		{"-state:open", "closed", ""},
+		{"-state:closed", "open", ""},
+		{"is:CLOSED", "closed", ""},
+		{"IS:Open", "open", ""},
+		{"State:Closed", "closed", ""},
+		{"state:all", "all", ""},
+		{"Is:All", "all", ""},
+		{"-is:open assignee:alice", "closed", "assignee:alice"},
+		{"is:open is:closed", "closed", ""}, // the last state token wins
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			mock := &mockTriageClient{}
+			cfg := &config.Config{Repositories: []string{"owner/repo"}}
+
+			if _, err := searchIssuesForTriage(mock, cfg, tt.query, ""); err != nil {
+				t.Fatalf("searchIssuesForTriage() error = %v", err)
+			}
+
+			if mock.lastSearchFilters.State != tt.wantState {
+				t.Errorf("query %q: SearchFilters.State = %q, want %q", tt.query, mock.lastSearchFilters.State, tt.wantState)
+			}
+			if mock.lastSearchFilters.Search != tt.wantSearch {
+				t.Errorf("query %q: SearchFilters.Search = %q, want %q", tt.query, mock.lastSearchFilters.Search, tt.wantSearch)
+			}
+		})
+	}
+}
+
+// SearchRepositoryIssues adds repo:<owner>/<name> for the repository being
+// searched, and GitHub reads two repo: qualifiers as "either". A repo: token
+// in the query is therefore not forwarded — the configured repositories are
+// the ones searched — and stderr says so instead of dropping it silently.
+func TestSearchIssuesForTriage_RepoQualifierIsNotForwardedAndIsReported(t *testing.T) {
+	for _, token := range []string{"repo:other/thing", "-repo:other/thing", "REPO:other/thing"} {
+		t.Run(token, func(t *testing.T) {
+			mock := &mockTriageClient{
+				issues: []api.Issue{{Number: 1, State: "OPEN", Labels: []api.Label{{Name: "bug"}}}},
+			}
+			cfg := &config.Config{Repositories: []string{"owner/one", "owner/two"}}
+
+			oldErr := os.Stderr
+			r, w, _ := os.Pipe()
+			os.Stderr = w
+			issues, err := searchIssuesForTriage(mock, cfg, "is:open "+token+" label:bug", "")
+			_ = w.Close()
+			os.Stderr = oldErr
+			var stderr bytes.Buffer
+			_, _ = io.Copy(&stderr, r)
+
+			if err != nil {
+				t.Fatalf("searchIssuesForTriage() error = %v", err)
+			}
+			if mock.lastSearchFilters.Search != "" {
+				t.Errorf("SearchFilters.Search = %q, want it empty: the repo: token must not be forwarded", mock.lastSearchFilters.Search)
+			}
+			if len(issues) != 2 {
+				t.Errorf("expected one issue from each of the two configured repositories, got %d", len(issues))
+			}
+
+			out := stderr.String()
+			for _, want := range []string{token, "not applied", "owner/one", "owner/two"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("stderr should contain %q, got %q", want, out)
+				}
+			}
+			if n := strings.Count(out, "not applied"); n != 1 {
+				t.Errorf("expected the repo: notice once, not once per repository; got %d in %q", n, out)
+			}
+		})
+	}
+}
+
 // The client-side check reads state from whole tokens too: "-is:closed" asks
 // for issues that are not closed, so an open issue matches.
 func TestMatchesTriageQuery_StateIsReadFromWholeTokens(t *testing.T) {
@@ -1764,6 +1858,10 @@ func TestMatchesTriageQuery_StateIsReadFromWholeTokens(t *testing.T) {
 		{"open issue, whole is:closed", "OPEN", "is:closed", false},
 		{"open issue, state:closed", "OPEN", "state:closed", false},
 		{"closed issue, is:all", "CLOSED", "is:all", true},
+		{"open issue, negated open", "OPEN", "-is:open", false},
+		{"closed issue, negated closed", "CLOSED", "-is:closed", false},
+		{"open issue, upper-case is:CLOSED", "OPEN", "is:CLOSED", false},
+		{"closed issue, state:all", "CLOSED", "state:all", true},
 	}
 
 	for _, tt := range tests {
