@@ -158,7 +158,9 @@ function ciPermissions() {
 // { workflow, jobs } from a workflow's text: the workflow-level block (null
 // when absent) and each job's block (null when the job declares none).
 function parsePermissions(text) {
-    const lines = text.split(/\r?\n/);
+    // Trailing comments (` # ...`) are dropped first, so a commented job key
+    // or permissions key reads the same as a bare one.
+    const lines = text.split(/\r?\n/).map((l) => l.replace(/\s+#.*$/, ''));
     const top = lines.findIndex((l) => /^permissions:/.test(l));
     const workflow = top === -1 ? null : permissionsBlock(lines, top, 2);
     const jobsAt = lines.findIndex((l) => l === 'jobs:');
@@ -208,5 +210,21 @@ test('a comment or blank line inside a permissions block does not hide a later w
     assert.deepStrictEqual({ workflow, jobs }, {
         workflow: { contents: 'read' },
         jobs: { lint: { contents: 'write' }, build: null },
+    });
+});
+
+test('a trailing comment on a job key or permissions key does not misattribute a grant', () => {
+    const { jobs } = parsePermissions([
+        'jobs:',
+        '  release:',
+        '    permissions:',
+        '      contents: write',
+        '  deploy: # publishes docs',
+        '    permissions: # needed to push the docs branch',
+        '      contents: write # push',
+    ].join('\n'));
+    assert.deepStrictEqual(jobs, {
+        release: { contents: 'write' },
+        deploy: { contents: 'write' },
     });
 });
