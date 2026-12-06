@@ -26,6 +26,40 @@ var (
 	testConfigDirOnce sync.Once
 )
 
+// ghBinary is the executable every gh subprocess runs. Tests point it at a
+// stand-in so no real gh is started.
+var ghBinary = "gh"
+
+// ghCommand builds a gh subprocess that acts as the same identity as the API
+// client SetupTestClient returns. When TEST_GH_TOKEN is set it is exported to
+// the subprocess as GH_TOKEN, overriding an inherited GH_TOKEN; without it the
+// subprocess inherits the environment unchanged. extraEnv is applied last, so
+// a GH_TOKEN the caller supplies there wins over TEST_GH_TOKEN.
+//
+// gh uses GH_TOKEN ahead of GITHUB_TOKEN and of stored credentials for
+// github.com and ghe.com subdomains (`gh help environment`); a GitHub
+// Enterprise Server host reads GH_ENTERPRISE_TOKEN instead, which this does
+// not set.
+func ghCommand(extraEnv map[string]string, args ...string) *exec.Cmd {
+	cmd := exec.Command(ghBinary, args...)
+
+	token := os.Getenv("TEST_GH_TOKEN")
+	if token == "" && len(extraEnv) == 0 {
+		return cmd
+	}
+
+	// For a repeated key the last entry wins, so the order is the precedence.
+	cmd.Env = os.Environ()
+	if token != "" {
+		cmd.Env = append(cmd.Env, "GH_TOKEN="+token)
+	}
+	for k, v := range extraEnv {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
+	}
+
+	return cmd
+}
+
 // getTestConfigDir finds the testdata/integration directory for test configs.
 // This ensures integration tests use the test config, not the repo root config.
 func getTestConfigDir() string {
@@ -150,7 +184,7 @@ func CreateTestIssue(t *testing.T, title string) (int, CleanupFunc) {
 	env := RequireTestEnv(t)
 
 	// Create issue using gh CLI
-	cmd := exec.Command("gh", "issue", "create",
+	cmd := ghCommand(nil, "issue", "create",
 		"--repo", fmt.Sprintf("%s/%s", env.RepoOwner, env.RepoName),
 		"--title", title,
 		"--body", "Test issue created by integration test. Will be deleted automatically.",
@@ -177,7 +211,7 @@ func DeleteTestIssue(t *testing.T, issueNum int) {
 
 	env := RequireTestEnv(t)
 
-	cmd := exec.Command("gh", "issue", "close",
+	cmd := ghCommand(nil, "issue", "close",
 		"--repo", fmt.Sprintf("%s/%s", env.RepoOwner, env.RepoName),
 		strconv.Itoa(issueNum),
 		"--reason", "not planned",
@@ -191,7 +225,7 @@ func DeleteTestIssue(t *testing.T, issueNum int) {
 
 	// Also try to delete the issue entirely (requires admin permissions)
 	// This is best-effort since not all test accounts have admin access
-	cmd = exec.Command("gh", "issue", "delete",
+	cmd = ghCommand(nil, "issue", "delete",
 		"--repo", fmt.Sprintf("%s/%s", env.RepoOwner, env.RepoName),
 		strconv.Itoa(issueNum),
 		"--yes",
@@ -247,7 +281,7 @@ func RunCommand(t *testing.T, args ...string) *CommandResult {
 	// Prepend "gh pmu" to the args
 	fullArgs := append([]string{"pmu"}, args...)
 
-	cmd := exec.Command("gh", fullArgs...)
+	cmd := ghCommand(nil, fullArgs...)
 
 	// Set working directory to test config dir so gh pmu uses test config
 	if testDir := getTestConfigDir(); testDir != "" {
@@ -282,17 +316,12 @@ func RunCommandWithEnv(t *testing.T, env map[string]string, args ...string) *Com
 
 	fullArgs := append([]string{"pmu"}, args...)
 
-	cmd := exec.Command("gh", fullArgs...)
+	// The current environment plus the custom variables, which win over it
+	cmd := ghCommand(env, fullArgs...)
 
 	// Set working directory to test config dir so gh pmu uses test config
 	if testDir := getTestConfigDir(); testDir != "" {
 		cmd.Dir = testDir
-	}
-
-	// Copy current environment and add custom variables
-	cmd.Env = os.Environ()
-	for k, v := range env {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
 	}
 
 	var stdout, stderr bytes.Buffer
