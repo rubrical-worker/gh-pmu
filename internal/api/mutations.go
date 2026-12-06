@@ -112,11 +112,23 @@ type ReopenIssueInput struct {
 	IssueID graphql.ID `json:"issueId"`
 }
 
-// UpdateIssueInput represents the input for updating an issue
+// UpdateIssueInput represents the input for updating an issue.
+//
+// Body and Title are pointers (#1030), as in ProjectV2FieldValue (#857): nil
+// means "not supplied" and is omitted, so a title update leaves the body alone;
+// a non-nil pointer always serializes, so an intentionally empty body is sent
+// as "". As value types with omitempty, an empty body was dropped and the
+// mutation changed nothing while reporting success.
+//
+// Checked: the vendored schema (testdata/graphql/schema.docs.graphql, input
+// UpdateIssueInput) declares `body: String` and `title: String`, both nullable,
+// so "" is a valid value distinct from an omitted member. Not verified in this
+// change: that the server clears the body on "" was not observed (no live
+// mutation was made); that is left to an e2e check.
 type UpdateIssueInput struct {
-	ID    graphql.ID     `json:"id"`
-	Body  graphql.String `json:"body,omitempty"`
-	Title graphql.String `json:"title,omitempty"`
+	ID    graphql.ID      `json:"id"`
+	Body  *graphql.String `json:"body,omitempty"`
+	Title *graphql.String `json:"title,omitempty"`
 }
 
 // AddIssueToProject adds an issue to a GitHub Project V2
@@ -1407,7 +1419,8 @@ func (c *Client) ReopenIssue(issueID string) error {
 	return nil
 }
 
-// UpdateIssueBody updates the body of an issue
+// UpdateIssueBody updates the body of an issue. An empty body is sent as ""
+// (a request to clear it; see UpdateIssueInput for what was checked).
 func (c *Client) UpdateIssueBody(issueID, body string) error {
 
 	var mutation struct {
@@ -1418,9 +1431,10 @@ func (c *Client) UpdateIssueBody(issueID, body string) error {
 		} `graphql:"updateIssue(input: $input)"`
 	}
 
+	bodyValue := graphql.String(body)
 	input := UpdateIssueInput{
 		ID:   graphql.ID(issueID),
-		Body: graphql.String(body),
+		Body: &bodyValue,
 	}
 
 	variables := map[string]interface{}{
@@ -1446,9 +1460,10 @@ func (c *Client) UpdateIssueTitle(issueID, title string) error {
 		} `graphql:"updateIssue(input: $input)"`
 	}
 
+	titleValue := graphql.String(title)
 	input := UpdateIssueInput{
 		ID:    graphql.ID(issueID),
-		Title: graphql.String(title),
+		Title: &titleValue,
 	}
 
 	variables := map[string]interface{}{
@@ -1852,7 +1867,10 @@ type DeleteLabelInput struct {
 	ID graphql.ID `json:"id"`
 }
 
-// UpdateLabel updates a label's properties in a repository
+// UpdateLabel updates a label's properties in a repository. newDescription is
+// the description the label should end up with: an empty string is sent as ""
+// (a request to clear it; see UpdateLabelInput for what was checked). An empty
+// newName or newColor is omitted from the input.
 func (c *Client) UpdateLabel(owner, repo, labelName, newName, newColor, newDescription string) error {
 	if newName != "" {
 		if err := validateLabelName(newName); err != nil {
@@ -1894,12 +1912,24 @@ func (c *Client) UpdateLabel(owner, repo, labelName, newName, newColor, newDescr
 	return nil
 }
 
-// UpdateLabelInput represents the input for updating a label
+// UpdateLabelInput represents the input for updating a label.
+//
+// Description deliberately has no omitempty (#1030): UpdateLabel's callers
+// always pass the description the label should end up with, so an empty one is
+// a request to clear it and must reach the wire as "". With omitempty it was
+// dropped from the input. Name and Color keep omitempty: an empty value for
+// either is never a valid label, so it means "not supplied".
+//
+// Checked: the vendored schema (testdata/graphql/schema.docs.graphql, input
+// UpdateLabelInput) declares `description: String`, nullable, so "" is a valid
+// value distinct from an omitted member. Not verified in this change: that the
+// server clears the description on "" was not observed (no live mutation was
+// made); that is left to an e2e check.
 type UpdateLabelInput struct {
 	ID          graphql.ID     `json:"id"`
 	Name        graphql.String `json:"name,omitempty"`
 	Color       graphql.String `json:"color,omitempty"`
-	Description graphql.String `json:"description,omitempty"`
+	Description graphql.String `json:"description"`
 }
 
 // FieldUpdate represents a single field update for batch operations

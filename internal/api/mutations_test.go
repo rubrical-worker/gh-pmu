@@ -1496,8 +1496,8 @@ func TestUpdateIssueBody_Success(t *testing.T) {
 			if input.ID.(string) != "issue-789" {
 				t.Errorf("Expected ID 'issue-789', got '%v'", input.ID)
 			}
-			if string(input.Body) != "updated body content" {
-				t.Errorf("Expected Body 'updated body content', got '%s'", input.Body)
+			if input.Body == nil || string(*input.Body) != "updated body content" {
+				t.Errorf("Expected Body 'updated body content', got %v", input.Body)
 			}
 			return nil
 		},
@@ -1548,8 +1548,8 @@ func TestUpdateIssueTitle_Success(t *testing.T) {
 			if input.ID.(string) != "issue-456" {
 				t.Errorf("Expected ID 'issue-456', got '%v'", input.ID)
 			}
-			if string(input.Title) != "updated title" {
-				t.Errorf("Expected Title 'updated title', got '%s'", input.Title)
+			if input.Title == nil || string(*input.Title) != "updated title" {
+				t.Errorf("Expected Title 'updated title', got %v", input.Title)
 			}
 			return nil
 		},
@@ -3642,6 +3642,75 @@ func TestSetTextField_EmptyValueSerializes(t *testing.T) {
 	}
 	if strings.Contains(got, `"value":{}`) {
 		t.Errorf("value object was dropped to empty (omitempty bug): %s", got)
+	}
+}
+
+// marshalCapturedInput returns the JSON the wire would carry for the "input"
+// variable of the one mutation fn sends, so `omitempty` is in effect.
+func marshalCapturedInput(t *testing.T, labelID string, fn func(c *Client) error) string {
+	t.Helper()
+	var captured map[string]interface{}
+	mock := &mockGraphQLClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name == "GetLabelID" {
+				reflect.ValueOf(query).Elem().FieldByName("Repository").
+					FieldByName("Label").FieldByName("ID").SetString(labelID)
+			}
+			return nil
+		},
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			captured = variables
+			return nil
+		},
+	}
+	if err := fn(NewClientWithGraphQL(mock)); err != nil {
+		t.Fatalf("mutation error = %v", err)
+	}
+	data, err := json.Marshal(captured["input"])
+	if err != nil {
+		t.Fatalf("marshal input: %v", err)
+	}
+	return string(data)
+}
+
+// An explicitly empty label description must reach the wire as "" (#1030):
+// `omitempty` on a value-typed Description dropped it from the input. This
+// asserts the serialized input only, not what the server does with it.
+func TestUpdateLabel_EmptyDescriptionSerializes(t *testing.T) {
+	got := marshalCapturedInput(t, "label-123", func(c *Client) error {
+		return c.UpdateLabel("owner", "repo", "bug", "bug", "ff0000", "")
+	})
+	if !strings.Contains(got, `"description":""`) {
+		t.Errorf("expected the empty description to serialize, got %s", got)
+	}
+}
+
+// An empty issue body must reach the wire as "" (#1030) rather than be dropped
+// by `omitempty`. This asserts the serialized input only, not what the server
+// does with it.
+func TestUpdateIssueBody_EmptyBodySerializes(t *testing.T) {
+	got := marshalCapturedInput(t, "", func(c *Client) error {
+		return c.UpdateIssueBody("issue-789", "")
+	})
+	if !strings.Contains(got, `"body":""`) {
+		t.Errorf("expected the empty body to serialize, got %s", got)
+	}
+}
+
+// Pointer members must not start emitting the member the caller did not set:
+// a body update carries no title, and a title update carries no body.
+func TestUpdateIssue_UnsetMemberOmitted(t *testing.T) {
+	body := marshalCapturedInput(t, "", func(c *Client) error {
+		return c.UpdateIssueBody("issue-789", "new body")
+	})
+	if body != `{"id":"issue-789","body":"new body"}` {
+		t.Errorf("body update should carry only id and body, got %s", body)
+	}
+	title := marshalCapturedInput(t, "", func(c *Client) error {
+		return c.UpdateIssueTitle("issue-789", "new title")
+	})
+	if title != `{"id":"issue-789","title":"new title"}` {
+		t.Errorf("title update should carry only id and title, got %s", title)
 	}
 }
 
