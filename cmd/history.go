@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -194,7 +196,6 @@ func runHistory(cmd *cobra.Command, args []string, opts *historyOptions) error {
 		if isSingleFile || opts.json {
 			commits[i].Insertions, commits[i].Deletions = getCommitStats(commits[i].Hash, paths)
 			commits[i].Body = getCommitBody(commits[i].Hash)
-			commits[i].Comments = getCommitComments(commits[i].Hash, repoOwner, repoName)
 		}
 
 		// Fetch file info for directory mode (or when --files flag is used)
@@ -203,29 +204,35 @@ func runHistory(cmd *cobra.Command, args []string, opts *historyOptions) error {
 		}
 	}
 
+	// Commit comments that fail to load are warned about here and reported in
+	// the result once the history is shown, as view does for an issue's.
+	var commentFailures partialFailures
+	if isSingleFile || opts.json {
+		loadCommitComments(commits, repoOwner, repoName, os.Stderr, &commentFailures)
+	}
+
 	// Generate target path string for display
 	targetPath := strings.Join(paths, ", ")
 
 	// Output based on format
-	if opts.json {
-		return outputHistoryJSON(commits)
-	}
-
-	if opts.browser {
-		return openHistoryInBrowser(commits, targetPath, repoOwner, repoName)
-	}
-
-	if opts.output {
-		return outputMarkdown(commits, targetPath, repoOwner, repoName)
-	}
-
-	// Default: styled screen output
-	if isSingleFile && !opts.compact {
+	var outErr error
+	switch {
+	case opts.json:
+		outErr = outputHistoryJSON(commits)
+	case opts.browser:
+		outErr = openHistoryInBrowser(commits, targetPath, repoOwner, repoName)
+	case opts.output:
+		outErr = outputMarkdown(commits, targetPath, repoOwner, repoName)
+	case isSingleFile && !opts.compact:
+		// Default: styled screen output
 		renderDetailedHistoryScreen(commits, targetPath)
-	} else {
+	default:
 		renderHistoryScreen(commits, targetPath, opts.files)
 	}
-	return nil
+	if outErr != nil {
+		return outErr
+	}
+	return commentFailures.err(fmt.Sprintf("showed %d commits", len(commits)))
 }
 
 // validateHistorySafety checks safety constraints
@@ -793,6 +800,7 @@ func getCommitBody(hash string) string {
 
 // commitCommentAPI represents a single commit comment from the GitHub REST API.
 type commitCommentAPI struct {
+	ID   int64 `json:"id"`
 	User struct {
 		Login string `json:"login"`
 	} `json:"user"`
@@ -805,43 +813,111 @@ type commitCommentFetcher interface {
 	Get(path string, response interface{}) error
 }
 
-// getCommitComments fetches GitHub comments on a commit via go-gh REST client.
-func getCommitComments(hash, owner, repo string) []CommitComment {
-	if owner == "" || repo == "" {
-		return nil
-	}
+// commitCommentsPerPage is the page size asked of the commit comments
+// endpoint, to keep the number of requests down. GitHub documents per_page as
+// "The number of results per page (max 100)", default 30, and page as "The
+// page number of the results to fetch", default 1, for "List commit comments"
+// (https://docs.github.com/en/rest/commits/comments). It is a request only:
+// fetchCommitComments does not rely on the server serving pages this large.
+const commitCommentsPerPage = 100
 
-	restClient, err := api.NewRESTClient()
+// commitCommentsMaxPages bounds the comments requests made for one commit:
+// 10,000 comments at the page size asked for. See fetchCommitComments for why
+// the loop needs a bound.
+const commitCommentsMaxPages = 100
+
+// newCommitCommentClient builds the REST client the comments requests go
+// through. Tests replace it.
+var newCommitCommentClient = func() (commitCommentFetcher, error) {
+	client, err := api.NewRESTClient()
 	if err != nil {
-		return nil
+		return nil, err
+	}
+	return client, nil
+}
+
+// loadCommitComments fills in the GitHub comments of each commit, through one
+// REST client built for the whole run. A request that fails leaves that commit
+// without comments, so it is reported rather than passed off as a commit
+// nobody commented on: a warning on warn and a step in failures. A client that
+// cannot be built is reported once, for every commit. Without a configured
+// repository there is nothing to ask.
+func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer, failures *partialFailures) {
+	if owner == "" || repo == "" || len(commits) == 0 {
+		return
 	}
 
-	return fetchCommitComments(restClient, hash, owner, repo)
+	client, err := newCommitCommentClient()
+	if err != nil {
+		fmt.Fprintf(warn, "Warning: failed to fetch commit comments: could not create REST client: %v\n", err)
+		failures.add("create REST client for commit comments", err)
+		return
+	}
+
+	for i := range commits {
+		comments, err := fetchCommitComments(client, commits[i].Hash, owner, repo)
+		if err != nil {
+			fmt.Fprintf(warn, "Warning: failed to fetch comments for commit %s: %v\n", commits[i].Hash, err)
+			failures.add(fmt.Sprintf("fetch comments for commit %s", commits[i].Hash), err)
+			continue
+		}
+		commits[i].Comments = comments
+	}
 }
 
 // fetchCommitComments is the testable implementation that uses a commitCommentFetcher.
-func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) []CommitComment {
-	endpoint := fmt.Sprintf("repos/%s/%s/commits/%s/comments", owner, repo, hash)
-
-	var apiComments []commitCommentAPI
-	if err := client.Get(endpoint, &apiComments); err != nil {
-		return nil
-	}
-
+// It requests the comments a page at a time until a page comes back empty, so
+// a commit with more comments than one page holds returns all of them however
+// many the server puts on a page, at the cost of one extra request per commit.
+//
+// The empty page is observed convention, not documented contract. GitHub's
+// documented end-of-results signal is a link response header that no longer
+// carries rel="next"
+// (https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api),
+// and that page does not say what a page past the end returns.
+// commitCommentFetcher.Get does not expose headers, so the loop cannot read
+// the documented signal. It is bounded instead, so a server that breaks the
+// convention gets an error rather than an endless run: a page identical to the
+// one before it means the page parameter was ignored, and
+// commitCommentsMaxPages non-empty pages means the comments never ended.
+//
+// A page that fails, and either bound, returns the error and no comments: a
+// partial list would read as the whole of it.
+func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) ([]CommitComment, error) {
 	var comments []CommitComment
-	for _, c := range apiComments {
-		date, parseErr := time.Parse(time.RFC3339, c.CreatedAt)
-		if parseErr != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to parse comment date %q: %v\n", c.CreatedAt, parseErr)
+	var previous []commitCommentAPI
+	for page := 1; page <= commitCommentsMaxPages; page++ {
+		endpoint := fmt.Sprintf("repos/%s/%s/commits/%s/comments?per_page=%d&page=%d",
+			owner, repo, hash, commitCommentsPerPage, page)
+
+		var apiComments []commitCommentAPI
+		if err := client.Get(endpoint, &apiComments); err != nil {
+			return nil, err
 		}
-		comments = append(comments, CommitComment{
-			Author: c.User.Login,
-			Body:   c.Body,
-			Date:   date,
-		})
+
+		if len(apiComments) == 0 {
+			return comments, nil
+		}
+		if reflect.DeepEqual(apiComments, previous) {
+			return nil, fmt.Errorf("page %d of the comments is identical to page %d: the server ignored the page parameter",
+				page, page-1)
+		}
+		previous = apiComments
+
+		for _, c := range apiComments {
+			date, parseErr := time.Parse(time.RFC3339, c.CreatedAt)
+			if parseErr != nil {
+				fmt.Fprintf(os.Stderr, "Warning: failed to parse comment date %q: %v\n", c.CreatedAt, parseErr)
+			}
+			comments = append(comments, CommitComment{
+				Author: c.User.Login,
+				Body:   c.Body,
+				Date:   date,
+			})
+		}
 	}
 
-	return comments
+	return nil, fmt.Errorf("the comments did not end within %d pages; not returning a partial list", commitCommentsMaxPages)
 }
 
 // getCommitFiles returns the list of files changed in a commit, filtered by paths
