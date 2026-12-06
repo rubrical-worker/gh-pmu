@@ -194,7 +194,7 @@ func TestConfigVerify_ResolvedViewDoesNotReportDrift(t *testing.T) {
 	}
 
 	// ACT: plain verify, with the resolved view now differing from HEAD
-	result := runPMU(t, cfg.Dir, "config", "verify", "--fix")
+	result := runPMU(t, cfg.Dir, "config", "verify")
 
 	// ASSERT: the resolved view is invisible to the drift check, and nothing
 	// else drifts either. Save writes only keys the config actually sets since
