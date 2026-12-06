@@ -62,6 +62,141 @@ func TestRefreshConfigVersionInDir_StaleVersion_UpdatesStoredChecksum(t *testing
 	}
 }
 
+// seedMismatchedChecksum writes a stale-version config in dir, stores its
+// checksum, then edits the config so the stored checksum no longer matches it.
+// It returns the config path and the stored checksum.
+func seedMismatchedChecksum(t *testing.T, dir string) (string, string) {
+	t.Helper()
+	cfg := baseConfig()
+	cfg.Version = "1.1.0"
+	path := writeTestConfig(t, dir, cfg)
+	if err := integrity.UpdateChecksumForConfig(path); err != nil {
+		t.Fatalf("Failed to seed checksum: %v", err)
+	}
+	stored, err := integrity.LoadChecksum(dir)
+	if err != nil {
+		t.Fatalf("Failed to load seeded checksum: %v", err)
+	}
+
+	cfg.Project.Owner = "edited-after-checksum"
+	writeTestConfig(t, dir, cfg)
+	edited, err := integrity.ComputeChecksum(path)
+	if err != nil {
+		t.Fatalf("Failed to compute edited config checksum: %v", err)
+	}
+	if edited == stored {
+		t.Fatal("Test setup: the edit did not change the config's checksum")
+	}
+	return path, stored
+}
+
+// The stored checksum follows the version stamp only when it matched the config
+// before the stamp. Recomputing it over content that already mismatched would
+// erase the mismatch (#1037).
+func TestRefreshConfigVersionInDir_PreExistingMismatch_LeavesStoredChecksum(t *testing.T) {
+	dir := t.TempDir()
+	_, stored := seedMismatchedChecksum(t, dir)
+
+	var buf bytes.Buffer
+	refreshConfigVersionInDir(dir, "1.5.3", &buf)
+
+	got, err := integrity.LoadChecksum(dir)
+	if err != nil {
+		t.Fatalf("Failed to load stored checksum: %v", err)
+	}
+	if got != stored {
+		t.Errorf("Stored checksum rewritten over a pre-existing mismatch: got %q, want the seeded %q", got, stored)
+	}
+}
+
+// A mismatch that predates the upgrade is still what config verify reports
+// after the new version is stamped (#1037).
+func TestRefreshConfigVersionInDir_PreExistingMismatch_ConfigVerifyStillReportsIt(t *testing.T) {
+	dir := t.TempDir()
+	path, stored := seedMismatchedChecksum(t, dir)
+
+	var buf bytes.Buffer
+	refreshConfigVersionInDir(dir, "1.5.3", &buf)
+
+	reloaded, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Failed to reload config: %v", err)
+	}
+	if reloaded.Version != "1.5.3" {
+		t.Fatalf("Test setup: expected the version stamped to '1.5.3', got %q", reloaded.Version)
+	}
+
+	stdout, stderr, err := runVerifyIn(t, dir)
+	if err != nil {
+		t.Fatalf("config verify failed: %v (stderr: %s)", err, stderr)
+	}
+	want := "Checksum: MISMATCH (stored: " + stored + ")"
+	if !strings.Contains(stdout, want) {
+		t.Errorf("Expected config verify to report %q after the version stamp, got:\n%s", want, stdout)
+	}
+}
+
+// The skipped update is said, not silent: the user learns the stored checksum
+// was left alone and why.
+func TestRefreshConfigVersionInDir_PreExistingMismatch_WarnsChecksumLeftUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	seedMismatchedChecksum(t, dir)
+
+	var buf bytes.Buffer
+	refreshConfigVersionInDir(dir, "1.5.3", &buf)
+
+	if !strings.Contains(buf.String(), "Warning: stored checksum did not match the config before the version refresh") {
+		t.Errorf("Expected a warning that the stored checksum was left unchanged, got: %q", buf.String())
+	}
+}
+
+// A stored checksum that cannot be read was never shown to match, so the stamp
+// does not replace it and says so. A directory at the checksum path makes the
+// read fail on every platform.
+func TestRefreshConfigVersionInDir_UnreadableChecksum_WarnsAndLeavesIt(t *testing.T) {
+	dir := t.TempDir()
+	cfg := baseConfig()
+	cfg.Version = "1.1.0"
+	writeTestConfig(t, dir, cfg)
+	checksumPath := filepath.Join(dir, integrity.ChecksumFileName)
+	if err := os.Mkdir(checksumPath, 0755); err != nil {
+		t.Fatalf("Failed to create checksum directory: %v", err)
+	}
+
+	var buf bytes.Buffer
+	refreshConfigVersionInDir(dir, "1.5.3", &buf)
+
+	if !strings.Contains(buf.String(), "Warning: could not compare the config with its stored checksum") {
+		t.Errorf("Expected a warning that the comparison could not be made, got: %q", buf.String())
+	}
+	if info, err := os.Stat(checksumPath); err != nil || !info.IsDir() {
+		t.Errorf("Expected the unreadable checksum path left as it was, stat err: %v", err)
+	}
+}
+
+// An empty checksum file is no stored checksum (config verify reads it so), and
+// the stamp does not fill it in.
+func TestRefreshConfigVersionInDir_EmptyChecksumFile_StaysEmpty(t *testing.T) {
+	dir := t.TempDir()
+	cfg := baseConfig()
+	cfg.Version = "1.1.0"
+	writeTestConfig(t, dir, cfg)
+	if err := os.WriteFile(filepath.Join(dir, integrity.ChecksumFileName), nil, 0600); err != nil {
+		t.Fatalf("Failed to write empty checksum file: %v", err)
+	}
+
+	var buf bytes.Buffer
+	refreshConfigVersionInDir(dir, "1.5.3", &buf)
+
+	got, err := integrity.LoadChecksum(dir)
+	if err != nil {
+		t.Fatalf("Failed to load stored checksum: %v", err)
+	}
+	if got != "" {
+		t.Errorf("Expected the empty checksum file left empty, got %q", got)
+	}
+}
+
 // A project that never stored a checksum must not gain one as a side effect of
 // running an ordinary command.
 func TestRefreshConfigVersionInDir_NoChecksumFile_CreatesNone(t *testing.T) {

@@ -217,6 +217,11 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 		return
 	}
 
+	// Read before the stamp rewrites the file: afterwards the pre-stamp content
+	// is gone and a mismatch that was already there cannot be told from the one
+	// the stamp causes (#1037).
+	checksumState := preStampChecksumState(dir)
+
 	wrote, err := config.RefreshVersion(dir, currentVersion)
 	if err != nil {
 		fmt.Fprintf(w, "Warning: config version refresh failed: %v\n", err)
@@ -245,13 +250,58 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 
 	// Keep an existing stored checksum in step with the rewritten file, or
 	// config verify reports a MISMATCH after an upgrade (#972). A project with
-	// no checksum file does not gain one from an ordinary command.
+	// no checksum file does not gain one from an ordinary command, and a
+	// checksum that did not match the config before the stamp is left as it
+	// was: recomputing it would vouch for content nobody verified and hide the
+	// mismatch from config verify (#1037).
+	switch checksumState {
+	case checksumMatched:
+		if err := integrity.UpdateChecksumForConfig(filepath.Join(dir, config.ConfigFileName)); err != nil {
+			fmt.Fprintf(w, "Warning: could not update checksum: %v\n", err)
+		}
+	case checksumMismatched:
+		fmt.Fprintln(w, "Warning: stored checksum did not match the config before the version refresh; left unchanged — run 'gh pmu config verify' to review.")
+	case checksumUnknown:
+		fmt.Fprintln(w, "Warning: could not compare the config with its stored checksum before the version refresh; checksum left unchanged — run 'gh pmu config verify' to review.")
+	}
+}
+
+// preStampChecksum is how the stored checksum stood against the config before
+// the version stamp rewrote it.
+type preStampChecksum int
+
+const (
+	// checksumAbsent: no checksum is stored, so there is none to keep in step.
+	checksumAbsent preStampChecksum = iota
+	// checksumMatched: the stored checksum matched the pre-stamp config.
+	checksumMatched
+	// checksumMismatched: the stored checksum already differed from the config.
+	checksumMismatched
+	// checksumUnknown: the comparison could not be made (a read failed).
+	checksumUnknown
+)
+
+// preStampChecksumState compares the config in dir with its stored checksum.
+// An empty checksum file reads as absent, as config verify reads it.
+func preStampChecksumState(dir string) preStampChecksum {
 	if _, err := os.Stat(filepath.Join(dir, integrity.ChecksumFileName)); err != nil {
-		return
+		return checksumAbsent
 	}
-	if err := integrity.UpdateChecksumForConfig(filepath.Join(dir, config.ConfigFileName)); err != nil {
-		fmt.Fprintf(w, "Warning: could not update checksum: %v\n", err)
+	stored, err := integrity.LoadChecksum(dir)
+	if err != nil {
+		return checksumUnknown
 	}
+	if stored == "" {
+		return checksumAbsent
+	}
+	current, err := integrity.ComputeChecksum(filepath.Join(dir, config.ConfigFileName))
+	if err != nil {
+		return checksumUnknown
+	}
+	if current != stored {
+		return checksumMismatched
+	}
+	return checksumMatched
 }
 
 // checkAcceptance verifies terms have been accepted before running commands.
