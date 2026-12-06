@@ -1224,7 +1224,7 @@ func (c *Client) getMilestoneID(owner, repo, milestone string) (string, error) {
 		}
 		next, err := nextCursor(cursor, page.EndCursor)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("failed to get milestones: %w", err)
 		}
 		cursor = next
 		variables["cursor"] = graphql.String(*next)
@@ -1520,7 +1520,7 @@ func (c *Client) GetProjectItemID(projectID, issueID string) (string, error) {
 		}
 		next, err := nextGraphQLCursor(cursor, query.Node.ProjectV2.Items.PageInfo.EndCursor)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("failed to get project items: %w", err)
 		}
 		cursor = next
 	}

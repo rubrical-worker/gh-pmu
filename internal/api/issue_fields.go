@@ -230,7 +230,7 @@ func (c *Client) fetchOrgIssueFields(orgLogin string) ([]orgIssueField, error) {
 		}
 		next, err := nextCursor(cursor, query.Organization.IssueFields.PageInfo.EndCursor)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to query organization.issueFields for %q: %w", orgLogin, err)
 		}
 		cursor = next
 	}

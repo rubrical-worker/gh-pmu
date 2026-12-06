@@ -3150,6 +3150,10 @@ func TestGetMilestoneID_StalledCursorReturnsError(t *testing.T) {
 			if !errors.Is(err, errPaginationStalled) {
 				t.Fatalf("expected errPaginationStalled, got %v", err)
 			}
+			// #1022: the stall error names the operation, like a fetch error.
+			if want := "failed to get milestones"; !strings.Contains(err.Error(), want) {
+				t.Errorf("stall error lacks context %q: %v", want, err)
+			}
 			var notFound *milestoneNotFoundError
 			if errors.As(err, &notFound) {
 				t.Error("a stalled connection must not be reported as a missing milestone")
@@ -3413,6 +3417,10 @@ func TestGetProjectItemID_UnchangedCursorReturnsError(t *testing.T) {
 	_, err := client.GetProjectItemID("proj-123", "issue-BBB")
 	if !errors.Is(err, errPaginationStalled) {
 		t.Fatalf("Expected errPaginationStalled, got %v", err)
+	}
+	// #1022: the stall error names the operation, like a fetch error.
+	if want := "failed to get project items"; !strings.Contains(err.Error(), want) {
+		t.Errorf("stall error lacks context %q: %v", want, err)
 	}
 	if callCount != 2 {
 		t.Errorf("Expected the loop to stop on the second page, got %d calls", callCount)
