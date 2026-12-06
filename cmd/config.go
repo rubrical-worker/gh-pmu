@@ -214,6 +214,12 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 		writeMissingStatusAlert(cmd.ErrOrStderr(), missing)
 	}
 
+	// Default field options (#958), the same kind of offline advisory: it
+	// names the remedy and never affects the exit code, strict mode included.
+	if advisories := missingDefaultOptions(localContent); len(advisories) > 0 {
+		writeMissingDefaultOptionsAlert(cmd.ErrOrStderr(), advisories)
+	}
+
 	// Strict mode check — decided from HEAD-or-local so removing the strict key
 	// locally cannot disable enforcement while HEAD still declares it.
 	if (result.Drifted || hasCriticalDrift) && isStrictModeEither(localContent, committedContent) {
@@ -221,6 +227,23 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 	}
 
 	return nil
+}
+
+// configFixClient is the API surface `config verify --fix` uses (#958).
+type configFixClient interface {
+	GetProject(owner string, number int) (*api.Project, error)
+	GetProjectFields(projectID string) ([]api.ProjectField, error)
+	UpdateProjectFieldOptions(fieldID string, options []api.FieldOptionUpdate) ([]api.FieldOption, error)
+}
+
+// newConfigFixClient builds the --fix client. Only --fix calls it, so a plain
+// verify stays offline and unauthenticated; tests replace it with a fake.
+var newConfigFixClient = func() (configFixClient, error) {
+	client, err := api.NewClient()
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
 }
 
 // backlogViewResolver is the slice of the API client that view resolution
@@ -380,6 +403,136 @@ func missingRequiredStatusValues(content []byte) []string {
 		}
 	}
 	return missing
+}
+
+// Advisory ids and remedies for missing default field options (#958).
+const (
+	advisoryMissingDefaultOption = "missing-default-option"
+	remedyConfigVerifyFix        = "gh pmu config verify --fix"
+	remedyOrgSettings            = "manage the field's options in the organization settings"
+)
+
+// defaultOptionAdvisory reports default options a field's aliases lack. It is
+// also the shape of one advisories[] entry in `config verify --json`.
+type defaultOptionAdvisory struct {
+	ID         string   `json:"id"`
+	Field      string   `json:"field"`
+	Missing    []string `json:"missing"`
+	Repairable bool     `json:"repairable"`
+	Remedy     string   `json:"remedy"`
+}
+
+// missingDefaultOptions reports each default Priority option (embedded
+// create_if_missing) with no case-insensitive match among the config's
+// fields.priority.values, in template order. It reads the config's contents
+// only, so it needs no network and fires on every run until the config is
+// repaired — unlike a version-based trigger, which RefreshVersion consumes on
+// the first command after an upgrade.
+//
+// A config with no fields.priority mapping reports nothing: init creates the
+// field. When the cached Priority metadata has kind ISSUE_FIELD the advisory
+// is not repairable: an organization issue field's options are managed in
+// organization settings, not through the project field. Unparseable content
+// reports nothing; verify's drift checks already cover a broken file.
+func missingDefaultOptions(content []byte) []defaultOptionAdvisory {
+	var cfg struct {
+		Fields map[string]struct {
+			Field  string            `json:"field"`
+			Values map[string]string `json:"values"`
+		} `json:"fields"`
+		Metadata struct {
+			Fields []struct {
+				Name string `json:"name"`
+				Kind string `json:"kind"`
+			} `json:"fields"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(content, &cfg); err != nil {
+		return nil
+	}
+	mapping, ok := cfg.Fields["priority"]
+	if !ok {
+		return nil
+	}
+	defs, err := defaults.Load()
+	if err != nil {
+		return nil
+	}
+
+	fieldName := mapping.Field
+	if fieldName == "" {
+		fieldName = "Priority"
+	}
+	present := map[string]bool{}
+	for _, value := range mapping.Values {
+		present[strings.ToLower(value)] = true
+	}
+
+	var missing []string
+	for _, def := range defs.Fields.CreateIfMissing {
+		if def.Name != "Priority" {
+			continue
+		}
+		for _, name := range def.Options {
+			if !present[strings.ToLower(name)] {
+				missing = append(missing, name)
+			}
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+
+	advisory := defaultOptionAdvisory{
+		ID:         advisoryMissingDefaultOption,
+		Field:      fieldName,
+		Missing:    missing,
+		Repairable: true,
+		Remedy:     remedyConfigVerifyFix,
+	}
+	for _, f := range cfg.Metadata.Fields {
+		if strings.EqualFold(f.Name, fieldName) && f.Kind == api.FieldKindIssueField {
+			advisory.Repairable = false
+			advisory.Remedy = remedyOrgSettings
+		}
+	}
+	return []defaultOptionAdvisory{advisory}
+}
+
+// writeMissingDefaultOptionsAlert writes a boxed advisory naming each missing
+// default option and its remedy. Same box as writeMissingStatusAlert.
+func writeMissingDefaultOptionsAlert(w io.Writer, advisories []defaultOptionAdvisory) {
+	const width = 63
+	border := strings.Repeat("─", width)
+	row := func(text string) {
+		padding := width + 2 - len([]rune(text))
+		if padding < 1 {
+			padding = 1
+		}
+		fmt.Fprintf(w, "│%s%s│\n", text, strings.Repeat(" ", padding))
+	}
+
+	fmt.Fprintf(w, "\n┌─%s─┐\n", border)
+	row("  ⚠ DEFAULT FIELD OPTIONS MISSING")
+	fmt.Fprintf(w, "├─%s─┤\n", border)
+	row("")
+	row("  .gh-pmu.json has no alias for these default options:")
+	row("")
+	for _, a := range advisories {
+		row(fmt.Sprintf("    • %s: %s", a.Field, strings.Join(a.Missing, ", ")))
+	}
+	row("")
+	for _, a := range advisories {
+		if a.Repairable {
+			row("  Add them to the project board and refresh the aliases with:")
+			row("    " + remedyConfigVerifyFix)
+		} else {
+			row(fmt.Sprintf("  %s is an organization issue field: its options are", a.Field))
+			row("  managed in organization settings, not by gh pmu.")
+		}
+	}
+	row("")
+	fmt.Fprintf(w, "└─%s─┘\n", border)
 }
 
 // writeMissingStatusAlert writes a boxed warning naming each missing required

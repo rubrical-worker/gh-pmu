@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -733,5 +734,135 @@ func TestConfigVerify_Remote_CriticalAlert_CapturedOnStderr(t *testing.T) {
 	}
 	if !containsStr(errOutput, "project.owner") {
 		t.Errorf("Expected 'project.owner' in remote alert on stderr, got: %q", errOutput)
+	}
+}
+
+// ============================================================================
+// Missing default field options (#958)
+// ============================================================================
+
+// p0ToP2Values is a Priority alias map without P3, as written before v1.8.0.
+const p0ToP2Values = `{"p0":"P0","p1":"P1","p2":"P2"}`
+
+// priorityConfig builds a committed-config body whose fields.priority.values is
+// values and whose metadata carries metadataJSON (empty for none).
+func priorityConfig(values, metadataJSON, extra string) string {
+	body := `{"project":{"owner":"test","number":1},"repositories":["test/repo"]` + extra
+	if values != "" {
+		body += `,"fields":{"priority":{"field":"Priority","values":` + values + `}}`
+	}
+	if metadataJSON != "" {
+		body += `,"metadata":` + metadataJSON
+	}
+	return body + "}"
+}
+
+func TestMissingDefaultOptions(t *testing.T) {
+	issueFieldMeta := `{"project":{"id":"PVT_1"},"fields":[{"name":"Priority","id":"PVTSSF_pri","data_type":"SINGLE_SELECT","kind":"ISSUE_FIELD","issue_field_id":"IFSS_pri"}]}`
+	projectFieldMeta := `{"project":{"id":"PVT_1"},"fields":[{"name":"Priority","id":"PVTSSF_pri","data_type":"SINGLE_SELECT","kind":"PROJECT_FIELD"}]}`
+	cases := []struct {
+		name           string
+		content        string
+		wantMissing    []string
+		wantRepairable bool
+	}{
+		{"P3 missing", priorityConfig(p0ToP2Values, "", ""), []string{"P3"}, true},
+		{"P3 missing, project field metadata", priorityConfig(p0ToP2Values, projectFieldMeta, ""), []string{"P3"}, true},
+		{"P3 present", priorityConfig(`{"p0":"P0","p1":"P1","p2":"P2","p3":"P3"}`, "", ""), nil, false},
+		{"lowercase p3 counts as present", priorityConfig(`{"p0":"P0","p1":"P1","p2":"P2","p3":"p3"}`, "", ""), nil, false},
+		{"Priority is an org issue field", priorityConfig(p0ToP2Values, issueFieldMeta, ""), []string{"P3"}, false},
+		{"no Priority field", priorityConfig("", "", ""), nil, false},
+		{"unparseable content", "{not json", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := missingDefaultOptions([]byte(tc.content))
+			if len(tc.wantMissing) == 0 {
+				if len(got) != 0 {
+					t.Fatalf("expected no advisory, got %+v", got)
+				}
+				return
+			}
+			if len(got) != 1 {
+				t.Fatalf("expected one advisory, got %+v", got)
+			}
+			a := got[0]
+			if a.ID != "missing-default-option" || a.Field != "Priority" {
+				t.Errorf("advisory id/field = %q/%q, want missing-default-option/Priority", a.ID, a.Field)
+			}
+			if strings.Join(a.Missing, ",") != strings.Join(tc.wantMissing, ",") {
+				t.Errorf("missing = %v, want %v", a.Missing, tc.wantMissing)
+			}
+			if a.Repairable != tc.wantRepairable {
+				t.Errorf("repairable = %v, want %v", a.Repairable, tc.wantRepairable)
+			}
+			if a.Remedy == "" {
+				t.Error("an advisory must name its remedy")
+			}
+		})
+	}
+}
+
+// failOnFixClient swaps the --fix client factory for one that fails the test,
+// proving a plain verify makes no API call.
+func failOnFixClient(t *testing.T) {
+	t.Helper()
+	prev := newConfigFixClient
+	newConfigFixClient = func() (configFixClient, error) {
+		t.Error("plain config verify must not construct an API client")
+		return nil, errors.New("no client")
+	}
+	t.Cleanup(func() { newConfigFixClient = prev })
+}
+
+func TestConfigVerify_MissingDefaultOption_Advisory(t *testing.T) {
+	failOnFixClient(t)
+	for _, strict := range []bool{false, true} {
+		extra := ""
+		if strict {
+			extra = `,"configIntegrity":"strict"`
+		}
+		t.Run(fmt.Sprintf("strict=%v", strict), func(t *testing.T) {
+			stdout, stderr, err := runVerifyOnCommittedConfig(t, priorityConfig(p0ToP2Values, "", extra))
+			if err != nil {
+				t.Fatalf("the advisory never changes the exit code; got: %v", err)
+			}
+			if !strings.Contains(stderr, "┌") || !strings.Contains(stderr, "DEFAULT FIELD OPTIONS MISSING") {
+				t.Errorf("expected a boxed advisory on stderr, got: %s", stderr)
+			}
+			for _, want := range []string{"Priority: P3", "gh pmu config verify --fix"} {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("advisory should mention %q, got: %s", want, stderr)
+				}
+			}
+			if strings.Contains(stdout, "DEFAULT FIELD OPTIONS MISSING") {
+				t.Error("the advisory belongs on stderr, not stdout")
+			}
+		})
+	}
+}
+
+func TestConfigVerify_MissingDefaultOption_OrgIssueField_NamesOrgSettings(t *testing.T) {
+	failOnFixClient(t)
+	meta := `{"project":{"id":"PVT_1"},"fields":[{"name":"Priority","id":"PVTSSF_pri","data_type":"SINGLE_SELECT","kind":"ISSUE_FIELD","issue_field_id":"IFSS_pri"}]}`
+	_, stderr, err := runVerifyOnCommittedConfig(t, priorityConfig(p0ToP2Values, meta, ""))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(stderr, "organization settings") {
+		t.Errorf("an org issue field's options are managed in organization settings; got: %s", stderr)
+	}
+	if strings.Contains(stderr, "config verify --fix") {
+		t.Errorf("--fix cannot repair an org issue field and must not be suggested; got: %s", stderr)
+	}
+}
+
+func TestConfigVerify_DefaultOptionsPresent_NoAdvisory(t *testing.T) {
+	_, stderr, err := runVerifyOnCommittedConfig(t, priorityConfig(`{"p0":"P0","p1":"P1","p2":"P2","p3":"P3"}`, "", ""))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(stderr, "DEFAULT FIELD OPTIONS MISSING") {
+		t.Errorf("no advisory expected when every default option is present; got: %s", stderr)
 	}
 }
