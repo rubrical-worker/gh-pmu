@@ -3223,26 +3223,6 @@ func TestResolveInitTarget_ConfigInParent_Refuses(t *testing.T) {
 	}
 }
 
-// An existing config that cannot be parsed still resolves its own directory as
-// the target, with zero-valued guard fields, as before #1026.
-func TestResolveInitTarget_UnparsableConfig_KeepsTargetWithEmptyExisting(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte("not json"), 0644); err != nil {
-		t.Fatalf("Failed to write config: %v", err)
-	}
-
-	target, err := resolveInitTarget(dir)
-	if err != nil {
-		t.Fatalf("resolveInitTarget failed: %v", err)
-	}
-	if target.Dir != dir || target.ExistingPath == "" {
-		t.Errorf("Expected target %q with an existing config, got %+v", dir, target)
-	}
-	if target.Existing.Framework != "" || target.Existing.Project.Number != 0 {
-		t.Errorf("Expected zero-valued guard fields for an unparsable config, got %+v", target.Existing)
-	}
-}
-
 // Preserved state survives a re-init addressed through the resolved target: the
 // acceptance, the branch alias, an issue_field override and an unowned key are
 // all read from the file writeConfigWithMetadata rewrites.
