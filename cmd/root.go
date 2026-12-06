@@ -226,7 +226,9 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 	// reads the file's contents, so `config verify` keeps reporting the gap
 	// after this one-time stamp is gone (#958). An unrepairable gap (an org
 	// issue field) is left to that advisory: --fix cannot help with it.
-	if content, err := os.ReadFile(filepath.Join(dir, config.ConfigFileName)); err == nil {
+	if content, err := os.ReadFile(filepath.Join(dir, config.ConfigFileName)); err != nil {
+		fmt.Fprintf(w, "Warning: could not check the config for missing default field options: %v\n", err)
+	} else {
 		for _, a := range missingDefaultOptions(content) {
 			if a.Repairable {
 				fmt.Fprintf(w, "Note: %s lacks default option(s) %s; run '%s' to add them.\n",
