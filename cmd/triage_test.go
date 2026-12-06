@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1233,6 +1234,160 @@ func TestSearchIssuesForTriage_SearchErrorWithUnevaluatedPartDoesNotFallBackToLi
 	}
 }
 
+// captureTriageStderr runs fn with os.Stderr redirected and returns what it
+// wrote there.
+func captureTriageStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	oldErr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error = %v", err)
+	}
+	os.Stderr = w
+	defer func() { os.Stderr = oldErr }()
+	fn()
+	_ = w.Close()
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	return buf.String()
+}
+
+// #1029: the repository listing returns issues without their labels, so it
+// cannot evaluate -label:X — every listed issue would pass the filter. When
+// the search fails for such a query, no issue may reach the mutation calls.
+func TestRunTriageWithDeps_SearchErrorWithNegatedLabelMutatesNoIssue(t *testing.T) {
+	mock := &mockTriageClient{
+		project:            &api.Project{ID: "proj-1"},
+		addToProjectItemID: "item-1",
+		searchIssuesError:  fmt.Errorf("search API error"),
+		// What GetRepositoryIssues returns for real: no labels. #1 carries
+		// "triaged" on GitHub, which the listing does not show.
+		issues: []api.Issue{
+			{ID: "issue-1", Number: 1, Title: "Already triaged", State: "OPEN"},
+			{ID: "issue-2", Number: 2, Title: "Untriaged", State: "OPEN"},
+		},
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-owner", Number: 1},
+		Repositories: []string{"test-owner/test-repo"},
+	}
+	opts := &triageOptions{query: "is:open -label:triaged", apply: "status:backlog"}
+	cmd := newTriageCommand()
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(new(bytes.Buffer))
+
+	var err error
+	stderr := captureTriageStderr(t, func() {
+		err = runTriageWithDeps(cmd, nil, opts, cfg, mock)
+	})
+
+	if err == nil {
+		t.Error("expected an error when the only repository's search fails, got nil")
+	}
+	if mock.getIssuesCalled {
+		t.Error("GetRepositoryIssues was called: the listing has no labels to evaluate -label:triaged against")
+	}
+	if mock.addToProjectCalled {
+		t.Error("AddIssueToProject was called: an issue was selected without its labels having been evaluated")
+	}
+	if len(mock.setFieldCalls) != 0 {
+		t.Errorf("SetProjectItemField was called %d time(s) on issues whose labels were never evaluated", len(mock.setFieldCalls))
+	}
+	if !strings.Contains(stderr, "test-owner/test-repo") || !strings.Contains(stderr, "search API error") {
+		t.Errorf("expected a stderr warning naming the repository and the search error, got %q", stderr)
+	}
+}
+
+// #1029: label:X fares no better on the listing — with no labels to read, it
+// would report "no issues match" for a repository that was never searched.
+func TestSearchIssuesForTriage_SearchErrorWithLabelDoesNotFallBackToListing(t *testing.T) {
+	mock := &mockTriageClient{
+		searchIssuesError: fmt.Errorf("search API error"),
+		issues:            []api.Issue{{Number: 1, Title: "Bug", State: "OPEN"}},
+	}
+	cfg := &config.Config{Repositories: []string{"owner/repo"}}
+
+	var issues []api.Issue
+	var err error
+	captureTriageStderr(t, func() {
+		issues, err = searchIssuesForTriage(mock, cfg, "is:open label:bug", "")
+	})
+
+	if err == nil {
+		t.Errorf("expected an error when the only repository's search fails, got issues %v", issues)
+	}
+	if mock.getIssuesCalled {
+		t.Error("GetRepositoryIssues was called: the listing has no labels to evaluate label:bug against")
+	}
+}
+
+// #1029: a state-only query still falls back to the listing, which can
+// evaluate it, but the search error that caused the fallback is reported.
+func TestSearchIssuesForTriage_FallbackReportsTheSearchError(t *testing.T) {
+	mock := &mockTriageClient{
+		searchIssuesError: fmt.Errorf("search API error"),
+		issues:            []api.Issue{{Number: 1, Title: "Open", State: "OPEN"}},
+	}
+	cfg := &config.Config{Repositories: []string{"owner/repo"}}
+
+	var issues []api.Issue
+	var err error
+	stderr := captureTriageStderr(t, func() {
+		issues, err = searchIssuesForTriage(mock, cfg, "is:open", "")
+	})
+
+	if err != nil {
+		t.Fatalf("searchIssuesForTriage() error = %v", err)
+	}
+	if len(issues) != 1 {
+		t.Errorf("expected the 1 listed issue from the fallback, got %d", len(issues))
+	}
+	if !strings.Contains(stderr, "owner/repo") || !strings.Contains(stderr, "search API error") {
+		t.Errorf("expected a stderr warning naming the repository and the search error, got %q", stderr)
+	}
+}
+
+// #1029: input the search rejects is not an outage to route around. The
+// validation error is returned as it is, for every query shape, with no
+// listing call — also when another repository could have been searched.
+func TestSearchIssuesForTriage_ValidationErrorIsReturnedWithoutFallback(t *testing.T) {
+	queries := map[string]string{
+		"state only":    "is:open",
+		"label":         "is:open label:bug",
+		"negated label": "is:open -label:triaged",
+		"search only":   "is:open assignee:alice",
+	}
+	for name, query := range queries {
+		t.Run(name, func(t *testing.T) {
+			validationErr := fmt.Errorf("filters.Labels[0]: %w", api.ErrInvalidInput)
+			mock := &mockTriageClient{
+				searchIssuesError: validationErr,
+				issues:            []api.Issue{{Number: 1, Title: "Open", State: "OPEN"}},
+			}
+			cfg := &config.Config{Repositories: []string{"owner/repo", "owner/other"}}
+
+			var issues []api.Issue
+			var err error
+			captureTriageStderr(t, func() {
+				issues, err = searchIssuesForTriage(mock, cfg, query, "")
+			})
+
+			if !errors.Is(err, api.ErrInvalidInput) {
+				t.Errorf("expected the validation error to be returned, got err %v", err)
+			}
+			if err != nil && !strings.Contains(err.Error(), "owner/repo") {
+				t.Errorf("expected the error to name the repository, got %v", err)
+			}
+			if len(issues) != 0 {
+				t.Errorf("expected no issues alongside a validation error, got %v", issues)
+			}
+			if mock.getIssuesCalled {
+				t.Error("GetRepositoryIssues was called after the search rejected its input")
+			}
+		})
+	}
+}
+
 func TestSearchIssuesForTriage_NegatedLabelReachesSearchFilters(t *testing.T) {
 	client := &mockTriageClient{}
 	cfg := &config.Config{Repositories: []string{"owner/repo"}}
@@ -1978,7 +2133,7 @@ func TestSearchIssuesForTriage_FallsBackOnSearchAPIError(t *testing.T) {
 	mock := &mockTriageClient{
 		searchIssuesError: fmt.Errorf("search API error"),
 		issues: []api.Issue{
-			{Number: 1, Title: "Bug Issue", State: "OPEN", Labels: []api.Label{{Name: "bug"}}},
+			{Number: 1, Title: "Open Issue", State: "OPEN"},
 		},
 	}
 
@@ -1986,8 +2141,9 @@ func TestSearchIssuesForTriage_FallsBackOnSearchAPIError(t *testing.T) {
 		Repositories: []string{"owner/repo"},
 	}
 
-	// Should fall back to GetRepositoryIssues on Search API error
-	issues, err := searchIssuesForTriage(mock, cfg, "is:open label:bug", "")
+	// A state-only query falls back to GetRepositoryIssues on Search API
+	// error; a query with a label filter does not (#1029).
+	issues, err := searchIssuesForTriage(mock, cfg, "is:open", "")
 	if err != nil {
 		t.Fatalf("searchIssuesForTriage() error = %v", err)
 	}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -260,5 +261,75 @@ func TestGetLabelIDs_AllowsColonInLabel(t *testing.T) {
 	}
 	if err := validateLabelName("good first issue"); err != nil {
 		t.Errorf("label with spaces should be accepted, got: %v", err)
+	}
+}
+
+// #1029: every validator's error matches ErrInvalidInput, so a caller can tell
+// rejected input from a failed request, and keeps the message it had.
+func TestValidators_ErrorsMatchErrInvalidInput(t *testing.T) {
+	tests := []struct {
+		name    string
+		err     error
+		message string
+	}{
+		{"owner empty", validateOwner(""), "owner cannot be empty"},
+		{"owner invalid", validateOwner("has space"), `owner contains invalid characters: "has space"`},
+		{"repo empty", validateRepo(""), "repo cannot be empty"},
+		{"repo invalid", validateRepo("has space"), `repo contains invalid characters: "has space"`},
+		{"owner/repo", validateOwnerRepo("ok", "has/slash"), `repo contains invalid characters: "has/slash"`},
+		{"login empty", validateLogin(""), "assignee cannot be empty"},
+		{"login invalid", validateLogin("-x"), `assignee contains invalid characters: "-x"`},
+		{"login too long", validateLogin(strings.Repeat("a", 40)), "assignee exceeds 39 characters"},
+		{"label empty", validateLabelName(""), "label name cannot be empty"},
+		{"label too long", validateLabelName(strings.Repeat("a", 51)), "label name exceeds 50 characters"},
+		{"label control character", validateLabelName("a\x01b"), "label name contains control character"},
+		{"label unsafe character", validateLabelName(`a"b`), "label name contains unsafe character"},
+		{"label list", validateLabelNames([]string{"ok", ""}), "labels[1]: label name cannot be empty"},
+		{"node ID empty", validateNodeID(""), "node ID cannot be empty"},
+		{"node ID invalid", validateNodeID("has space"), `node ID contains invalid characters: "has space"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.err == nil {
+				t.Fatal("expected a validation error, got nil")
+			}
+			if !errors.Is(tt.err, ErrInvalidInput) {
+				t.Errorf("errors.Is(err, ErrInvalidInput) = false for %q", tt.err)
+			}
+			if !strings.Contains(tt.err.Error(), tt.message) {
+				t.Errorf("error = %q, want it to contain %q", tt.err, tt.message)
+			}
+		})
+	}
+}
+
+// #1029: SearchRepositoryIssues validates before any request and wraps a
+// label error with its index; the sentinel is matched through that wrapping.
+func TestSearchRepositoryIssues_ValidationErrorsMatchErrInvalidInput(t *testing.T) {
+	c := &Client{}
+	tests := []struct {
+		name        string
+		owner, repo string
+		filters     SearchFilters
+	}{
+		{"owner", "bad owner", "repo", SearchFilters{}},
+		{"repo", "owner", "bad/repo", SearchFilters{}},
+		{"label", "owner", "repo", SearchFilters{Labels: []string{"a\x01b"}}},
+		{"assignee", "owner", "repo", SearchFilters{Assignee: "-x"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := c.SearchRepositoryIssues(tt.owner, tt.repo, tt.filters, 0)
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Errorf("errors.Is(err, ErrInvalidInput) = false for %v", err)
+			}
+		})
+	}
+}
+
+// A request failure is not rejected input.
+func TestErrInvalidInput_DoesNotMatchOtherErrors(t *testing.T) {
+	if errors.Is(ErrNotFound, ErrInvalidInput) {
+		t.Error("ErrNotFound matched ErrInvalidInput")
 	}
 }
