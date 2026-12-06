@@ -441,7 +441,7 @@ func runConfigFix(cfg *config.Config, configPath string, client configFixClient,
 		}
 	}
 
-	changes, aliasSkips := refreshFieldConfig(cfg, "priority", field)
+	changes, aliasSkips := refreshFieldConfig(cfg, "priority", field, defaultPriorityOptions(defs.Fields.CreateIfMissing))
 	for _, c := range changes {
 		if c.Action == fixActionAddedAlias {
 			fmt.Fprintf(w, "%s: added alias %s\n", c.Field, c.Value)
@@ -480,17 +480,20 @@ func priorityFieldName(cfg *config.Config) string {
 	return "Priority"
 }
 
-// refreshFieldConfig brings the alias map fields[key] and the cached metadata
-// for field in line with the field's options on the board, and returns what it
-// changed. Aliases are added, never removed or repointed: an existing alias
-// may be deliberate. Aliases are derived with optionNameToAlias, as init's
-// buildFieldMappingsFromMetadata derives them, and the metadata entry with
-// configFieldMetadata, which carries init's field classification.
-//
-// An option whose derived alias already maps to another value is not aliased;
-// it is returned as an alias-taken skip, so --fix reports it rather than
-// claiming there is nothing to fix while the advisory still names the option.
-func refreshFieldConfig(cfg *config.Config, key string, field *api.ProjectField) ([]configFixChange, []aliasTakenSkip) {
+// defaultPriorityOptions is the template option list used by both the advisory and repair.
+func defaultPriorityOptions(createIfMissing []defaults.FieldDef) []defaults.OptionDef {
+	for _, def := range createIfMissing {
+		if def.Name == "Priority" {
+			return def.OptionDefs
+		}
+	}
+	return nil
+}
+
+// refreshFieldConfig adds aliases for missing default options in fields[key]
+// and caches metadata for every board option. It preserves existing aliases
+// and reports a skip when a default option's derived alias is already taken.
+func refreshFieldConfig(cfg *config.Config, key string, field *api.ProjectField, defaultOptions []defaults.OptionDef) ([]configFixChange, []aliasTakenSkip) {
 	var changes []configFixChange
 	var skips []aliasTakenSkip
 	if cfg.Fields == nil {
@@ -508,6 +511,9 @@ func refreshFieldConfig(cfg *config.Config, key string, field *api.ProjectField)
 		present[strings.ToLower(value)] = true
 	}
 	for _, opt := range field.Options {
+		if findOptionDef(defaultOptions, opt.Name) == nil {
+			continue
+		}
 		alias := optionNameToAlias(opt.Name)
 		if present[strings.ToLower(opt.Name)] || alias == "" {
 			continue
@@ -803,19 +809,14 @@ func missingDefaultOptions(content []byte) []defaultOptionAdvisory {
 	// --fix cannot alias (refreshFieldConfig never repoints an alias), so it
 	// is reported apart, with the manual edit as its remedy.
 	var missing, aliasTaken []string
-	for _, def := range defs.Fields.CreateIfMissing {
-		if def.Name != "Priority" {
+	for _, opt := range defaultPriorityOptions(defs.Fields.CreateIfMissing) {
+		if present[strings.ToLower(opt.Name)] {
 			continue
 		}
-		for _, name := range def.Options {
-			if present[strings.ToLower(name)] {
-				continue
-			}
-			if _, taken := mapping.Values[optionNameToAlias(name)]; taken {
-				aliasTaken = append(aliasTaken, name)
-			} else {
-				missing = append(missing, name)
-			}
+		if _, taken := mapping.Values[optionNameToAlias(opt.Name)]; taken {
+			aliasTaken = append(aliasTaken, opt.Name)
+		} else {
+			missing = append(missing, opt.Name)
 		}
 	}
 	if len(missing) == 0 && len(aliasTaken) == 0 {

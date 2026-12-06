@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1518,6 +1519,59 @@ func TestConfigVerifyFix_TakenAliasIsSkippedNotNothingToFix(t *testing.T) {
 		if got := cfg.Fields["priority"].Values["p3"]; got != "Low" {
 			t.Errorf("run %d: the taken alias must not be rewritten; p3 = %q", run, got)
 		}
+	}
+}
+
+func TestConfigVerifyFix_CustomPriorityOption(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		values           string
+		wantUrgentTarget string
+	}{
+		{"unaliased", p0ToP2Values, ""},
+		{"alias collision", `{"urgent":"P0","p1":"P1","p2":"P2","p3":"P3"}`, "P0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field := priorityP0ToP3()
+			field.Options = append(field.Options, api.FieldOption{ID: "custom", Name: "Urgent", Color: "RED"})
+			useFakeFixClient(t, &fakeConfigFixClient{fields: []api.ProjectField{field}})
+			dir := commitConfig(t, priorityConfig(tc.values, fixTestMetadata, ""))
+
+			stdout, _, err := runVerifyIn(t, dir, "--fix", "--json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(decodeVerifyJSON(t, stdout)["skipped"]); got != "[]" {
+				t.Errorf("unexpected skips for a custom option: %s", got)
+			}
+
+			cfg, err := config.Load(filepath.Join(dir, config.ConfigFileName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			values := cfg.Fields["priority"].Values
+			if got, ok := values["urgent"]; got != tc.wantUrgentTarget || ok != (tc.wantUrgentTarget != "") {
+				t.Errorf("urgent alias after repair = %q (present %t), want %q", got, ok, tc.wantUrgentTarget)
+			}
+			if got := values["p3"]; got != "P3" {
+				t.Errorf("default alias p3 = %q, want P3", got)
+			}
+			if cfg.Metadata == nil || len(cfg.Metadata.Fields) != 1 {
+				t.Fatalf("missing cached Priority field: %+v", cfg.Metadata)
+			}
+			options := cfg.Metadata.Fields[0].Options
+			if !slices.Contains(options, config.OptionMetadata{ID: "custom", Name: "Urgent"}) {
+				t.Errorf("custom option missing from cached metadata: %+v", options)
+			}
+
+			stdout, _, err = runVerifyIn(t, dir, "--fix")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(stdout, "Nothing to fix") {
+				t.Errorf("expected a no-op after repair, got: %s", stdout)
+			}
+		})
 	}
 }
 
