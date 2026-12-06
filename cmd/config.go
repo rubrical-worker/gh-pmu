@@ -441,7 +441,7 @@ func runConfigFix(cfg *config.Config, configPath string, client configFixClient,
 		}
 	}
 
-	changes, aliasSkips := refreshFieldConfig(cfg, "priority", field)
+	changes, aliasSkips := refreshFieldConfig(cfg, "priority", field, defaultPriorityOptionNames(defs.Fields.CreateIfMissing))
 	for _, c := range changes {
 		if c.Action == fixActionAddedAlias {
 			fmt.Fprintf(w, "%s: added alias %s\n", c.Field, c.Value)
@@ -471,6 +471,20 @@ func runConfigFix(cfg *config.Config, configPath string, client configFixClient,
 	return report, nil
 }
 
+// defaultPriorityOptionNames is the template's default Priority options
+// (create_if_missing), in template order: the one set missingDefaultOptions
+// detects against and refreshFieldConfig aliases, so detection and repair
+// cover the same options (#1023).
+func defaultPriorityOptionNames(createIfMissing []defaults.FieldDef) []string {
+	var names []string
+	for _, def := range createIfMissing {
+		if def.Name == "Priority" {
+			names = append(names, def.Options...)
+		}
+	}
+	return names
+}
+
 // priorityFieldName is the board field fields.priority maps to, "Priority"
 // when the config names none. missingDefaultOptions resolves it the same way.
 func priorityFieldName(cfg *config.Config) string {
@@ -482,15 +496,19 @@ func priorityFieldName(cfg *config.Config) string {
 
 // refreshFieldConfig brings the alias map fields[key] and the cached metadata
 // for field in line with the field's options on the board, and returns what it
-// changed. Aliases are added, never removed or repointed: an existing alias
-// may be deliberate. Aliases are derived with optionNameToAlias, as init's
+// changed. Only the options named in defaultOptions (matched
+// case-insensitively) are aliased: they are the options missingDefaultOptions
+// reports, and a board option outside them may be unaliased on purpose, so it
+// is neither aliased nor reported as a skip (#1023). The cached metadata still
+// carries every board option. Aliases are added, never removed or repointed:
+// an existing alias may be deliberate. Aliases are derived with optionNameToAlias, as init's
 // buildFieldMappingsFromMetadata derives them, and the metadata entry with
 // configFieldMetadata, which carries init's field classification.
 //
 // An option whose derived alias already maps to another value is not aliased;
 // it is returned as an alias-taken skip, so --fix reports it rather than
 // claiming there is nothing to fix while the advisory still names the option.
-func refreshFieldConfig(cfg *config.Config, key string, field *api.ProjectField) ([]configFixChange, []aliasTakenSkip) {
+func refreshFieldConfig(cfg *config.Config, key string, field *api.ProjectField, defaultOptions []string) ([]configFixChange, []aliasTakenSkip) {
 	var changes []configFixChange
 	var skips []aliasTakenSkip
 	if cfg.Fields == nil {
@@ -507,9 +525,13 @@ func refreshFieldConfig(cfg *config.Config, key string, field *api.ProjectField)
 	for _, value := range mapping.Values {
 		present[strings.ToLower(value)] = true
 	}
+	isDefault := map[string]bool{}
+	for _, name := range defaultOptions {
+		isDefault[strings.ToLower(name)] = true
+	}
 	for _, opt := range field.Options {
 		alias := optionNameToAlias(opt.Name)
-		if present[strings.ToLower(opt.Name)] || alias == "" {
+		if !isDefault[strings.ToLower(opt.Name)] || present[strings.ToLower(opt.Name)] || alias == "" {
 			continue
 		}
 		if current, taken := mapping.Values[alias]; taken {
@@ -803,19 +825,14 @@ func missingDefaultOptions(content []byte) []defaultOptionAdvisory {
 	// --fix cannot alias (refreshFieldConfig never repoints an alias), so it
 	// is reported apart, with the manual edit as its remedy.
 	var missing, aliasTaken []string
-	for _, def := range defs.Fields.CreateIfMissing {
-		if def.Name != "Priority" {
+	for _, name := range defaultPriorityOptionNames(defs.Fields.CreateIfMissing) {
+		if present[strings.ToLower(name)] {
 			continue
 		}
-		for _, name := range def.Options {
-			if present[strings.ToLower(name)] {
-				continue
-			}
-			if _, taken := mapping.Values[optionNameToAlias(name)]; taken {
-				aliasTaken = append(aliasTaken, name)
-			} else {
-				missing = append(missing, name)
-			}
+		if _, taken := mapping.Values[optionNameToAlias(name)]; taken {
+			aliasTaken = append(aliasTaken, name)
+		} else {
+			missing = append(missing, name)
 		}
 	}
 	if len(missing) == 0 && len(aliasTaken) == 0 {

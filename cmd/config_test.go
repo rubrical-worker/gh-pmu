@@ -1555,6 +1555,77 @@ func TestMissingDefaultOptions_TakenAliasSplitsFromRepairable(t *testing.T) {
 	}
 }
 
+// p0ToP3Values aliases every default Priority option.
+const p0ToP3Values = `{"p0":"P0","p1":"P1","p2":"P2","p3":"P3"}`
+
+// priorityWithCustomOption is the board's Priority field with every default
+// option and one non-default option, which the advisory never names (#1023).
+func priorityWithCustomOption(name string) api.ProjectField {
+	f := priorityP0ToP3()
+	f.Options = append(f.Options, api.FieldOption{ID: "opx", Name: name, Color: "BLUE"})
+	return f
+}
+
+// --fix repairs what missingDefaultOptions detects: the template's default
+// options. A non-default board option the user left unaliased gets no alias.
+func TestConfigVerifyFix_NonDefaultBoardOptionIsNotAliased(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityWithCustomOption("Urgent")}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(p0ToP3Values, fixTestMetadata, ""))
+
+	stdout, stderr, err := runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("--fix: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+	}
+	cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := cfg.Fields["priority"].Values["urgent"]; ok {
+		t.Errorf("Urgent is not a default option and the advisory never named it; --fix must not alias it, got urgent: %q", got)
+	}
+	if strings.Contains(stdout, "added alias") {
+		t.Errorf("no alias may be reported as added; got: %s", stdout)
+	}
+}
+
+// A non-default board option whose derived alias is taken is outside what the
+// advisory reports, so it is not an alias-taken skip: once the default options
+// are repaired, --fix reaches "Nothing to fix".
+func TestConfigVerifyFix_NonDefaultOptionAliasCollisionIsNotASkip(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityWithCustomOption("Low")}}
+	useFakeFixClient(t, fake)
+	// The alias Low derives (low) already maps to P3.
+	values := `{"p0":"P0","p1":"P1","p2":"P2","p3":"P3","low":"P3"}`
+	dir := commitConfig(t, priorityConfig(values, fixTestMetadata, ""))
+	if got := missingDefaultOptions([]byte(priorityConfig(values, fixTestMetadata, ""))); got != nil {
+		t.Fatalf("fixture: the advisory must report nothing for this config, got %+v", got)
+	}
+
+	// The first run refreshes the cached metadata; the second has nothing left.
+	if _, stderr, err := runVerifyIn(t, dir, "--fix"); err != nil {
+		t.Fatalf("first --fix: %v\n%s", err, stderr)
+	}
+	stdout, _, err := runVerifyIn(t, dir, "--fix", "--json")
+	if err != nil {
+		t.Fatalf("second --fix: %v", err)
+	}
+	obj := decodeVerifyJSON(t, stdout)
+	if string(obj["skipped"]) != "[]" {
+		t.Errorf("a non-default option is not --fix's to alias, so it is no skip; got skipped=%s", obj["skipped"])
+	}
+	if string(obj["fixed"]) != "[]" {
+		t.Errorf("nothing is left to fix on the second run; got fixed=%s", obj["fixed"])
+	}
+	stdout, _, err = runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("third --fix: %v", err)
+	}
+	if !strings.Contains(stdout, "Nothing to fix") {
+		t.Errorf("expected the repaired project to reach 'Nothing to fix', got: %s", stdout)
+	}
+}
+
 func TestConfigVerify_TakenAlias_AdvisoryNamesManualEdit(t *testing.T) {
 	failOnFixClient(t)
 	dir := commitConfig(t, priorityConfig(takenP3Values, "", ""))
