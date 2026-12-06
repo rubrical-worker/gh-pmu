@@ -442,6 +442,15 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 			strings.Join(queryFilters.unappliedRepo, " "), strings.Join(repos, ", "))
 	}
 
+	// A configured entry with no slash is rejected input, like a repository
+	// the validators reject: it fails the same way on every attempt, so the
+	// command fails with it, before any repository is searched (#1063).
+	for _, repoFullName := range repos {
+		if !strings.Contains(repoFullName, "/") {
+			return nil, fmt.Errorf("malformed repository %q (expected owner/repo): %w", repoFullName, api.ErrInvalidInput)
+		}
+	}
+
 	var allIssues []api.Issue
 	// Track per-repo outcomes so a total failure is surfaced instead of silently
 	// returning an empty result (which reads as "no issues match").
@@ -450,13 +459,8 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 
 	for _, repoFullName := range repos {
 		attempted++
-		parts := strings.SplitN(repoFullName, "/", 2)
-		if len(parts) != 2 {
-			fmt.Fprintf(os.Stderr, "Warning: skipping malformed repository %q (expected owner/repo)\n", repoFullName)
-			failed++
-			continue
-		}
-		owner, repo := parts[0], parts[1]
+		// Every entry holds a slash, checked above.
+		owner, repo, _ := strings.Cut(repoFullName, "/")
 
 		// Every query goes to the Search API: it is the only place the parts
 		// of the query this command does not evaluate itself are applied.

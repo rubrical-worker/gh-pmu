@@ -720,25 +720,34 @@ func TestSearchIssuesForTriage(t *testing.T) {
 		}
 	})
 
-	t.Run("skips invalid repository format", func(t *testing.T) {
-		mock := &mockTriageClient{
-			issues: []api.Issue{
-				{Number: 1, Title: "Issue 1", State: "OPEN"},
-			},
-		}
+	t.Run("fails on a configured repository entry with no slash before any search", func(t *testing.T) {
+		// #1063: a malformed entry is rejected input, like a repository the
+		// validators reject (#1029). It fails the command, naming the entry,
+		// and no repository is searched, not even a valid one listed first.
+		for _, repos := range [][]string{
+			{"invalid-format", "owner/repo"},
+			{"owner/repo", "invalid-format"},
+		} {
+			mock := &mockTriageClient{
+				issues: []api.Issue{
+					{Number: 1, Title: "Issue 1", State: "OPEN"},
+				},
+			}
+			cfg := &config.Config{Repositories: repos}
 
-		cfg := &config.Config{
-			Repositories: []string{"invalid-format", "owner/repo"},
-		}
-
-		issues, err := searchIssuesForTriage(mock, cfg, "is:open", "")
-		if err != nil {
-			t.Fatalf("searchIssuesForTriage() error = %v", err)
-		}
-
-		// Should only process valid repo
-		if len(issues) != 1 {
-			t.Errorf("expected 1 issue, got %d", len(issues))
+			issues, err := searchIssuesForTriage(mock, cfg, "is:open", "")
+			if !errors.Is(err, api.ErrInvalidInput) {
+				t.Fatalf("repos %v: expected an error matching api.ErrInvalidInput, got %v", repos, err)
+			}
+			if !strings.Contains(err.Error(), `"invalid-format"`) {
+				t.Errorf("repos %v: expected the error to name the entry, got %q", repos, err.Error())
+			}
+			if len(issues) != 0 {
+				t.Errorf("repos %v: expected no issues, got %d", repos, len(issues))
+			}
+			if mock.searchIssuesCalled {
+				t.Errorf("repos %v: expected no search call", repos)
+			}
 		}
 	})
 
