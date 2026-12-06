@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -194,7 +195,6 @@ func runHistory(cmd *cobra.Command, args []string, opts *historyOptions) error {
 		if isSingleFile || opts.json {
 			commits[i].Insertions, commits[i].Deletions = getCommitStats(commits[i].Hash, paths)
 			commits[i].Body = getCommitBody(commits[i].Hash)
-			commits[i].Comments = getCommitComments(commits[i].Hash, repoOwner, repoName)
 		}
 
 		// Fetch file info for directory mode (or when --files flag is used)
@@ -203,29 +203,35 @@ func runHistory(cmd *cobra.Command, args []string, opts *historyOptions) error {
 		}
 	}
 
+	// Commit comments that fail to load are warned about here and reported in
+	// the result once the history is shown, as view does for an issue's.
+	var commentFailures partialFailures
+	if isSingleFile || opts.json {
+		loadCommitComments(commits, repoOwner, repoName, os.Stderr, &commentFailures)
+	}
+
 	// Generate target path string for display
 	targetPath := strings.Join(paths, ", ")
 
 	// Output based on format
-	if opts.json {
-		return outputHistoryJSON(commits)
-	}
-
-	if opts.browser {
-		return openHistoryInBrowser(commits, targetPath, repoOwner, repoName)
-	}
-
-	if opts.output {
-		return outputMarkdown(commits, targetPath, repoOwner, repoName)
-	}
-
-	// Default: styled screen output
-	if isSingleFile && !opts.compact {
+	var outErr error
+	switch {
+	case opts.json:
+		outErr = outputHistoryJSON(commits)
+	case opts.browser:
+		outErr = openHistoryInBrowser(commits, targetPath, repoOwner, repoName)
+	case opts.output:
+		outErr = outputMarkdown(commits, targetPath, repoOwner, repoName)
+	case isSingleFile && !opts.compact:
+		// Default: styled screen output
 		renderDetailedHistoryScreen(commits, targetPath)
-	} else {
+	default:
 		renderHistoryScreen(commits, targetPath, opts.files)
 	}
-	return nil
+	if outErr != nil {
+		return outErr
+	}
+	return commentFailures.err(fmt.Sprintf("showed %d commits", len(commits)))
 }
 
 // validateHistorySafety checks safety constraints
@@ -805,27 +811,57 @@ type commitCommentFetcher interface {
 	Get(path string, response interface{}) error
 }
 
-// getCommitComments fetches GitHub comments on a commit via go-gh REST client.
-func getCommitComments(hash, owner, repo string) []CommitComment {
+// newCommitCommentClient builds the REST client the comments requests go
+// through. Tests replace it.
+var newCommitCommentClient = func() (commitCommentFetcher, error) {
+	client, err := api.NewRESTClient()
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
+}
+
+// loadCommitComments fills in the GitHub comments of each commit. A request
+// that fails leaves that commit without comments, so it is reported rather
+// than passed off as a commit nobody commented on: a warning on warn and a
+// step in failures. Without a configured repository there is nothing to ask.
+func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer, failures *partialFailures) {
 	if owner == "" || repo == "" {
-		return nil
+		return
 	}
 
-	restClient, err := api.NewRESTClient()
+	for i := range commits {
+		comments, err := getCommitComments(commits[i].Hash, owner, repo)
+		if err != nil {
+			fmt.Fprintf(warn, "Warning: failed to fetch comments for commit %s: %v\n", commits[i].Hash, err)
+			failures.add(fmt.Sprintf("fetch comments for commit %s", commits[i].Hash), err)
+			continue
+		}
+		commits[i].Comments = comments
+	}
+}
+
+// getCommitComments fetches GitHub comments on a commit via go-gh REST client.
+func getCommitComments(hash, owner, repo string) ([]CommitComment, error) {
+	if owner == "" || repo == "" {
+		return nil, nil
+	}
+
+	restClient, err := newCommitCommentClient()
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("create REST client: %w", err)
 	}
 
 	return fetchCommitComments(restClient, hash, owner, repo)
 }
 
 // fetchCommitComments is the testable implementation that uses a commitCommentFetcher.
-func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) []CommitComment {
+func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) ([]CommitComment, error) {
 	endpoint := fmt.Sprintf("repos/%s/%s/commits/%s/comments", owner, repo, hash)
 
 	var apiComments []commitCommentAPI
 	if err := client.Get(endpoint, &apiComments); err != nil {
-		return nil
+		return nil, err
 	}
 
 	var comments []CommitComment
@@ -841,7 +877,7 @@ func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) 
 		})
 	}
 
-	return comments
+	return comments, nil
 }
 
 // getCommitFiles returns the list of files changed in a commit, filtered by paths
