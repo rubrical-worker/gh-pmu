@@ -16,7 +16,10 @@ import (
 func TestSearchIssuesForTriage_AllReposFail_ReturnsError(t *testing.T) {
 	// #871 finding 1: when every targeted repo fails, the function must return an
 	// error rather than an empty result with nil error.
-	mock := &mockTriageClient{issuesError: fmt.Errorf("api unavailable")}
+	mock := &mockTriageClient{
+		searchIssuesError: fmt.Errorf("search unavailable"),
+		issuesError:       fmt.Errorf("api unavailable"),
+	}
 	cfg := &config.Config{Repositories: []string{"o/r1", "o/r2"}}
 
 	_, err := searchIssuesForTriage(mock, cfg, "is:open", "")
@@ -65,8 +68,11 @@ func TestApplyTriageRules_LabelFailureWarnsButDoesNotFail(t *testing.T) {
 
 // mockTriageClient implements triageClient interface for testing
 type mockTriageClient struct {
-	issues             []api.Issue
-	searchIssues       []api.Issue
+	issues       []api.Issue
+	searchIssues []api.Issue
+	// searchFunc, when set, answers SearchRepositoryIssues from the filters it
+	// was given, so a test can stand in for the Search API applying them.
+	searchFunc         func(filters api.SearchFilters) []api.Issue
 	issuesError        error
 	searchIssuesError  error
 	project            *api.Project
@@ -97,6 +103,9 @@ func (m *mockTriageClient) SearchRepositoryIssues(owner, repo string, filters ap
 	m.lastSearchFilters = filters
 	if m.searchIssuesError != nil {
 		return nil, m.searchIssuesError
+	}
+	if m.searchFunc != nil {
+		return m.searchFunc(filters), nil
 	}
 	// Return searchIssues if set, otherwise fall back to issues
 	if m.searchIssues != nil {
@@ -734,7 +743,8 @@ func TestSearchIssuesForTriage(t *testing.T) {
 
 	t.Run("handles API error gracefully", func(t *testing.T) {
 		mock := &mockTriageClient{
-			issuesError: fmt.Errorf("API error"),
+			searchIssuesError: fmt.Errorf("search API error"),
+			issuesError:       fmt.Errorf("API error"),
 		}
 
 		cfg := &config.Config{
@@ -992,23 +1002,21 @@ func TestEnsureIssueInProject(t *testing.T) {
 
 // TestSearchIssuesForTriage_QueryParsing verifies that the real
 // searchIssuesForTriage translates the is:open/is:closed/is:all query tokens
-// into the state it passes to the API client. Queries carrying label filters
-// take the Search API path (state lands in SearchFilters.State); queries
-// without labels take the GetRepositoryIssues path (state is the third arg).
-// Asserting on what the client received means a regression in state detection
-// fails this test.
+// into the state it passes to the API client. Every query takes the Search API
+// path, with or without labels (#1028), so the state lands in
+// SearchFilters.State. Asserting on what the client received means a
+// regression in state detection fails this test.
 func TestSearchIssuesForTriage_QueryParsing(t *testing.T) {
 	tests := []struct {
 		query         string
 		expectedState string
-		viaSearchAPI  bool
 	}{
-		{"is:open -label:bug", "open", true},
-		{"is:closed label:done", "closed", true},
-		{"is:all", "all", false},
-		{"label:bug", "open", true}, // default to open
-		{"", "open", false},         // no tokens at all: default to open
-		{"is:closed", "closed", false},
+		{"is:open -label:bug", "open"},
+		{"is:closed label:done", "closed"},
+		{"is:all", "all"},
+		{"label:bug", "open"}, // default to open
+		{"", "open"},          // no tokens at all: default to open
+		{"is:closed", "closed"},
 	}
 
 	for _, tt := range tests {
@@ -1020,25 +1028,201 @@ func TestSearchIssuesForTriage_QueryParsing(t *testing.T) {
 				t.Fatalf("searchIssuesForTriage() error = %v", err)
 			}
 
-			if tt.viaSearchAPI {
-				if !client.searchIssuesCalled {
-					t.Fatalf("query %q: expected the Search API path to be used", tt.query)
-				}
-				if client.lastSearchFilters.State != tt.expectedState {
-					t.Errorf("query %q: SearchFilters.State = %q, want %q",
-						tt.query, client.lastSearchFilters.State, tt.expectedState)
-				}
-				return
+			if !client.searchIssuesCalled {
+				t.Fatalf("query %q: expected the Search API path to be used", tt.query)
 			}
-
-			if !client.getIssuesCalled {
-				t.Fatalf("query %q: expected GetRepositoryIssues to be called", tt.query)
+			if client.getIssuesCalled {
+				t.Errorf("query %q: GetRepositoryIssues called although the search succeeded", tt.query)
 			}
-			if client.lastState != tt.expectedState {
-				t.Errorf("query %q: GetRepositoryIssues state = %q, want %q",
-					tt.query, client.lastState, tt.expectedState)
+			if client.lastSearchFilters.State != tt.expectedState {
+				t.Errorf("query %q: SearchFilters.State = %q, want %q",
+					tt.query, client.lastSearchFilters.State, tt.expectedState)
 			}
 		})
+	}
+}
+
+// triageSearchHonoringAssignee stands in for the Search API: it returns the
+// issues whose assignees include the login named by a whole assignee:<login>
+// token in SearchFilters.Search, and every issue when there is no such token.
+func triageSearchHonoringAssignee(all []api.Issue) func(api.SearchFilters) []api.Issue {
+	return func(filters api.SearchFilters) []api.Issue {
+		login := ""
+		for _, token := range strings.Fields(filters.Search) {
+			if strings.HasPrefix(token, "assignee:") {
+				login = strings.TrimPrefix(token, "assignee:")
+			}
+		}
+		if login == "" {
+			return all
+		}
+		var matched []api.Issue
+		for _, issue := range all {
+			for _, a := range issue.Assignees {
+				if a.Login == login {
+					matched = append(matched, issue)
+					break
+				}
+			}
+		}
+		return matched
+	}
+}
+
+// #1028: every qualifier but is:, label: and -label: was dropped, so
+// "is:open assignee:alice" selected every open issue, whoever it was assigned
+// to, and triage then changed all of them.
+func TestSearchIssuesForTriage_AssigneeQualifierDoesNotSelectIssuesAssignedToOthers(t *testing.T) {
+	all := []api.Issue{
+		{Number: 1, Title: "Alice's", State: "OPEN", Assignees: []api.Actor{{Login: "alice"}}},
+		{Number: 2, Title: "Bob's", State: "OPEN", Assignees: []api.Actor{{Login: "bob"}}},
+		{Number: 3, Title: "Nobody's", State: "OPEN"},
+	}
+	mock := &mockTriageClient{issues: all, searchFunc: triageSearchHonoringAssignee(all)}
+	cfg := &config.Config{Repositories: []string{"owner/repo"}}
+
+	issues, err := searchIssuesForTriage(mock, cfg, "is:open assignee:alice", "")
+	if err != nil {
+		t.Fatalf("searchIssuesForTriage() error = %v", err)
+	}
+
+	var got []int
+	for _, issue := range issues {
+		got = append(got, issue.Number)
+	}
+	if len(got) != 1 || got[0] != 1 {
+		t.Errorf("is:open assignee:alice selected issues %v, want only #1 (alice's): #2 is bob's and #3 is unassigned", got)
+	}
+}
+
+// #1028: the parts of a query triage does not evaluate itself reach the Search
+// API as written, in order, free text and quoted phrases included.
+func TestSearchIssuesForTriage_UnevaluatedQueryPartsReachSearchUnchanged(t *testing.T) {
+	tests := []struct {
+		name       string
+		query      string
+		wantSearch string
+		wantLabels []string
+	}{
+		{
+			name:       "the default query init writes",
+			query:      "is:issue is:open -has:estimate",
+			wantSearch: "is:issue -has:estimate",
+		},
+		{
+			name:       "assignee qualifier",
+			query:      "is:open assignee:alice",
+			wantSearch: "assignee:alice",
+		},
+		{
+			name:       "several qualifiers keep their order",
+			query:      "author:bob is:closed milestone:v1 no:assignee",
+			wantSearch: "author:bob milestone:v1 no:assignee",
+		},
+		{
+			name:       "free text",
+			query:      "is:open crash on login",
+			wantSearch: "crash on login",
+		},
+		{
+			name:       "quoted phrase keeps its inner whitespace",
+			query:      `is:open "crash  on login" in:title`,
+			wantSearch: `"crash  on login" in:title`,
+		},
+		{
+			name:       "qualifiers alongside labels",
+			query:      "label:bug -label:wontfix assignee:alice",
+			wantSearch: "-label:wontfix assignee:alice",
+			wantLabels: []string{"bug"},
+		},
+		{
+			name:       "quoted label is left to the Search API whole",
+			query:      `is:open label:"good first issue"`,
+			wantSearch: `label:"good first issue"`,
+		},
+		{
+			name:       "comma-separated label list is left to the Search API",
+			query:      "label:bug,enhancement",
+			wantSearch: "label:bug,enhancement",
+		},
+		{
+			name:       "state token only",
+			query:      "is:open",
+			wantSearch: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := &mockTriageClient{}
+			cfg := &config.Config{Repositories: []string{"owner/repo"}}
+
+			if _, err := searchIssuesForTriage(mock, cfg, tt.query, ""); err != nil {
+				t.Fatalf("searchIssuesForTriage() error = %v", err)
+			}
+
+			if !mock.searchIssuesCalled {
+				t.Fatalf("query %q never reached the Search API", tt.query)
+			}
+			if mock.lastSearchFilters.Search != tt.wantSearch {
+				t.Errorf("query %q: SearchFilters.Search = %q, want %q", tt.query, mock.lastSearchFilters.Search, tt.wantSearch)
+			}
+			if strings.Join(mock.lastSearchFilters.Labels, "|") != strings.Join(tt.wantLabels, "|") {
+				t.Errorf("query %q: SearchFilters.Labels = %v, want %v", tt.query, mock.lastSearchFilters.Labels, tt.wantLabels)
+			}
+		})
+	}
+}
+
+// A label the Search API matched through a quoted or comma-separated label:
+// token is not re-checked client-side against a mangled name: the issues the
+// search returned are the result.
+func TestSearchIssuesForTriage_QuotedLabelResultsAreKept(t *testing.T) {
+	mock := &mockTriageClient{
+		searchIssues: []api.Issue{
+			{Number: 4, State: "OPEN", Labels: []api.Label{{Name: "good first issue"}}},
+		},
+	}
+	cfg := &config.Config{Repositories: []string{"owner/repo"}}
+
+	issues, err := searchIssuesForTriage(mock, cfg, `is:open label:"good first issue"`, "")
+	if err != nil {
+		t.Fatalf("searchIssuesForTriage() error = %v", err)
+	}
+	if len(issues) != 1 || issues[0].Number != 4 {
+		t.Errorf("expected the search result #4 to be kept, got %v", issues)
+	}
+}
+
+// #1028: when the search fails, listing the repository cannot stand in for a
+// query with a part only the Search API evaluates — it would select the issues
+// that part excludes. The repository is reported as failed instead.
+func TestSearchIssuesForTriage_SearchErrorWithUnevaluatedPartDoesNotFallBackToListing(t *testing.T) {
+	mock := &mockTriageClient{
+		searchIssuesError: fmt.Errorf("search API error"),
+		issues: []api.Issue{
+			{Number: 2, Title: "Bob's", State: "OPEN", Assignees: []api.Actor{{Login: "bob"}}},
+		},
+	}
+	cfg := &config.Config{Repositories: []string{"owner/repo"}}
+
+	oldErr := os.Stderr
+	r, w, _ := os.Pipe()
+	os.Stderr = w
+	issues, err := searchIssuesForTriage(mock, cfg, "is:open assignee:alice", "")
+	_ = w.Close()
+	os.Stderr = oldErr
+	var stderr bytes.Buffer
+	_, _ = io.Copy(&stderr, r)
+
+	if err == nil {
+		t.Fatalf("expected an error when the only repository's search fails, got issues %v", issues)
+	}
+	if mock.getIssuesCalled {
+		t.Error("GetRepositoryIssues was called: the listing cannot apply assignee:alice")
+	}
+	if !strings.Contains(stderr.String(), "owner/repo") || !strings.Contains(stderr.String(), "search API error") {
+		t.Errorf("expected a stderr warning naming the repository and the search error, got %q", stderr.String())
 	}
 }
 
@@ -1528,6 +1712,70 @@ func TestParseTriageQuery(t *testing.T) {
 	}
 }
 
+// #1028: state was read with strings.Contains over the whole query, so a
+// token that merely contains "is:closed" or "is:all" changed the state.
+func TestParseTriageQuery_StateIsReadFromWholeTokens(t *testing.T) {
+	tests := []struct {
+		name       string
+		query      string
+		wantState  string
+		wantSearch string
+	}{
+		{"negated closed is not closed", "-is:closed", "open", "-is:closed"},
+		{"longer token starting with is:closed", "is:closedish", "open", "is:closedish"},
+		{"longer token starting with is:all", "is:allowed", "open", "is:allowed"},
+		{"state text inside another qualifier", "author:is:all", "open", "author:is:all"},
+		{"state text inside a quoted phrase", `"regression is:closed twice"`, "open", `"regression is:closed twice"`},
+		{"whole is:closed token", "label:bug is:closed", "closed", ""},
+		{"whole is:all token", "is:all", "all", ""},
+		{"whole is:open token", "is:open", "open", ""},
+		{"state:closed is the same state", "state:closed", "closed", ""},
+		{"state:open is the same state", "state:open", "open", ""},
+		{"no state token defaults to open", "assignee:alice", "open", "assignee:alice"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := parseTriageQuery(tt.query)
+
+			if result.state != tt.wantState {
+				t.Errorf("parseTriageQuery(%q).state = %q, want %q", tt.query, result.state, tt.wantState)
+			}
+			if got := strings.Join(result.search, " "); got != tt.wantSearch {
+				t.Errorf("parseTriageQuery(%q) search tokens = %q, want %q", tt.query, got, tt.wantSearch)
+			}
+		})
+	}
+}
+
+// The client-side check reads state from whole tokens too: "-is:closed" asks
+// for issues that are not closed, so an open issue matches.
+func TestMatchesTriageQuery_StateIsReadFromWholeTokens(t *testing.T) {
+	tests := []struct {
+		name   string
+		state  string
+		query  string
+		expect bool
+	}{
+		{"open issue, negated closed", "OPEN", "-is:closed", true},
+		{"closed issue, negated open", "CLOSED", "-is:open", true},
+		{"open issue, token starting with is:closed", "OPEN", "is:closedish", true},
+		{"closed issue, whole is:open", "CLOSED", "is:open", false},
+		{"open issue, whole is:closed", "OPEN", "is:closed", false},
+		{"open issue, state:closed", "OPEN", "state:closed", false},
+		{"closed issue, is:all", "CLOSED", "is:all", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			issue := api.Issue{State: tt.state}
+			if got := matchesTriageQuery(issue, tt.query); got != tt.expect {
+				t.Errorf("matchesTriageQuery(state %s, %q) = %v, want %v", tt.state, tt.query, got, tt.expect)
+			}
+		})
+	}
+}
+
 // ============================================================================
 // Search API Optimization Tests
 // ============================================================================
@@ -1598,7 +1846,7 @@ func TestSearchIssuesForTriage_UsesSearchAPIWithNegatedLabels(t *testing.T) {
 	}
 }
 
-func TestSearchIssuesForTriage_FallsBackWithoutLabels(t *testing.T) {
+func TestSearchIssuesForTriage_UsesSearchAPIWithoutLabels(t *testing.T) {
 	mock := &mockTriageClient{
 		issues: []api.Issue{
 			{Number: 1, Title: "Open Issue", State: "OPEN"},
@@ -1609,18 +1857,18 @@ func TestSearchIssuesForTriage_FallsBackWithoutLabels(t *testing.T) {
 		Repositories: []string{"owner/repo"},
 	}
 
-	// Query without labels should NOT use Search API
+	// A query without labels uses the Search API too (#1028)
 	issues, err := searchIssuesForTriage(mock, cfg, "is:open", "")
 	if err != nil {
 		t.Fatalf("searchIssuesForTriage() error = %v", err)
 	}
 
-	if mock.searchIssuesCalled {
-		t.Error("SearchRepositoryIssues should NOT be called when query has no labels")
+	if !mock.searchIssuesCalled {
+		t.Error("expected SearchRepositoryIssues to be called for a query without labels")
 	}
 
-	if !mock.getIssuesCalled {
-		t.Error("expected GetRepositoryIssues to be called for queries without labels")
+	if mock.getIssuesCalled {
+		t.Error("GetRepositoryIssues should not be called when the search succeeds")
 	}
 
 	if len(issues) != 1 {
