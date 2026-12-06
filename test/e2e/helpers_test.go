@@ -377,6 +377,111 @@ func deleteFixtureProject(t *testing.T, f Fixture, projectNumber int) {
 	}
 }
 
+// parseCopiedProjectNumber reads the new project's number from the stdout of
+// gh project copy --format json.
+func parseCopiedProjectNumber(stdout []byte) (int, error) {
+	var copied struct {
+		Number int `json:"number"`
+	}
+	if err := json.Unmarshal(stdout, &copied); err != nil {
+		return 0, fmt.Errorf("parse gh project copy output: %w\n%s", err, stdout)
+	}
+	if copied.Number <= 0 {
+		return 0, fmt.Errorf("gh project copy output has no project number: %s", stdout)
+	}
+	return copied.Number, nil
+}
+
+// copyTemplateProject copies f's template project with gh project copy and
+// returns the copy's number. Unlike gh pmu init --source-project it changes
+// nothing in the copy, so the copy's fields are the template's. The copy is
+// deleted when the test ends, also when the test fails. It is titled after the
+// repository, like the projects init creates, so orphan cleanup collects it if
+// the test process dies before its cleanup runs.
+func copyTemplateProject(t *testing.T, f Fixture) int {
+	t.Helper()
+
+	stdout, stderr, err := runGH("project", "copy", strconv.Itoa(f.TemplateProject),
+		"--source-owner", f.Owner,
+		"--target-owner", f.Owner,
+		"--title", f.RepoName(),
+		"--format", "json",
+	)
+	if err != nil {
+		t.Fatalf("Failed to copy template project #%d: %v\nOutput: %s%s", f.TemplateProject, err, stdout, stderr)
+	}
+	number, err := parseCopiedProjectNumber(stdout)
+	if err != nil {
+		t.Fatalf("Copied template project #%d but cannot tell the copy's number, so it is not deleted here (orphan cleanup collects it): %v", f.TemplateProject, err)
+	}
+	t.Cleanup(func() { deleteFixtureProject(t, f, number) })
+	return number
+}
+
+// boardOption is one option of a single-select project field, as the board
+// reports it.
+type boardOption struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// optionIDs maps each option's name to its ID.
+func optionIDs(options []boardOption) map[string]string {
+	ids := make(map[string]string, len(options))
+	for _, o := range options {
+		ids[o.Name] = o.ID
+	}
+	return ids
+}
+
+// priorityOptionsQuery reads a project's Priority field through
+// repositoryOwner, which resolves for a user and for an organization.
+const priorityOptionsQuery = `query($owner:String!,$number:Int!){repositoryOwner(login:$owner){... on ProjectV2Owner{projectV2(number:$number){field(name:"Priority"){... on ProjectV2SingleSelectField{id name options{id name}}}}}}}`
+
+// boardPriorityOptions reads the options of project number's Priority field
+// under f's owner from the API, in board order.
+func boardPriorityOptions(f Fixture, number int) ([]boardOption, error) {
+	stdout, stderr, err := runGH("api", "graphql",
+		"-f", "query="+priorityOptionsQuery,
+		"-f", "owner="+f.Owner,
+		"-F", "number="+strconv.Itoa(number),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("gh api graphql: %w\nOutput: %s%s", err, stdout, stderr)
+	}
+	return parsePriorityOptions(stdout)
+}
+
+// parsePriorityOptions reads the Priority field's options from a
+// priorityOptionsQuery response. A project that is missing, or whose Priority
+// field is missing or not single-select, is an error, never an empty list.
+func parsePriorityOptions(stdout []byte) ([]boardOption, error) {
+	var resp struct {
+		Data struct {
+			RepositoryOwner *struct {
+				ProjectV2 *struct {
+					Field *struct {
+						ID      string        `json:"id"`
+						Options []boardOption `json:"options"`
+					} `json:"field"`
+				} `json:"projectV2"`
+			} `json:"repositoryOwner"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout, &resp); err != nil {
+		return nil, fmt.Errorf("parse Priority options: %w\n%s", err, stdout)
+	}
+	owner := resp.Data.RepositoryOwner
+	if owner == nil || owner.ProjectV2 == nil {
+		return nil, fmt.Errorf("response has no project: %s", stdout)
+	}
+	field := owner.ProjectV2.Field
+	if field == nil || field.ID == "" {
+		return nil, fmt.Errorf("project has no single-select Priority field: %s", stdout)
+	}
+	return field.Options, nil
+}
+
 // initFailureTrailerHeader opens the structured trailer init writes to stderr
 // when it fails (cmd/init_failure.go printInitFailureTrailer).
 const initFailureTrailerHeader = "gh-pmu init failed:"
@@ -725,6 +830,53 @@ func TestParseInitFailureTrailer_ReadsEveryKeyAfterOtherStderr(t *testing.T) {
 func TestParseInitFailureTrailer_ReportsNoTrailer(t *testing.T) {
 	if fields, ok := parseInitFailureTrailer("Error: config already exists\n"); ok {
 		t.Errorf("want no trailer, got %v", fields)
+	}
+}
+
+func TestParsePriorityOptions_ReadsOptionsInBoardOrder(t *testing.T) {
+	// Recorded stdout of priorityOptionsQuery against the user fixture's
+	// template project, gh version 2.82.0 (2025-10-15).
+	recorded := `{"data":{"repositoryOwner":{"projectV2":{"field":{"id":"PVTSSF_lAHOAATLPs4BM2I6zg8AyRU","name":"Priority","options":[{"id":"79628723","name":"P0"},{"id":"0a877460","name":"P1"},{"id":"da944a9c","name":"P2"}]}}}}}`
+
+	options, err := parsePriorityOptions([]byte(recorded))
+
+	if err != nil {
+		t.Fatalf("want options, got error: %v", err)
+	}
+	want := []boardOption{{ID: "79628723", Name: "P0"}, {ID: "0a877460", Name: "P1"}, {ID: "da944a9c", Name: "P2"}}
+	if len(options) != len(want) {
+		t.Fatalf("want %v, got %v", want, options)
+	}
+	for i := range want {
+		if options[i] != want[i] {
+			t.Errorf("option %d: want %v, got %v", i, want[i], options[i])
+		}
+	}
+}
+
+func TestParsePriorityOptions_MissingProjectOrFieldIsAnError(t *testing.T) {
+	for name, stdout := range map[string]string{
+		"no owner":          `{"data":{"repositoryOwner":null}}`,
+		"no project":        `{"data":{"repositoryOwner":{"projectV2":null}}}`,
+		"no Priority field": `{"data":{"repositoryOwner":{"projectV2":{"field":null}}}}`,
+		"not single-select": `{"data":{"repositoryOwner":{"projectV2":{"field":{}}}}}`,
+		"not JSON":          `HTTP 502`,
+	} {
+		if options, err := parsePriorityOptions([]byte(stdout)); err == nil {
+			t.Errorf("%s: want an error, got options %v", name, options)
+		}
+	}
+}
+
+func TestParseCopiedProjectNumber_OutputWithoutNumberIsAnError(t *testing.T) {
+	for name, stdout := range map[string]string{
+		"no number": `{"title":"gh-pmu-e2e-test"}`,
+		"empty":     ``,
+		"not JSON":  `HTTP 502`,
+	} {
+		if number, err := parseCopiedProjectNumber([]byte(stdout)); err == nil {
+			t.Errorf("%s: want an error, got number %d", name, number)
+		}
 	}
 }
 
