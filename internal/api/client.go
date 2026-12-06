@@ -277,7 +277,12 @@ func (h *httpRawGraphQL) DoRawBody(body []byte, headers map[string]string) ([]by
 	// body is undiagnosable after the fact (#956).
 	requestID := resp.Header.Get("X-Github-Request-Id")
 	if resp.StatusCode != http.StatusOK {
-		return nil, &rawHTTPError{statusCode: resp.StatusCode, requestID: requestID, body: string(data)}
+		return nil, &rawHTTPError{
+			statusCode: resp.StatusCode,
+			requestID:  requestID,
+			retryAfter: resp.Header.Get("Retry-After"),
+			body:       string(data),
+		}
 	}
 	if len(data) > rawResponseLimit {
 		if requestID == "" {
@@ -342,11 +347,20 @@ func graphQLEndpoint(host string) string {
 
 // rawHTTPError surfaces the upstream status code through the httpStatusCoder
 // interface so IsRetryable / IsTransient5xx can classify failures from the
-// raw GraphQL path the same way as typed go-gh errors.
+// raw GraphQL path the same way as typed go-gh errors. It also carries the
+// response's Retry-After header through retryAfterProvider, so GetRetryAfter
+// can honor the delay the server asked for (#961).
 type rawHTTPError struct {
 	statusCode int
 	requestID  string
+	retryAfter string
 	body       string
+}
+
+// RetryAfterSeconds returns the raw Retry-After header value, or "" when the
+// response carried none.
+func (e *rawHTTPError) RetryAfterSeconds() string {
+	return e.retryAfter
 }
 
 func (e *rawHTTPError) Error() string {

@@ -163,6 +163,42 @@ func TestIsAuthError_NonAuthHTTPError(t *testing.T) {
 	}
 }
 
+// shurcooL-graphql surfaces a 429 on the typed client as a plain string; it
+// must still classify as rate-limited (#961).
+func TestIsRateLimited_Non200Status429String(t *testing.T) {
+	err := errors.New("non-200 OK status code: 429 Too Many Requests body: \"\"")
+	if !IsRateLimited(err) {
+		t.Error("Expected IsRateLimited to return true for 'non-200 OK status code: 429'")
+	}
+}
+
+// Rate-limit message detection is case-insensitive (#961).
+func TestIsRateLimited_MixedCaseMessage(t *testing.T) {
+	for _, msg := range []string{"API Rate Limit exceeded", "type: Rate_Limited"} {
+		if !IsRateLimited(errors.New(msg)) {
+			t.Errorf("Expected IsRateLimited to return true for %q", msg)
+		}
+	}
+}
+
+// shurcooL-graphql surfaces a 401 on the typed client as a plain string; it
+// must still classify as an auth error (#961).
+func TestIsAuthError_Non200Status401String(t *testing.T) {
+	err := errors.New("non-200 OK status code: 401 Unauthorized body: \"Bad credentials\"")
+	if !IsAuthError(err) {
+		t.Error("Expected IsAuthError to return true for 'non-200 OK status code: 401'")
+	}
+}
+
+// An error that merely mentions 401 (an issue number) is not an auth error,
+// even with the non-200 fallback in place (#961).
+func TestIsAuthError_Issue401NotAuthError(t *testing.T) {
+	err := errors.New("failed to update issue #401: field not found")
+	if IsAuthError(err) {
+		t.Error("Expected IsAuthError to return false for an error naming issue #401")
+	}
+}
+
 func TestWrapError_WithNil(t *testing.T) {
 	err := WrapError("get", "project", nil)
 	if err != nil {

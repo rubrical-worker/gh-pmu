@@ -681,3 +681,44 @@ func TestDoRawBody_ResponseAtLimit_ReturnedUnchanged(t *testing.T) {
 		t.Errorf("expected the %d-byte body unchanged, got %d bytes", len(body), len(data))
 	}
 }
+
+// statusHeaderTransport answers every request with the given status, headers
+// and body.
+type statusHeaderTransport struct {
+	status int
+	header http.Header
+	body   string
+}
+
+func (t *statusHeaderTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: t.status,
+		Body:       io.NopCloser(strings.NewReader(t.body)),
+		Header:     t.header,
+		Request:    req,
+	}, nil
+}
+
+// A raw-path 429 carrying a Retry-After header must surface that delay through
+// GetRetryAfter, so the retry loop waits as long as the server asked (#961).
+func TestDoRawBody_429WithRetryAfter_GetRetryAfterReturnsDelay(t *testing.T) {
+	h := &httpRawGraphQL{
+		httpClient: &http.Client{Transport: &statusHeaderTransport{
+			status: http.StatusTooManyRequests,
+			header: http.Header{"Retry-After": []string{"7"}},
+			body:   `{"message":"secondary rate limit"}`,
+		}},
+		host: "github.com",
+	}
+
+	_, err := h.DoRawBody([]byte(`{"query":"{viewer{login}}"}`), nil)
+	if err == nil {
+		t.Fatal("expected an error for a 429 response")
+	}
+	if !IsRateLimited(err) {
+		t.Errorf("expected the 429 to be classified rate-limited, got: %v", err)
+	}
+	if got := GetRetryAfter(err); got != 7*time.Second {
+		t.Errorf("GetRetryAfter = %v, want 7s", got)
+	}
+}
