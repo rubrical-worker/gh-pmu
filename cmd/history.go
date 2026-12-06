@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -799,6 +800,7 @@ func getCommitBody(hash string) string {
 
 // commitCommentAPI represents a single commit comment from the GitHub REST API.
 type commitCommentAPI struct {
+	ID   int64 `json:"id"`
 	User struct {
 		Login string `json:"login"`
 	} `json:"user"`
@@ -812,9 +814,17 @@ type commitCommentFetcher interface {
 }
 
 // commitCommentsPerPage is the page size asked of the commit comments
-// endpoint, to keep the number of requests down. It is a request only:
+// endpoint, to keep the number of requests down. GitHub documents per_page as
+// "The number of results per page (max 100)", default 30, and page as "The
+// page number of the results to fetch", default 1, for "List commit comments"
+// (https://docs.github.com/en/rest/commits/comments). It is a request only:
 // fetchCommitComments does not rely on the server serving pages this large.
 const commitCommentsPerPage = 100
+
+// commitCommentsMaxPages bounds the comments requests made for one commit:
+// 10,000 comments at the page size asked for. See fetchCommitComments for why
+// the loop needs a bound.
+const commitCommentsMaxPages = 100
 
 // newCommitCommentClient builds the REST client the comments requests go
 // through. Tests replace it.
@@ -859,11 +869,24 @@ func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer
 // It requests the comments a page at a time until a page comes back empty, so
 // a commit with more comments than one page holds returns all of them however
 // many the server puts on a page, at the cost of one extra request per commit.
-// A page that fails returns the error and no comments: a partial list would
-// read as the whole of it.
+//
+// The empty page is observed convention, not documented contract. GitHub's
+// documented end-of-results signal is a link response header that no longer
+// carries rel="next"
+// (https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api),
+// and that page does not say what a page past the end returns.
+// commitCommentFetcher.Get does not expose headers, so the loop cannot read
+// the documented signal. It is bounded instead, so a server that breaks the
+// convention gets an error rather than an endless run: a page identical to the
+// one before it means the page parameter was ignored, and
+// commitCommentsMaxPages non-empty pages means the comments never ended.
+//
+// A page that fails, and either bound, returns the error and no comments: a
+// partial list would read as the whole of it.
 func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) ([]CommitComment, error) {
 	var comments []CommitComment
-	for page := 1; ; page++ {
+	var previous []commitCommentAPI
+	for page := 1; page <= commitCommentsMaxPages; page++ {
 		endpoint := fmt.Sprintf("repos/%s/%s/commits/%s/comments?per_page=%d&page=%d",
 			owner, repo, hash, commitCommentsPerPage, page)
 
@@ -871,6 +894,15 @@ func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) 
 		if err := client.Get(endpoint, &apiComments); err != nil {
 			return nil, err
 		}
+
+		if len(apiComments) == 0 {
+			return comments, nil
+		}
+		if reflect.DeepEqual(apiComments, previous) {
+			return nil, fmt.Errorf("page %d of the comments is identical to page %d: the server ignored the page parameter",
+				page, page-1)
+		}
+		previous = apiComments
 
 		for _, c := range apiComments {
 			date, parseErr := time.Parse(time.RFC3339, c.CreatedAt)
@@ -883,11 +915,9 @@ func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) 
 				Date:   date,
 			})
 		}
-
-		if len(apiComments) == 0 {
-			return comments, nil
-		}
 	}
+
+	return nil, fmt.Errorf("the comments did not end within %d pages; not returning a partial list", commitCommentsMaxPages)
 }
 
 // getCommitFiles returns the list of files changed in a commit, filtered by paths

@@ -1478,6 +1478,56 @@ func TestFetchCommitComments_ReturnsEveryCommentWhenServerPagesAreSmallerThanAsk
 	}
 }
 
+// errRunawayFake stops a fake that never ends its pages, so a fetch that does
+// not bound itself fails the test instead of hanging it.
+var errRunawayFake = errors.New("test fake: far more requests than any bounded fetch makes")
+
+func TestFetchCommitComments_ServerIgnoringPageParameterIsAnErrorAfterTwoRequests(t *testing.T) {
+	client := &fakeCommentClient{}
+	client.respond = func(string) ([]commitCommentAPI, error) {
+		if len(client.calls) > 1000 {
+			return nil, errRunawayFake
+		}
+		// The same page whatever page was asked for.
+		return numberedComments(1, 30), nil
+	}
+
+	comments, err := fetchCommitComments(client, "abc123", "test-org", "test-repo")
+
+	if err == nil || !strings.Contains(err.Error(), "ignored the page parameter") {
+		t.Fatalf("expected an error saying the server ignored the page parameter, got %v", err)
+	}
+	if comments != nil {
+		t.Errorf("expected no comments alongside the error, got %d", len(comments))
+	}
+	if len(client.calls) != 2 {
+		t.Errorf("expected the repeat to be caught on the second request, got %d requests", len(client.calls))
+	}
+}
+
+func TestFetchCommitComments_PagesThatNeverEndStopAtThePageCapWithAnError(t *testing.T) {
+	client := &fakeCommentClient{}
+	client.respond = func(path string) ([]commitCommentAPI, error) {
+		if len(client.calls) > 1000 {
+			return nil, errRunawayFake
+		}
+		// A different, non-empty page for every page asked for.
+		return []commitCommentAPI{apiComment("alice", path)}, nil
+	}
+
+	comments, err := fetchCommitComments(client, "abc123", "test-org", "test-repo")
+
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%d pages", commitCommentsMaxPages)) {
+		t.Fatalf("expected an error naming the %d-page cap, got %v", commitCommentsMaxPages, err)
+	}
+	if comments != nil {
+		t.Errorf("expected no partial list when the cap is reached, got %d comments", len(comments))
+	}
+	if len(client.calls) != commitCommentsMaxPages {
+		t.Errorf("expected %d requests before giving up, got %d", commitCommentsMaxPages, len(client.calls))
+	}
+}
+
 func TestFetchCommitComments_FullLastPageIsFollowedByOneEmptyPage(t *testing.T) {
 	client := &fakeCommentClient{respond: commentPages(numberedComments(1, commitCommentsPerPage))}
 
