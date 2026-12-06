@@ -294,11 +294,20 @@ type triageQueryFilters struct {
 	// token this command does not evaluate itself.
 	search []string
 	// searchOnly is true when the query has a token only the Search API can
-	// evaluate, so no client-side filter can stand in for a failed search.
+	// evaluate. See listingCanEvaluate for what stands in for a failed search.
 	searchOnly bool
 	// unappliedRepo holds the query's repo: tokens. They are neither forwarded
 	// nor evaluated: the repositories searched are the configured ones.
 	unappliedRepo []string
+}
+
+// listingCanEvaluate reports whether GetRepositoryIssues can stand in for a
+// failed search. The listing filters on state and returns issues without
+// their labels (#1029), so it can evaluate a query made of state tokens only:
+// against it -label:X would pass every issue and label:X none, and a
+// search-only token is not evaluated at all.
+func (f triageQueryFilters) listingCanEvaluate() bool {
+	return !f.searchOnly && len(f.labels) == 0 && len(f.negatedLabels) == 0
 }
 
 // splitTriageQuery splits a query on whitespace, keeping a double-quoted
@@ -458,17 +467,17 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 
 		issues, err := client.SearchRepositoryIssues(owner, repo, searchFilters, 0)
 		if err != nil {
-			if queryFilters.searchOnly {
-				// The listing fallback below filters on state and labels only.
-				// Using it here would select issues the rest of the query
+			// Reported whether or not the listing below stands in for it.
+			fmt.Fprintf(os.Stderr, "Warning: failed to search issues in %s/%s: %v\n", owner, repo, err)
+			if !queryFilters.listingCanEvaluate() {
+				// Using the listing here would select issues the query
 				// excludes, so this repository is a failure instead.
-				fmt.Fprintf(os.Stderr, "Warning: failed to search issues in %s/%s: %v\n", owner, repo, err)
 				failed++
 				continue
 			}
 
-			// State and labels alone can be filtered client-side: list the
-			// repository's issues instead.
+			// State alone can be filtered client-side: list the repository's
+			// issues instead.
 			issues, err = client.GetRepositoryIssues(owner, repo, queryFilters.state)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: failed to fetch issues from %s/%s: %v\n", owner, repo, err)
@@ -478,7 +487,7 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 		}
 
 		// The Search API has already applied state and labels; on its results
-		// this is a cross-check, on the listing fallback it is the filter.
+		// this is a cross-check, on the listing fallback it is the state filter.
 		for _, issue := range issues {
 			if matchesTriageQuery(issue, query) {
 				allIssues = append(allIssues, issue)
