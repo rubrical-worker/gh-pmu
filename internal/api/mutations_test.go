@@ -3645,6 +3645,45 @@ func TestSetTextField_EmptyValueSerializes(t *testing.T) {
 	}
 }
 
+// marshalCapturedInput returns the JSON the wire would carry for the "input"
+// variable of the one mutation fn sends, so `omitempty` is in effect.
+func marshalCapturedInput(t *testing.T, labelID string, fn func(c *Client) error) string {
+	t.Helper()
+	var captured map[string]interface{}
+	mock := &mockGraphQLClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name == "GetLabelID" {
+				reflect.ValueOf(query).Elem().FieldByName("Repository").
+					FieldByName("Label").FieldByName("ID").SetString(labelID)
+			}
+			return nil
+		},
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			captured = variables
+			return nil
+		},
+	}
+	if err := fn(NewClientWithGraphQL(mock)); err != nil {
+		t.Fatalf("mutation error = %v", err)
+	}
+	data, err := json.Marshal(captured["input"])
+	if err != nil {
+		t.Fatalf("marshal input: %v", err)
+	}
+	return string(data)
+}
+
+// An explicitly empty label description is a request to clear it (#1030):
+// `omitempty` on a value-typed Description dropped it, leaving the old text.
+func TestUpdateLabel_EmptyDescriptionSerializes(t *testing.T) {
+	got := marshalCapturedInput(t, "label-123", func(c *Client) error {
+		return c.UpdateLabel("owner", "repo", "bug", "bug", "ff0000", "")
+	})
+	if !strings.Contains(got, `"description":""`) {
+		t.Errorf("expected the empty description to serialize, got %s", got)
+	}
+}
+
 // TestSetNumberField_UnsetMembersOmitted guards that the pointer change does not
 // start emitting the other members: setting a NUMBER must not carry text/date/etc.
 func TestSetNumberField_UnsetMembersOmitted(t *testing.T) {

@@ -1852,7 +1852,9 @@ type DeleteLabelInput struct {
 	ID graphql.ID `json:"id"`
 }
 
-// UpdateLabel updates a label's properties in a repository
+// UpdateLabel updates a label's properties in a repository. newDescription is
+// the description the label ends up with: an empty string clears it. An empty
+// newName or newColor leaves that property unchanged.
 func (c *Client) UpdateLabel(owner, repo, labelName, newName, newColor, newDescription string) error {
 	if newName != "" {
 		if err := validateLabelName(newName); err != nil {
@@ -1894,12 +1896,18 @@ func (c *Client) UpdateLabel(owner, repo, labelName, newName, newColor, newDescr
 	return nil
 }
 
-// UpdateLabelInput represents the input for updating a label
+// UpdateLabelInput represents the input for updating a label.
+//
+// Description deliberately has no omitempty (#1030): UpdateLabel's callers
+// always pass the description the label should end up with, so an empty one is
+// a request to clear it and must reach the wire as "". With omitempty it was
+// dropped and the old description stayed. Name and Color keep omitempty: an
+// empty value for either is never a valid label, so it means "not supplied".
 type UpdateLabelInput struct {
 	ID          graphql.ID     `json:"id"`
 	Name        graphql.String `json:"name,omitempty"`
 	Color       graphql.String `json:"color,omitempty"`
-	Description graphql.String `json:"description,omitempty"`
+	Description graphql.String `json:"description"`
 }
 
 // FieldUpdate represents a single field update for batch operations
