@@ -1,10 +1,13 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/rubrical-works/gh-pmu/internal/integrity"
 )
@@ -13,11 +16,26 @@ import (
 // variable so tests can observe whether a run spawns git at all.
 var integrityReadHEAD = gitShowFile
 
+// readFailureReason renders a failed read of the committed config for the
+// user. A git that ran and failed reports why on stderr, which exec's Output
+// keeps in ExitError.Stderr; the error text alone is only "exit status 128".
+// When that stderr is present it is appended, otherwise the error stands alone.
+func readFailureReason(err error) string {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if stderr := strings.TrimSpace(string(exitErr.Stderr)); stderr != "" {
+			return fmt.Sprintf("%v: %s", err, stderr)
+		}
+	}
+	return err.Error()
+}
+
 // runIntegrityCheck performs the daily config integrity check.
 // It compares the local config against the committed version in git HEAD.
 // Returns nil on success (even if drift is detected in non-strict mode).
-// Returns an error only in strict mode when drift is detected.
-// Writes warnings to w when drift is detected.
+// Returns an error only in strict mode: when drift is detected, or when the
+// local config declares strict and the committed config cannot be read (#1036).
+// Writes warnings to w when drift is detected or that read fails in strict mode.
 // The daily throttle is recorded and honored only in non-strict mode.
 func runIntegrityCheck(configPath string, w io.Writer) error {
 	configDir := filepath.Dir(configPath)
@@ -61,7 +79,16 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 	// monorepo subdirectory, not just at the repo root)
 	committedContent, err := integrityReadHEAD(configDir, configPathspec("HEAD", configName))
 	if err != nil {
-		// No committed version — skip check (might be new repo)
+		// Strict mode must not fail open (#1036): with no committed baseline to
+		// compare against, drift cannot be ruled out, so the command is blocked.
+		// Only the local config can declare strict here — HEAD's is unreadable.
+		if isStrictMode(localContent) {
+			fmt.Fprintf(w, "Warning: .gh-pmu config integrity could not be checked: the committed config (HEAD) could not be read:\n")
+			fmt.Fprintf(w, "  %s\n", readFailureReason(err))
+			fmt.Fprintf(w, "Commit %s, or run 'gh pmu config verify' for full details.\n\n", configName)
+			return fmt.Errorf("config integrity check failed (strict mode) — the committed config could not be read from HEAD")
+		}
+		// Warn mode: no committed version — skip check (might be new repo)
 		return nil
 	}
 

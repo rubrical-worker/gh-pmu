@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -520,6 +522,134 @@ func TestRunIntegrityCheck_Throttled_Skips(t *testing.T) {
 	output := buf.String()
 	if output != "" {
 		t.Errorf("Expected no output when throttled, got: %q", output)
+	}
+}
+
+// errStubReadFailed is the read failure stubUnreadableHEAD returns. It is a
+// plain error, not git's: it stands for a failure that carries no git stderr
+// (git missing from PATH, say). What git itself reports is covered by the
+// RealGit tests below, which go through the real reader.
+var errStubReadFailed = errors.New("stub: committed config read failed")
+
+// stubUnreadableHEAD makes the committed config unreadable for one test.
+func stubUnreadableHEAD(t *testing.T) {
+	t.Helper()
+	orig := integrityReadHEAD
+	integrityReadHEAD = func(dir, ref string) ([]byte, error) {
+		return nil, errStubReadFailed
+	}
+	t.Cleanup(func() { integrityReadHEAD = orig })
+}
+
+// requireRealGit skips the test when git is not on PATH, and pins git's
+// messages to English and its repository discovery to dir, so a repository
+// above the temp directory cannot be found.
+func requireRealGit(t *testing.T, dir string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	t.Setenv("LC_ALL", "C")
+	t.Setenv("LANGUAGE", "C")
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(dir))
+}
+
+const strictUncommittedConfig = `{"project":{"owner":"o","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`
+
+// #1036 (fix cycle 1): through the real reader and real git. The repository
+// has a commit, but the strict-mode config was never committed: the command is
+// blocked and the warning carries the reason git gave, which git writes to
+// stderr — the error value alone says only "exit status 128".
+func TestRunIntegrityCheck_StrictMode_RealGit_ConfigNotCommitted_WarningCarriesGitReason(t *testing.T) {
+	dir := t.TempDir()
+	requireRealGit(t, dir)
+	runGit(t, dir, "init")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("x\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", "README.md")
+	runGit(t, dir, "commit", "-m", "init")
+
+	configPath := filepath.Join(dir, ".gh-pmu.json")
+	if err := os.WriteFile(configPath, []byte(strictUncommittedConfig), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := new(bytes.Buffer)
+	err := runIntegrityCheck(configPath, buf)
+
+	if err == nil || !strings.Contains(err.Error(), "strict mode") {
+		t.Fatalf("expected the strict-mode error for a config absent from HEAD, got: %v", err)
+	}
+	if !strings.Contains(buf.String(), "fatal:") || !strings.Contains(buf.String(), "exists on disk, but not in 'HEAD'") {
+		t.Errorf("expected the warning to carry git's own reason from stderr, got: %q", buf.String())
+	}
+}
+
+// #1036 (fix cycle 1): through the real reader and real git, in a directory
+// that is not a repository at all.
+func TestRunIntegrityCheck_StrictMode_RealGit_NotARepository_WarningCarriesGitReason(t *testing.T) {
+	dir := t.TempDir()
+	requireRealGit(t, dir)
+	configPath := filepath.Join(dir, ".gh-pmu.json")
+	if err := os.WriteFile(configPath, []byte(strictUncommittedConfig), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := new(bytes.Buffer)
+	err := runIntegrityCheck(configPath, buf)
+
+	if err == nil || !strings.Contains(err.Error(), "strict mode") {
+		t.Fatalf("expected the strict-mode error outside a repository, got: %v", err)
+	}
+	if !strings.Contains(buf.String(), "fatal: not a git repository") {
+		t.Errorf("expected the warning to carry git's own reason from stderr, got: %q", buf.String())
+	}
+}
+
+// #1036: strict mode must not fail open. When the local config declares strict
+// and the committed config cannot be read, there is no baseline to check
+// against, so the command is blocked and the user is told why.
+func TestRunIntegrityCheck_StrictMode_UnreadableHEAD_WarnsAndReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, ".gh-pmu.json")
+	strict := []byte(`{"project":{"owner":"o","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`)
+	if err := os.WriteFile(configPath, strict, 0644); err != nil {
+		t.Fatal(err)
+	}
+	stubUnreadableHEAD(t)
+
+	buf := new(bytes.Buffer)
+	err := runIntegrityCheck(configPath, buf)
+
+	if err == nil || !strings.Contains(err.Error(), "strict mode") {
+		t.Fatalf("expected the strict-mode error when HEAD's config cannot be read, got: %v", err)
+	}
+	if !strings.Contains(buf.String(), "Warning") || !strings.Contains(buf.String(), "HEAD") {
+		t.Errorf("expected a warning naming the unreadable HEAD config, got: %q", buf.String())
+	}
+	if !strings.Contains(buf.String(), errStubReadFailed.Error()) {
+		t.Errorf("expected the warning to print a read error that carries no git stderr, got: %q", buf.String())
+	}
+}
+
+// #1036: warn mode keeps the silent skip when the committed config cannot be
+// read (a new repository whose config is not committed yet).
+func TestRunIntegrityCheck_WarnMode_UnreadableHEAD_SkipsSilently(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, ".gh-pmu.json")
+	warn := []byte(`{"project":{"owner":"o","number":1},"repositories":["test/repo"]}`)
+	if err := os.WriteFile(configPath, warn, 0644); err != nil {
+		t.Fatal(err)
+	}
+	stubUnreadableHEAD(t)
+
+	buf := new(bytes.Buffer)
+	if err := runIntegrityCheck(configPath, buf); err != nil {
+		t.Fatalf("expected no error in warn mode when HEAD's config cannot be read, got: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("expected no output in warn mode when HEAD's config cannot be read, got: %q", buf.String())
 	}
 }
 
