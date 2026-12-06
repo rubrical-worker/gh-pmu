@@ -42,6 +42,89 @@ func TestValidateOwner_Invalid(t *testing.T) {
 	}
 }
 
+// Enterprise Managed Users logins carry an underscore and the enterprise's
+// shortcode after the IdP username ("mona-cat_octo"), and the setup user is
+// SHORT-CODE_admin ("octo_admin", "2abvd19d_admin") — the examples GitHub's
+// documentation gives (#1042).
+func TestValidateLogin_AcceptsEMULogin(t *testing.T) {
+	valid := []string{
+		"mona-cat_octo",
+		"octo_admin",
+		"2abvd19d_admin",
+		"a_abc",
+		"octocat",
+		"a",
+		strings.Repeat("a", 39),
+		strings.Repeat("a", 30) + "_abcdefgh",
+	}
+	for _, v := range valid {
+		if err := validateLogin(v); err != nil {
+			t.Errorf("validateLogin(%q) unexpected error: %v", v, err)
+		}
+	}
+}
+
+// The underscore is admitted only as the separator before one alphanumeric
+// suffix of three to eight characters; everything else stays rejected so the
+// value cannot add a search qualifier.
+func TestValidateLogin_RejectsInvalidCharacters(t *testing.T) {
+	invalid := []string{
+		"alice is:closed",
+		"alice\tlabel:x",
+		"-alice",
+		"alice-",
+		`a"b`,
+		"_octo",
+		"alice_",
+		"alice_ab",
+		"alice_abcdefghi",
+		"alice-_octo",
+		"alice_oc-to",
+		"alice_octo_admin",
+		"alice__octo",
+		"alice_octo\n",
+	}
+	for _, v := range invalid {
+		err := validateLogin(v)
+		if err == nil {
+			t.Errorf("validateLogin(%q) expected error, got nil", v)
+			continue
+		}
+		if !strings.Contains(err.Error(), "contains invalid characters") {
+			t.Errorf("validateLogin(%q) expected an invalid-characters error, got: %v", v, err)
+		}
+	}
+}
+
+// An empty login is reported as empty, not as carrying invalid characters:
+// there is no character to point at (#1042).
+func TestValidateLogin_RejectsEmptyLoginWithEmptyMessage(t *testing.T) {
+	err := validateLogin("")
+	if err == nil {
+		t.Fatal(`validateLogin("") expected error, got nil`)
+	}
+	if !strings.Contains(err.Error(), "cannot be empty") {
+		t.Errorf(`validateLogin("") expected an empty-value error, got: %v`, err)
+	}
+	if strings.Contains(err.Error(), "invalid characters") {
+		t.Errorf(`validateLogin("") must not report invalid characters, got: %v`, err)
+	}
+}
+
+// A login, suffix included, is at most 39 characters.
+func TestValidateLogin_RejectsOverLongLogin(t *testing.T) {
+	for _, v := range []string{strings.Repeat("a", 40), strings.Repeat("a", 31) + "_abcdefgh"} {
+		err := validateLogin(v)
+		if err == nil {
+			t.Errorf("validateLogin(%q) expected error, got nil", v)
+			continue
+		}
+		if !strings.Contains(err.Error(), "exceeds 39 characters") {
+			t.Errorf("validateLogin(%q) expected a length error, got: %v", v, err)
+		}
+	}
+}
+
 func TestValidateRepo_Valid(t *testing.T) {
 	valid := []string{
 		"a",
