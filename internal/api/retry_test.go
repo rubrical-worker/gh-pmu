@@ -222,6 +222,51 @@ func TestWithRetryDelays_RetryAfterOfDaysCarriesResetDate(t *testing.T) {
 	}
 }
 
+func TestWithRetryDelays_RetryAfterAboveCapCarriesResetTimeWhenRetriesAreExhausted(t *testing.T) {
+	overCap := &httpStatusRetryAfterError{code: 429, msg: "Too Many Requests", retryAfter: "61"}
+	tests := []struct {
+		name       string
+		maxRetries int
+		// errs are returned by successive calls; the last is the over-cap error.
+		errs      []error
+		wantSleep int
+	}{
+		{name: "maxRetries 0", maxRetries: 0, errs: []error{overCap}, wantSleep: 0},
+		{name: "negative maxRetries", maxRetries: -1, errs: []error{overCap}, wantSleep: 0},
+		{name: "last attempt", maxRetries: 2, errs: []error{ErrRateLimited, ErrRateLimited, overCap}, wantSleep: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			slept := recordRetrySleeps(t)
+			fixRetryClock(t, time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC))
+			callCount := 0
+
+			err := WithRetryDelays(func() error {
+				e := tt.errs[callCount]
+				callCount++
+				return e
+			}, tt.maxRetries, []time.Duration{1 * time.Millisecond})
+
+			if err == nil {
+				t.Fatal("Expected the rate-limit error, got nil")
+			}
+			if want := "2026-12-06 10:01:01 UTC"; !strings.Contains(err.Error(), want) {
+				t.Errorf("Expected the returned error to carry the reset time %q, got: %v", want, err)
+			}
+			if !errors.Is(err, overCap) {
+				t.Errorf("Expected the error to wrap the server's error, got: %v", err)
+			}
+			if callCount != len(tt.errs) {
+				t.Errorf("Expected %d calls, got %d", len(tt.errs), callCount)
+			}
+			// Only the retries before the over-cap response sleep; it never does.
+			if len(*slept) != tt.wantSleep {
+				t.Errorf("Expected %d sleeps, slept %v", tt.wantSleep, *slept)
+			}
+		})
+	}
+}
+
 func TestWithRetryDelays_RetryAfterAboveCapReturnsRateLimitErrorWithoutSleeping(t *testing.T) {
 	slept := recordRetrySleeps(t)
 	callCount := 0

@@ -69,13 +69,17 @@ func withRetryPredicate(fn func() error, maxRetries int, delays []time.Duration,
 		if err == nil || !shouldRetry(err) {
 			return err
 		}
+		// A Retry-After above the cap ends the loop with the reset time on every
+		// attempt, the last one included: the same response reads the same
+		// whether or not a retry was left.
+		retryAfter := GetRetryAfter(err)
+		if retryAfter > MaxRetryAfter {
+			return retryAfterExceededError(err, retryAfter, retryNow())
+		}
 		if attempt < maxRetries {
 			delay := delays[min(attempt, len(delays)-1)]
 			// Retry-After header overrides default delay (no jitter on server-mandated delay)
-			if retryAfter := GetRetryAfter(err); retryAfter > 0 {
-				if retryAfter > MaxRetryAfter {
-					return retryAfterExceededError(err, retryAfter, retryNow())
-				}
+			if retryAfter > 0 {
 				delay = retryAfter
 			} else {
 				delay = applyJitter(delay)
