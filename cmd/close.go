@@ -91,7 +91,7 @@ func normalizeCloseReason(reason string) (string, error) {
 func runClose(cmd *cobra.Command, args []string, opts *closeOptions) error {
 	// Parse issue number
 	issueNum, err := strconv.Atoi(args[0])
-	if err != nil {
+	if err != nil || issueNum < 1 {
 		return fmt.Errorf("invalid issue number: %s", args[0])
 	}
 
