@@ -1,10 +1,13 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/rubrical-works/gh-pmu/internal/integrity"
 )
@@ -12,6 +15,20 @@ import (
 // integrityReadHEAD reads the committed config for runIntegrityCheck. It is a
 // variable so tests can observe whether a run spawns git at all.
 var integrityReadHEAD = gitShowFile
+
+// readFailureReason renders a failed read of the committed config for the
+// user. A git that ran and failed reports why on stderr, which exec's Output
+// keeps in ExitError.Stderr; the error text alone is only "exit status 128".
+// When that stderr is present it is appended, otherwise the error stands alone.
+func readFailureReason(err error) string {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if stderr := strings.TrimSpace(string(exitErr.Stderr)); stderr != "" {
+			return fmt.Sprintf("%v: %s", err, stderr)
+		}
+	}
+	return err.Error()
+}
 
 // runIntegrityCheck performs the daily config integrity check.
 // It compares the local config against the committed version in git HEAD.
@@ -67,7 +84,7 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 		// Only the local config can declare strict here — HEAD's is unreadable.
 		if isStrictMode(localContent) {
 			fmt.Fprintf(w, "Warning: .gh-pmu config integrity could not be checked: the committed config (HEAD) could not be read:\n")
-			fmt.Fprintf(w, "  %v\n", err)
+			fmt.Fprintf(w, "  %s\n", readFailureReason(err))
 			fmt.Fprintf(w, "Commit %s, or run 'gh pmu config verify' for full details.\n\n", configName)
 			return fmt.Errorf("config integrity check failed (strict mode) — the committed config could not be read from HEAD")
 		}
