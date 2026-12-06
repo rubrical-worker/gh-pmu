@@ -3342,3 +3342,159 @@ func TestInit_YesInConfigDirectory_RewritesThatConfigAndPreservesItsState(t *tes
 		})
 	}
 }
+
+// stubInitClient replaces newInitClient with a fake for the test and returns a
+// counter of how many times init built a client.
+func stubInitClient(t *testing.T) *int {
+	t.Helper()
+	calls := 0
+	oldNewClient := newInitClient
+	newInitClient = func() (initClient, error) {
+		calls++
+		return &fakeInitCommandClient{
+			fakeInitClient: &fakeInitClient{},
+			project:        &api.Project{ID: "PVT_new99", Number: 99, Title: "repo"},
+		}, nil
+	}
+	t.Cleanup(func() { newInitClient = oldNewClient })
+	return &calls
+}
+
+// An existing config that cannot be parsed, or cannot be read at all (here a
+// directory by the config's name), is carried on the target as ExistingErr
+// naming the file: it is never an absent config.
+func TestResolveInitTarget_UnusableExistingConfig_CarriesErrorNamingTheFile(t *testing.T) {
+	seeds := map[string]func(path string) error{
+		"unparsable": func(path string) error { return os.WriteFile(path, []byte("not json"), 0644) },
+		"unreadable": func(path string) error { return os.Mkdir(path, 0755) },
+	}
+	for name, seed := range seeds {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			configPath := filepath.Join(dir, ".gh-pmu.json")
+			if err := seed(configPath); err != nil {
+				t.Fatalf("Failed to seed config: %v", err)
+			}
+
+			target, err := resolveInitTarget(dir)
+			if err != nil {
+				t.Fatalf("resolveInitTarget failed: %v", err)
+			}
+			if target.Dir != dir || target.ExistingPath != configPath {
+				t.Errorf("Expected target %q with existing config %q, got %+v", dir, configPath, target)
+			}
+			if target.ExistingErr == nil {
+				t.Fatal("Expected ExistingErr for a config that cannot be read or parsed")
+			}
+			if !strings.Contains(target.ExistingErr.Error(), configPath) {
+				t.Errorf("Expected ExistingErr to name %q, got: %v", configPath, target.ExistingErr)
+			}
+		})
+	}
+}
+
+func TestResolveInitTarget_ReadableConfig_HasNoExistingErr(t *testing.T) {
+	dir := t.TempDir()
+	body := `{"project":{"owner":"test","number":46}}`
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(body), 0644); err != nil {
+		t.Fatalf("Failed to write config: %v", err)
+	}
+
+	target, err := resolveInitTarget(dir)
+	if err != nil {
+		t.Fatalf("resolveInitTarget failed: %v", err)
+	}
+	if target.ExistingErr != nil {
+		t.Errorf("Expected no ExistingErr for a readable config, got: %v", target.ExistingErr)
+	}
+}
+
+// init --yes on either path refuses an existing config it cannot parse rather
+// than reading it as "no existing project": the file is named, --force is
+// offered, the file is left as it was and no client is built.
+func TestInit_YesWithUnparsableConfig_RefusesWithoutForce(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes"},
+	}
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte("not json"), 0644); err != nil {
+				t.Fatalf("Failed to write config: %v", err)
+			}
+			oldWd, _ := os.Getwd()
+			if err := os.Chdir(dir); err != nil {
+				t.Fatalf("Failed to chdir: %v", err)
+			}
+			defer func() { _ = os.Chdir(oldWd) }()
+			clientCalls := stubInitClient(t)
+
+			cmd := NewRootCommand()
+			cmd.SetArgs(args)
+			errBuf := new(bytes.Buffer)
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(errBuf)
+
+			if err := cmd.Execute(); err == nil {
+				t.Fatal("Expected init --yes to refuse an existing config it cannot parse")
+			}
+			configPath, findErr := config.FindConfigFile(".")
+			if findErr != nil {
+				t.Fatalf("Failed to resolve the config path: %v", findErr)
+			}
+			if !strings.Contains(errBuf.String(), configPath) {
+				t.Errorf("Expected the refusal to name %q, got: %s", configPath, errBuf.String())
+			}
+			if !strings.Contains(errBuf.String(), "--force") {
+				t.Errorf("Expected the refusal to offer --force, got: %s", errBuf.String())
+			}
+			if after, err := os.ReadFile(configPath); err != nil || string(after) != "not json" {
+				t.Errorf("Expected the config left untouched, got %q (err %v)", after, err)
+			}
+			if *clientCalls != 0 {
+				t.Errorf("Expected no client built before the refusal, got %d", *clientCalls)
+			}
+		})
+	}
+}
+
+// With --force, init replaces a config it cannot parse on either path.
+func TestInit_YesForceWithUnparsableConfig_ReplacesIt(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--framework", "none", "--yes", "--force"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--framework", "none", "--yes", "--force"},
+	}
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			configPath := filepath.Join(dir, ".gh-pmu.json")
+			if err := os.WriteFile(configPath, []byte("not json"), 0644); err != nil {
+				t.Fatalf("Failed to write config: %v", err)
+			}
+			oldWd, _ := os.Getwd()
+			if err := os.Chdir(dir); err != nil {
+				t.Fatalf("Failed to chdir: %v", err)
+			}
+			defer func() { _ = os.Chdir(oldWd) }()
+			stubInitClient(t)
+
+			cmd := NewRootCommand()
+			cmd.SetArgs(args)
+			errBuf := new(bytes.Buffer)
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(errBuf)
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("Expected --force to proceed, got: %v\n%s", err, errBuf.String())
+			}
+
+			cfg, err := config.Load(configPath)
+			if err != nil {
+				t.Fatalf("Expected a parsable config after --force, got: %v", err)
+			}
+			if cfg.Project.Number != 99 {
+				t.Errorf("Expected project #99 written, got #%d", cfg.Project.Number)
+			}
+		})
+	}
+}

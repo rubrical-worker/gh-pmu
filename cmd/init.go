@@ -78,7 +78,7 @@ Flags --project and --source-project are mutually exclusive.`,
 	cmd.Flags().StringVar(&opts.owner, "owner", "", "Project owner (defaults to repo owner)")
 	cmd.Flags().StringVar(&opts.framework, "framework", "IDPF", "Framework type (IDPF or none)")
 	cmd.Flags().BoolVarP(&opts.yes, "yes", "y", false, "Auto-confirm prompts")
-	cmd.Flags().BoolVar(&opts.force, "force", false, "Allow --source-project to replace an existing project pointer in .gh-pmu.json (otherwise refused; prefer --project <existing>)")
+	cmd.Flags().BoolVar(&opts.force, "force", false, "Allow --source-project to replace an existing project pointer in .gh-pmu.json (otherwise refused; prefer --project <existing>), and allow init to replace a .gh-pmu.json it cannot read or parse")
 	cmd.MarkFlagsMutuallyExclusive("project", "source-project")
 
 	return cmd
@@ -156,8 +156,8 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	if err != nil {
 		return err
 	}
-	if target.ExistingPath != "" && !opts.yes {
-		return fmt.Errorf("config already exists at %s (use --yes to overwrite)", target.ExistingPath)
+	if err := target.guardExisting(opts.yes, opts.force); err != nil {
+		return err
 	}
 	existingFramework := target.Existing.Framework
 	existingProjectNumber := target.Existing.Project.Number
@@ -283,8 +283,8 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	if err != nil {
 		return err
 	}
-	if target.ExistingPath != "" && !opts.yes {
-		return fmt.Errorf("config already exists at %s (use --yes to overwrite)", target.ExistingPath)
+	if err := target.guardExisting(opts.yes, opts.force); err != nil {
+		return err
 	}
 
 	// Preserve existing framework on re-init
@@ -444,12 +444,16 @@ func readExistingRaw(configPath string) (*existingConfigRaw, error) {
 // initTarget is where one init run reads and writes its config: Dir is the
 // directory the config is written to, ExistingPath the config already there
 // ("" when there is none), and Existing the guard fields read from it. Existing
-// is never nil; it is zero-valued when there is no config or it cannot be read
-// or parsed.
+// is never nil, and zero-valued when there is no config. A config that exists
+// but cannot be read or parsed sets ExistingErr, which names the file, and
+// leaves Existing zero-valued: callers go through guardExisting, so that zero
+// value is never taken for "no existing project" unless --force says to
+// replace the file.
 type initTarget struct {
 	Dir          string
 	ExistingPath string
 	Existing     *existingConfigRaw
+	ExistingErr  error
 }
 
 // resolveInitTarget resolves the directory init writes to from startDir. Init
@@ -476,10 +480,28 @@ func resolveInitTarget(startDir string) (*initTarget, error) {
 		)
 	}
 	target.ExistingPath = existingPath
-	if raw, err := readExistingRaw(existingPath); err == nil {
-		target.Existing = raw
+	raw, err := readExistingRaw(existingPath)
+	if err != nil {
+		target.ExistingErr = fmt.Errorf("existing config %s cannot be read or parsed: %w", existingPath, err)
+		return target, nil
 	}
+	target.Existing = raw
 	return target, nil
+}
+
+// guardExisting is the check both init paths make on the config already in the
+// target directory, before any API call. A config that cannot be read or parsed
+// is refused unless --force is passed: its project number and framework are
+// unknown, so the re-init guards cannot be applied to it. A readable one needs
+// --yes to be overwritten.
+func (t *initTarget) guardExisting(yes, force bool) error {
+	if t.ExistingErr != nil && !force {
+		return fmt.Errorf("%w\n  Fix or remove the file, or rerun with --force to replace it", t.ExistingErr)
+	}
+	if t.ExistingPath != "" && !yes {
+		return fmt.Errorf("config already exists at %s (use --yes to overwrite)", t.ExistingPath)
+	}
+	return nil
 }
 
 // splitRepository splits "owner/repo" into owner and repo parts.
