@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // Every API request carries a finite timeout, so a stalled connection fails
@@ -720,5 +721,143 @@ func TestDoRawBody_429WithRetryAfter_GetRetryAfterReturnsDelay(t *testing.T) {
 	}
 	if got := GetRetryAfter(err); got != 7*time.Second {
 		t.Errorf("GetRetryAfter = %v, want 7s", got)
+	}
+}
+
+// A large non-200 body must not be copied whole into the error string: the
+// message carries a bounded prefix marked as truncated, while the response
+// context still reports the body's full length (#1038).
+func TestDoRawBody_LargeNon200Body_ErrorCarriesBoundedTruncatedPrefix(t *testing.T) {
+	const tail = "END-OF-BODY-SENTINEL"
+	body := "<html>" + strings.Repeat("x", 64*1024) + tail
+	h := &httpRawGraphQL{
+		httpClient: &http.Client{Transport: &statusHeaderTransport{
+			status: http.StatusBadGateway,
+			header: http.Header{},
+			body:   body,
+		}},
+		host: "github.com",
+	}
+
+	_, err := h.DoRawBody([]byte(`{"query":"{viewer{login}}"}`), nil)
+	if err == nil {
+		t.Fatal("expected an error for a 502 response")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, body) || strings.Contains(msg, tail) {
+		t.Errorf("expected the %d-byte body not to appear in full, got a %d-byte message", len(body), len(msg))
+	}
+	if len(msg) > rawErrorBodyLimit+256 {
+		t.Errorf("expected the message bounded near %d bytes, got %d", rawErrorBodyLimit, len(msg))
+	}
+	if !strings.Contains(msg, "<html>xxx") {
+		t.Errorf("expected the message to keep the start of the body, got: %s", msg)
+	}
+	if !strings.Contains(msg, "truncated") {
+		t.Errorf("expected the message to mark the body as truncated, got: %s", msg)
+	}
+	if !strings.Contains(msg, fmt.Sprintf("%d bytes", len(body))) {
+		t.Errorf("expected the message to report the full body length %d, got: %s", len(body), msg)
+	}
+}
+
+// A body within the bound is reported whole and is not marked truncated (#1038).
+func TestRawHTTPError_SmallBody_ReportedWholeWithoutTruncationMark(t *testing.T) {
+	err := &rawHTTPError{statusCode: 500, body: `{"message":"boom"}`}
+	msg := err.Error()
+	if !strings.HasSuffix(msg, `: {"message":"boom"}`) {
+		t.Errorf("expected the whole small body at the end of the message, got: %s", msg)
+	}
+	if strings.Contains(msg, "truncated") {
+		t.Errorf("expected no truncation mark for a small body, got: %s", msg)
+	}
+}
+
+// Truncation must not split a multi-byte character: the prefix stays valid
+// UTF-8 whatever byte the bound lands on (#1038).
+func TestRawHTTPError_TruncationKeepsValidUTF8(t *testing.T) {
+	for pad := 0; pad < 4; pad++ {
+		err := &rawHTTPError{statusCode: 500, body: strings.Repeat("a", pad) + strings.Repeat("\u65e5", rawErrorBodyLimit)}
+		if msg := err.Error(); !utf8.ValidString(msg) {
+			t.Errorf("pad %d: expected a valid UTF-8 message, got invalid bytes", pad)
+		}
+	}
+}
+
+// raw403 runs a raw GraphQL request against a server answering 403 with body.
+func raw403(t *testing.T, body string) error {
+	t.Helper()
+	h := &httpRawGraphQL{
+		httpClient: &http.Client{Transport: &statusHeaderTransport{
+			status: http.StatusForbidden,
+			header: http.Header{},
+			body:   body,
+		}},
+		host: "github.com",
+	}
+	_, err := h.DoRawBody([]byte(`{"query":"{viewer{login}}"}`), nil)
+	if err == nil {
+		t.Fatal("expected an error for a 403 response")
+	}
+	return err
+}
+
+// IsRateLimited classifies a 403 by the error's message, so bounding the
+// message must not lose a rate-limit notice the body carries, wherever in the
+// body it sits (#1038).
+func TestDoRawBody_403RateLimitBody_StillRateLimitedOnceMessageIsBounded(t *testing.T) {
+	const notice = "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"notice within the bound", `{"message":"` + notice + `"}`},
+		{"notice past the bound", "<html>" + strings.Repeat("x", 4*rawErrorBodyLimit) + notice + "</html>"},
+		{"notice straddling the bound", strings.Repeat("x", rawErrorBodyLimit-len("You have exceeded a secondary rate li")) + notice},
+		{"RATE_LIMITED code past the bound", strings.Repeat("x", 4*rawErrorBodyLimit) + `{"type":"RATE_LIMITED"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := raw403(t, tc.body)
+			if !IsRateLimited(err) {
+				t.Errorf("expected the 403 to be classified rate-limited, got a %d-byte message", len(err.Error()))
+			}
+			if len(err.Error()) > rawErrorBodyLimit+256 {
+				t.Errorf("expected the message to stay bounded near %d bytes, got %d", rawErrorBodyLimit, len(err.Error()))
+			}
+		})
+	}
+}
+
+// The truncation note and IsRateLimited must agree on what counts as
+// rate-limit wording: every wording IsRateLimited matches, in a body cut off
+// before it, still classifies the 403 as rate limited. Driven by the shared
+// list, so wording added for IsRateLimited is checked here too (#1038).
+func TestDoRawBody_403EveryRateLimitWordingPastTheBound_StillRateLimited(t *testing.T) {
+	if len(rateLimitWordings) == 0 {
+		t.Fatal("expected at least one rate-limit wording")
+	}
+	for _, wording := range rateLimitWordings {
+		t.Run(wording, func(t *testing.T) {
+			if !IsRateLimited(errors.New(wording)) {
+				t.Fatalf("expected IsRateLimited to match the wording %q on its own", wording)
+			}
+			err := raw403(t, strings.Repeat("x", 4*rawErrorBodyLimit)+strings.ToUpper(wording))
+			if strings.Contains(err.Error(), strings.ToUpper(wording)) {
+				t.Fatalf("expected the wording %q to be cut from the message, got: %v", wording, err)
+			}
+			if !IsRateLimited(err) {
+				t.Errorf("expected a 403 whose truncated body carries %q to be classified rate-limited, got: %v", wording, err)
+			}
+		})
+	}
+}
+
+// A large 403 body with no rate-limit notice stays a plain permission failure:
+// the truncation mark itself must not read as rate limiting (#1038).
+func TestDoRawBody_Large403WithoutRateLimitNotice_NotRateLimited(t *testing.T) {
+	err := raw403(t, `{"message":"Resource not accessible by integration"}`+strings.Repeat(" ", 4*rawErrorBodyLimit))
+	if IsRateLimited(err) {
+		t.Errorf("expected a 403 without a rate-limit notice not to be classified rate-limited, got: %v", err)
 	}
 }

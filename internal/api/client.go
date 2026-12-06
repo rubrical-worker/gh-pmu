@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/cli/go-gh/v2/pkg/auth"
@@ -357,15 +358,44 @@ type rawHTTPError struct {
 	body       string
 }
 
+// rawErrorBodyLimit bounds how much of a non-200 response body the error
+// message carries. A gateway error page can run to megabytes, and the message
+// is printed, logged and wrapped by every caller (#1038).
+const rawErrorBodyLimit = 512
+
 // RetryAfterSeconds returns the raw Retry-After header value, or "" when the
 // response carried none.
 func (e *rawHTTPError) RetryAfterSeconds() string {
 	return e.retryAfter
 }
 
+// Error reports the status, the request id, the body's full length and at most
+// rawErrorBodyLimit bytes of the body, marked as truncated when cut (#1038).
 func (e *rawHTTPError) Error() string {
 	return fmt.Sprintf("GraphQL request returned status %d (%s): %s",
-		e.statusCode, responseContext(e.requestID, len(e.body)), e.body)
+		e.statusCode, responseContext(e.requestID, len(e.body)), e.boundedBody())
+}
+
+// boundedBody returns the body whole when it fits rawErrorBodyLimit, otherwise
+// its leading bytes, cut on a character boundary, followed by a truncation mark.
+//
+// IsRateLimited classifies a 403 by searching this error's message for
+// rate-limit wording, so a notice the cut would drop is restated in the mark:
+// a rate-limited 403 stays retryable wherever in the body its notice sits.
+func (e *rawHTTPError) boundedBody() string {
+	if len(e.body) <= rawErrorBodyLimit {
+		return e.body
+	}
+	cut := rawErrorBodyLimit
+	for cut > 0 && !utf8.RuneStart(e.body[cut]) {
+		cut--
+	}
+	shown := e.body[:cut]
+	note := ""
+	if mentionsRateLimit(e.body) && !mentionsRateLimit(shown) {
+		note = "; the omitted part reports a rate limit"
+	}
+	return fmt.Sprintf("%s... [truncated: first %d bytes shown%s]", shown, cut, note)
 }
 
 func (e *rawHTTPError) HTTPStatusCode() int {
