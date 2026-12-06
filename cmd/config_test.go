@@ -876,14 +876,21 @@ func TestConfigVerify_DefaultOptionsPresent_NoAdvisory(t *testing.T) {
 // fakeConfigFixClient stands in for the API client under --fix. An options
 // update replaces the field's options on the fake board, assigning IDs to the
 // new ones, so a later GetProjectFields sees the repaired field.
+//
+// fieldsErr fails every GetProjectFields call; fieldsErrOnCall fails only the
+// call with that 1-based number, so the re-fetch after an update can fail on
+// its own. fieldsAfterUpdate, when set, is what GetProjectFields returns once
+// an update was sent.
 type fakeConfigFixClient struct {
-	fields         []api.ProjectField
-	projectErr     error
-	fieldsErr      error
-	updateErr      error
-	updates        [][]api.FieldOptionUpdate
-	updatedFieldID string
-	getFieldsCalls int
+	fields            []api.ProjectField
+	projectErr        error
+	fieldsErr         error
+	fieldsErrOnCall   int
+	fieldsAfterUpdate []api.ProjectField
+	updateErr         error
+	updates           [][]api.FieldOptionUpdate
+	updatedFieldID    string
+	getFieldsCalls    int
 }
 
 func (f *fakeConfigFixClient) GetProject(owner string, number int) (*api.Project, error) {
@@ -895,8 +902,13 @@ func (f *fakeConfigFixClient) GetProject(owner string, number int) (*api.Project
 
 func (f *fakeConfigFixClient) GetProjectFields(projectID string) ([]api.ProjectField, error) {
 	f.getFieldsCalls++
-	if f.fieldsErr != nil {
+	if f.fieldsErr != nil && (f.fieldsErrOnCall == 0 || f.fieldsErrOnCall == f.getFieldsCalls) {
 		return nil, f.fieldsErr
+	}
+	if f.fieldsAfterUpdate != nil && len(f.updates) > 0 {
+		out := make([]api.ProjectField, len(f.fieldsAfterUpdate))
+		copy(out, f.fieldsAfterUpdate)
+		return out, nil
 	}
 	out := make([]api.ProjectField, len(f.fields))
 	copy(out, f.fields)
@@ -1119,6 +1131,110 @@ func TestConfigVerifyFix_ClientUnavailableExitsNonZero(t *testing.T) {
 	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
 	if _, _, err := runVerifyIn(t, dir, "--fix"); err == nil || !strings.Contains(err.Error(), "no auth token") {
 		t.Errorf("--fix without a client must fail loud; got: %v", err)
+	}
+}
+
+// After options are added, the board is re-read for the IDs GitHub assigned.
+// When that re-read fails, or returns no Priority field, the run fails naming
+// what happened and leaves .gh-pmu.json as it was.
+func TestConfigVerifyFix_RefetchAfterAddFailsLoud(t *testing.T) {
+	cases := []struct {
+		name    string
+		fake    *fakeConfigFixClient
+		wantErr []string
+	}{
+		{
+			name: "re-fetch error",
+			fake: &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()},
+				fieldsErr: errors.New("refetch boom"), fieldsErrOnCall: 2},
+			wantErr: []string{"could not be re-fetched", "re-run 'gh pmu config verify --fix'", "refetch boom"},
+		},
+		{
+			name: "re-fetched project has no Priority field",
+			fake: &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()},
+				fieldsAfterUpdate: []api.ProjectField{{ID: "PVTSSF_size", Name: "Size", DataType: "SINGLE_SELECT"}}},
+			wantErr: []string{"re-fetched project has no", "Priority", "was not updated"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useFakeFixClient(t, tc.fake)
+			content := priorityConfig(p0ToP2Values, fixTestMetadata, "")
+			dir := commitConfig(t, content)
+
+			_, _, err := runVerifyIn(t, dir, "--fix")
+			if err == nil {
+				t.Fatal("a failed re-fetch after adding options must fail the run")
+			}
+			for _, want := range tc.wantErr {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error must contain %q; got: %v", want, err)
+				}
+			}
+			if len(tc.fake.updates) != 1 || tc.fake.getFieldsCalls != 2 {
+				t.Errorf("expected the update sent and the board re-read; got %d updates, %d field fetches",
+					len(tc.fake.updates), tc.fake.getFieldsCalls)
+			}
+			after, _ := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+			if string(after) != content {
+				t.Error(".gh-pmu.json must be left unchanged when the re-fetch fails")
+			}
+		})
+	}
+}
+
+// A board with no Priority field has nothing for --fix to repair: init creates
+// the field. The run says so and succeeds without sending or writing anything.
+func TestConfigVerifyFix_NoPriorityFieldIsNothingToFix(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{{ID: "PVTSSF_size", Name: "Size", DataType: "SINGLE_SELECT"}}}
+	useFakeFixClient(t, fake)
+	content := priorityConfig(p0ToP2Values, fixTestMetadata, "")
+	dir := commitConfig(t, content)
+
+	stdout, stderr, err := runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("a board without Priority is not an error; got: %v\n%s", err, stderr)
+	}
+	if !strings.Contains(stdout, "Nothing to fix: project has no") || !strings.Contains(stdout, "gh pmu init") {
+		t.Errorf("expected the no-Priority-field message naming gh pmu init, got: %s", stdout)
+	}
+	if len(fake.updates) != 0 {
+		t.Errorf("nothing may be sent; got %+v", fake.updates)
+	}
+	after, _ := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+	if string(after) != content {
+		t.Error(".gh-pmu.json must be left unchanged")
+	}
+}
+
+// A repair whose .gh-pmu.json write fails, or whose checksum update fails after
+// the write, fails the run naming which. The write failure is provoked through
+// config.SetAtomicWriteFailpoint, the portable seam WriteFileAtomic offers.
+func TestConfigVerifyFix_WriteFailuresFailLoud(t *testing.T) {
+	cases := []struct {
+		name, failFile, wantErr string
+	}{
+		{"config write", config.ConfigFileName, "failed to write .gh-pmu.json"},
+		{"checksum write", integrity.ChecksumFileName, "checksum could not be updated"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useFakeFixClient(t, &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}})
+			dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+			prefix := "." + tc.failFile + ".tmp-"
+			restore := config.SetAtomicWriteFailpoint(func(tmpPath string) error {
+				if strings.HasPrefix(filepath.Base(tmpPath), prefix) {
+					return errors.New("disk boom")
+				}
+				return nil
+			})
+			t.Cleanup(restore)
+
+			_, _, err := runVerifyIn(t, dir, "--fix")
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "disk boom") {
+				t.Errorf("expected an error containing %q and the cause; got: %v", tc.wantErr, err)
+			}
+		})
 	}
 }
 
