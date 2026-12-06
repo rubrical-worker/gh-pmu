@@ -3281,6 +3281,152 @@ func TestSearchRepositoryIssues_WithLimit(t *testing.T) {
 	}
 }
 
+// searchIssuesMock answers SearchIssues pages from canned JSON, one entry per
+// page, and counts the requests made.
+func searchIssuesMock(t *testing.T, pages ...string) (*queryMockClient, *int) {
+	t.Helper()
+	calls := 0
+	mock := &queryMockClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name != "SearchIssues" {
+				t.Fatalf("unexpected operation %q", name)
+			}
+			calls++
+			if calls > len(pages) {
+				t.Fatalf("unexpected page request %d", calls)
+			}
+			return json.Unmarshal([]byte(pages[calls-1]), query)
+		},
+	}
+	return mock, &calls
+}
+
+// searchIssueNodes renders n Issue nodes numbered from start as the body of a
+// search connection's nodes array.
+func searchIssueNodes(start, n int) string {
+	nodes := make([]string, n)
+	for i := range nodes {
+		nodes[i] = fmt.Sprintf(`{"typeName":"Issue","issue":{"id":"I_%d","number":%d}}`, start+i, start+i)
+	}
+	return strings.Join(nodes, ",")
+}
+
+// assertSearchTruncated fails unless err is a *SearchTruncatedError carrying
+// the given counts and naming both in its message.
+func assertSearchTruncated(t *testing.T, err error, issueCount, collected int) {
+	t.Helper()
+	var truncated *SearchTruncatedError
+	if !errors.As(err, &truncated) {
+		t.Fatalf("expected a *SearchTruncatedError, got %v", err)
+	}
+	if truncated.IssueCount != issueCount || truncated.Collected != collected {
+		t.Errorf("truncation counts = issueCount %d, collected %d; want %d, %d",
+			truncated.IssueCount, truncated.Collected, issueCount, collected)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "truncated") ||
+		!strings.Contains(msg, fmt.Sprintf("matched %d", issueCount)) ||
+		!strings.Contains(msg, fmt.Sprintf("only %d", collected)) {
+		t.Errorf("error should name the truncation and both counts, got: %s", msg)
+	}
+}
+
+// #1040: the Search API reports no next page at its 1000-result cap, so a
+// connection that ends with issueCount above the nodes it returned is an
+// error, not a complete result.
+func TestSearchRepositoryIssues_TruncatedSearchIsAnError(t *testing.T) {
+	page := `{"search":{"issueCount":1500,"nodes":[` + searchIssueNodes(1, 2) + `],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := searchIssuesMock(t, page)
+
+	issues, err := NewClientWithGraphQL(mock).SearchRepositoryIssues("owner", "repo", SearchFilters{}, 0)
+
+	assertSearchTruncated(t, err, 1500, 2)
+	if issues != nil {
+		t.Errorf("expected no issues alongside the truncation error, got %d", len(issues))
+	}
+}
+
+// The count compared is every node over all pages, not the last page's alone.
+func TestSearchRepositoryIssues_TruncatedAfterSeveralPages(t *testing.T) {
+	page1 := `{"search":{"issueCount":7,"nodes":[` + searchIssueNodes(1, 2) + `],
+		"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}`
+	page2 := `{"search":{"issueCount":7,"nodes":[` + searchIssueNodes(3, 2) + `],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := searchIssuesMock(t, page1, page2)
+
+	_, err := NewClientWithGraphQL(mock).SearchRepositoryIssues("owner", "repo", SearchFilters{}, 0)
+
+	assertSearchTruncated(t, err, 7, 4)
+}
+
+func TestSearchRepositoryIssues_CompleteSearchOverSeveralPagesIsNotTruncated(t *testing.T) {
+	page1 := `{"search":{"issueCount":3,"nodes":[` + searchIssueNodes(1, 2) + `],
+		"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}`
+	page2 := `{"search":{"issueCount":3,"nodes":[` + searchIssueNodes(3, 1) + `],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := searchIssuesMock(t, page1, page2)
+
+	issues, err := NewClientWithGraphQL(mock).SearchRepositoryIssues("owner", "repo", SearchFilters{}, 0)
+
+	if err != nil {
+		t.Fatalf("a search that returned every match must not error, got: %v", err)
+	}
+	if len(issues) != 3 {
+		t.Errorf("expected 3 issues, got %d", len(issues))
+	}
+}
+
+// A node that is not an issue is dropped from the result but is still one of
+// the matches issueCount counts, so dropping it is not a truncation.
+func TestSearchRepositoryIssues_FilteredNodeIsNotTruncation(t *testing.T) {
+	page := `{"search":{"issueCount":3,"nodes":[` + searchIssueNodes(1, 2) + `,{"typeName":"PullRequest","issue":{}}],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := searchIssuesMock(t, page)
+
+	issues, err := NewClientWithGraphQL(mock).SearchRepositoryIssues("owner", "repo", SearchFilters{}, 0)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(issues) != 2 {
+		t.Errorf("expected 2 issues, got %d", len(issues))
+	}
+}
+
+// A result the caller's limit cut short is what the caller asked for: the
+// matches left behind are not reported, whether the limit ends the loop
+// mid-page or on the last node of the connection's last page.
+func TestSearchRepositoryIssues_LimitEndingTheLoopIsNotTruncation(t *testing.T) {
+	for _, limit := range []int{3, 5} {
+		t.Run(fmt.Sprintf("limit %d of 5 returned", limit), func(t *testing.T) {
+			page := `{"search":{"issueCount":1500,"nodes":[` + searchIssueNodes(1, 5) + `],
+				"pageInfo":{"hasNextPage":false}}}`
+			mock, _ := searchIssuesMock(t, page)
+
+			issues, err := NewClientWithGraphQL(mock).SearchRepositoryIssues("owner", "repo", SearchFilters{}, limit)
+
+			if err != nil {
+				t.Fatalf("a limit-bounded result must not report truncation, got: %v", err)
+			}
+			if len(issues) != limit {
+				t.Errorf("expected %d issues, got %d", limit, len(issues))
+			}
+		})
+	}
+}
+
+// A limit the search never reaches does not excuse a truncated connection.
+func TestSearchRepositoryIssues_TruncatedBelowLimitIsAnError(t *testing.T) {
+	page := `{"search":{"issueCount":1500,"nodes":[` + searchIssueNodes(1, 5) + `],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := searchIssuesMock(t, page)
+
+	_, err := NewClientWithGraphQL(mock).SearchRepositoryIssues("owner", "repo", SearchFilters{}, 1200)
+
+	assertSearchTruncated(t, err, 1500, 5)
+}
+
 // ============================================================================
 // Single-select option color and description (#917)
 // ============================================================================
@@ -3446,6 +3592,39 @@ func TestSearchIntakeCandidates_PaginatesAndBuildsQuery(t *testing.T) {
 	}
 	if cursor, ok := (*calls)[1]["cursor"].(graphql.String); !ok || string(cursor) != "c1" {
 		t.Errorf("second page should pass cursor c1, got %v", (*calls)[1]["cursor"])
+	}
+}
+
+// #1040: intake has no caller limit, so a connection that ends short of its
+// issueCount always means candidates were left out.
+func TestSearchIntakeCandidates_TruncatedSearchIsAnError(t *testing.T) {
+	page1 := `{"search":{"issueCount":1200,"nodes":[` + searchIssueNodes(1, 2) + `],
+		"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}`
+	page2 := `{"search":{"issueCount":1200,"nodes":[` + searchIssueNodes(3, 1) + `],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := intakeSearchMock(t, page1, page2)
+
+	candidates, err := NewClientWithGraphQL(mock).SearchIntakeCandidates("owner", "repo", nil, "PVT_target")
+
+	assertSearchTruncated(t, err, 1200, 3)
+	if candidates != nil {
+		t.Errorf("expected no candidates alongside the truncation error, got %d", len(candidates))
+	}
+}
+
+// A skipped pull-request node is still one of the matches issueCount counts.
+func TestSearchIntakeCandidates_FilteredNodeIsNotTruncation(t *testing.T) {
+	page := `{"search":{"issueCount":3,"nodes":[` + searchIssueNodes(1, 2) + `,{"typeName":"PullRequest","issue":{}}],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := intakeSearchMock(t, page)
+
+	candidates, err := NewClientWithGraphQL(mock).SearchIntakeCandidates("owner", "repo", nil, "PVT_target")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(candidates) != 2 {
+		t.Errorf("expected 2 candidates, got %d", len(candidates))
 	}
 }
 
