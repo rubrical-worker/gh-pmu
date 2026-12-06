@@ -3223,51 +3223,112 @@ func TestResolveInitTarget_ConfigInParent_Refuses(t *testing.T) {
 	}
 }
 
-// Preserved state survives a re-init addressed through the resolved target: the
-// acceptance, the branch alias, an issue_field override and an unowned key are
-// all read from the file writeConfigWithMetadata rewrites.
-func TestResolveInitTarget_ReinitThroughTarget_PreservesState(t *testing.T) {
-	dir := t.TempDir()
-	body := `{"version":"` + getVersion() + `","project":{"owner":"test","number":46},"repositories":["test/repo"],"framework":"none",` +
-		`"defaults":{"priority":"p2","status":"backlog"},` +
-		`"fields":{"branch":{"field":"Release"},"status":{"field":"Status","values":{"backlog":"Backlog"},"issue_field":"Stage"}},` +
-		`"acceptance":{"accepted":true,"user":"tester","date":"2026-01-01","version":"` + getVersion() + `"},` +
-		`"customKey":{"kept":true}}`
-	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(body), 0644); err != nil {
-		t.Fatalf("Failed to write config: %v", err)
-	}
+// fakeInitCommandClient is a test double for initClient, the whole API surface
+// the init command uses: fakeInitClient plus the calls made before the config
+// is written. It lets a test run either init path to success without GitHub.
+type fakeInitCommandClient struct {
+	*fakeInitClient
+	project *api.Project // returned by GetProject and CopyProjectFromTemplate
+}
 
-	target, err := resolveInitTarget(dir)
-	if err != nil {
-		t.Fatalf("resolveInitTarget failed: %v", err)
-	}
-	cfg := &InitConfig{ProjectName: "p", ProjectOwner: "test", ProjectNumber: 46, Repositories: []string{"test/repo"}, Framework: target.Existing.Framework}
-	if err := writeConfigWithMetadata(target.Dir, cfg, &ProjectMetadata{ProjectID: "PVT_1"}, io.Discard); err != nil {
-		t.Fatalf("writeConfigWithMetadata failed: %v", err)
-	}
+func (f *fakeInitCommandClient) GetOwnerID(owner string) (string, error) { return "O_1", nil }
+func (f *fakeInitCommandClient) GetProject(owner string, number int) (*api.Project, error) {
+	return f.project, nil
+}
+func (f *fakeInitCommandClient) CopyProjectFromTemplate(ownerID, sourceProjectID, title string) (*api.Project, error) {
+	return f.project, nil
+}
+func (f *fakeInitCommandClient) GetRepositoryID(owner, repo string) (string, error) {
+	return "R_1", nil
+}
+func (f *fakeInitCommandClient) LinkProjectToRepository(projectID, repositoryID string) error {
+	return nil
+}
+func (f *fakeInitCommandClient) FetchFieldsByNames(projectID string, names []string) ([]api.ProjectField, []string) {
+	return nil, names
+}
 
-	data, err := os.ReadFile(target.ExistingPath)
-	if err != nil {
-		t.Fatalf("Failed to read rewritten config: %v", err)
+// Both init paths, run to success from the directory holding the config, rewrite
+// that file and carry its state over: the new project lands in the config in the
+// resolved target directory, and the framework, the acceptance, the branch alias,
+// an issue_field override and an unowned key are the ones that file held. A path
+// that wrote to, or read from, any other directory fails here.
+func TestInit_YesInConfigDirectory_RewritesThatConfigAndPreservesItsState(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force"},
 	}
-	var got struct {
-		Fields     map[string]FieldMapping `json:"fields"`
-		Acceptance *config.Acceptance      `json:"acceptance"`
-		CustomKey  map[string]bool         `json:"customKey"`
-	}
-	if err := json.Unmarshal(data, &got); err != nil {
-		t.Fatalf("Failed to parse rewritten config: %v", err)
-	}
-	if got.Acceptance == nil || got.Acceptance.User != "tester" {
-		t.Errorf("Expected acceptance preserved, got %+v", got.Acceptance)
-	}
-	if got.Fields["branch"].Field != "Release" {
-		t.Errorf("Expected branch alias Release preserved, got %q", got.Fields["branch"].Field)
-	}
-	if got.Fields["status"].IssueField != "Stage" {
-		t.Errorf("Expected status issue_field override preserved, got %q", got.Fields["status"].IssueField)
-	}
-	if !got.CustomKey["kept"] {
-		t.Errorf("Expected unowned key customKey preserved, got: %s", data)
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			configPath := filepath.Join(dir, ".gh-pmu.json")
+			body := `{"version":"` + getVersion() + `","project":{"owner":"test","number":46},"repositories":["test/repo"],"framework":"none",` +
+				`"defaults":{"priority":"p2","status":"backlog"},` +
+				`"fields":{"branch":{"field":"Release"},"status":{"field":"Status","values":{"backlog":"Backlog"},"issue_field":"Stage"}},` +
+				`"acceptance":{"accepted":true,"user":"tester","date":"2026-01-01","version":"` + getVersion() + `"},` +
+				`"metadata":{"project":{"id":"PVT_old46"},"fields":[]},` +
+				`"customKey":{"kept":true}}`
+			if err := os.WriteFile(configPath, []byte(body), 0644); err != nil {
+				t.Fatalf("Failed to write config: %v", err)
+			}
+
+			oldWd, _ := os.Getwd()
+			if err := os.Chdir(dir); err != nil {
+				t.Fatalf("Failed to chdir: %v", err)
+			}
+			defer func() { _ = os.Chdir(oldWd) }()
+
+			oldNewClient := newInitClient
+			newInitClient = func() (initClient, error) {
+				return &fakeInitCommandClient{
+					fakeInitClient: &fakeInitClient{},
+					project:        &api.Project{ID: "PVT_new99", Number: 99, Title: "repo"},
+				}, nil
+			}
+			defer func() { newInitClient = oldNewClient }()
+
+			cmd := NewRootCommand()
+			cmd.SetArgs(args)
+			errBuf := new(bytes.Buffer)
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(errBuf)
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("init failed: %v\n%s", err, errBuf.String())
+			}
+
+			data, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatalf("Failed to read rewritten config: %v", err)
+			}
+			var got struct {
+				Project   ProjectConfig           `json:"project"`
+				Framework string                  `json:"framework"`
+				Fields    map[string]FieldMapping `json:"fields"`
+				Metadata  MetadataSection         `json:"metadata"`
+				CustomKey map[string]bool         `json:"customKey"`
+				Accepted  *config.Acceptance      `json:"acceptance"`
+			}
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("Failed to parse rewritten config: %v", err)
+			}
+			if got.Project.Number != 99 || got.Metadata.Project.ID != "PVT_new99" {
+				t.Errorf("Expected project #99 (PVT_new99) written to %s, got #%d (%s)", configPath, got.Project.Number, got.Metadata.Project.ID)
+			}
+			if got.Framework != "none" {
+				t.Errorf("Expected framework none read from the existing config, got %q", got.Framework)
+			}
+			if got.Accepted == nil || got.Accepted.User != "tester" {
+				t.Errorf("Expected acceptance preserved, got %+v", got.Accepted)
+			}
+			if got.Fields["branch"].Field != "Release" {
+				t.Errorf("Expected branch alias Release preserved, got %q", got.Fields["branch"].Field)
+			}
+			if got.Fields["status"].IssueField != "Stage" {
+				t.Errorf("Expected status issue_field override preserved, got %q", got.Fields["status"].IssueField)
+			}
+			if !got.CustomKey["kept"] {
+				t.Errorf("Expected unowned key customKey preserved, got: %s", data)
+			}
+		})
 	}
 }

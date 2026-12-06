@@ -84,6 +84,28 @@ Flags --project and --source-project are mutually exclusive.`,
 	return cmd
 }
 
+// initClient is the API surface the init command uses on either path. It lets
+// a test run init to success against a fake and see which config it rewrites
+// (#1026).
+type initClient interface {
+	initPostCreateClient
+	GetOwnerID(owner string) (string, error)
+	GetProject(owner string, number int) (*api.Project, error)
+	CopyProjectFromTemplate(ownerID, sourceProjectID, title string) (*api.Project, error)
+	GetRepositoryID(owner, repo string) (string, error)
+	LinkProjectToRepository(projectID, repositoryID string) error
+	FetchFieldsByNames(projectID string, names []string) (fields []api.ProjectField, missing []string)
+}
+
+// newInitClient builds the client both init paths use; tests replace it.
+var newInitClient = func() (initClient, error) {
+	client, err := api.NewClient()
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
+}
+
 func runInit(cmd *cobra.Command, args []string, opts *initOptions) error {
 	// --non-interactive is now a no-op (all modes are non-interactive)
 	if opts.project > 0 {
@@ -151,7 +173,7 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Initialize API client
-	client, clientErr := api.NewClient()
+	client, clientErr := newInitClient()
 	if clientErr != nil {
 		return clientErr
 	}
@@ -271,7 +293,7 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Initialize API client
-	client, clientErr := api.NewClient()
+	client, clientErr := newInitClient()
 	if clientErr != nil {
 		return clientErr
 	}
