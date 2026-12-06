@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -520,6 +521,63 @@ func TestRunIntegrityCheck_Throttled_Skips(t *testing.T) {
 	output := buf.String()
 	if output != "" {
 		t.Errorf("Expected no output when throttled, got: %q", output)
+	}
+}
+
+// stubUnreadableHEAD makes the committed config unreadable for one test, as a
+// failing git, a config absent from HEAD or a damaged repository would.
+func stubUnreadableHEAD(t *testing.T) {
+	t.Helper()
+	orig := integrityReadHEAD
+	integrityReadHEAD = func(dir, ref string) ([]byte, error) {
+		return nil, errors.New("fatal: not a git repository")
+	}
+	t.Cleanup(func() { integrityReadHEAD = orig })
+}
+
+// #1036: strict mode must not fail open. When the local config declares strict
+// and the committed config cannot be read, there is no baseline to check
+// against, so the command is blocked and the user is told why.
+func TestRunIntegrityCheck_StrictMode_UnreadableHEAD_WarnsAndReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, ".gh-pmu.json")
+	strict := []byte(`{"project":{"owner":"o","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`)
+	if err := os.WriteFile(configPath, strict, 0644); err != nil {
+		t.Fatal(err)
+	}
+	stubUnreadableHEAD(t)
+
+	buf := new(bytes.Buffer)
+	err := runIntegrityCheck(configPath, buf)
+
+	if err == nil || !strings.Contains(err.Error(), "strict mode") {
+		t.Fatalf("expected the strict-mode error when HEAD's config cannot be read, got: %v", err)
+	}
+	if !strings.Contains(buf.String(), "Warning") || !strings.Contains(buf.String(), "HEAD") {
+		t.Errorf("expected a warning naming the unreadable HEAD config, got: %q", buf.String())
+	}
+	if !strings.Contains(buf.String(), "not a git repository") {
+		t.Errorf("expected the warning to carry the read failure, got: %q", buf.String())
+	}
+}
+
+// #1036: warn mode keeps the silent skip when the committed config cannot be
+// read (a new repository whose config is not committed yet).
+func TestRunIntegrityCheck_WarnMode_UnreadableHEAD_SkipsSilently(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, ".gh-pmu.json")
+	warn := []byte(`{"project":{"owner":"o","number":1},"repositories":["test/repo"]}`)
+	if err := os.WriteFile(configPath, warn, 0644); err != nil {
+		t.Fatal(err)
+	}
+	stubUnreadableHEAD(t)
+
+	buf := new(bytes.Buffer)
+	if err := runIntegrityCheck(configPath, buf); err != nil {
+		t.Fatalf("expected no error in warn mode when HEAD's config cannot be read, got: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("expected no output in warn mode when HEAD's config cannot be read, got: %q", buf.String())
 	}
 }
 
