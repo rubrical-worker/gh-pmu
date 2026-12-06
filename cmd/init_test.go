@@ -3498,3 +3498,57 @@ func TestInit_YesForceWithUnparsableConfig_ReplacesIt(t *testing.T) {
 		})
 	}
 }
+
+// init --yes on either path refuses an existing config it cannot read at all
+// (here a directory by the config's name) the same way it refuses one it cannot
+// parse: the file is named, --force is offered and no client is built, so the
+// unread file is never taken for "no existing project" (#1032).
+func TestInit_YesWithUnreadableConfig_RefusesWithoutForce(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes"},
+	}
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, ".gh-pmu.json"), 0755); err != nil {
+				t.Fatalf("Failed to seed an unreadable config: %v", err)
+			}
+			oldWd, _ := os.Getwd()
+			if err := os.Chdir(dir); err != nil {
+				t.Fatalf("Failed to chdir: %v", err)
+			}
+			defer func() { _ = os.Chdir(oldWd) }()
+			clientCalls := stubInitClient(t)
+
+			cmd := NewRootCommand()
+			cmd.SetArgs(args)
+			errBuf := new(bytes.Buffer)
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(errBuf)
+
+			if err := cmd.Execute(); err == nil {
+				t.Fatal("Expected init --yes to refuse an existing config it cannot read")
+			}
+			configPath, findErr := config.FindConfigFile(".")
+			if findErr != nil {
+				t.Fatalf("Failed to resolve the config path: %v", findErr)
+			}
+			if !strings.Contains(errBuf.String(), configPath) {
+				t.Errorf("Expected the refusal to name %q, got: %s", configPath, errBuf.String())
+			}
+			if !strings.Contains(errBuf.String(), "cannot be read or parsed") {
+				t.Errorf("Expected the refusal to say the config cannot be read, got: %s", errBuf.String())
+			}
+			if !strings.Contains(errBuf.String(), "--force") {
+				t.Errorf("Expected the refusal to offer --force, got: %s", errBuf.String())
+			}
+			if info, err := os.Stat(configPath); err != nil || !info.IsDir() {
+				t.Errorf("Expected the unreadable config left as it was (err %v)", err)
+			}
+			if *clientCalls != 0 {
+				t.Errorf("Expected no client built before the refusal, got %d", *clientCalls)
+			}
+		})
+	}
+}
