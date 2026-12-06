@@ -78,10 +78,32 @@ Flags --project and --source-project are mutually exclusive.`,
 	cmd.Flags().StringVar(&opts.owner, "owner", "", "Project owner (defaults to repo owner)")
 	cmd.Flags().StringVar(&opts.framework, "framework", "IDPF", "Framework type (IDPF or none)")
 	cmd.Flags().BoolVarP(&opts.yes, "yes", "y", false, "Auto-confirm prompts")
-	cmd.Flags().BoolVar(&opts.force, "force", false, "Allow --source-project to replace an existing project pointer in .gh-pmu.json (otherwise refused; prefer --project <existing>)")
+	cmd.Flags().BoolVar(&opts.force, "force", false, "Allow --source-project to replace an existing project pointer in .gh-pmu.json (otherwise refused; prefer --project <existing>), and allow init to replace a .gh-pmu.json it cannot read or parse")
 	cmd.MarkFlagsMutuallyExclusive("project", "source-project")
 
 	return cmd
+}
+
+// initClient is the API surface the init command uses on either path. It lets
+// a test run init to success against a fake and see which config it rewrites
+// (#1026).
+type initClient interface {
+	initPostCreateClient
+	GetOwnerID(owner string) (string, error)
+	GetProject(owner string, number int) (*api.Project, error)
+	CopyProjectFromTemplate(ownerID, sourceProjectID, title string) (*api.Project, error)
+	GetRepositoryID(owner, repo string) (string, error)
+	LinkProjectToRepository(projectID, repositoryID string) error
+	FetchFieldsByNames(projectID string, names []string) (fields []api.ProjectField, missing []string)
+}
+
+// newInitClient builds the client both init paths use; tests replace it.
+var newInitClient = func() (initClient, error) {
+	client, err := api.NewClient()
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
 }
 
 func runInit(cmd *cobra.Command, args []string, opts *initOptions) error {
@@ -127,21 +149,18 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 		framework = "IDPF"
 	}
 
-	// Check if a config already exists in the current directory OR any parent
-	// (config.FindConfigFile walks up). Running init from a subdirectory of an
-	// initialized project must not silently create a shadowing nested config or
-	// bypass the sourceProjectGuard.
-	var existingFramework string
-	var existingProjectNumber int
-	if existingPath, findErr := config.FindConfigFile("."); findErr == nil {
-		if existingRaw, err := loadExistingRaw("."); err == nil {
-			existingFramework = existingRaw.Framework
-			existingProjectNumber = existingRaw.Project.Number
-		}
-		if !opts.yes {
-			return fmt.Errorf("config already exists at %s (use --yes to overwrite)", existingPath)
-		}
+	// Resolve the directory init writes to, once. A config in a parent directory
+	// refuses (resolveInitTarget), so the guards below, the preserved-state reads
+	// and the write all address the config in that one directory.
+	target, err := resolveInitTarget(".")
+	if err != nil {
+		return err
 	}
+	if err := target.guardExisting(opts.yes, opts.force); err != nil {
+		return err
+	}
+	existingFramework := target.Existing.Framework
+	existingProjectNumber := target.Existing.Project.Number
 
 	// Stricter guard: --source-project + existing project pointer requires --force
 	if err := sourceProjectGuard(existingProjectNumber, opts.sourceProject, opts.force); err != nil {
@@ -154,7 +173,7 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Initialize API client
-	client, clientErr := api.NewClient()
+	client, clientErr := newInitClient()
 	if clientErr != nil {
 		return clientErr
 	}
@@ -211,9 +230,8 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 		Framework:     framework,
 	}
 
-	cwd, _ := os.Getwd()
 	if err := runInitPostCreate(client, &initPostCreateInputs{
-		Cwd:        cwd,
+		Cwd:        target.Dir,
 		RepoOwner:  repoOwner,
 		RepoName:   repoName,
 		Framework:  framework,
@@ -258,26 +276,24 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		framework = "IDPF"
 	}
 
-	// Check if a config already exists in the current directory OR any parent
-	// (config.FindConfigFile walks up). Running init from a subdirectory of an
-	// initialized project must not silently create a shadowing nested config.
-	var existingFramework string
-	if existingPath, findErr := config.FindConfigFile("."); findErr == nil {
-		if existingCfg, err := loadExistingFramework("."); err == nil {
-			existingFramework = existingCfg
-		}
-		if !opts.yes {
-			return fmt.Errorf("config already exists at %s (use --yes to overwrite)", existingPath)
-		}
+	// Resolve the directory init writes to, once. A config in a parent directory
+	// refuses (resolveInitTarget), so the framework read here, the preserved-state
+	// reads and the write all address the config in that one directory.
+	target, err := resolveInitTarget(".")
+	if err != nil {
+		return err
+	}
+	if err := target.guardExisting(opts.yes, opts.force); err != nil {
+		return err
 	}
 
 	// Preserve existing framework on re-init
-	if existingFramework != "" {
-		framework = existingFramework
+	if target.Existing.Framework != "" {
+		framework = target.Existing.Framework
 	}
 
 	// Initialize API client
-	client, clientErr := api.NewClient()
+	client, clientErr := newInitClient()
 	if clientErr != nil {
 		return clientErr
 	}
@@ -375,8 +391,7 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Write config
-	cwd, _ := os.Getwd()
-	if err := writeConfigWithMetadata(cwd, cfg, metadata, cmd.ErrOrStderr()); err != nil {
+	if err := writeConfigWithMetadata(target.Dir, cfg, metadata, cmd.ErrOrStderr()); err != nil {
 		return fmt.Errorf("failed to write config: %w", err)
 	}
 
@@ -411,22 +426,10 @@ func sourceProjectGuard(existingProjectNumber, sourceProject int, force bool) er
 	)
 }
 
-// loadExistingFramework loads framework from existing config
-func loadExistingFramework(dir string) (string, error) {
-	raw, err := loadExistingRaw(dir)
-	if err != nil {
-		return "", err
-	}
-	return raw.Framework, nil
-}
-
-// loadExistingRaw reads the existing .gh-pmu.json (if present) and returns
-// the fields needed for re-init guards: framework and current project number.
-func loadExistingRaw(dir string) (*existingConfigRaw, error) {
-	configPath, err := config.FindConfigFile(dir)
-	if err != nil {
-		return nil, err
-	}
+// readExistingRaw reads the fields needed for re-init guards, framework and
+// current project number, from the config at configPath. It reads that one
+// file and never searches parent directories.
+func readExistingRaw(configPath string) (*existingConfigRaw, error) {
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, err
@@ -436,6 +439,69 @@ func loadExistingRaw(dir string) (*existingConfigRaw, error) {
 		return nil, err
 	}
 	return &raw, nil
+}
+
+// initTarget is where one init run reads and writes its config: Dir is the
+// directory the config is written to, ExistingPath the config already there
+// ("" when there is none), and Existing the guard fields read from it. Existing
+// is never nil, and zero-valued when there is no config. A config that exists
+// but cannot be read or parsed sets ExistingErr, which names the file, and
+// leaves Existing zero-valued: callers go through guardExisting, so that zero
+// value is never taken for "no existing project" unless --force says to
+// replace the file.
+type initTarget struct {
+	Dir          string
+	ExistingPath string
+	Existing     *existingConfigRaw
+	ExistingErr  error
+}
+
+// resolveInitTarget resolves the directory init writes to from startDir. Init
+// only ever writes to startDir itself: a config found in a parent directory
+// (config.FindConfigFile walks up) is refused, with or without --yes, because
+// writing to startDir would create a nested config that shadows the parent's
+// while the guards and preserved state were read from the parent's (#1026).
+func resolveInitTarget(startDir string) (*initTarget, error) {
+	dir, err := filepath.Abs(startDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve the directory to initialize: %w", err)
+	}
+	target := &initTarget{Dir: dir, Existing: &existingConfigRaw{}}
+
+	existingPath, findErr := config.FindConfigFile(dir)
+	if findErr != nil {
+		return target, nil
+	}
+	if existingDir := filepath.Dir(existingPath); existingDir != dir {
+		return nil, fmt.Errorf(
+			"config already exists at %s, in a parent directory of %s; init does not create a nested %s.\n"+
+				"  To re-initialize that project, run init from %s",
+			existingPath, dir, config.ConfigFileName, existingDir,
+		)
+	}
+	target.ExistingPath = existingPath
+	raw, err := readExistingRaw(existingPath)
+	if err != nil {
+		target.ExistingErr = fmt.Errorf("existing config %s cannot be read or parsed: %w", existingPath, err)
+		return target, nil
+	}
+	target.Existing = raw
+	return target, nil
+}
+
+// guardExisting is the check both init paths make on the config already in the
+// target directory, before any API call. A config that cannot be read or parsed
+// is refused unless --force is passed: its project number and framework are
+// unknown, so the re-init guards cannot be applied to it. A readable one needs
+// --yes to be overwritten.
+func (t *initTarget) guardExisting(yes, force bool) error {
+	if t.ExistingErr != nil && !force {
+		return fmt.Errorf("%w\n  Fix or remove the file, or rerun with --force to replace it", t.ExistingErr)
+	}
+	if t.ExistingPath != "" && !yes {
+		return fmt.Errorf("config already exists at %s (use --yes to overwrite)", t.ExistingPath)
+	}
+	return nil
 }
 
 // splitRepository splits "owner/repo" into owner and repo parts.
