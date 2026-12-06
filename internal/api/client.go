@@ -378,6 +378,10 @@ func (e *rawHTTPError) Error() string {
 
 // boundedBody returns the body whole when it fits rawErrorBodyLimit, otherwise
 // its leading bytes, cut on a character boundary, followed by a truncation mark.
+//
+// IsRateLimited classifies a 403 by searching this error's message for
+// rate-limit wording, so a notice the cut would drop is restated in the mark:
+// a rate-limited 403 stays retryable wherever in the body its notice sits.
 func (e *rawHTTPError) boundedBody() string {
 	if len(e.body) <= rawErrorBodyLimit {
 		return e.body
@@ -386,7 +390,19 @@ func (e *rawHTTPError) boundedBody() string {
 	for cut > 0 && !utf8.RuneStart(e.body[cut]) {
 		cut--
 	}
-	return fmt.Sprintf("%s... [truncated: first %d bytes shown]", e.body[:cut], cut)
+	shown := e.body[:cut]
+	note := ""
+	if mentionsRateLimit(e.body) && !mentionsRateLimit(shown) {
+		note = "; the omitted part reports a rate limit"
+	}
+	return fmt.Sprintf("%s... [truncated: first %d bytes shown%s]", shown, cut, note)
+}
+
+// mentionsRateLimit reports whether s carries the rate-limit wording
+// IsRateLimited matches in a 403's message.
+func mentionsRateLimit(s string) bool {
+	s = strings.ToLower(s)
+	return strings.Contains(s, "rate limit") || strings.Contains(s, "rate_limited")
 }
 
 func (e *rawHTTPError) HTTPStatusCode() int {

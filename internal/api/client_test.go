@@ -783,3 +783,57 @@ func TestRawHTTPError_TruncationKeepsValidUTF8(t *testing.T) {
 		}
 	}
 }
+
+// raw403 runs a raw GraphQL request against a server answering 403 with body.
+func raw403(t *testing.T, body string) error {
+	t.Helper()
+	h := &httpRawGraphQL{
+		httpClient: &http.Client{Transport: &statusHeaderTransport{
+			status: http.StatusForbidden,
+			header: http.Header{},
+			body:   body,
+		}},
+		host: "github.com",
+	}
+	_, err := h.DoRawBody([]byte(`{"query":"{viewer{login}}"}`), nil)
+	if err == nil {
+		t.Fatal("expected an error for a 403 response")
+	}
+	return err
+}
+
+// IsRateLimited classifies a 403 by the error's message, so bounding the
+// message must not lose a rate-limit notice the body carries, wherever in the
+// body it sits (#1038).
+func TestDoRawBody_403RateLimitBody_StillRateLimitedOnceMessageIsBounded(t *testing.T) {
+	const notice = "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"notice within the bound", `{"message":"` + notice + `"}`},
+		{"notice past the bound", "<html>" + strings.Repeat("x", 4*rawErrorBodyLimit) + notice + "</html>"},
+		{"notice straddling the bound", strings.Repeat("x", rawErrorBodyLimit-len("You have exceeded a secondary rate li")) + notice},
+		{"RATE_LIMITED code past the bound", strings.Repeat("x", 4*rawErrorBodyLimit) + `{"type":"RATE_LIMITED"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := raw403(t, tc.body)
+			if !IsRateLimited(err) {
+				t.Errorf("expected the 403 to be classified rate-limited, got a %d-byte message", len(err.Error()))
+			}
+			if len(err.Error()) > rawErrorBodyLimit+256 {
+				t.Errorf("expected the message to stay bounded near %d bytes, got %d", rawErrorBodyLimit, len(err.Error()))
+			}
+		})
+	}
+}
+
+// A large 403 body with no rate-limit notice stays a plain permission failure:
+// the truncation mark itself must not read as rate limiting (#1038).
+func TestDoRawBody_Large403WithoutRateLimitNotice_NotRateLimited(t *testing.T) {
+	err := raw403(t, `{"message":"Resource not accessible by integration"}`+strings.Repeat(" ", 4*rawErrorBodyLimit))
+	if IsRateLimited(err) {
+		t.Errorf("expected a 403 without a rate-limit notice not to be classified rate-limited, got: %v", err)
+	}
+}
