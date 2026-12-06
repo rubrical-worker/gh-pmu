@@ -187,7 +187,7 @@
     "resolveCap": 20
   },
   "nonstopFixes": {
-    "attempts": 3,
+    "attempts": 4,
     "reviewCycles": 3
   },
   "reviewAgents": 3,
