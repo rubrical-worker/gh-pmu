@@ -35,6 +35,11 @@ var ghBinary = "gh"
 // the subprocess as GH_TOKEN, overriding an inherited GH_TOKEN; without it the
 // subprocess inherits the environment unchanged. extraEnv is applied last, so
 // a GH_TOKEN the caller supplies there wins over TEST_GH_TOKEN.
+//
+// gh uses GH_TOKEN ahead of GITHUB_TOKEN and of stored credentials for
+// github.com and ghe.com subdomains (`gh help environment`); a GitHub
+// Enterprise Server host reads GH_ENTERPRISE_TOKEN instead, which this does
+// not set.
 func ghCommand(extraEnv map[string]string, args ...string) *exec.Cmd {
 	cmd := exec.Command(ghBinary, args...)
 
