@@ -1442,8 +1442,8 @@ func TestConfig_IsIDPF_WithNone(t *testing.T) {
 	}
 }
 
-// The IsIDPF doc comment states that an empty framework returns false and
-// that defaulting to IDPF is LoadFromDirectoryAndNormalize's job (#983).
+// The IsIDPF doc comment states that an empty framework returns false: IsIDPF
+// applies no default (#983).
 func TestConfig_IsIDPF_WithEmpty(t *testing.T) {
 	cfg := &Config{Framework: ""}
 	if cfg.IsIDPF() {
@@ -1469,61 +1469,6 @@ func TestConfig_IsIDPF_WithMixedCase(t *testing.T) {
 	cfg := &Config{Framework: "Idpf"}
 	if !cfg.IsIDPF() {
 		t.Error("Expected IsIDPF() to return true for 'Idpf'")
-	}
-}
-
-// ============================================================================
-// LoadFromDirectoryAndNormalize Tests
-// ============================================================================
-
-func TestLoadFromDirectoryAndNormalize_NormalizesEmptyFramework(t *testing.T) {
-	// ARRANGE: Create temp dir with config without framework
-	testDir := t.TempDir()
-	configPath := filepath.Join(testDir, ConfigFileName)
-	configContent := `{"project":{"owner":"test-owner","number":1},"repositories":["test-owner/test-repo"]}`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("Failed to create config file: %v", err)
-	}
-
-	// ACT: Load and normalize
-	cfg, err := LoadFromDirectoryAndNormalize(testDir)
-
-	// ASSERT: Framework is set to IDPF
-	if err != nil {
-		t.Fatalf("Expected no error, got: %v", err)
-	}
-	if cfg.Framework != "IDPF" {
-		t.Errorf("Expected framework 'IDPF', got '%s'", cfg.Framework)
-	}
-
-	// ASSERT: File was updated
-	loadedCfg, err := Load(configPath)
-	if err != nil {
-		t.Fatalf("Failed to reload config: %v", err)
-	}
-	if loadedCfg.Framework != "IDPF" {
-		t.Errorf("Expected saved framework 'IDPF', got '%s'", loadedCfg.Framework)
-	}
-}
-
-func TestLoadFromDirectoryAndNormalize_PreservesExistingFramework(t *testing.T) {
-	// ARRANGE: Create temp dir with config with framework: none
-	testDir := t.TempDir()
-	configPath := filepath.Join(testDir, ConfigFileName)
-	configContent := `{"project":{"owner":"test-owner","number":1},"repositories":["test-owner/test-repo"],"framework":"none"}`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("Failed to create config file: %v", err)
-	}
-
-	// ACT: Load and normalize
-	cfg, err := LoadFromDirectoryAndNormalize(testDir)
-
-	// ASSERT: Framework is preserved as 'none'
-	if err != nil {
-		t.Fatalf("Expected no error, got: %v", err)
-	}
-	if cfg.Framework != "none" {
-		t.Errorf("Expected framework 'none', got '%s'", cfg.Framework)
 	}
 }
 
