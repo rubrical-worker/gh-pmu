@@ -133,13 +133,17 @@ test('the CI test job runs this file with node --test on every matrix OS', () =>
 // job, which publishes the GitHub release through GoReleaser, may write.
 // A `permissions:` block as { scope: value }, read from the lines indented
 // `indent` spaces below the `permissions:` key at lines[at]. An inline value
-// (`permissions: write-all`) is returned as { '*': value }.
+// (`permissions: write-all`) is returned as { '*': value }. Comment and blank
+// lines are skipped, never read as the end of a block.
+const isCommentOrBlank = (line) => /^\s*(#|$)/.test(line);
+
 function permissionsBlock(lines, at, indent) {
     const inline = lines[at].split('permissions:')[1].trim();
     if (inline) return { '*': inline };
     const block = {};
     const entry = new RegExp(`^ {${indent}}([A-Za-z-]+):\\s*(\\S+)`);
     for (let i = at + 1; i < lines.length; i++) {
+        if (isCommentOrBlank(lines[i])) continue;
         const m = lines[i].match(entry);
         if (!m) break;
         block[m[1]] = m[2];
@@ -148,8 +152,13 @@ function permissionsBlock(lines, at, indent) {
 }
 
 function ciPermissions() {
-    const ci = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
-    const lines = ci.split(/\r?\n/);
+    return parsePermissions(fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8'));
+}
+
+// { workflow, jobs } from a workflow's text: the workflow-level block (null
+// when absent) and each job's block (null when the job declares none).
+function parsePermissions(text) {
+    const lines = text.split(/\r?\n/);
     const top = lines.findIndex((l) => /^permissions:/.test(l));
     const workflow = top === -1 ? null : permissionsBlock(lines, top, 2);
     const jobsAt = lines.findIndex((l) => l === 'jobs:');
@@ -157,6 +166,7 @@ function ciPermissions() {
     const jobs = {};
     let current = null;
     for (let i = jobsAt + 1; i < lines.length; i++) {
+        if (isCommentOrBlank(lines[i])) continue;
         const job = lines[i].match(/^ {2}([A-Za-z0-9_-]+):\s*$/);
         if (job) { current = job[1]; jobs[current] = null; continue; }
         if (/^\S/.test(lines[i])) break;
@@ -175,4 +185,28 @@ test('only the release job grants write access, and it grants contents: write', 
         jobs[name] && Object.values(jobs[name]).some((v) => /write/.test(v)));
     assert.deepStrictEqual(writers, ['release']);
     assert.strictEqual(jobs.release.contents, 'write');
+});
+
+test('a comment or blank line inside a permissions block does not hide a later write grant', () => {
+    const { workflow, jobs } = parsePermissions([
+        '# top-level comment',
+        'permissions:',
+        '  # read-only by default',
+        '',
+        '  contents: read',
+        'jobs:',
+        '# a column-0 comment inside jobs',
+        '  lint:',
+        '    permissions:',
+        '      # needed for annotations',
+        '',
+        '      contents: write',
+        '    runs-on: ubuntu-latest',
+        '  build:',
+        '    runs-on: ubuntu-latest',
+    ].join('\n'));
+    assert.deepStrictEqual({ workflow, jobs }, {
+        workflow: { contents: 'read' },
+        jobs: { lint: { contents: 'write' }, build: null },
+    });
 });
