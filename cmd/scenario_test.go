@@ -174,9 +174,9 @@ func projectFieldsFixture() map[string]interface{} {
 //
 // Assertions are on the mutation payloads rather than rendered output:
 // runCreate reports via fmt.Printf to os.Stdout (create.go), not
-// cmd.OutOrStdout(), so its output is not capturable through the cobra writer
-// — the same limitation #871 tracks for triage. The payloads are the stronger
-// assertion regardless: they are what actually reaches GitHub.
+// cmd.OutOrStdout(), so its output is not capturable through the cobra writer.
+// The payloads are the stronger assertion regardless: they are what actually
+// reaches GitHub.
 func TestScenario_Create_CreatesIssueAndAppliesProjectFields(t *testing.T) {
 	handler := newMockGraphQLHandler()
 	handler.respondTo("GetRepositoryID", gqlData(map[string]interface{}{
@@ -885,6 +885,9 @@ func TestScenario_Move_ResolvesAliasAndSubmitsMutation(t *testing.T) {
 	handler.respondToQueryContaining("i0_0: issue(number:",
 		batchIssueLookupFixture(42, "Movable issue", "OPEN", "proj-1", "item-1", "Backlog"))
 	handler.respondTo("GetProjectFields", projectFieldsFixture())
+	handler.respondTo("BatchUpdate", gqlData(map[string]interface{}{
+		"u0": map[string]interface{}{"projectV2Item": map[string]interface{}{"id": "item-1"}},
+	}))
 
 	_, cleanup := setupTestEnvironment(t, handler)
 	defer cleanup()
@@ -1003,7 +1006,7 @@ const branchTestConfig = `{
 // with only the local side-effect methods of branchClient overridden.
 //
 // branchClient mixes API calls with git and filesystem work
-// (GitCheckoutNewBranch, GitTag, GitAdd, WriteFile, MkdirAll). Those are the
+// (GitCheckoutNewBranch, GitTag, WriteFile, MkdirAll). Those are the
 // one part of the interface that must not run for real in a test: they would
 // touch the working tree rather than the httptest server. Every method that
 // talks to GitHub is left to the embedded client, which is the entire point of
@@ -1022,7 +1025,6 @@ func (c *scenarioBranchClient) GitTag(tag, message string) error {
 	c.gitTags = append(c.gitTags, tag)
 	return nil
 }
-func (c *scenarioBranchClient) GitAdd(paths ...string) error         { return nil }
 func (c *scenarioBranchClient) WriteFile(path, content string) error { return nil }
 func (c *scenarioBranchClient) MkdirAll(path string) error           { return nil }
 

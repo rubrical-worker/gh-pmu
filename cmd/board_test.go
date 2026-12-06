@@ -22,6 +22,8 @@ type mockBoardClient struct {
 	// Call tracking
 	searchCalls                 []api.SearchFilters
 	getBoardItemsForBoardCalled bool
+	// boardItemsFilter is the filter of the last GetProjectItemsForBoard call.
+	boardItemsFilter *api.BoardItemsFilter
 
 	// Error injection
 	getProjectErr      error
@@ -50,6 +52,7 @@ func (m *mockBoardClient) GetProject(owner string, number int) (*api.Project, er
 
 func (m *mockBoardClient) GetProjectItemsForBoard(projectID string, filter *api.BoardItemsFilter) ([]api.BoardItem, error) {
 	m.getBoardItemsForBoardCalled = true
+	m.boardItemsFilter = filter
 	if m.getBoardItemsErr != nil {
 		return nil, m.getBoardItemsErr
 	}
@@ -984,7 +987,7 @@ func TestEnrichIssuesToBoardItems(t *testing.T) {
 		{ID: "issue-2", Number: 2, Title: "Issue Two", State: "CLOSED"},
 	}
 
-	items, err := enrichIssuesToBoardItems(mock, "proj-1", issues, "test-org/test-repo")
+	items, err := enrichIssuesToBoardItems(mock, "proj-1", issues, "test-org/test-repo", "Status", "Priority")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1016,10 +1019,145 @@ func TestEnrichIssuesToBoardItems(t *testing.T) {
 	}
 }
 
+// mappedFieldsBoardConfig maps status and priority to board fields named
+// Workflow and Urgency (#1027).
+func mappedFieldsBoardConfig() *config.Config {
+	return &config.Config{
+		Project: config.Project{Owner: "test-org", Number: 1},
+		Fields: map[string]config.Field{
+			"status":   {Field: "Workflow", Values: map[string]string{"backlog": "Backlog", "done": "Done"}},
+			"priority": {Field: "Urgency", Values: map[string]string{"p1": "P1"}},
+		},
+	}
+}
+
+// Without a repository the board reads items through GetProjectItemsForBoard,
+// which must be told the configured field names.
+func TestRunBoardWithDeps_FallbackPassesConfiguredFieldNames(t *testing.T) {
+	mock := newMockBoardClient()
+	mock.boardItems = []api.BoardItem{{Number: 1, Title: "Fallback Issue", Status: "Backlog", State: "OPEN"}}
+
+	cmd := newBoardCommand()
+	cmd.SetOut(new(bytes.Buffer))
+	if err := runBoardWithDeps(cmd, &boardOptions{state: "open"}, mappedFieldsBoardConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	filter := mock.boardItemsFilter
+	if filter == nil {
+		t.Fatal("GetProjectItemsForBoard got no filter, so it reads the default Status and Priority fields")
+	}
+	if filter.StatusField != "Workflow" || filter.PriorityField != "Urgency" {
+		t.Errorf("filter field names = %q/%q, want the configured Workflow/Urgency", filter.StatusField, filter.PriorityField)
+	}
+}
+
+// With a repository the board enriches searched issues; status and priority
+// must come from the configured fields, not from fields that happen to carry
+// the default names.
+func TestRunBoardWithDeps_SearchPathReadsConfiguredFields(t *testing.T) {
+	mock := newMockBoardClient()
+	mock.issues = []api.Issue{
+		{ID: "issue-1", Number: 1, Title: "Mapped Issue", State: "OPEN"},
+		{ID: "issue-2", Number: 2, Title: "Decoy Issue", State: "OPEN"},
+	}
+	mock.fieldsByID = map[string][]api.FieldValue{
+		"issue-1": {
+			{Field: "Status", Value: "Done"}, {Field: "Priority", Value: "P3"},
+			{Field: "Workflow", Value: "Backlog"}, {Field: "Urgency", Value: "P1"},
+		},
+		"issue-2": {
+			{Field: "Status", Value: "Backlog"}, {Field: "Priority", Value: "P1"},
+			{Field: "Workflow", Value: "Done"}, {Field: "Urgency", Value: "P3"},
+		},
+	}
+	cfg := mappedFieldsBoardConfig()
+	cfg.Repositories = []string{"test-org/test-repo"}
+
+	cmd := newBoardCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	opts := &boardOptions{state: "open", status: "backlog", priority: "p1"}
+	if err := runBoardWithDeps(cmd, opts, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	output := buf.String()
+	if !strings.Contains(output, "Mapped Issue") {
+		t.Errorf("the issue whose Workflow is Backlog and Urgency is P1 should be shown, got: %s", output)
+	}
+	if strings.Contains(output, "Decoy Issue") {
+		t.Errorf("the issue matching only through its default-named fields should not be shown, got: %s", output)
+	}
+}
+
+// --state all takes the dual-call branch, which must read the configured
+// fields too.
+func TestRunBoardWithDeps_StateAllReadsConfiguredFields(t *testing.T) {
+	mock := newMockBoardClient()
+	mock.issuesByState = map[string][]api.Issue{
+		"open":   {{ID: "issue-1", Number: 1, Title: "Mapped Open", State: "OPEN"}},
+		"closed": {{ID: "issue-2", Number: 2, Title: "Decoy Closed", State: "CLOSED"}},
+	}
+	mock.fieldsByID = map[string][]api.FieldValue{
+		"issue-1": {
+			{Field: "Status", Value: "Done"}, {Field: "Priority", Value: "P3"},
+			{Field: "Workflow", Value: "Backlog"}, {Field: "Urgency", Value: "P1"},
+		},
+		"issue-2": {
+			{Field: "Status", Value: "Backlog"}, {Field: "Priority", Value: "P1"},
+			{Field: "Workflow", Value: "Done"}, {Field: "Urgency", Value: "P3"},
+		},
+	}
+	cfg := mappedFieldsBoardConfig()
+	cfg.Repositories = []string{"test-org/test-repo"}
+
+	cmd := newBoardCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	opts := &boardOptions{state: "all", status: "backlog", priority: "p1"}
+	if err := runBoardWithDeps(cmd, opts, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	output := buf.String()
+	if !strings.Contains(output, "Mapped Open") {
+		t.Errorf("the issue whose Workflow is Backlog and Urgency is P1 should be shown, got: %s", output)
+	}
+	if strings.Contains(output, "Decoy Closed") {
+		t.Errorf("the issue matching only through its default-named fields should not be shown, got: %s", output)
+	}
+}
+
+func TestEnrichIssuesToBoardItems_ReadsNamedFields(t *testing.T) {
+	mock := newMockBoardClient()
+	mock.fieldsByID = map[string][]api.FieldValue{
+		"issue-1": {
+			{Field: "Status", Value: "Stale"}, {Field: "Priority", Value: "Old"},
+			{Field: "Workflow", Value: "In Progress"}, {Field: "Urgency", Value: "P0"},
+		},
+	}
+	issues := []api.Issue{{ID: "issue-1", Number: 1, Title: "Issue One", State: "OPEN"}}
+
+	items, err := enrichIssuesToBoardItems(mock, "proj-1", issues, "test-org/test-repo", "Workflow", "Urgency")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("expected 1 item, got %d", len(items))
+	}
+	if items[0].Status != "In Progress" {
+		t.Errorf("status = %q, want the Workflow field's value In Progress", items[0].Status)
+	}
+	if items[0].Priority != "P0" {
+		t.Errorf("priority = %q, want the Urgency field's value P0", items[0].Priority)
+	}
+}
+
 func TestEnrichIssuesToBoardItems_EmptyInput(t *testing.T) {
 	mock := newMockBoardClient()
 
-	items, err := enrichIssuesToBoardItems(mock, "proj-1", []api.Issue{}, "test-org/test-repo")
+	items, err := enrichIssuesToBoardItems(mock, "proj-1", []api.Issue{}, "test-org/test-repo", "Status", "Priority")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

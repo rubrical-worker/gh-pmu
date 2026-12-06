@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -212,5 +213,104 @@ func TestAcceptCommand_SavesAcceptanceToJSON(t *testing.T) {
 	yamlPath := filepath.Join(tmpDir, ".gh-pmu.yml")
 	if _, err := os.Stat(yamlPath); !os.IsNotExist(err) {
 		t.Error("Expected no YAML companion to be created")
+	}
+}
+
+// initRepoWithGitUser creates a git repository holding a minimal gh-pmu
+// config and a repository-local user.name, and returns its path.
+func initRepoWithGitUser(t *testing.T, userName string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"config", "user.name", userName},
+	} {
+		gitCmd := exec.Command("git", args...)
+		gitCmd.Dir = dir
+		if out, err := gitCmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	cfg := config.Config{
+		Project:      config.Project{Owner: "test-owner", Number: 1},
+		Repositories: []string{"test-owner/test-repo"},
+	}
+	data, _ := json.MarshalIndent(&cfg, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), data, 0644); err != nil {
+		t.Fatalf("Failed to write test config: %v", err)
+	}
+	return dir
+}
+
+// isolateGlobalGitUser points git's global config at a temp file naming
+// globalName and disables the system config, so the test does not depend
+// on the machine's git identity.
+func isolateGlobalGitUser(t *testing.T, globalName string) {
+	t.Helper()
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(globalCfg, []byte("[user]\n\tname = "+globalName+"\n"), 0644); err != nil {
+		t.Fatalf("Failed to write global git config: %v", err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+// chdirForTest changes the working directory and restores it on cleanup.
+func chdirForTest(t *testing.T, dir string) {
+	t.Helper()
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Failed to get working directory: %v", err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("Failed to change directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origDir) })
+}
+
+func TestAcceptCommand_DirRecordsTargetRepositoryGitUser(t *testing.T) {
+	isolateGlobalGitUser(t, "Global Fallback User")
+	cwdRepo := initRepoWithGitUser(t, "Working Directory User")
+	targetRepo := initRepoWithGitUser(t, "Target Repository User")
+	chdirForTest(t, cwdRepo)
+
+	cmd := NewRootCommand()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	cmd.SetArgs([]string{"accept", "--yes", "--dir", targetRepo})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	updatedCfg, err := config.Load(filepath.Join(targetRepo, config.ConfigFileName))
+	if err != nil {
+		t.Fatalf("Failed to reload config: %v", err)
+	}
+	if got := updatedCfg.Acceptance.User; got != "Target Repository User" {
+		t.Errorf("Expected acceptance user of the --dir repository %q, got %q", "Target Repository User", got)
+	}
+}
+
+func TestAcceptCommand_WithoutDirRecordsWorkingDirectoryGitUser(t *testing.T) {
+	isolateGlobalGitUser(t, "Global Fallback User")
+	cwdRepo := initRepoWithGitUser(t, "Working Directory User")
+	chdirForTest(t, cwdRepo)
+
+	cmd := NewRootCommand()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	cmd.SetArgs([]string{"accept", "--yes"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	updatedCfg, err := config.Load(filepath.Join(cwdRepo, config.ConfigFileName))
+	if err != nil {
+		t.Fatalf("Failed to reload config: %v", err)
+	}
+	if got := updatedCfg.Acceptance.User; got != "Working Directory User" {
+		t.Errorf("Expected acceptance user of the working directory %q, got %q", "Working Directory User", got)
 	}
 }

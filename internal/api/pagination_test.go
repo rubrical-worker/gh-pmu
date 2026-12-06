@@ -3,6 +3,8 @@ package api
 import (
 	"errors"
 	"testing"
+
+	graphql "github.com/cli/shurcooL-graphql"
 )
 
 // Tests for the shared cursor-pagination helper (#874). GetProjectItems,
@@ -122,6 +124,112 @@ func TestCollectPages_FetchErrorPropagates(t *testing.T) {
 	}
 	if got != nil {
 		t.Errorf("Expected no items on error; got %v", got)
+	}
+}
+
+// stalledSource builds a fetch func that always reports another page with the
+// same endCursor. It fails the fetch after maxCalls so a missing guard ends the
+// test instead of hanging it (#975).
+func stalledSource(endCursor string, maxCalls int) (func(*string) ([]int, pageInfo, error), *int) {
+	calls := 0
+	fetch := func(cursor *string) ([]int, pageInfo, error) {
+		calls++
+		if calls > maxCalls {
+			return nil, pageInfo{}, errors.New("pagination loop did not stop")
+		}
+		return []int{calls}, pageInfo{HasNextPage: true, EndCursor: endCursor}, nil
+	}
+	return fetch, &calls
+}
+
+func TestCollectPages_UnchangedCursorReturnsError(t *testing.T) {
+	fetch, calls := stalledSource("same", 10)
+
+	got, err := collectPages(fetch, nil, 0)
+	if !errors.Is(err, errPaginationStalled) {
+		t.Fatalf("Expected errPaginationStalled for an unchanged endCursor; got %v", err)
+	}
+	if got != nil {
+		t.Errorf("Expected no items on error; got %v", got)
+	}
+	if *calls != 2 {
+		t.Errorf("Expected the loop to stop on the second page; got %d fetches", *calls)
+	}
+}
+
+func TestCollectPages_EmptyCursorReturnsError(t *testing.T) {
+	fetch, calls := stalledSource("", 10)
+
+	_, err := collectPages(fetch, nil, 0)
+	if !errors.Is(err, errPaginationStalled) {
+		t.Fatalf("Expected errPaginationStalled for an empty endCursor; got %v", err)
+	}
+	if *calls != 1 {
+		t.Errorf("Expected the loop to stop after the first page; got %d fetches", *calls)
+	}
+}
+
+func TestNextCursor(t *testing.T) {
+	prev := "a"
+	tests := []struct {
+		name    string
+		prev    *string
+		end     string
+		wantErr bool
+	}{
+		{"first page advances", nil, "a", false},
+		{"new cursor advances", &prev, "b", false},
+		{"unchanged cursor stalls", &prev, "a", true},
+		{"empty cursor stalls", nil, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := nextCursor(tt.prev, tt.end)
+			if tt.wantErr {
+				if !errors.Is(err, errPaginationStalled) {
+					t.Fatalf("Expected errPaginationStalled; got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Expected no error; got %v", err)
+			}
+			if got == nil || *got != tt.end {
+				t.Errorf("Expected cursor %q; got %v", tt.end, got)
+			}
+		})
+	}
+}
+
+func TestNextGraphQLCursor(t *testing.T) {
+	prev := graphql.String("a")
+	tests := []struct {
+		name    string
+		prev    *graphql.String
+		end     string
+		wantErr bool
+	}{
+		{"first page advances", nil, "a", false},
+		{"new cursor advances", &prev, "b", false},
+		{"unchanged cursor stalls", &prev, "a", true},
+		{"empty cursor stalls", &prev, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := nextGraphQLCursor(tt.prev, tt.end)
+			if tt.wantErr {
+				if !errors.Is(err, errPaginationStalled) {
+					t.Fatalf("Expected errPaginationStalled; got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Expected no error; got %v", err)
+			}
+			if got == nil || string(*got) != tt.end {
+				t.Errorf("Expected cursor %q; got %v", tt.end, got)
+			}
+		})
 	}
 }
 

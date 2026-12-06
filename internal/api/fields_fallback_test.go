@@ -19,8 +19,8 @@ func TestGetProjectFields_Fallback_EngagesOnResolverUnavailable(t *testing.T) {
 		}},
 		{ID: "f2", Name: "Branch", DataType: "TEXT"},
 	}
-	restore := SetCachedFieldsLoaderForTesting(func() ([]ProjectField, error) {
-		return cached, nil
+	restore := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
+		return "proj-id", cached, nil
 	})
 	defer restore()
 
@@ -62,8 +62,8 @@ func TestGetProjectFields_Fallback_EngagesOnResolverUnavailable(t *testing.T) {
 // stale) from live ones.
 func TestGetProjectFields_Fallback_MarksFieldsFromCache(t *testing.T) {
 	resetFieldsCacheWarningForTesting()
-	restore := SetCachedFieldsLoaderForTesting(func() ([]ProjectField, error) {
-		return []ProjectField{{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT"}, {ID: "f2", Name: "Branch", DataType: "TEXT"}}, nil
+	restore := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
+		return "proj-id", []ProjectField{{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT"}, {ID: "f2", Name: "Branch", DataType: "TEXT"}}, nil
 	})
 	defer restore()
 	restoreW := SetFieldsCacheWarningWriterForTesting(&bytes.Buffer{})
@@ -96,6 +96,91 @@ func TestGetProjectFields_Fallback_MarksFieldsFromCache(t *testing.T) {
 	}
 }
 
+// TestGetProjectFields_Fallback_RefusesCacheForAnotherProject (#990): the cache
+// in .gh-pmu.json belongs to one project; a command aimed at another board must
+// not receive its field and option IDs during a resolver outage.
+func TestGetProjectFields_Fallback_RefusesCacheForAnotherProject(t *testing.T) {
+	resetFieldsCacheWarningForTesting()
+	restore := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
+		return "PVT_cached", []ProjectField{{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT", Options: []FieldOption{{ID: "o1", Name: "Backlog"}}}}, nil
+	})
+	defer restore()
+	restoreW := SetFieldsCacheWarningWriterForTesting(&bytes.Buffer{})
+	defer restoreW()
+
+	client := NewClientWithGraphQL(&queryMockClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			return errors.New("GraphQL: Something went wrong while executing your query on 2026-05-14T19:00:00Z. Please include `ABCD:1234:ABCD:1234:6A060000` when reporting this issue.")
+		},
+	})
+	fields, err := client.GetProjectFields("PVT_other")
+
+	if err == nil {
+		t.Fatalf("expected an error when the cache belongs to another project; got %d cached fields", len(fields))
+	}
+	if fields != nil {
+		t.Errorf("expected no cached fields for another project; got %+v", fields)
+	}
+	if !errors.Is(err, ErrFieldResolverUnavailable) {
+		t.Errorf("expected the resolver-unavailable sentinel to be kept; got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "PVT_other") || !strings.Contains(err.Error(), "PVT_cached") {
+		t.Errorf("expected the error to name both project IDs; got: %v", err)
+	}
+}
+
+// The production loader reports the project the cache was recorded for
+// (metadata.project.id) alongside its fields (#990).
+func TestDefaultFieldsCacheLoader_ReturnsCachedProjectIDAndFields(t *testing.T) {
+	withConfigFixture(t, `
+    {"name": "Status", "id": "PVTSSF_status", "data_type": "SINGLE_SELECT", "kind": "PROJECT_FIELD",
+     "options": [{"name": "Backlog", "id": "opt_backlog"}]}`)
+
+	projectID, fields, err := defaultFieldsCacheLoader()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if projectID != "PVT_org" {
+		t.Errorf("expected the cached project ID %q from metadata.project.id; got %q", "PVT_org", projectID)
+	}
+	if len(fields) != 1 || fields[0].ID != "PVTSSF_status" || fields[0].Name != "Status" {
+		t.Fatalf("expected the cached Status field; got %+v", fields)
+	}
+	if len(fields[0].Options) != 1 || fields[0].Options[0].ID != "opt_backlog" {
+		t.Errorf("expected the cached Backlog option; got %+v", fields[0].Options)
+	}
+}
+
+// A cache that records no project ID cannot be matched to the requested
+// project, so it is refused with 'gh pmu init' as the remedy (#990).
+func TestGetProjectFields_Fallback_RefusesCacheWithNoProjectID(t *testing.T) {
+	resetFieldsCacheWarningForTesting()
+	restore := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
+		return "", []ProjectField{{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT"}}, nil
+	})
+	defer restore()
+	restoreW := SetFieldsCacheWarningWriterForTesting(&bytes.Buffer{})
+	defer restoreW()
+
+	client := NewClientWithGraphQL(&queryMockClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			return errors.New("GraphQL: Something went wrong while executing your query")
+		},
+	})
+	fields, err := client.GetProjectFields("PVT_requested")
+
+	if err == nil {
+		t.Fatalf("expected a cache with no project ID to be refused; got %d cached fields", len(fields))
+	}
+	if !errors.Is(err, ErrFieldResolverUnavailable) {
+		t.Errorf("expected the resolver-unavailable sentinel to be kept; got: %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "records no project ID") || !strings.Contains(msg, "gh pmu init") || !strings.Contains(msg, "PVT_requested") {
+		t.Errorf("expected the error to say the cache records no project ID, name the requested project and suggest 'gh pmu init'; got: %v", err)
+	}
+}
+
 func TestRefreshCachedFields_RefreshedFieldsAreLive(t *testing.T) {
 	cached := []ProjectField{
 		{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT", FromCache: true},
@@ -118,8 +203,8 @@ func TestRefreshCachedFields_RefreshedFieldsAreLive(t *testing.T) {
 
 func TestGetProjectFields_Fallback_EmptyCacheReturnsActionableError(t *testing.T) {
 	resetFieldsCacheWarningForTesting()
-	restore := SetCachedFieldsLoaderForTesting(func() ([]ProjectField, error) {
-		return nil, nil // cache loaded but empty
+	restore := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
+		return "proj-id", nil, nil // cache loaded but empty
 	})
 	defer restore()
 
@@ -156,9 +241,9 @@ func TestGetProjectFields_Fallback_EmptyCacheReturnsActionableError(t *testing.T
 func TestGetProjectFields_Fallback_NonResolverErrorPropagates(t *testing.T) {
 	resetFieldsCacheWarningForTesting()
 	cacheCalled := false
-	restore := SetCachedFieldsLoaderForTesting(func() ([]ProjectField, error) {
+	restore := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
 		cacheCalled = true
-		return []ProjectField{{ID: "x", Name: "x"}}, nil
+		return "proj-id", []ProjectField{{ID: "x", Name: "x"}}, nil
 	})
 	defer restore()
 
@@ -189,8 +274,8 @@ func TestGetProjectFields_Fallback_NonResolverErrorPropagates(t *testing.T) {
 func TestGetProjectFields_Fallback_WarningEmittedOncePerProcess(t *testing.T) {
 	resetFieldsCacheWarningForTesting()
 	cached := []ProjectField{{ID: "f1", Name: "Status", DataType: "TEXT"}}
-	restore := SetCachedFieldsLoaderForTesting(func() ([]ProjectField, error) {
-		return cached, nil
+	restore := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
+		return "proj-id", cached, nil
 	})
 	defer restore()
 
@@ -222,8 +307,8 @@ func TestGetProjectFields_Fallback_WarningEmittedOncePerProcess(t *testing.T) {
 
 func TestGetProjectFields_Fallback_LoaderErrorReturnsActionableError(t *testing.T) {
 	resetFieldsCacheWarningForTesting()
-	restore := SetCachedFieldsLoaderForTesting(func() ([]ProjectField, error) {
-		return nil, errors.New("no .gh-pmu.json found in current directory or any parent")
+	restore := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
+		return "", nil, errors.New("no .gh-pmu.json found in current directory or any parent")
 	})
 	defer restore()
 
@@ -258,9 +343,9 @@ func TestGetProjectFields_NoCacheFallback_PropagatesResolverError(t *testing.T) 
 	// called.
 	resetFieldsCacheWarningForTesting()
 	cacheCalled := false
-	restoreL := SetCachedFieldsLoaderForTesting(func() ([]ProjectField, error) {
+	restoreL := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
 		cacheCalled = true
-		return []ProjectField{{ID: "f1", Name: "Status", DataType: "TEXT"}}, nil
+		return "proj-id", []ProjectField{{ID: "f1", Name: "Status", DataType: "TEXT"}}, nil
 	})
 	defer restoreL()
 
@@ -380,8 +465,8 @@ func TestGetProjectFields_RefreshFlag_EngagesRefresh(t *testing.T) {
 	// When RefreshCachedFields is set and fallback engages, GetProjectFields
 	// must return the refreshed fields (not the raw cached ones).
 	resetFieldsCacheWarningForTesting()
-	restoreL := SetCachedFieldsLoaderForTesting(func() ([]ProjectField, error) {
-		return []ProjectField{
+	restoreL := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
+		return "proj-id", []ProjectField{
 			{ID: "stale-1", Name: "Status", DataType: "SINGLE_SELECT"},
 			{ID: "stale-2", Name: "Branch", DataType: "TEXT"},
 		}, nil
@@ -419,8 +504,8 @@ func TestGetProjectFields_NoCacheFallback_Disabled_DefaultEngagesFallback(t *tes
 	// just like in the original AC2-4 tests. Ensures the flag is not
 	// accidentally inverted.
 	resetFieldsCacheWarningForTesting()
-	restoreL := SetCachedFieldsLoaderForTesting(func() ([]ProjectField, error) {
-		return []ProjectField{{ID: "f1", Name: "Status", DataType: "TEXT"}}, nil
+	restoreL := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
+		return "proj-id", []ProjectField{{ID: "f1", Name: "Status", DataType: "TEXT"}}, nil
 	})
 	defer restoreL()
 	restoreO := SetFallbackOptionsForTesting(FallbackOptions{NoCacheFallback: false})

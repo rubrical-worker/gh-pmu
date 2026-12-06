@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -38,6 +39,89 @@ func TestValidateOwner_Invalid(t *testing.T) {
 	for _, v := range invalid {
 		if err := validateOwner(v); err == nil {
 			t.Errorf("validateOwner(%q) expected error, got nil", v)
+		}
+	}
+}
+
+// Enterprise Managed Users logins carry an underscore and the enterprise's
+// shortcode after the IdP username ("mona-cat_octo"), and the setup user is
+// SHORT-CODE_admin ("octo_admin", "2abvd19d_admin") — the examples GitHub's
+// documentation gives (#1042).
+func TestValidateLogin_AcceptsEMULogin(t *testing.T) {
+	valid := []string{
+		"mona-cat_octo",
+		"octo_admin",
+		"2abvd19d_admin",
+		"a_abc",
+		"octocat",
+		"a",
+		strings.Repeat("a", 39),
+		strings.Repeat("a", 30) + "_abcdefgh",
+	}
+	for _, v := range valid {
+		if err := validateLogin(v); err != nil {
+			t.Errorf("validateLogin(%q) unexpected error: %v", v, err)
+		}
+	}
+}
+
+// The underscore is admitted only as the separator before one alphanumeric
+// suffix of three to eight characters; everything else stays rejected so the
+// value cannot add a search qualifier.
+func TestValidateLogin_RejectsInvalidCharacters(t *testing.T) {
+	invalid := []string{
+		"alice is:closed",
+		"alice\tlabel:x",
+		"-alice",
+		"alice-",
+		`a"b`,
+		"_octo",
+		"alice_",
+		"alice_ab",
+		"alice_abcdefghi",
+		"alice-_octo",
+		"alice_oc-to",
+		"alice_octo_admin",
+		"alice__octo",
+		"alice_octo\n",
+	}
+	for _, v := range invalid {
+		err := validateLogin(v)
+		if err == nil {
+			t.Errorf("validateLogin(%q) expected error, got nil", v)
+			continue
+		}
+		if !strings.Contains(err.Error(), "contains invalid characters") {
+			t.Errorf("validateLogin(%q) expected an invalid-characters error, got: %v", v, err)
+		}
+	}
+}
+
+// An empty login is reported as empty, not as carrying invalid characters:
+// there is no character to point at (#1042).
+func TestValidateLogin_RejectsEmptyLoginWithEmptyMessage(t *testing.T) {
+	err := validateLogin("")
+	if err == nil {
+		t.Fatal(`validateLogin("") expected error, got nil`)
+	}
+	if !strings.Contains(err.Error(), "cannot be empty") {
+		t.Errorf(`validateLogin("") expected an empty-value error, got: %v`, err)
+	}
+	if strings.Contains(err.Error(), "invalid characters") {
+		t.Errorf(`validateLogin("") must not report invalid characters, got: %v`, err)
+	}
+}
+
+// A login, suffix included, is at most 39 characters.
+func TestValidateLogin_RejectsOverLongLogin(t *testing.T) {
+	for _, v := range []string{strings.Repeat("a", 40), strings.Repeat("a", 31) + "_abcdefgh"} {
+		err := validateLogin(v)
+		if err == nil {
+			t.Errorf("validateLogin(%q) expected error, got nil", v)
+			continue
+		}
+		if !strings.Contains(err.Error(), "exceeds 39 characters") {
+			t.Errorf("validateLogin(%q) expected a length error, got: %v", v, err)
 		}
 	}
 }
@@ -177,5 +261,75 @@ func TestGetLabelIDs_AllowsColonInLabel(t *testing.T) {
 	}
 	if err := validateLabelName("good first issue"); err != nil {
 		t.Errorf("label with spaces should be accepted, got: %v", err)
+	}
+}
+
+// #1029: every validator's error matches ErrInvalidInput, so a caller can tell
+// rejected input from a failed request, and keeps the message it had.
+func TestValidators_ErrorsMatchErrInvalidInput(t *testing.T) {
+	tests := []struct {
+		name    string
+		err     error
+		message string
+	}{
+		{"owner empty", validateOwner(""), "owner cannot be empty"},
+		{"owner invalid", validateOwner("has space"), `owner contains invalid characters: "has space"`},
+		{"repo empty", validateRepo(""), "repo cannot be empty"},
+		{"repo invalid", validateRepo("has space"), `repo contains invalid characters: "has space"`},
+		{"owner/repo", validateOwnerRepo("ok", "has/slash"), `repo contains invalid characters: "has/slash"`},
+		{"login empty", validateLogin(""), "assignee cannot be empty"},
+		{"login invalid", validateLogin("-x"), `assignee contains invalid characters: "-x"`},
+		{"login too long", validateLogin(strings.Repeat("a", 40)), "assignee exceeds 39 characters"},
+		{"label empty", validateLabelName(""), "label name cannot be empty"},
+		{"label too long", validateLabelName(strings.Repeat("a", 51)), "label name exceeds 50 characters"},
+		{"label control character", validateLabelName("a\x01b"), "label name contains control character"},
+		{"label unsafe character", validateLabelName(`a"b`), "label name contains unsafe character"},
+		{"label list", validateLabelNames([]string{"ok", ""}), "labels[1]: label name cannot be empty"},
+		{"node ID empty", validateNodeID(""), "node ID cannot be empty"},
+		{"node ID invalid", validateNodeID("has space"), `node ID contains invalid characters: "has space"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.err == nil {
+				t.Fatal("expected a validation error, got nil")
+			}
+			if !errors.Is(tt.err, ErrInvalidInput) {
+				t.Errorf("errors.Is(err, ErrInvalidInput) = false for %q", tt.err)
+			}
+			if !strings.Contains(tt.err.Error(), tt.message) {
+				t.Errorf("error = %q, want it to contain %q", tt.err, tt.message)
+			}
+		})
+	}
+}
+
+// #1029: SearchRepositoryIssues validates before any request and wraps a
+// label error with its index; the sentinel is matched through that wrapping.
+func TestSearchRepositoryIssues_ValidationErrorsMatchErrInvalidInput(t *testing.T) {
+	c := &Client{}
+	tests := []struct {
+		name        string
+		owner, repo string
+		filters     SearchFilters
+	}{
+		{"owner", "bad owner", "repo", SearchFilters{}},
+		{"repo", "owner", "bad/repo", SearchFilters{}},
+		{"label", "owner", "repo", SearchFilters{Labels: []string{"a\x01b"}}},
+		{"assignee", "owner", "repo", SearchFilters{Assignee: "-x"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := c.SearchRepositoryIssues(tt.owner, tt.repo, tt.filters, 0)
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Errorf("errors.Is(err, ErrInvalidInput) = false for %v", err)
+			}
+		})
+	}
+}
+
+// A request failure is not rejected input.
+func TestErrInvalidInput_DoesNotMatchOtherErrors(t *testing.T) {
+	if errors.Is(ErrNotFound, ErrInvalidInput) {
+		t.Error("ErrNotFound matched ErrInvalidInput")
 	}
 }

@@ -120,7 +120,8 @@ func runIntake(cmd *cobra.Command, opts *intakeOptions) error {
 	return runIntakeWithDeps(cmd, opts, cfg, client)
 }
 
-// runIntakeWithDeps is the testable implementation of runIntake
+// runIntakeWithDeps is the testable implementation of runIntake. It collects
+// the untracked issues, then runs the selected mode: dry run, apply or list.
 func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Config, client intakeClient) error {
 	// Get project
 	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
@@ -128,9 +129,69 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 		return fmt.Errorf("failed to get project: %w", err)
 	}
 
-	// Find untracked issues from each repository. Membership comes from each open
-	// issue's own projectItems, never from paging the project board (#918).
+	// A repository whose search fails is skipped, and the failures are returned
+	// at the end so the exit code reflects them (#980).
+	var failures partialFailures
+	untrackedIssues, searched := collectUntracked(cmd, opts, cfg, client, project.ID, &failures)
+
+	// Every repository search failed: there is nothing to report on.
+	if searched == 0 && len(failures.steps) > 0 {
+		return failures.result("", 0)
+	}
+	listed := func(n int) string { return fmt.Sprintf("listed %d untracked issue(s)", n) }
+
+	// Apply assignee filter if specified. Resolve first — filterIntakeByAssignee
+	// compares logins literally, so @me would match nothing.
+	if len(opts.assignee) > 0 {
+		resolved, err := client.ResolveAssignees(opts.assignee)
+		if err != nil {
+			return err
+		}
+		untrackedIssues = filterIntakeByAssignee(untrackedIssues, resolved)
+	}
+
+	// Handle output
+	if len(untrackedIssues) == 0 {
+		outputIntakeNone(cmd, opts)
+		return failures.result(listed(0), searched)
+	}
+
+	// Dry run - just show what would be added
+	if opts.dryRun {
+		if err := outputIntakeDryRun(cmd, opts, untrackedIssues); err != nil {
+			return err
+		}
+		return failures.result(listed(len(untrackedIssues)), searched)
+	}
+
+	// Apply - add issues to project
+	// Check if apply was specified (could be empty string "" for just --apply, or have key:value pairs)
+	if cmd.Flags().Changed("apply") {
+		added, failedCount, err := applyIntake(cmd, opts, cfg, client, project.ID, untrackedIssues, &failures)
+		if err != nil {
+			return err
+		}
+		if err := outputIntakeApplied(cmd, opts, added, failedCount); err != nil {
+			return err
+		}
+		return failures.result(fmt.Sprintf("added %d issue(s) to project", len(added)), len(added))
+	}
+
+	// Default - just list untracked issues
+	if err := outputIntakeList(cmd, opts, untrackedIssues); err != nil {
+		return err
+	}
+	return failures.result(listed(len(untrackedIssues)), searched)
+}
+
+// collectUntracked finds the untracked issues of each configured repository.
+// Membership comes from each open issue's own projectItems, never from paging
+// the project board (#918). A repository whose search fails is warned about,
+// recorded in failures and skipped; the second result counts the repositories
+// that were searched.
+func collectUntracked(cmd *cobra.Command, opts *intakeOptions, cfg *config.Config, client intakeClient, projectID string, failures *partialFailures) ([]api.Issue, int) {
 	var untrackedIssues []api.Issue
+	searched := 0
 	for _, repoFullName := range cfg.Repositories {
 		parts := strings.SplitN(repoFullName, "/", 2)
 		if len(parts) != 2 {
@@ -140,11 +201,13 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 		owner, repo := parts[0], parts[1]
 
 		// Label filtering happens server-side in the search query
-		candidates, err := client.SearchIntakeCandidates(owner, repo, opts.label, project.ID)
+		candidates, err := client.SearchIntakeCandidates(owner, repo, opts.label, projectID)
 		if err != nil {
 			cmd.PrintErrf("Warning: failed to get issues from %s: %v\n", repoFullName, err)
+			failures.add("search "+repoFullName, err)
 			continue
 		}
+		searched++
 
 		for _, candidate := range candidates {
 			issue := candidate.Issue
@@ -159,125 +222,170 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 			}
 		}
 	}
+	return untrackedIssues, searched
+}
 
-	// Apply assignee filter if specified. Resolve first — filterIntakeByAssignee
-	// compares logins literally, so @me would match nothing.
-	if len(opts.assignee) > 0 {
-		resolved, err := client.ResolveAssignees(opts.assignee)
-		if err != nil {
-			return err
-		}
-		untrackedIssues = filterIntakeByAssignee(untrackedIssues, resolved)
+// applyIntake adds the untracked issues to the project and sets their fields.
+// It returns the issues that were added with every field set, and how many
+// were not; each of those is warned about and recorded in failures. It
+// returns an error only when a whole request fails.
+func applyIntake(cmd *cobra.Command, opts *intakeOptions, cfg *config.Config, client intakeClient, projectID string, untrackedIssues []api.Issue, failures *partialFailures) ([]api.Issue, int, error) {
+	// Parse key:value pairs from apply string
+	applyFields := parseApplyFields(opts.apply)
+
+	// Fetch project fields ONCE before the issue loop (#833).
+	// Previously each SetProjectItemField call internally fetched fields,
+	// causing 1 + 3N API calls for N issues.
+	projectFields, err := client.GetProjectFields(projectID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to get project fields: %w", err)
 	}
 
-	// Handle output
-	if len(untrackedIssues) == 0 {
-		if !opts.json {
-			cmd.Println("All issues are already tracked in the project")
-		} else {
-			encoder := json.NewEncoder(cmd.OutOrStdout())
-			encoder.SetIndent("", "  ")
-			_ = encoder.Encode(map[string]interface{}{"issues": []interface{}{}, "count": 0})
+	failedIDs := make(map[string]bool)
+	itemIssue, err := addIntakeIssues(cmd, client, projectID, untrackedIssues, failedIDs, failures)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := setIntakeFields(cmd, client, projectID, projectFields, intakeFieldValues(cfg, applyFields), itemIssue, failedIDs, failures); err != nil {
+		return nil, 0, err
+	}
+
+	// An issue counts as added only when it was added and every field was set.
+	var added []api.Issue
+	for _, issue := range untrackedIssues {
+		if !failedIDs[issue.ID] {
+			added = append(added, issue)
 		}
+	}
+	return added, len(failedIDs), nil
+}
+
+// intakeItem is an issue that was added to the project, with its item ID.
+type intakeItem struct {
+	itemID string
+	issue  api.Issue
+}
+
+// addIntakeIssues is phase 1 of an apply: it adds every issue in batched
+// requests (#918) and returns the added items in result order. An issue that
+// could not be added is warned about, recorded in failures and marked in
+// failedIDs.
+func addIntakeIssues(cmd *cobra.Command, client intakeClient, projectID string, untrackedIssues []api.Issue, failedIDs map[string]bool, failures *partialFailures) ([]intakeItem, error) {
+	issueIDs := make([]string, len(untrackedIssues))
+	byID := make(map[string]api.Issue, len(untrackedIssues))
+	for i, issue := range untrackedIssues {
+		issueIDs[i] = issue.ID
+		byID[issue.ID] = issue
+	}
+	addResults, err := client.BatchAddIssuesToProject(projectID, issueIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to add issues to project: %w", err)
+	}
+
+	var items []intakeItem
+	for _, result := range addResults {
+		issue := byID[result.IssueID]
+		if !result.Success {
+			cmd.PrintErrf("Failed to add #%d: %s\n", issue.Number, result.Error)
+			failures.add(fmt.Sprintf("add #%d", issue.Number), fmt.Errorf("%s", result.Error))
+			failedIDs[issue.ID] = true
+			continue
+		}
+		items = append(items, intakeItem{itemID: result.ItemID, issue: issue})
+	}
+	return items, nil
+}
+
+// setIntakeFields is phase 2 of an apply: it sets fieldValues on the added
+// items with the existing batch helper. An issue with a field that could not
+// be set is warned about, recorded in failures and marked in failedIDs.
+func setIntakeFields(cmd *cobra.Command, client intakeClient, projectID string, projectFields []api.ProjectField, fieldValues []intakeFieldValue, items []intakeItem, failedIDs map[string]bool, failures *partialFailures) error {
+	itemIssue := make(map[string]api.Issue, len(items)) // item ID -> issue, for field results
+	var updates []api.FieldUpdate
+	for _, item := range items {
+		itemIssue[item.itemID] = item.issue
+		for _, fv := range fieldValues {
+			updates = append(updates, api.FieldUpdate{ItemID: item.itemID, FieldName: fv.name, Value: fv.value})
+		}
+	}
+	if len(updates) == 0 {
 		return nil
 	}
 
-	// Dry run - just show what would be added
-	if opts.dryRun {
-		if opts.json {
-			return outputIntakeJSON(cmd, untrackedIssues, "dry-run")
-		}
-		cmd.Printf("Would add %d issue(s) to project:\n\n", len(untrackedIssues))
-		return outputIntakeTable(cmd, untrackedIssues)
+	updateResults, err := client.BatchUpdateProjectItemFields(projectID, updates, projectFields)
+	if err != nil {
+		return fmt.Errorf("failed to set fields on added issues: %w", err)
 	}
-
-	// Apply - add issues to project
-	// Check if apply was specified (could be empty string "" for just --apply, or have key:value pairs)
-	applyFlagSet := cmd.Flags().Changed("apply")
-	if applyFlagSet {
-		// Parse key:value pairs from apply string
-		applyFields := parseApplyFields(opts.apply)
-
-		// Fetch project fields ONCE before the issue loop (#833).
-		// Previously each SetProjectItemField call internally fetched fields,
-		// causing 1 + 3N API calls for N issues.
-		projectFields, err := client.GetProjectFields(project.ID)
-		if err != nil {
-			return fmt.Errorf("failed to get project fields: %w", err)
+	// A whole-batch failure is one error about the batch, not about any
+	// issue/field: report it once and count every issue it touched as
+	// failed, instead of repeating it per result (#1002, as #956 in move).
+	reportedBatchErrs := make(map[string]bool)
+	for _, result := range updateResults {
+		if !result.BatchFailed {
+			continue
 		}
-
-		// Phase 1: add every issue in batched requests (#918).
-		issueIDs := make([]string, len(untrackedIssues))
-		byID := make(map[string]api.Issue, len(untrackedIssues))
-		for i, issue := range untrackedIssues {
-			issueIDs[i] = issue.ID
-			byID[issue.ID] = issue
+		issue := itemIssue[result.ItemID]
+		if !failedIDs[issue.ID] {
+			failures.add(fmt.Sprintf("set fields on #%d", issue.Number), fmt.Errorf("%s", result.Error))
 		}
-		addResults, err := client.BatchAddIssuesToProject(project.ID, issueIDs)
-		if err != nil {
-			return fmt.Errorf("failed to add issues to project: %w", err)
+		failedIDs[issue.ID] = true
+		if !reportedBatchErrs[result.Error] {
+			reportedBatchErrs[result.Error] = true
+			cmd.PrintErrf("Warning: batch field update failed: %s\n", result.Error)
 		}
-
-		failedIDs := make(map[string]bool)
-		itemIssue := make(map[string]api.Issue) // item ID -> issue, for field results
-		var updates []api.FieldUpdate
-		fieldValues := intakeFieldValues(cfg, applyFields)
-		for _, result := range addResults {
-			issue := byID[result.IssueID]
-			if !result.Success {
-				cmd.PrintErrf("Failed to add #%d: %s\n", issue.Number, result.Error)
-				failedIDs[issue.ID] = true
-				continue
-			}
-			itemIssue[result.ItemID] = issue
-			for _, fv := range fieldValues {
-				updates = append(updates, api.FieldUpdate{ItemID: result.ItemID, FieldName: fv.name, Value: fv.value})
-			}
-		}
-
-		// Phase 2: set fields on the added items with the existing batch helper.
-		if len(updates) > 0 {
-			updateResults, err := client.BatchUpdateProjectItemFields(project.ID, updates, projectFields)
-			if err != nil {
-				return fmt.Errorf("failed to set fields on added issues: %w", err)
-			}
-			for _, result := range updateResults {
-				if result.Success {
-					continue
-				}
-				issue := itemIssue[result.ItemID]
-				cmd.PrintErrf("Warning: failed to set %s on #%d: %s\n", result.FieldName, issue.Number, result.Error)
-				failedIDs[issue.ID] = true
-			}
-		}
-
-		// An issue counts as added only when it was added and every field was set.
-		var added []api.Issue
-		for _, issue := range untrackedIssues {
-			if !failedIDs[issue.ID] {
-				added = append(added, issue)
-			}
-		}
-
-		if opts.json {
-			return outputIntakeJSON(cmd, added, "applied")
-		}
-
-		cmd.Printf("Added %d issue(s) to project", len(added))
-		if len(failedIDs) > 0 {
-			cmd.Printf(" (%d failed)", len(failedIDs))
-		}
-		cmd.Println()
-		return nil
 	}
+	for _, result := range updateResults {
+		if result.Success || result.BatchFailed {
+			continue
+		}
+		issue := itemIssue[result.ItemID]
+		cmd.PrintErrf("Warning: failed to set %s on #%d: %s\n", result.FieldName, issue.Number, result.Error)
+		failures.add(fmt.Sprintf("set %s on #%d", result.FieldName, issue.Number), fmt.Errorf("%s", result.Error))
+		failedIDs[issue.ID] = true
+	}
+	return nil
+}
 
-	// Default - just list untracked issues
+// outputIntakeNone reports that there is nothing untracked.
+func outputIntakeNone(cmd *cobra.Command, opts *intakeOptions) {
+	if !opts.json {
+		cmd.Println("All issues are already tracked in the project")
+		return
+	}
+	encoder := json.NewEncoder(cmd.OutOrStdout())
+	encoder.SetIndent("", "  ")
+	_ = encoder.Encode(map[string]interface{}{"issues": []interface{}{}, "count": 0})
+}
+
+// outputIntakeDryRun shows what --apply would add.
+func outputIntakeDryRun(cmd *cobra.Command, opts *intakeOptions, issues []api.Issue) error {
 	if opts.json {
-		return outputIntakeJSON(cmd, untrackedIssues, "untracked")
+		return outputIntakeJSON(cmd, issues, "dry-run")
 	}
+	cmd.Printf("Would add %d issue(s) to project:\n\n", len(issues))
+	return outputIntakeTable(cmd, issues)
+}
 
-	cmd.Printf("Found %d untracked issue(s):\n\n", len(untrackedIssues))
-	if err := outputIntakeTable(cmd, untrackedIssues); err != nil {
+// outputIntakeApplied reports the issues --apply added, and how many failed.
+func outputIntakeApplied(cmd *cobra.Command, opts *intakeOptions, added []api.Issue, failedCount int) error {
+	if opts.json {
+		return outputIntakeJSON(cmd, added, "applied")
+	}
+	cmd.Printf("Added %d issue(s) to project", len(added))
+	if failedCount > 0 {
+		cmd.Printf(" (%d failed)", failedCount)
+	}
+	cmd.Println()
+	return nil
+}
+
+// outputIntakeList lists the untracked issues.
+func outputIntakeList(cmd *cobra.Command, opts *intakeOptions, issues []api.Issue) error {
+	if opts.json {
+		return outputIntakeJSON(cmd, issues, "untracked")
+	}
+	cmd.Printf("Found %d untracked issue(s):\n\n", len(issues))
+	if err := outputIntakeTable(cmd, issues); err != nil {
 		return err
 	}
 	cmd.Println("\nUse --apply to add these issues to the project")
@@ -291,8 +399,12 @@ type intakeFieldValue struct {
 // intakeFieldValues resolves the fields to set on each added issue: --apply
 // key:value pairs first (status and priority resolved through config aliases),
 // then config defaults for status and priority when --apply did not set them.
-// Keys are sorted so updates are sent in a stable order.
+// Keys are sorted so updates are sent in a stable order. Status and priority
+// are written to the board fields the config maps them to (#1027).
 func intakeFieldValues(cfg *config.Config, applyFields map[string]string) []intakeFieldValue {
+	statusFieldName := cfg.GetFieldNameOr("status", "Status")
+	priorityFieldName := cfg.GetFieldNameOr("priority", "Priority")
+
 	keys := make([]string, 0, len(applyFields))
 	for k := range applyFields {
 		keys = append(keys, k)
@@ -305,20 +417,20 @@ func intakeFieldValues(cfg *config.Config, applyFields map[string]string) []inta
 		value := applyFields[field]
 		switch strings.ToLower(field) {
 		case "status":
-			values = append(values, intakeFieldValue{"Status", cfg.ResolveFieldValue("status", value)})
+			values = append(values, intakeFieldValue{statusFieldName, cfg.ResolveFieldValue("status", value)})
 			statusSet = true
 		case "priority":
-			values = append(values, intakeFieldValue{"Priority", cfg.ResolveFieldValue("priority", value)})
+			values = append(values, intakeFieldValue{priorityFieldName, cfg.ResolveFieldValue("priority", value)})
 			prioritySet = true
 		default:
 			values = append(values, intakeFieldValue{field, value})
 		}
 	}
 	if !statusSet && cfg.Defaults.Status != "" {
-		values = append(values, intakeFieldValue{"Status", cfg.ResolveFieldValue("status", cfg.Defaults.Status)})
+		values = append(values, intakeFieldValue{statusFieldName, cfg.ResolveFieldValue("status", cfg.Defaults.Status)})
 	}
 	if !prioritySet && cfg.Defaults.Priority != "" {
-		values = append(values, intakeFieldValue{"Priority", cfg.ResolveFieldValue("priority", cfg.Defaults.Priority)})
+		values = append(values, intakeFieldValue{priorityFieldName, cfg.ResolveFieldValue("priority", cfg.Defaults.Priority)})
 	}
 	return values
 }

@@ -15,7 +15,13 @@ import (
 // fixtureConfig returns the .gh-pmu.json for a fixture's template project.
 // The user fixture's aliases are the ones its tests were written against.
 func fixtureConfig(f Fixture) string {
-	return fmt.Sprintf(testConfigTemplate, f.ProjectName, f.TemplateProject, f.Owner, f.Repo)
+	return projectConfig(f, f.ProjectName, f.TemplateProject)
+}
+
+// projectConfig returns the fixture's .gh-pmu.json pointed at another project
+// under the same owner: one whose fields are the template's.
+func projectConfig(f Fixture, projectName string, projectNumber int) string {
+	return fmt.Sprintf(testConfigTemplate, projectName, projectNumber, f.Owner, f.Repo)
 }
 
 // testConfigTemplate is filled in by fixtureConfig: project name, number,
@@ -63,13 +69,21 @@ type TestConfig struct {
 func setupTestConfig(t *testing.T) *TestConfig {
 	t.Helper()
 	f := requireFixture(t, userFixture)
+	return writeTestConfig(t, fixtureConfig(f))
+}
+
+// writeTestConfig creates a temporary directory holding content as its
+// .gh-pmu.json, committed in a fresh git repository. The directory is removed
+// when the test completes.
+func writeTestConfig(t *testing.T, content string) *TestConfig {
+	t.Helper()
 
 	// Create temp directory - automatically cleaned up by t.TempDir()
 	tmpDir := t.TempDir()
 
 	// Write config file
 	configPath := filepath.Join(tmpDir, ".gh-pmu.json")
-	err := os.WriteFile(configPath, []byte(fixtureConfig(f)), 0644)
+	err := os.WriteFile(configPath, []byte(content), 0644)
 	if err != nil {
 		t.Fatalf("Failed to write test config: %v", err)
 	}
@@ -134,7 +148,7 @@ func TestConfigVerifyResolveView_PersistsViewNumber(t *testing.T) {
 	if parsed.Project.View < 1 {
 		t.Errorf("Expected a resolved view number >= 1, got %d\noutput: %s", parsed.Project.View, result.Stdout)
 	}
-	assertContains(t, result.Stdout, "Resolved project.view")
+	assertResultContains(t, result, "Resolved project.view")
 }
 
 // A second run must not re-resolve: the value is now the config's, and only an
@@ -187,8 +201,110 @@ func TestConfigVerify_ResolvedViewDoesNotReportDrift(t *testing.T) {
 	// the dead release block was removed (#902), so a resolved view is the only
 	// difference from HEAD — and it is excluded from the comparison.
 	assertExitCode(t, result, 0)
-	assertNotContains(t, result.Stdout, "project.view")
-	assertContains(t, result.Stdout, "No drift detected")
+	assertResultNotContains(t, result, "project.view")
+	assertResultContains(t, result, "No drift detected")
+}
+
+// TestConfigVerifyFix_AddsMissingDefaultPriorityOption drives --fix against a
+// live board whose Priority field lacks the default P3 option (#1024).
+//
+// The unit tests prove the repair against a fake client. What they cannot
+// prove is that the live API accepts the option update, keeps the IDs of the
+// options that were already there, and reports the new option's ID on the
+// re-read that .gh-pmu.json is refreshed from.
+//
+// The board is a throwaway copy of the fixture's template: the template is
+// shared by every generic test and must keep its three options. It is copied
+// with gh project copy, since init would add P3 itself.
+func TestConfigVerifyFix_AddsMissingDefaultPriorityOption(t *testing.T) {
+	f := requireFixture(t, userFixture)
+	projectNumber, projectTitle := copyTemplateProject(t, f)
+
+	// Precondition: the copy kept the template's options, P3 not among them.
+	before, err := boardPriorityOptions(f, projectNumber)
+	if err != nil {
+		t.Fatalf("Failed to read the copy's Priority options: %v", err)
+	}
+	beforeIDs := optionIDs(before)
+	for _, name := range []string{"P0", "P1", "P2"} {
+		if beforeIDs[name] == "" {
+			t.Fatalf("Copy #%d of template #%d lacks Priority option %s, got %v", projectNumber, f.TemplateProject, name, before)
+		}
+	}
+	if _, has := beforeIDs["P3"]; has {
+		t.Fatalf("Copy #%d of template #%d already has Priority option P3, nothing to fix: %v", projectNumber, f.TemplateProject, before)
+	}
+
+	// The fixture config has no p3 alias and no cached metadata.
+	cfg := writeTestConfig(t, projectConfig(f, projectTitle, projectNumber))
+
+	// ACT
+	result := runPMU(t, cfg.Dir, "config", "verify", "--fix")
+	assertExitCode(t, result, 0)
+
+	// ASSERT: the board, read through the API, has P3, and every option that
+	// was there before kept its ID.
+	after, err := boardPriorityOptions(f, projectNumber)
+	if err != nil {
+		t.Fatalf("Failed to re-read the copy's Priority options: %v", err)
+	}
+	afterIDs := optionIDs(after)
+	boardP3 := afterIDs["P3"]
+	if boardP3 == "" {
+		t.Fatalf("Expected --fix to add Priority option P3 to project #%d, board has %v\n%s", projectNumber, after, describeResult(result))
+	}
+	for _, o := range before {
+		if afterIDs[o.Name] != o.ID {
+			t.Errorf("Priority option %s changed ID: %q before --fix, %q after", o.Name, o.ID, afterIDs[o.Name])
+		}
+	}
+
+	// ASSERT: .gh-pmu.json has the p3 alias, and its cached Priority metadata
+	// carries P3 with the ID the board reports.
+	afterFirst, err := os.ReadFile(cfg.ConfigPath)
+	if err != nil {
+		t.Fatalf("Failed to read config: %v", err)
+	}
+	var parsed struct {
+		Fields map[string]struct {
+			Values map[string]string `json:"values"`
+		} `json:"fields"`
+		Metadata struct {
+			Fields []struct {
+				Name    string        `json:"name"`
+				Options []boardOption `json:"options"`
+			} `json:"fields"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(afterFirst, &parsed); err != nil {
+		t.Fatalf("Config is not valid JSON after --fix: %v\n%s", err, afterFirst)
+	}
+	if got := parsed.Fields["priority"].Values["p3"]; got != "P3" {
+		t.Errorf("Expected fields.priority.values.p3 to be \"P3\", got %q\n%s", got, afterFirst)
+	}
+	cachedP3, cached := "", false
+	for _, field := range parsed.Metadata.Fields {
+		if field.Name == "Priority" {
+			cachedP3, cached = optionIDs(field.Options)["P3"], true
+		}
+	}
+	if !cached {
+		t.Errorf("Expected cached metadata for the Priority field\n%s", afterFirst)
+	} else if cachedP3 != boardP3 {
+		t.Errorf("Expected cached Priority option P3 to carry the board's ID %q, got %q\n%s", boardP3, cachedP3, afterFirst)
+	}
+
+	// ASSERT: a second run has nothing to fix and writes nothing.
+	second := runPMU(t, cfg.Dir, "config", "verify", "--fix")
+	assertExitCode(t, second, 0)
+	assertResultContains(t, second, "Nothing to fix")
+	afterSecond, err := os.ReadFile(cfg.ConfigPath)
+	if err != nil {
+		t.Fatalf("Failed to re-read config: %v", err)
+	}
+	if string(afterFirst) != string(afterSecond) {
+		t.Errorf("Expected a second --fix to leave .gh-pmu.json unchanged\nfirst:  %s\nsecond: %s", afterFirst, afterSecond)
+	}
 }
 
 // initGitRepo initializes a git repository in the given directory

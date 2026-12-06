@@ -21,7 +21,7 @@
     "test-scaffold",
     "test-writing-patterns"
   ],
-  "frameworkVersion": "0.111.0",
+  "frameworkVersion": "0.126.0",
   "frameworkPath": ".claude/framework",
   "$schema": "framework-config.schema.json",
   "reviewSweep": "full",
@@ -37,7 +37,8 @@
         "full": "go test ./...",
         "scoped": {
           "mode": "package"
-        }
+        },
+        "execution": "gate"
       },
       {
         "id": "go-subprocess-e2e",
@@ -71,7 +72,8 @@
         "full": "go vet -tags \"integration e2e\" ./...",
         "scoped": {
           "mode": "package"
-        }
+        },
+        "execution": "gate"
       },
       {
         "id": "golangci-lint",
@@ -83,8 +85,115 @@
         "full": "golangci-lint run --timeout=5m ./...",
         "scoped": {
           "mode": "package"
-        }
+        },
+        "execution": "gate"
+      },
+      {
+        "id": "go-test-race",
+        "role": "unit",
+        "kind": "framework",
+        "match": [
+          "**/*.go"
+        ],
+        "full": "go test -race ./...",
+        "scoped": {
+          "mode": "package"
+        },
+        "concurrency": "parallel",
+        "note": "Race detector; needs cgo (gcc on Windows). CI skips -race on Windows runners.",
+        "execution": "gate"
+      },
+      {
+        "id": "go-build",
+        "role": "compile-check",
+        "kind": "script",
+        "match": [
+          "**/*.go"
+        ],
+        "full": "go build ./...",
+        "scoped": {
+          "mode": "package"
+        },
+        "concurrency": "parallel",
+        "execution": "gate"
+      },
+      {
+        "id": "verify-config",
+        "role": "compile-check",
+        "kind": "script",
+        "match": [
+          "**/*.go",
+          ".gh-pmu.json"
+        ],
+        "full": "node .claude/scripts/open-release/verify-config.js",
+        "concurrency": "parallel",
+        "note": "Checks tests did not corrupt config files (ci.yml).",
+        "execution": "gate"
+      },
+      {
+        "id": "node-test-open-release-scripts",
+        "role": "unit",
+        "kind": "framework",
+        "match": [
+          ".claude/scripts/open-release/**"
+        ],
+        "full": "node --test .claude/scripts/open-release/verify-config.test.js",
+        "concurrency": "parallel",
+        "note": "Regression tests for verify-config.js's per-file config restore (#987), registered by #1014; ci.yml's test job runs the same command on every OS.",
+        "execution": "gate"
+      },
+      {
+        "id": "node-test-e2e-scripts",
+        "role": "unit",
+        "kind": "framework",
+        "match": [
+          ".claude/scripts/e2e/**/*.js",
+          "test/e2e/*_test.go"
+        ],
+        "full": "node --test \".claude/scripts/e2e/**/*.test.js\"",
+        "concurrency": "parallel",
+        "note": "Node tests for the E2E impact and gate scripts (#986); test/e2e/*_test.go is matched because the coverage-map drift check reads it. The quoted glob is expanded by node itself, which requires Node 21+ (glob arguments to node --test, per the Node.js changelog; older Node not tried here). analyze-e2e-impact.test.js checks the running Node against this and runs the command to confirm it discovers both test files. On Node 24.14.0 a bare directory argument (node --test .claude/scripts/e2e/) ran as a single file and failed.",
+        "execution": "gate"
+      },
+      {
+        "id": "node-test-prepare-release-scripts",
+        "role": "unit",
+        "kind": "framework",
+        "match": [
+          ".claude/scripts/prepare-release/**",
+          ".claude/commands/prepare-release.md"
+        ],
+        "full": "node --test .claude/scripts/prepare-release/coverage.test.js",
+        "concurrency": "parallel",
+        "note": "Regression tests for coverage.js's single-source threshold (#904); prepare-release.md is matched because the test checks it documents no second threshold.",
+        "execution": "gate"
       }
-    ]
+    ],
+    "sweepScope": "all"
+  },
+  "worktrees": {
+    "sparse": {
+      "exclude": [
+        "PRD",
+        "Proposal",
+        "Releases",
+        "docs",
+        "testdata"
+      ]
+    }
+  },
+  "reviewExpansion": {
+    "expansionCap": 20,
+    "resolveCap": 20
+  },
+  "nonstopFixes": {
+    "attempts": 4,
+    "reviewCycles": 3
+  },
+  "reviewAgents": 3,
+  "tmpCleanup": true,
+  "supplyChainRows": {
+    "npmrc": true,
+    "dependabot": true
   }
 }

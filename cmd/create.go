@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 
-	ghapi "github.com/cli/go-gh/v2/pkg/api"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -378,15 +377,24 @@ func printCreateDryRun(cmd *cobra.Command, cfg *config.Config, targets *createTa
 		}
 		return strings.Join(values, ", ")
 	}
-	fieldValue := func(field, value, defaultValue string) string {
+	// On a --project override, a value the selected board cannot take is
+	// reported as left unset, exactly as setCreateFields would skip it (#950).
+	fieldValue := func(field, fallbackName, value, defaultValue string) string {
+		suffix := ""
 		switch {
 		case value != "":
-			return cfg.ResolveFieldValue(field, value)
 		case defaultValue != "":
-			return cfg.ResolveFieldValue(field, defaultValue) + " (config default)"
+			value, suffix = defaultValue, " (config default)"
 		default:
 			return "(none)"
 		}
+		resolved := cfg.ResolveFieldValue(field, value)
+		if targets.overridden {
+			if reason := unresolvableOnProject(targets.fields, cfg.GetFieldNameOr(field, fallbackName), resolved); reason != "" {
+				return "(will be left unset: " + reason + ")"
+			}
+		}
+		return resolved + suffix
 	}
 	branch := "(none)"
 	if targets.branchValue != "" {
@@ -405,8 +413,8 @@ func printCreateDryRun(cmd *cobra.Command, cfg *config.Config, targets *createTa
 	fmt.Fprintf(w, "  Labels:     %s\n", orNone(p.labels))
 	fmt.Fprintf(w, "  Assignees:  %s\n", orNone(p.assignees))
 	fmt.Fprintf(w, "  Milestone:  %s\n", milestone)
-	fmt.Fprintf(w, "  Status:     %s\n", fieldValue("status", p.status, cfg.Defaults.Status))
-	fmt.Fprintf(w, "  Priority:   %s\n", fieldValue("priority", p.priority, cfg.Defaults.Priority))
+	fmt.Fprintf(w, "  Status:     %s\n", fieldValue("status", "Status", p.status, cfg.Defaults.Status))
+	fmt.Fprintf(w, "  Priority:   %s\n", fieldValue("priority", "Priority", p.priority, cfg.Defaults.Priority))
 	fmt.Fprintf(w, "  Branch:     %s\n", branch)
 }
 
@@ -812,7 +820,7 @@ func loadIssueTemplate(owner, repo, templateName string) (string, error) {
 	}
 
 	// Fall back to fetching from GitHub via go-gh REST client
-	restClient, err := ghapi.DefaultRESTClient()
+	restClient, err := api.NewRESTClient()
 	if err != nil {
 		return "", fmt.Errorf("template '%s' not found (failed to create REST client: %w)", templateName, err)
 	}

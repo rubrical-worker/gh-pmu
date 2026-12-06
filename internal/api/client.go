@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os/exec"
 	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/cli/go-gh/v2/pkg/auth"
@@ -19,6 +20,12 @@ const FeatureSubIssues = "sub_issues"
 
 // FeatureIssueTypes is the GitHub API preview header for issue types
 const FeatureIssueTypes = "issue_types"
+
+// RequestTimeout is the time limit for each GitHub API request, so a stalled
+// connection fails with a timeout error instead of hanging the command (#973).
+// The retrying decorators treat that timeout as a network error, so an
+// idempotent request is retried under the usual policy.
+const RequestTimeout = 30 * time.Second
 
 // testClientHook is set by SetTestTransport/SetTestAuthToken to override
 // client options during testing. nil in production use.
@@ -118,6 +125,10 @@ type ClientOptions struct {
 
 	// AuthToken is the authorization token (for testing)
 	AuthToken string
+
+	// Timeout overrides RequestTimeout for each request (for testing);
+	// zero means RequestTimeout.
+	Timeout time.Duration
 }
 
 // NewClient creates a new API client with default options
@@ -156,6 +167,7 @@ func NewClientWithOptions(opts ClientOptions) (*Client, error) {
 	// Create GraphQL client options
 	apiOpts := api.ClientOptions{
 		Headers: headers,
+		Timeout: RequestTimeout,
 	}
 
 	if opts.Host != "" {
@@ -166,6 +178,9 @@ func NewClientWithOptions(opts ClientOptions) (*Client, error) {
 	}
 	if opts.AuthToken != "" {
 		apiOpts.AuthToken = opts.AuthToken
+	}
+	if opts.Timeout > 0 {
+		apiOpts.Timeout = opts.Timeout
 	}
 
 	// Create the GraphQL client
@@ -191,6 +206,21 @@ func NewClientWithOptions(opts ClientOptions) (*Client, error) {
 func NewClientWithGraphQL(gql GraphQLClient) *Client {
 	return &Client{gql: gql}
 }
+
+// NewRESTClient creates a go-gh REST client resolved from the gh environment,
+// as api.DefaultRESTClient does, but with RequestTimeout applied so a stalled
+// REST call fails instead of hanging the command (#973).
+func NewRESTClient() (*api.RESTClient, error) {
+	return api.NewRESTClient(restClientOptions())
+}
+
+// restClientOptions returns the options NewRESTClient builds its client with.
+func restClientOptions() api.ClientOptions {
+	return api.ClientOptions{Timeout: RequestTimeout}
+}
+
+// rawResponseLimit is the largest raw GraphQL response body DoRawBody accepts.
+const rawResponseLimit = 10 * 1024 * 1024 // 10 MB
 
 // httpRawGraphQL implements RawGraphQLDoer using go-gh's HTTP client.
 type httpRawGraphQL struct {
@@ -236,16 +266,70 @@ func (h *httpRawGraphQL) DoRawBody(body []byte, headers map[string]string) ([]by
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024)) // 10MB limit
+	// Read one byte past the limit so an oversized response is detected rather
+	// than silently truncated into a JSON parse error (#991).
+	data, err := io.ReadAll(io.LimitReader(resp.Body, rawResponseLimit+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read GraphQL response: %w", err)
 	}
 
+	// The status and request id are captured here, while the response is in
+	// hand: once only the body bytes leave this function, an empty or truncated
+	// body is undiagnosable after the fact (#956).
+	requestID := resp.Header.Get("X-Github-Request-Id")
 	if resp.StatusCode != http.StatusOK {
-		return nil, &rawHTTPError{statusCode: resp.StatusCode, body: string(data)}
+		return nil, &rawHTTPError{
+			statusCode: resp.StatusCode,
+			requestID:  requestID,
+			retryAfter: resp.Header.Get("Retry-After"),
+			body:       string(data),
+		}
+	}
+	if len(data) > rawResponseLimit {
+		if requestID == "" {
+			requestID = "none"
+		}
+		return nil, fmt.Errorf("GraphQL response exceeds the %d-byte limit (status %d, X-Github-Request-Id %s)", rawResponseLimit, resp.StatusCode, requestID)
+	}
+	if !json.Valid(data) {
+		return nil, newUndecodableResponseError(resp.StatusCode, requestID, data)
 	}
 
 	return data, nil
+}
+
+// responseContext names the request id and body length of a raw GraphQL
+// response, the details needed to trace a failed request with GitHub (#956).
+func responseContext(requestID string, bodyLen int) string {
+	if requestID == "" {
+		requestID = "none"
+	}
+	return fmt.Sprintf("X-Github-Request-Id %s, %d bytes", requestID, bodyLen)
+}
+
+// undecodableResponseError reports a response whose status said success but
+// whose body is empty or not JSON, such as a connection dropped mid-body (#956).
+// It deliberately carries no HTTP status interface: a 200 is not a transient
+// 5xx, and the retry classifiers must not treat it as one.
+type undecodableResponseError struct {
+	statusCode int
+	requestID  string
+	bodyLen    int
+	cause      string
+}
+
+func newUndecodableResponseError(statusCode int, requestID string, data []byte) *undecodableResponseError {
+	var probe json.RawMessage
+	cause := "invalid JSON"
+	if err := json.Unmarshal(data, &probe); err != nil {
+		cause = err.Error()
+	}
+	return &undecodableResponseError{statusCode: statusCode, requestID: requestID, bodyLen: len(data), cause: cause}
+}
+
+func (e *undecodableResponseError) Error() string {
+	return fmt.Sprintf("GraphQL response could not be decoded (status %d, %s): %s",
+		e.statusCode, responseContext(e.requestID, e.bodyLen), e.cause)
 }
 
 // graphQLEndpoint builds the GraphQL API endpoint URL for host, mirroring go-gh's
@@ -264,14 +348,54 @@ func graphQLEndpoint(host string) string {
 
 // rawHTTPError surfaces the upstream status code through the httpStatusCoder
 // interface so IsRetryable / IsTransient5xx can classify failures from the
-// raw GraphQL path the same way as typed go-gh errors.
+// raw GraphQL path the same way as typed go-gh errors. It also carries the
+// response's Retry-After header through retryAfterProvider, so GetRetryAfter
+// can honor the delay the server asked for (#961).
 type rawHTTPError struct {
 	statusCode int
+	requestID  string
+	retryAfter string
 	body       string
 }
 
+// rawErrorBodyLimit bounds how much of a non-200 response body the error
+// message carries. A gateway error page can run to megabytes, and the message
+// is printed, logged and wrapped by every caller (#1038).
+const rawErrorBodyLimit = 512
+
+// RetryAfterSeconds returns the raw Retry-After header value, or "" when the
+// response carried none.
+func (e *rawHTTPError) RetryAfterSeconds() string {
+	return e.retryAfter
+}
+
+// Error reports the status, the request id, the body's full length and at most
+// rawErrorBodyLimit bytes of the body, marked as truncated when cut (#1038).
 func (e *rawHTTPError) Error() string {
-	return fmt.Sprintf("GraphQL request returned status %d: %s", e.statusCode, e.body)
+	return fmt.Sprintf("GraphQL request returned status %d (%s): %s",
+		e.statusCode, responseContext(e.requestID, len(e.body)), e.boundedBody())
+}
+
+// boundedBody returns the body whole when it fits rawErrorBodyLimit, otherwise
+// its leading bytes, cut on a character boundary, followed by a truncation mark.
+//
+// IsRateLimited classifies a 403 by searching this error's message for
+// rate-limit wording, so a notice the cut would drop is restated in the mark:
+// a rate-limited 403 stays retryable wherever in the body its notice sits.
+func (e *rawHTTPError) boundedBody() string {
+	if len(e.body) <= rawErrorBodyLimit {
+		return e.body
+	}
+	cut := rawErrorBodyLimit
+	for cut > 0 && !utf8.RuneStart(e.body[cut]) {
+		cut--
+	}
+	shown := e.body[:cut]
+	note := ""
+	if mentionsRateLimit(e.body) && !mentionsRateLimit(shown) {
+		note = "; the omitted part reports a rate limit"
+	}
+	return fmt.Sprintf("%s... [truncated: first %d bytes shown%s]", shown, cut, note)
 }
 
 func (e *rawHTTPError) HTTPStatusCode() int {
@@ -281,14 +405,4 @@ func (e *rawHTTPError) HTTPStatusCode() int {
 // joinFeatures joins feature names with commas
 func joinFeatures(features []string) string {
 	return strings.Join(features, ",")
-}
-
-// GetLatestGitTag returns the latest git tag using git describe
-func (c *Client) GetLatestGitTag() (string, error) {
-	cmd := exec.Command("git", "describe", "--tags", "--abbrev=0")
-	output, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("no git tags found: %w", err)
-	}
-	return strings.TrimSpace(string(output)), nil
 }

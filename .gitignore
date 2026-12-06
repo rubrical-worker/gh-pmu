@@ -145,3 +145,13 @@ runa_claude.cmd
 
 # Project defaults (managed by Praxis Hub Manager)
 .release-authorized
+
+# IDPF Framework (managed by Praxis Hub Manager)
+.claude/.announce-ledger.jsonl
+.idpf-update-check.json
+
+# IDPF Framework (managed by Praxis Hub Manager)
+.claude/agents/idpf
+
+# IDPF Framework (managed by Praxis Hub Manager)
+.claude/commands/nonstop-config.md

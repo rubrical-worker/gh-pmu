@@ -1,14 +1,21 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 )
 
@@ -574,6 +581,76 @@ func TestGenerateHistoryHTML_EscapesHTML(t *testing.T) {
 	}
 }
 
+func TestParseCommitReferences_PathEscapesOwnerAndRepoInURL(t *testing.T) {
+	refs := parseCommitReferences("fixes #12", `ev"il<x>`, `re"po<y>&z`)
+	if len(refs) != 1 {
+		t.Fatalf("expected 1 reference, got %d", len(refs))
+	}
+
+	want := "https://github.com/" + url.PathEscape(`ev"il<x>`) + "/" + url.PathEscape(`re"po<y>&z`) + "/issues/12"
+	if refs[0].URL != want {
+		t.Errorf("issue URL = %q, want path-escaped %q", refs[0].URL, want)
+	}
+}
+
+func TestGenerateHistoryHTML_RepositoryMarkupFromConfigIsNotRendered(t *testing.T) {
+	cfg := &config.Config{
+		// One slash only: parseRepoFromConfig splits owner from repo on it.
+		Repositories: []string{`ev"il<img src=x onerror=alert(1)>/re"po onmouseover="x`},
+	}
+	owner, repo := parseRepoFromConfig(cfg)
+	if owner == "" || repo == "" {
+		t.Fatalf("fixture repository did not parse into owner and repo: %q, %q", owner, repo)
+	}
+
+	subject := "fix: something, fixes #12"
+	commits := []CommitInfo{
+		{
+			Hash:       "abc1234",
+			Author:     "Test Author",
+			Date:       time.Now(),
+			Subject:    subject,
+			ChangeType: "Fix",
+			References: parseCommitReferences(subject, owner, repo),
+		},
+	}
+
+	out := generateHistoryHTML(commits, "test.go", owner, repo)
+
+	if !strings.Contains(out, `class="issue-link"`) {
+		t.Fatal("expected the report to render an issue link")
+	}
+	for _, markup := range []string{"<img src=x", `ev"il`, `re"po`, `onmouseover="x`} {
+		if strings.Contains(out, markup) {
+			t.Errorf("unescaped repository markup %q reached the HTML report", markup)
+		}
+	}
+}
+
+func TestGenerateHistoryHTML_EscapesIssueReferenceURLInHref(t *testing.T) {
+	commits := []CommitInfo{
+		{
+			Hash:       "abc1234",
+			Author:     "Test Author",
+			Date:       time.Now(),
+			Subject:    "fix: something",
+			ChangeType: "Fix",
+			References: []IssueReference{
+				{Number: 12, Type: "fixes", URL: `https://github.com/o/r/issues/12"><script>alert(1)</script>`},
+			},
+		},
+	}
+
+	out := generateHistoryHTML(commits, "test.go", "o", "r")
+
+	if strings.Contains(out, `issues/12"><script>`) {
+		t.Error("issue reference URL was written into href without HTML escaping")
+	}
+	if !strings.Contains(out, `href="https://github.com/o/r/issues/12&#34;&gt;&lt;script&gt;`) {
+		t.Error("expected the issue reference URL HTML-escaped inside the href")
+	}
+}
+
 // ============================================================================
 // validateHistorySafety Tests
 // ============================================================================
@@ -855,6 +932,94 @@ func TestOutputMarkdown_HandlesMultiplePaths(t *testing.T) {
 	}
 }
 
+// windowsReservedFilenameChars are the characters Windows forbids in a filename:
+// the printable reserved set plus the control characters 0x01-0x1F.
+const windowsReservedFilenameChars = `<>:"/\|?*` +
+	"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f" +
+	"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f"
+
+// outputMarkdownEntries runs outputMarkdown for targetPath in a temp directory
+// and returns the names of the files it created under History/.
+func outputMarkdownEntries(t *testing.T, targetPath string) []string {
+	t.Helper()
+	tempDir := t.TempDir()
+	originalDir, _ := os.Getwd()
+	defer func() { _ = os.Chdir(originalDir) }()
+
+	if err := os.Chdir(tempDir); err != nil {
+		t.Fatalf("Failed to chdir: %v", err)
+	}
+
+	commits := []CommitInfo{
+		{
+			Hash:       "abc1234",
+			Author:     "Test",
+			Date:       time.Now(),
+			Subject:    "test commit",
+			ChangeType: "Change",
+		},
+	}
+
+	if err := outputMarkdown(commits, targetPath, "owner", "repo"); err != nil {
+		t.Fatalf("outputMarkdown(%q) failed: %v", targetPath, err)
+	}
+
+	entries, err := os.ReadDir("History")
+	if err != nil {
+		t.Fatalf("Failed to read History directory: %v", err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func TestOutputMarkdown_DriveLetterPathCreatesReportWithoutReservedChars(t *testing.T) {
+	names := outputMarkdownEntries(t, `C:\repo\cmd`)
+
+	if len(names) != 1 || names[0] != "C-repo-cmd.md" {
+		t.Errorf("Expected History/C-repo-cmd.md for a drive-letter target, got %v", names)
+	}
+}
+
+func TestOutputMarkdown_FilenameHasNoWindowsReservedChars(t *testing.T) {
+	names := outputMarkdownEntries(t, "src/a<b>c\"d|e?f*g\th")
+
+	if len(names) != 1 || strings.ContainsAny(names[0], windowsReservedFilenameChars) {
+		t.Errorf("Expected one report whose name has no Windows-reserved character, got %q", names)
+	}
+}
+
+// windowsReservedDeviceStem matches a filename stem Windows reserves as a
+// device name, case-insensitively, whatever extension follows it.
+var windowsReservedDeviceStem = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *$`)
+
+func TestOutputMarkdown_ReportStemIsNotWindowsReservedDeviceName(t *testing.T) {
+	targets := []string{"aux", "AUX", "con", "nul", "prn", "com1", "lpt1", "aux/", "aux "}
+	for _, target := range targets {
+		t.Run(target, func(t *testing.T) {
+			names := outputMarkdownEntries(t, target)
+
+			if len(names) != 1 {
+				t.Fatalf("Expected one report for target %q, got %q", target, names)
+			}
+			stem := strings.TrimSuffix(names[0], ".md")
+			if windowsReservedDeviceStem.MatchString(stem) {
+				t.Errorf("Report for target %q has Windows reserved device stem %q (file %q)", target, stem, names[0])
+			}
+		})
+	}
+}
+
+func TestOutputMarkdown_NonReservedNeighborStemIsUnchanged(t *testing.T) {
+	names := outputMarkdownEntries(t, "auxiliary")
+
+	if len(names) != 1 || names[0] != "auxiliary.md" {
+		t.Errorf("Expected History/auxiliary.md for a stem that only begins with a device name, got %q", names)
+	}
+}
+
 // ============================================================================
 // isDirectory Additional Tests
 // ============================================================================
@@ -918,6 +1083,98 @@ func TestCountFilesInPath_NonexistentPath(t *testing.T) {
 	// git ls-files may succeed with 0 files or fail
 	if err == nil && count != 0 {
 		t.Errorf("Expected 0 files for nonexistent path, got %d", count)
+	}
+}
+
+// TestCountFilesInPath_DashPrefixedPathIsData (#979): a path that starts with
+// a dash must reach git as a pathspec, not an option. Without the `--`
+// terminator, `git ls-files -dash-path-979` fails with "unknown switch".
+func TestCountFilesInPath_DashPrefixedPathIsData(t *testing.T) {
+	if _, err := getRepoRoot(); err != nil {
+		t.Skipf("Skipping: not in git repo: %v", err)
+	}
+	count, err := countFilesInPath("-dash-path-979")
+	if err != nil {
+		t.Fatalf("countFilesInPath(\"-dash-path-979\") returned error (path read as an option?): %v", err)
+	}
+	if count != 0 {
+		t.Errorf("Expected 0 files for an untracked dash-prefixed path, got %d", count)
+	}
+}
+
+// TestBrowserCommand_WindowsBypassesCmdParsing (#979): `cmd /c start` makes
+// cmd.exe parse the report path, so & | ^ in it run as shell syntax. The
+// Windows launcher must hand the path to the file handler without cmd.exe.
+func TestBrowserCommand_WindowsBypassesCmdParsing(t *testing.T) {
+	path := `C:\proj\tmp\a&calc^|b.html`
+	cmd := browserCommand("windows", path)
+
+	if len(cmd.Args) != 3 || cmd.Args[0] != "rundll32" || cmd.Args[1] != "url.dll,FileProtocolHandler" {
+		t.Fatalf("Windows browser command args = %q, want [rundll32 url.dll,FileProtocolHandler <file URL>]", cmd.Args)
+	}
+	for _, arg := range cmd.Args {
+		if strings.EqualFold(arg, "cmd") || strings.EqualFold(arg, "/c") {
+			t.Errorf("Windows browser command routes through cmd.exe: %q", cmd.Args)
+		}
+	}
+}
+
+// TestBrowserCommand_WindowsTargetIsOneUnquotedToken (#979): rundll32 hands
+// the raw rest of its command line to FileProtocolHandler, so the target must
+// reach it as one token Go never wraps in quotes (no space, tab or quote).
+// A percent-encoded file URL does that and still names the same file.
+func TestBrowserCommand_WindowsTargetIsOneUnquotedToken(t *testing.T) {
+	path := `C:\My Projects\gh pmu\tmp\gh-pmu-history-1.html`
+	cmd := browserCommand("windows", path)
+	target := cmd.Args[len(cmd.Args)-1]
+
+	if strings.ContainsAny(target, " \t\"") {
+		t.Fatalf("Windows browser target %q contains a character Go's argv quoting would wrap in quotes", target)
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		t.Fatalf("Windows browser target %q is not a URL: %v", target, err)
+	}
+	if u.Scheme != "file" {
+		t.Errorf("Windows browser target scheme = %q, want file", u.Scheme)
+	}
+	if want := "/C:/My Projects/gh pmu/tmp/gh-pmu-history-1.html"; u.Path != want {
+		t.Errorf("Windows browser target decodes to %q, want %q", u.Path, want)
+	}
+}
+
+// TestOpenHistoryInBrowser_ClosesReportBeforeLaunch (#979): the report file
+// must be closed (fully flushed, no handle held) before the browser starts.
+func TestOpenHistoryInBrowser_ClosesReportBeforeLaunch(t *testing.T) {
+	dir := t.TempDir()
+	var created *os.File
+	origCreate, origStart := createHistoryTempFile, startBrowserCommand
+	t.Cleanup(func() { createHistoryTempFile, startBrowserCommand = origCreate, origStart })
+
+	createHistoryTempFile = func(pattern string) (*os.File, error) {
+		f, err := os.CreateTemp(dir, pattern)
+		created = f
+		return f, err
+	}
+	started := false
+	startBrowserCommand = func(cmd *exec.Cmd) error {
+		started = true
+		if _, err := created.Stat(); err == nil {
+			t.Error("report file is still open when the browser command starts")
+		}
+		want := browserCommand(runtime.GOOS, created.Name()).Args
+		if got := cmd.Args[len(cmd.Args)-1]; got != want[len(want)-1] {
+			t.Errorf("browser command opens %q, want the report %q", got, want[len(want)-1])
+		}
+		return nil
+	}
+
+	commits := []CommitInfo{{Hash: "abc1234", Author: "a", Date: time.Now(), Subject: "Fix: x"}}
+	if err := openHistoryInBrowser(commits, "cmd", "owner", "repo"); err != nil {
+		t.Fatalf("openHistoryInBrowser returned error: %v", err)
+	}
+	if !started {
+		t.Fatal("browser command was never started")
 	}
 }
 
@@ -997,7 +1254,9 @@ func TestParseCommitLog_EmptyInput(t *testing.T) {
 // fetchCommitComments Tests
 // ============================================================================
 
-// mockRESTClient implements commitCommentFetcher for testing
+// mockRESTClient implements commitCommentFetcher for testing. It serves
+// response as the first page and an empty list for every later page, and
+// records the first path requested.
 type mockRESTClient struct {
 	response   interface{}
 	err        error
@@ -1005,9 +1264,14 @@ type mockRESTClient struct {
 }
 
 func (m *mockRESTClient) Get(path string, response interface{}) error {
-	m.calledPath = path
+	if m.calledPath == "" {
+		m.calledPath = path
+	}
 	if m.err != nil {
 		return m.err
+	}
+	if !strings.HasSuffix(path, "&page=1") {
+		return json.Unmarshal([]byte("[]"), response)
 	}
 	// Marshal then unmarshal to simulate REST client behavior
 	data, _ := json.Marshal(m.response)
@@ -1034,9 +1298,12 @@ func TestFetchCommitComments_Success(t *testing.T) {
 		},
 	}
 
-	comments := fetchCommitComments(mock, "abc123", "test-org", "test-repo")
+	comments, err := fetchCommitComments(mock, "abc123", "test-org", "test-repo")
 
-	if mock.calledPath != "repos/test-org/test-repo/commits/abc123/comments" {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if mock.calledPath != "repos/test-org/test-repo/commits/abc123/comments?per_page=100&page=1" {
 		t.Errorf("unexpected endpoint: %s", mock.calledPath)
 	}
 	if len(comments) != 2 {
@@ -1053,15 +1320,21 @@ func TestFetchCommitComments_Success(t *testing.T) {
 	}
 }
 
-func TestFetchCommitComments_APIError(t *testing.T) {
+func TestFetchCommitComments_APIErrorIsReturned(t *testing.T) {
 	mock := &mockRESTClient{
 		err: fmt.Errorf("API error"),
 	}
 
-	comments := fetchCommitComments(mock, "abc123", "test-org", "test-repo")
+	comments, err := fetchCommitComments(mock, "abc123", "test-org", "test-repo")
 
+	if err == nil {
+		t.Fatalf("expected the failed comments request to be returned as an error, got nil with comments %v", comments)
+	}
+	if !strings.Contains(err.Error(), "API error") {
+		t.Errorf("expected the error to carry the request failure, got: %v", err)
+	}
 	if comments != nil {
-		t.Errorf("expected nil on API error, got %v", comments)
+		t.Errorf("expected no comments alongside the error, got %v", comments)
 	}
 }
 
@@ -1070,19 +1343,405 @@ func TestFetchCommitComments_EmptyResponse(t *testing.T) {
 		response: []commitCommentAPI{},
 	}
 
-	comments := fetchCommitComments(mock, "abc123", "test-org", "test-repo")
+	comments, err := fetchCommitComments(mock, "abc123", "test-org", "test-repo")
 
+	if err != nil {
+		t.Fatalf("unexpected error for a commit with no comments: %v", err)
+	}
 	if len(comments) != 0 {
 		t.Errorf("expected 0 comments, got %d", len(comments))
 	}
 }
 
-func TestGetCommitComments_EmptyOwnerOrRepo(t *testing.T) {
-	if comments := getCommitComments("abc123", "", "test-repo"); comments != nil {
-		t.Error("expected nil for empty owner")
+// fakeCommentClient implements commitCommentFetcher with a per-request
+// responder, and records every path requested.
+type fakeCommentClient struct {
+	respond func(path string) ([]commitCommentAPI, error)
+	calls   []string
+}
+
+func (f *fakeCommentClient) Get(path string, response interface{}) error {
+	f.calls = append(f.calls, path)
+	comments, err := f.respond(path)
+	if err != nil {
+		return err
 	}
-	if comments := getCommitComments("abc123", "test-org", ""); comments != nil {
-		t.Error("expected nil for empty repo")
+	if comments == nil {
+		comments = []commitCommentAPI{}
+	}
+	data, err := json.Marshal(comments)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, response)
+}
+
+// apiComment builds one REST commit comment.
+func apiComment(login, body string) commitCommentAPI {
+	c := commitCommentAPI{Body: body, CreatedAt: "2026-03-25T10:00:00Z"}
+	c.User.Login = login
+	return c
+}
+
+// useCommentClient makes newCommitCommentClient return client for the test and
+// returns a pointer to the number of times it was called.
+func useCommentClient(t *testing.T, client commitCommentFetcher, clientErr error) *int {
+	t.Helper()
+	built := 0
+	orig := newCommitCommentClient
+	newCommitCommentClient = func() (commitCommentFetcher, error) {
+		built++
+		if clientErr != nil {
+			return nil, clientErr
+		}
+		return client, nil
+	}
+	t.Cleanup(func() { newCommitCommentClient = orig })
+	return &built
+}
+
+// commentPages returns a responder serving the given pages of one commit's
+// comments in order (page=1 first) and an empty page past the last.
+func commentPages(pages ...[]commitCommentAPI) func(path string) ([]commitCommentAPI, error) {
+	return func(path string) ([]commitCommentAPI, error) {
+		for i, page := range pages {
+			if strings.HasSuffix(path, fmt.Sprintf("&page=%d", i+1)) {
+				return page, nil
+			}
+		}
+		return nil, nil
+	}
+}
+
+// numberedComments builds count comments whose bodies run from first upward.
+func numberedComments(first, count int) []commitCommentAPI {
+	comments := make([]commitCommentAPI, 0, count)
+	for i := 0; i < count; i++ {
+		comments = append(comments, apiComment("alice", fmt.Sprintf("comment %d", first+i)))
+	}
+	return comments
+}
+
+func TestFetchCommitComments_ReturnsEveryCommentAcrossPages(t *testing.T) {
+	client := &fakeCommentClient{respond: commentPages(
+		numberedComments(1, commitCommentsPerPage),
+		numberedComments(commitCommentsPerPage+1, 3),
+	)}
+
+	comments, err := fetchCommitComments(client, "abc123", "test-org", "test-repo")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := commitCommentsPerPage + 3
+	if len(comments) != want {
+		t.Fatalf("expected all %d comments from both pages, got %d (requests: %v)", want, len(comments), client.calls)
+	}
+	for i, c := range comments {
+		if wantBody := fmt.Sprintf("comment %d", i+1); c.Body != wantBody {
+			t.Fatalf("comment %d: expected body %q, got %q", i, wantBody, c.Body)
+		}
+	}
+	wantCalls := []string{
+		"repos/test-org/test-repo/commits/abc123/comments?per_page=100&page=1",
+		"repos/test-org/test-repo/commits/abc123/comments?per_page=100&page=2",
+		"repos/test-org/test-repo/commits/abc123/comments?per_page=100&page=3",
+	}
+	if strings.Join(client.calls, "\n") != strings.Join(wantCalls, "\n") {
+		t.Errorf("expected requests %v, got %v", wantCalls, client.calls)
+	}
+}
+
+func TestFetchCommitComments_ReturnsEveryCommentWhenServerPagesAreSmallerThanAsked(t *testing.T) {
+	// A server that serves fewer comments per page than the request asks for.
+	client := &fakeCommentClient{respond: commentPages(
+		numberedComments(1, 30),
+		numberedComments(31, 30),
+		numberedComments(61, 5),
+	)}
+
+	comments, err := fetchCommitComments(client, "abc123", "test-org", "test-repo")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(comments) != 65 {
+		t.Fatalf("expected all 65 comments from three short pages, got %d (requests: %v)", len(comments), client.calls)
+	}
+	for i, c := range comments {
+		if wantBody := fmt.Sprintf("comment %d", i+1); c.Body != wantBody {
+			t.Fatalf("comment %d: expected body %q, got %q", i, wantBody, c.Body)
+		}
+	}
+	if len(client.calls) != 4 {
+		t.Errorf("expected three pages of comments and the empty page that ends them to be requested, got %v", client.calls)
+	}
+}
+
+// errRunawayFake stops a fake that never ends its pages, so a fetch that does
+// not bound itself fails the test instead of hanging it.
+var errRunawayFake = errors.New("test fake: far more requests than any bounded fetch makes")
+
+func TestFetchCommitComments_ServerIgnoringPageParameterIsAnErrorAfterTwoRequests(t *testing.T) {
+	client := &fakeCommentClient{}
+	client.respond = func(string) ([]commitCommentAPI, error) {
+		if len(client.calls) > 1000 {
+			return nil, errRunawayFake
+		}
+		// The same page whatever page was asked for.
+		return numberedComments(1, 30), nil
+	}
+
+	comments, err := fetchCommitComments(client, "abc123", "test-org", "test-repo")
+
+	if err == nil || !strings.Contains(err.Error(), "ignored the page parameter") {
+		t.Fatalf("expected an error saying the server ignored the page parameter, got %v", err)
+	}
+	if comments != nil {
+		t.Errorf("expected no comments alongside the error, got %d", len(comments))
+	}
+	if len(client.calls) != 2 {
+		t.Errorf("expected the repeat to be caught on the second request, got %d requests", len(client.calls))
+	}
+}
+
+func TestFetchCommitComments_PagesThatNeverEndStopAtThePageCapWithAnError(t *testing.T) {
+	client := &fakeCommentClient{}
+	client.respond = func(path string) ([]commitCommentAPI, error) {
+		if len(client.calls) > 1000 {
+			return nil, errRunawayFake
+		}
+		// A different, non-empty page for every page asked for.
+		return []commitCommentAPI{apiComment("alice", path)}, nil
+	}
+
+	comments, err := fetchCommitComments(client, "abc123", "test-org", "test-repo")
+
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%d pages", commitCommentsMaxPages)) {
+		t.Fatalf("expected an error naming the %d-page cap, got %v", commitCommentsMaxPages, err)
+	}
+	if comments != nil {
+		t.Errorf("expected no partial list when the cap is reached, got %d comments", len(comments))
+	}
+	if len(client.calls) != commitCommentsMaxPages {
+		t.Errorf("expected %d requests before giving up, got %d", commitCommentsMaxPages, len(client.calls))
+	}
+}
+
+func TestFetchCommitComments_FullLastPageIsFollowedByOneEmptyPage(t *testing.T) {
+	client := &fakeCommentClient{respond: commentPages(numberedComments(1, commitCommentsPerPage))}
+
+	comments, err := fetchCommitComments(client, "abc123", "test-org", "test-repo")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(comments) != commitCommentsPerPage {
+		t.Errorf("expected %d comments, got %d", commitCommentsPerPage, len(comments))
+	}
+	if len(client.calls) != 2 {
+		t.Errorf("expected the full page and one empty page to be requested, got %v", client.calls)
+	}
+}
+
+func TestFetchCommitComments_FailureOnLaterPageReturnsErrorNotPartialList(t *testing.T) {
+	client := &fakeCommentClient{respond: func(path string) ([]commitCommentAPI, error) {
+		if strings.HasSuffix(path, "&page=2") {
+			return nil, fmt.Errorf("HTTP 502: Bad Gateway")
+		}
+		return numberedComments(1, commitCommentsPerPage), nil
+	}}
+
+	comments, err := fetchCommitComments(client, "abc123", "test-org", "test-repo")
+
+	if err == nil || !strings.Contains(err.Error(), "HTTP 502: Bad Gateway") {
+		t.Fatalf("expected the page-2 failure to be returned, got %v", err)
+	}
+	if comments != nil {
+		t.Errorf("expected no comments when a page fails, got %d", len(comments))
+	}
+}
+
+func TestLoadCommitComments_FailedRequestWarnsAndRecordsFailure(t *testing.T) {
+	client := &fakeCommentClient{respond: func(path string) ([]commitCommentAPI, error) {
+		if strings.Contains(path, "/commits/bad1/") {
+			return nil, fmt.Errorf("HTTP 502: Bad Gateway")
+		}
+		if !strings.HasSuffix(path, "&page=1") {
+			return nil, nil
+		}
+		return []commitCommentAPI{apiComment("alice", "Looks good")}, nil
+	}}
+	useCommentClient(t, client, nil)
+
+	commits := []CommitInfo{{Hash: "good1"}, {Hash: "bad1"}}
+	var warn bytes.Buffer
+	var failures partialFailures
+	loadCommitComments(commits, "test-org", "test-repo", &warn, &failures)
+
+	if len(commits[0].Comments) != 1 || commits[0].Comments[0].Author != "alice" {
+		t.Errorf("expected the commit whose request succeeded to keep its comment, got %v", commits[0].Comments)
+	}
+	if !strings.Contains(warn.String(), "Warning:") || !strings.Contains(warn.String(), "bad1") ||
+		!strings.Contains(warn.String(), "HTTP 502: Bad Gateway") {
+		t.Errorf("expected a warning naming commit bad1 and the request error, got: %q", warn.String())
+	}
+	if strings.Contains(warn.String(), "good1") {
+		t.Errorf("expected no warning for the commit whose request succeeded, got: %q", warn.String())
+	}
+
+	err := failures.err("showed 2 commits")
+	var partial *api.PartialSuccessError
+	if !errors.As(err, &partial) {
+		t.Fatalf("expected a *api.PartialSuccessError for the failed comments request, got %T: %v", err, err)
+	}
+	if len(partial.Steps) != 1 || !strings.Contains(partial.Steps[0], "bad1") {
+		t.Errorf("expected one failed step naming commit bad1, got %v", partial.Steps)
+	}
+}
+
+func TestLoadCommitComments_BuildsRESTClientOnceForSeveralCommits(t *testing.T) {
+	client := &fakeCommentClient{respond: func(path string) ([]commitCommentAPI, error) {
+		if !strings.HasSuffix(path, "&page=1") {
+			return nil, nil
+		}
+		return []commitCommentAPI{apiComment("alice", path)}, nil
+	}}
+	built := useCommentClient(t, client, nil)
+
+	commits := []CommitInfo{{Hash: "aaa111"}, {Hash: "bbb222"}, {Hash: "ccc333"}}
+	var warn bytes.Buffer
+	var failures partialFailures
+	loadCommitComments(commits, "test-org", "test-repo", &warn, &failures)
+
+	if *built != 1 {
+		t.Errorf("expected the REST client to be built once for %d commits, got %d builds", len(commits), *built)
+	}
+	for _, commit := range commits {
+		if len(commit.Comments) != 1 || !strings.Contains(commit.Comments[0].Body, "/commits/"+commit.Hash+"/") {
+			t.Errorf("expected commit %s to carry the comment requested for it, got %v", commit.Hash, commit.Comments)
+		}
+	}
+}
+
+func TestLoadCommitComments_ClientCreationFailureIsReportedOnce(t *testing.T) {
+	built := useCommentClient(t, nil, fmt.Errorf("no gh auth token"))
+
+	commits := []CommitInfo{{Hash: "aaa111"}, {Hash: "bbb222"}}
+	var warn bytes.Buffer
+	var failures partialFailures
+	loadCommitComments(commits, "test-org", "test-repo", &warn, &failures)
+
+	if *built != 1 {
+		t.Errorf("expected one attempt to build the REST client, got %d", *built)
+	}
+	if got := strings.Count(warn.String(), "Warning:"); got != 1 {
+		t.Errorf("expected one warning for the client failure, got %d: %q", got, warn.String())
+	}
+	var partial *api.PartialSuccessError
+	if err := failures.err("showed 2 commits"); !errors.As(err, &partial) || len(partial.Steps) != 1 {
+		t.Errorf("expected one failed step for the client failure, got %v", err)
+	}
+}
+
+// setupHistoryRepo creates a git repository holding a project config and one
+// committed file, notes.txt, and makes it the working directory for the test.
+func setupHistoryRepo(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	// Registered after TempDir, so it runs before the directory is removed.
+	t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(defaultTestConfig), 0600); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("notes\n"), 0600); err != nil {
+		t.Fatalf("failed to write notes.txt: %v", err)
+	}
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "notes.txt"},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+			"commit", "-q", "-m", "Add: notes"},
+	} {
+		gitCmd := exec.Command("git", args...)
+		gitCmd.Dir = dir
+		if out, err := gitCmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("failed to chdir: %v", err)
+	}
+}
+
+func TestRunHistory_FailedCommentsRequestReturnsPartialFailure(t *testing.T) {
+	setupHistoryRepo(t)
+	client := &fakeCommentClient{respond: func(string) ([]commitCommentAPI, error) {
+		return nil, fmt.Errorf("HTTP 502: Bad Gateway")
+	}}
+	useCommentClient(t, client, nil)
+
+	err := runHistory(newHistoryCommand(), []string{"notes.txt"}, &historyOptions{limit: 50})
+
+	var partial *api.PartialSuccessError
+	if !errors.As(err, &partial) {
+		t.Fatalf("expected a *api.PartialSuccessError when the comments request fails, got %T: %v", err, err)
+	}
+	if partial.Done != "showed 1 commits" {
+		t.Errorf("expected the result to say the history was shown, got Done=%q", partial.Done)
+	}
+	if len(partial.Steps) != 1 || !strings.HasPrefix(partial.Steps[0], "fetch comments for commit ") {
+		t.Errorf("expected one failed fetch-comments step, got %v", partial.Steps)
+	}
+}
+
+func TestRunHistory_SucceedsWhenCommentsLoad(t *testing.T) {
+	setupHistoryRepo(t)
+	client := &fakeCommentClient{respond: commentPages([]commitCommentAPI{apiComment("alice", "Looks good")})}
+	built := useCommentClient(t, client, nil)
+
+	if err := runHistory(newHistoryCommand(), []string{"notes.txt"}, &historyOptions{limit: 50}); err != nil {
+		t.Fatalf("expected no error when the comments load, got: %v", err)
+	}
+	if *built != 1 || len(client.calls) != 2 {
+		t.Errorf("expected one REST client and, for one commit, its page of comments and the empty page that ends them; got %d clients and requests %v",
+			*built, client.calls)
+	}
+}
+
+func TestLoadCommitComments_NoFailuresWhenEveryRequestSucceeds(t *testing.T) {
+	client := &fakeCommentClient{respond: func(string) ([]commitCommentAPI, error) { return nil, nil }}
+	useCommentClient(t, client, nil)
+
+	commits := []CommitInfo{{Hash: "abc123"}}
+	var warn bytes.Buffer
+	var failures partialFailures
+	loadCommitComments(commits, "test-org", "test-repo", &warn, &failures)
+
+	if warn.Len() != 0 {
+		t.Errorf("expected no warning, got: %q", warn.String())
+	}
+	if err := failures.err("showed 1 commits"); err != nil {
+		t.Errorf("expected no failure result, got %v", err)
+	}
+}
+
+func TestLoadCommitComments_NoRepositoryMakesNoRequest(t *testing.T) {
+	built := useCommentClient(t, nil, fmt.Errorf("must not be called"))
+
+	commits := []CommitInfo{{Hash: "abc123"}}
+	var warn bytes.Buffer
+	var failures partialFailures
+	loadCommitComments(commits, "", "", &warn, &failures)
+
+	if *built != 0 || warn.Len() != 0 || failures.err("showed 1 commits") != nil {
+		t.Errorf("expected no client, warning or failure without a configured repository; built=%d warn=%q err=%v",
+			*built, warn.String(), failures.err("showed 1 commits"))
 	}
 }
 

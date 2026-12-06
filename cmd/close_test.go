@@ -627,14 +627,83 @@ func TestReasonToGraphQL(t *testing.T) {
 	}
 }
 
+// TestRunClose_InvalidIssueNumber verifies that close parses its issue-number
+// argument strictly: "not-a-number", "123abc", "0" and "-1" fail with the
+// invalid-issue-number error. runClose returns that error before resolving the
+// repository or creating an API client, so no API call is made (#1019).
+// The test runs from an empty temp directory, so a regression fails at
+// config load instead of reaching the API.
 func TestRunClose_InvalidIssueNumber(t *testing.T) {
-	cmd := newCloseCommand()
-	opts := &closeOptions{}
-
-	err := runClose(cmd, []string{"not-a-number"}, opts)
-	if err == nil {
-		t.Error("expected error for non-numeric issue number")
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
 	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatalf("failed to chdir to temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+	for _, arg := range []string{"not-a-number", "123abc", "0", "-1"} {
+		t.Run(arg, func(t *testing.T) {
+			cmd := newCloseCommand()
+			opts := &closeOptions{}
+
+			err := runClose(cmd, []string{arg}, opts)
+			if err == nil {
+				t.Fatalf("expected error for issue number %q, got nil", arg)
+			}
+			want := "invalid issue number: " + arg
+			if err.Error() != want {
+				t.Errorf("expected error %q, got %q", want, err.Error())
+			}
+		})
+	}
+}
+
+// TestCloseCommand_RejectsZeroAndNegativeIssueNumber drives the cobra command
+// with "--" so "-1" reaches close as an argument rather than a flag (#1019).
+// It runs from an empty temp directory, so a valid number fails at config
+// load inside runClose rather than reaching the API.
+func TestCloseCommand_RejectsZeroAndNegativeIssueNumber(t *testing.T) {
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatalf("failed to chdir to temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+	for _, arg := range []string{"0", "-1"} {
+		t.Run(arg, func(t *testing.T) {
+			root := NewRootCommand()
+			root.SetArgs([]string{"close", "--", arg})
+			root.SetOut(&bytes.Buffer{})
+			root.SetErr(&bytes.Buffer{})
+			err := root.Execute()
+			if err == nil {
+				t.Fatalf("expected error for issue number %q, got nil", arg)
+			}
+			want := "invalid issue number: " + arg
+			if err.Error() != want {
+				t.Errorf("expected error %q, got %q", want, err.Error())
+			}
+		})
+	}
+
+	t.Run("valid number reaches config load", func(t *testing.T) {
+		root := NewRootCommand()
+		root.SetArgs([]string{"close", "123"})
+		root.SetOut(&bytes.Buffer{})
+		root.SetErr(&bytes.Buffer{})
+		err := root.Execute()
+		if err == nil {
+			t.Fatal("expected config load error from runClose in an empty directory, got nil")
+		}
+		if !strings.Contains(err.Error(), "failed to load configuration") {
+			t.Errorf("expected runClose's config load error, got %q", err.Error())
+		}
+	})
 }
 
 func TestRunClose_InvalidReason(t *testing.T) {
@@ -646,5 +715,64 @@ func TestRunClose_InvalidReason(t *testing.T) {
 	err := runClose(cmd, []string{"123"}, opts)
 	if err == nil {
 		t.Error("expected error for invalid close reason")
+	}
+}
+
+// close --update-status warned when the status move failed and exited 0 (#980).
+// The status move failing alone is a partial success (the issue is closed);
+// the status move and the close both failing is a failure.
+func TestRunCloseWithDeps_UpdateStatusFailureSetsExitCode(t *testing.T) {
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"test-org/test-repo"},
+	}
+	cases := map[string]struct {
+		closeErr    error
+		wantPartial bool
+	}{
+		"status move fails":          {closeErr: nil, wantPartial: true},
+		"status move and close fail": {closeErr: errors.New("mutation failed"), wantPartial: false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockCloseClient()
+			mock.setProjectItemFieldErr = errors.New("field update failed")
+			mock.closeIssueErr = tc.closeErr
+			cmd := newCloseCommand()
+			cmd.SetOut(new(bytes.Buffer))
+
+			oldErr := os.Stderr
+			_, w, _ := os.Pipe()
+			os.Stderr = w
+			err := runCloseWithDeps(cmd, mock, "test-org", "test-repo", 42, "completed", "", func() error {
+				return updateStatusToDoneWithDeps(42, "", cfg, mock, w)
+			})
+			_ = w.Close()
+			os.Stderr = oldErr
+
+			if err == nil {
+				t.Fatal("expected an error when the status move fails, got nil")
+			}
+			if got := api.IsPartialSuccess(err); got != tc.wantPartial {
+				t.Errorf("IsPartialSuccess = %v, want %v; err: %v", got, tc.wantPartial, err)
+			}
+			if tc.wantPartial && !strings.Contains(err.Error(), "#42") {
+				t.Errorf("expected the error to name #42, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunCloseWithDeps_UpdateStatusSucceeds(t *testing.T) {
+	mock := newMockCloseClient()
+	cmd := newCloseCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runCloseWithDeps(cmd, mock, "test-org", "test-repo", 42, "", "", func() error { return nil })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if mock.closedIssueID != "issue-node-123" {
+		t.Errorf("expected the issue to be closed, got %q", mock.closedIssueID)
 	}
 }

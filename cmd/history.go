@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -15,7 +17,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
-	ghapi "github.com/cli/go-gh/v2/pkg/api"
+	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
 )
@@ -194,7 +196,6 @@ func runHistory(cmd *cobra.Command, args []string, opts *historyOptions) error {
 		if isSingleFile || opts.json {
 			commits[i].Insertions, commits[i].Deletions = getCommitStats(commits[i].Hash, paths)
 			commits[i].Body = getCommitBody(commits[i].Hash)
-			commits[i].Comments = getCommitComments(commits[i].Hash, repoOwner, repoName)
 		}
 
 		// Fetch file info for directory mode (or when --files flag is used)
@@ -203,29 +204,35 @@ func runHistory(cmd *cobra.Command, args []string, opts *historyOptions) error {
 		}
 	}
 
+	// Commit comments that fail to load are warned about here and reported in
+	// the result once the history is shown, as view does for an issue's.
+	var commentFailures partialFailures
+	if isSingleFile || opts.json {
+		loadCommitComments(commits, repoOwner, repoName, os.Stderr, &commentFailures)
+	}
+
 	// Generate target path string for display
 	targetPath := strings.Join(paths, ", ")
 
 	// Output based on format
-	if opts.json {
-		return outputHistoryJSON(commits)
-	}
-
-	if opts.browser {
-		return openHistoryInBrowser(commits, targetPath, repoOwner, repoName)
-	}
-
-	if opts.output {
-		return outputMarkdown(commits, targetPath, repoOwner, repoName)
-	}
-
-	// Default: styled screen output
-	if isSingleFile && !opts.compact {
+	var outErr error
+	switch {
+	case opts.json:
+		outErr = outputHistoryJSON(commits)
+	case opts.browser:
+		outErr = openHistoryInBrowser(commits, targetPath, repoOwner, repoName)
+	case opts.output:
+		outErr = outputMarkdown(commits, targetPath, repoOwner, repoName)
+	case isSingleFile && !opts.compact:
+		// Default: styled screen output
 		renderDetailedHistoryScreen(commits, targetPath)
-	} else {
+	default:
 		renderHistoryScreen(commits, targetPath, opts.files)
 	}
-	return nil
+	if outErr != nil {
+		return outErr
+	}
+	return commentFailures.err(fmt.Sprintf("showed %d commits", len(commits)))
 }
 
 // validateHistorySafety checks safety constraints
@@ -293,7 +300,7 @@ func getRepoRoot() (string, error) {
 
 // countFilesInPath counts tracked files in a path
 func countFilesInPath(path string) (int, error) {
-	cmd := exec.Command("git", "ls-files", path)
+	cmd := exec.Command("git", "ls-files", "--", path)
 	output, err := cmd.Output()
 	if err != nil {
 		return 0, err
@@ -418,7 +425,7 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string) []IssueRef
 				Owner:  defaultOwner,
 				Repo:   defaultRepo,
 				Type:   refType,
-				URL:    fmt.Sprintf("https://github.com/%s/%s/issues/%d", defaultOwner, defaultRepo, num),
+				URL:    issueReferenceURL(defaultOwner, defaultRepo, num),
 			})
 		}
 	}
@@ -435,7 +442,7 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string) []IssueRef
 				Owner:  match[1],
 				Repo:   match[2],
 				Type:   "related",
-				URL:    fmt.Sprintf("https://github.com/%s/%s/issues/%d", match[1], match[2], num),
+				URL:    issueReferenceURL(match[1], match[2], num),
 			})
 		}
 	}
@@ -452,12 +459,20 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string) []IssueRef
 				Owner:  defaultOwner,
 				Repo:   defaultRepo,
 				Type:   "related",
-				URL:    fmt.Sprintf("https://github.com/%s/%s/issues/%d", defaultOwner, defaultRepo, num),
+				URL:    issueReferenceURL(defaultOwner, defaultRepo, num),
 			})
 		}
 	}
 
 	return refs
+}
+
+// issueReferenceURL builds the GitHub issue URL for a reference. Owner and
+// repo come from the project config or a commit subject, so each is
+// path-escaped, as the commit URL in generateHistoryHTML is.
+func issueReferenceURL(owner, repo string, number int) string {
+	return fmt.Sprintf("https://github.com/%s/%s/issues/%d",
+		url.PathEscape(owner), url.PathEscape(repo), number)
 }
 
 // parseRepoFromConfig extracts owner and repo from config
@@ -565,6 +580,18 @@ func escapeMarkdown(s string) string {
 	return mdReplacer.Replace(s)
 }
 
+// reservedFilenameRun matches a run of path separators, dots and the characters
+// Windows forbids in a filename (< > : " | ? * and control characters), each
+// run replaced by one "-" in a report name.
+var reservedFilenameRun = regexp.MustCompile(`[/\\.<>:"|?*\x00-\x1f]+`)
+
+// reservedDeviceStem matches a stem Windows reserves as a device name (CON, PRN,
+// AUX, NUL, COM0-COM9, LPT0-LPT9 and the superscript-digit COM/LPT forms),
+// case-insensitively. Windows reserves the name whatever extension follows it,
+// so aux.md is as invalid as aux, and ignores trailing spaces before it, so
+// "aux .md" is too.
+var reservedDeviceStem = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *$`)
+
 // outputMarkdown writes history to a markdown file in History/ directory
 func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string) error {
 	// Create History/ directory
@@ -573,14 +600,19 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 		return fmt.Errorf("failed to create History directory: %w", err)
 	}
 
-	// Generate filename from path
-	filename := strings.ReplaceAll(targetPath, "/", "-")
-	filename = strings.ReplaceAll(filename, "\\", "-")
-	filename = strings.ReplaceAll(filename, ".", "-")
-	filename = strings.ReplaceAll(filename, ", ", "_")
+	// Generate filename from path. Each run of path separators, dots and the
+	// characters Windows forbids in a filename becomes one "-",
+	// so a drive-letter target such as C:\repo\cmd yields C-repo-cmd.md. A stem
+	// that is exactly a Windows reserved device name gains a "-history" suffix,
+	// so a target of aux yields aux-history.md rather than the device aux.md.
+	filename := strings.ReplaceAll(targetPath, ", ", "_")
+	filename = reservedFilenameRun.ReplaceAllString(filename, "-")
 	filename = strings.Trim(filename, "-")
 	if filename == "" {
 		filename = "history"
+	}
+	if reservedDeviceStem.MatchString(filename) {
+		filename += "-history"
 	}
 	filename = filename + ".md"
 	fullPath := filepath.Join(historyDir, filename)
@@ -768,6 +800,7 @@ func getCommitBody(hash string) string {
 
 // commitCommentAPI represents a single commit comment from the GitHub REST API.
 type commitCommentAPI struct {
+	ID   int64 `json:"id"`
 	User struct {
 		Login string `json:"login"`
 	} `json:"user"`
@@ -780,43 +813,111 @@ type commitCommentFetcher interface {
 	Get(path string, response interface{}) error
 }
 
-// getCommitComments fetches GitHub comments on a commit via go-gh REST client.
-func getCommitComments(hash, owner, repo string) []CommitComment {
-	if owner == "" || repo == "" {
-		return nil
-	}
+// commitCommentsPerPage is the page size asked of the commit comments
+// endpoint, to keep the number of requests down. GitHub documents per_page as
+// "The number of results per page (max 100)", default 30, and page as "The
+// page number of the results to fetch", default 1, for "List commit comments"
+// (https://docs.github.com/en/rest/commits/comments). It is a request only:
+// fetchCommitComments does not rely on the server serving pages this large.
+const commitCommentsPerPage = 100
 
-	restClient, err := ghapi.DefaultRESTClient()
+// commitCommentsMaxPages bounds the comments requests made for one commit:
+// 10,000 comments at the page size asked for. See fetchCommitComments for why
+// the loop needs a bound.
+const commitCommentsMaxPages = 100
+
+// newCommitCommentClient builds the REST client the comments requests go
+// through. Tests replace it.
+var newCommitCommentClient = func() (commitCommentFetcher, error) {
+	client, err := api.NewRESTClient()
 	if err != nil {
-		return nil
+		return nil, err
+	}
+	return client, nil
+}
+
+// loadCommitComments fills in the GitHub comments of each commit, through one
+// REST client built for the whole run. A request that fails leaves that commit
+// without comments, so it is reported rather than passed off as a commit
+// nobody commented on: a warning on warn and a step in failures. A client that
+// cannot be built is reported once, for every commit. Without a configured
+// repository there is nothing to ask.
+func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer, failures *partialFailures) {
+	if owner == "" || repo == "" || len(commits) == 0 {
+		return
 	}
 
-	return fetchCommitComments(restClient, hash, owner, repo)
+	client, err := newCommitCommentClient()
+	if err != nil {
+		fmt.Fprintf(warn, "Warning: failed to fetch commit comments: could not create REST client: %v\n", err)
+		failures.add("create REST client for commit comments", err)
+		return
+	}
+
+	for i := range commits {
+		comments, err := fetchCommitComments(client, commits[i].Hash, owner, repo)
+		if err != nil {
+			fmt.Fprintf(warn, "Warning: failed to fetch comments for commit %s: %v\n", commits[i].Hash, err)
+			failures.add(fmt.Sprintf("fetch comments for commit %s", commits[i].Hash), err)
+			continue
+		}
+		commits[i].Comments = comments
+	}
 }
 
 // fetchCommitComments is the testable implementation that uses a commitCommentFetcher.
-func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) []CommitComment {
-	endpoint := fmt.Sprintf("repos/%s/%s/commits/%s/comments", owner, repo, hash)
-
-	var apiComments []commitCommentAPI
-	if err := client.Get(endpoint, &apiComments); err != nil {
-		return nil
-	}
-
+// It requests the comments a page at a time until a page comes back empty, so
+// a commit with more comments than one page holds returns all of them however
+// many the server puts on a page, at the cost of one extra request per commit.
+//
+// The empty page is observed convention, not documented contract. GitHub's
+// documented end-of-results signal is a link response header that no longer
+// carries rel="next"
+// (https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api),
+// and that page does not say what a page past the end returns.
+// commitCommentFetcher.Get does not expose headers, so the loop cannot read
+// the documented signal. It is bounded instead, so a server that breaks the
+// convention gets an error rather than an endless run: a page identical to the
+// one before it means the page parameter was ignored, and
+// commitCommentsMaxPages non-empty pages means the comments never ended.
+//
+// A page that fails, and either bound, returns the error and no comments: a
+// partial list would read as the whole of it.
+func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) ([]CommitComment, error) {
 	var comments []CommitComment
-	for _, c := range apiComments {
-		date, parseErr := time.Parse(time.RFC3339, c.CreatedAt)
-		if parseErr != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to parse comment date %q: %v\n", c.CreatedAt, parseErr)
+	var previous []commitCommentAPI
+	for page := 1; page <= commitCommentsMaxPages; page++ {
+		endpoint := fmt.Sprintf("repos/%s/%s/commits/%s/comments?per_page=%d&page=%d",
+			owner, repo, hash, commitCommentsPerPage, page)
+
+		var apiComments []commitCommentAPI
+		if err := client.Get(endpoint, &apiComments); err != nil {
+			return nil, err
 		}
-		comments = append(comments, CommitComment{
-			Author: c.User.Login,
-			Body:   c.Body,
-			Date:   date,
-		})
+
+		if len(apiComments) == 0 {
+			return comments, nil
+		}
+		if reflect.DeepEqual(apiComments, previous) {
+			return nil, fmt.Errorf("page %d of the comments is identical to page %d: the server ignored the page parameter",
+				page, page-1)
+		}
+		previous = apiComments
+
+		for _, c := range apiComments {
+			date, parseErr := time.Parse(time.RFC3339, c.CreatedAt)
+			if parseErr != nil {
+				fmt.Fprintf(os.Stderr, "Warning: failed to parse comment date %q: %v\n", c.CreatedAt, parseErr)
+			}
+			comments = append(comments, CommitComment{
+				Author: c.User.Login,
+				Body:   c.Body,
+				Date:   date,
+			})
+		}
 	}
 
-	return comments
+	return nil, fmt.Errorf("the comments did not end within %d pages; not returning a partial list", commitCommentsMaxPages)
 }
 
 // getCommitFiles returns the list of files changed in a commit, filtered by paths
@@ -1004,35 +1105,64 @@ func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
 	fmt.Println()
 }
 
+// Seams for openHistoryInBrowser: tests replace them to keep the report out of
+// the project tmp directory and to inspect the launch without starting a browser.
+var (
+	createHistoryTempFile = config.CreateTempFile
+	startBrowserCommand   = func(cmd *exec.Cmd) error { return cmd.Start() }
+)
+
+// browserCommand builds the command that opens filePath in the default browser on goos.
+func browserCommand(goos, filePath string) *exec.Cmd {
+	switch goos {
+	case "windows":
+		// rundll32 passes its target straight to the default file handler;
+		// `cmd /c start` would let cmd.exe parse & | ^ in it as shell syntax.
+		// rundll32 hands FileProtocolHandler the raw rest of its command line,
+		// so the target goes as a percent-encoded file URL: one token with no
+		// space or quote, which Go's argv quoting leaves untouched.
+		// Verified by a manual launch on 2026-12-05 (Windows 11, 10.0.26300):
+		// a percent-encoded file:/// URL with spaces in both a directory and
+		// the file name opened the right file in the default browser via
+		// url.dll FileProtocolHandler. The unit tests check argv shape only.
+		return exec.Command("rundll32", "url.dll,FileProtocolHandler", windowsFileURL(filePath))
+	case "darwin":
+		return exec.Command("open", filePath)
+	default: // linux, etc.
+		return exec.Command("xdg-open", filePath)
+	}
+}
+
+// windowsFileURL converts a Windows path (C:\dir\f.html) to a file URL
+// (file:///C:/dir/f.html) with spaces and other unsafe characters
+// percent-encoded.
+func windowsFileURL(path string) string {
+	u := url.URL{Scheme: "file", Path: "/" + strings.ReplaceAll(path, `\`, "/")}
+	return u.String()
+}
+
 // openHistoryInBrowser generates HTML and opens it in the default browser
 func openHistoryInBrowser(commits []CommitInfo, targetPath, repoOwner, repoName string) error {
 	htmlContent := generateHistoryHTML(commits, targetPath, repoOwner, repoName)
 
 	// Create temp file in project tmp directory
-	tmpFile, err := config.CreateTempFile("gh-pmu-history-*.html")
+	tmpFile, err := createHistoryTempFile("gh-pmu-history-*.html")
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)
 	}
-	defer tmpFile.Close()
+	filePath := tmpFile.Name()
 
 	if _, err := tmpFile.WriteString(htmlContent); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to write HTML: %w", err)
+	}
+	// Close before launch so the browser reads a complete file no handle holds.
+	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("failed to write HTML: %w", err)
 	}
 
-	filePath := tmpFile.Name()
-
-	// Open in browser based on OS
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("cmd", "/c", "start", "", filePath)
-	case "darwin":
-		cmd = exec.Command("open", filePath)
-	default: // linux, etc.
-		cmd = exec.Command("xdg-open", filePath)
-	}
-
-	if err := cmd.Start(); err != nil {
+	cmd := browserCommand(runtime.GOOS, filePath)
+	if err := startBrowserCommand(cmd); err != nil {
 		return fmt.Errorf("failed to open browser: %w", err)
 	}
 
@@ -1191,7 +1321,7 @@ func generateHistoryHTML(commits []CommitInfo, targetPath, repoOwner, repoName s
 		// Issue references
 		for _, ref := range commit.References {
 			sb.WriteString(fmt.Sprintf("        <div class=\"detail-row\">Issue: <a href=\"%s\" class=\"issue-link\" target=\"_blank\">#%d</a></div>\n",
-				ref.URL, ref.Number))
+				html.EscapeString(ref.URL), ref.Number))
 		}
 
 		// Stats

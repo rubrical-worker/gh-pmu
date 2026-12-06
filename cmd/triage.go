@@ -2,10 +2,12 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"text/tabwriter"
+	"unicode"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
@@ -155,43 +157,56 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 		return nil
 	}
 
-	// Process issues
-	var processed, skipped, failed int
+	return processTriageIssues(cmd, opts, cfg, client, project, matchingIssues, configName, &triageCfg)
+}
 
-	for _, issue := range matchingIssues {
-		// Apply triage rules
-		err := applyTriageRules(client, cfg, project, &issue, &triageCfg)
-		if err != nil {
+// processTriageIssues applies tc to each issue and writes the summary, for a
+// named triage config and for ad-hoc triage alike (configName "ad-hoc").
+// Per-issue failures are reported as they happen and returned at the end, so
+// the exit code reflects them (#980). An issue is either processed or failed:
+// there is no third outcome to count.
+func processTriageIssues(cmd *cobra.Command, opts *triageOptions, cfg *config.Config, client triageClient, project *api.Project, issues []api.Issue, configName string, tc *config.Triage) error {
+	var failures partialFailures
+	var processedIssues []api.Issue
+	var failedNumbers []int
+
+	for _, issue := range issues {
+		if err := applyTriageRules(client, cfg, project, &issue, tc); err != nil {
 			cmd.PrintErrf("Failed to process #%d: %v\n", issue.Number, err)
-			failed++
+			failures.add(fmt.Sprintf("triage #%d", issue.Number), err)
+			failedNumbers = append(failedNumbers, issue.Number)
 			continue
 		}
 
-		processed++
-		cmd.Printf("Processed #%d: %s\n", issue.Number, issue.Title)
+		processedIssues = append(processedIssues, issue)
+		// --json writes only the JSON document to stdout (#963).
+		if !opts.json {
+			cmd.Printf("Processed #%d: %s\n", issue.Number, issue.Title)
+		}
 	}
+
+	processed, failed := len(processedIssues), len(failedNumbers)
 
 	// Summary
 	if opts.json {
-		return outputTriageJSON(cmd, matchingIssues, "completed", configName)
+		if err := outputTriageCompletionJSON(cmd, processedIssues, failedNumbers, configName); err != nil {
+			return err
+		}
+	} else {
+		cmd.Printf("\nTriage complete: %d processed", processed)
+		if failed > 0 {
+			cmd.Printf(", %d failed", failed)
+		}
+		cmd.Println()
 	}
 
-	cmd.Printf("\nTriage complete: %d processed", processed)
-	if skipped > 0 {
-		cmd.Printf(", %d skipped", skipped)
-	}
-	if failed > 0 {
-		cmd.Printf(", %d failed", failed)
-	}
-	cmd.Println()
-
-	return nil
+	return failures.result(fmt.Sprintf("triaged %d issue(s)", processed), processed)
 }
 
 func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) error {
 	if len(cfg.Triage) == 0 {
 		if jsonOutput {
-			encoder := json.NewEncoder(os.Stdout)
+			encoder := json.NewEncoder(cmd.OutOrStdout())
 			encoder.SetIndent("", "  ")
 			return encoder.Encode(map[string]interface{}{"configs": []interface{}{}})
 		}
@@ -217,12 +232,12 @@ func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) 
 			})
 		}
 
-		encoder := json.NewEncoder(os.Stdout)
+		encoder := json.NewEncoder(cmd.OutOrStdout())
 		encoder.SetIndent("", "  ")
 		return encoder.Encode(map[string]interface{}{"configs": configs})
 	}
 
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "NAME\tQUERY\tACTIONS")
 
 	for name, tc := range cfg.Triage {
@@ -271,45 +286,136 @@ func describeTriageActions(cmd *cobra.Command, cfg *config.Config, tc *config.Tr
 
 // triageQueryFilters holds parsed query components for triage searches
 type triageQueryFilters struct {
-	state           string   // "open", "closed", or "all"
-	labels          []string // positive label filters (label:X)
-	negatedLabels   []string // negative label filters (-label:X)
-	canUseSearchAPI bool     // true if all filters can be handled by Search API
+	state         string   // "open", "closed", or "all"; "open" when the query names none
+	stateSet      bool     // true when a state token (see triageStateToken) set state; the last one wins
+	labels        []string // positive label filters (label:X)
+	negatedLabels []string // negative label filters (-label:X)
+	// search holds, in query order, the tokens sent as SearchFilters.Search:
+	// the -label:X tokens (SearchFilters has no field for them) and every
+	// token this command does not evaluate itself.
+	search []string
+	// searchOnly is true when the query has a token only the Search API can
+	// evaluate. See listingCanEvaluate for what stands in for a failed search.
+	searchOnly bool
+	// unappliedRepo holds the query's repo: tokens. They are neither forwarded
+	// nor evaluated: the repositories searched are the configured ones.
+	unappliedRepo []string
 }
 
-// parseTriageQuery extracts label and state filters from a triage query string
+// listingCanEvaluate reports whether GetRepositoryIssues can stand in for a
+// failed search. The listing filters on state and returns issues without
+// their labels (#1029), so it can evaluate a query made of state tokens only:
+// against it -label:X would pass every issue and label:X none, and a
+// search-only token is not evaluated at all.
+func (f triageQueryFilters) listingCanEvaluate() bool {
+	return !f.searchOnly && len(f.labels) == 0 && len(f.negatedLabels) == 0
+}
+
+// splitTriageQuery splits a query on whitespace, keeping a double-quoted
+// phrase (`"login crash"`, `label:"good first issue"`) in one token with its
+// inner whitespace intact.
+func splitTriageQuery(query string) []string {
+	var tokens []string
+	var current strings.Builder
+	inQuote := false
+	for _, r := range query {
+		if r == '"' {
+			inQuote = !inQuote
+		}
+		if !inQuote && unicode.IsSpace(r) {
+			if current.Len() > 0 {
+				tokens = append(tokens, current.String())
+				current.Reset()
+			}
+			continue
+		}
+		current.WriteRune(r)
+	}
+	if current.Len() > 0 {
+		tokens = append(tokens, current.String())
+	}
+	return tokens
+}
+
+// isPlainTriageLabel reports whether a label: value names exactly one label
+// that SearchFilters.Labels and the client-side filter can carry. A quoted
+// value, or a comma-separated list (GitHub reads that as "any of"), is left
+// to the Search API.
+func isPlainTriageLabel(name string) bool {
+	return name != "" && !strings.ContainsAny(name, "\"\\,")
+}
+
+// triageStateToken returns the state a whole token names: is:/state: with
+// open, closed or all, in any letter case, and the negations -is:open (closed)
+// and -is:closed (open). SearchRepositoryIssues adds its own is:open or
+// is:closed from SearchFilters.State, so every such token is resolved here
+// and none is forwarded, where it would contradict the one the search adds.
+// "-is:all" and "-state:all" name no state ("all" is this command's own word,
+// not GitHub's) and are not state tokens.
+func triageStateToken(token string) (string, bool) {
+	switch strings.ToLower(token) {
+	case "is:open", "state:open", "-is:closed", "-state:closed":
+		return "open", true
+	case "is:closed", "state:closed", "-is:open", "-state:open":
+		return "closed", true
+	case "is:all", "state:all":
+		return "all", true
+	}
+	return "", false
+}
+
+// isTriageRepoToken reports whether a token is a repo: qualifier, negated or
+// not, in any letter case.
+func isTriageRepoToken(token string) bool {
+	lower := strings.ToLower(strings.TrimPrefix(token, "-"))
+	return strings.HasPrefix(lower, "repo:")
+}
+
+// parseTriageQuery splits a triage query into the parts this command
+// evaluates itself (state, label:X, -label:X), the repo: qualifiers it does
+// not apply, and the parts it hands to the Search API. Each part is
+// recognized as a whole token, never as a substring of the query:
+// "is:closedish" and "author:is:all" are not states.
 func parseTriageQuery(query string) triageQueryFilters {
 	filters := triageQueryFilters{
-		state:           "open",
-		labels:          []string{},
-		negatedLabels:   []string{},
-		canUseSearchAPI: true,
+		state:         "open",
+		labels:        []string{},
+		negatedLabels: []string{},
 	}
 
-	// Parse state
-	if strings.Contains(query, "is:closed") {
-		filters.state = "closed"
-	} else if strings.Contains(query, "is:all") {
-		filters.state = "all"
-	}
-
-	// Parse labels using simple tokenization
-	// Handle both "label:name" and "-label:name"
-	parts := strings.Fields(query)
-	for _, part := range parts {
-		if strings.HasPrefix(part, "-label:") {
-			labelName := strings.TrimPrefix(part, "-label:")
-			if labelName != "" {
-				filters.negatedLabels = append(filters.negatedLabels, labelName)
-			}
-		} else if strings.HasPrefix(part, "label:") {
-			labelName := strings.TrimPrefix(part, "label:")
-			if labelName != "" {
-				filters.labels = append(filters.labels, labelName)
-			}
+	for _, token := range splitTriageQuery(query) {
+		state, isState := triageStateToken(token)
+		switch {
+		case isState:
+			filters.state, filters.stateSet = state, true
+		case isTriageRepoToken(token):
+			// Not forwarded: the search adds repo:<owner>/<name> for each
+			// repository it searches, and GitHub reads two repo: qualifiers
+			// as "either", which would select issues from a repository
+			// outside the configured ones. searchIssuesForTriage reports it.
+			filters.unappliedRepo = append(filters.unappliedRepo, token)
+		case strings.HasPrefix(token, "-label:") && isPlainTriageLabel(strings.TrimPrefix(token, "-label:")):
+			filters.negatedLabels = append(filters.negatedLabels, strings.TrimPrefix(token, "-label:"))
+			filters.search = append(filters.search, token)
+		case strings.HasPrefix(token, "label:") && isPlainTriageLabel(strings.TrimPrefix(token, "label:")):
+			filters.labels = append(filters.labels, strings.TrimPrefix(token, "label:"))
+		default:
+			// Everything else — another qualifier (assignee:, -has:, is:issue,
+			// ...) or free text — is not evaluated here. It goes to the Search
+			// API unchanged, and GitHub decides what it means.
+			//
+			// That includes a qualifier GitHub does not act on. The default
+			// query init writes is "is:issue is:open -has:estimate"; checked
+			// live, read-only, on 2026-12-06 during the review of #1028,
+			// GitHub issue search (REST search/issues and GraphQL search)
+			// returned the same count, 35, for "is:issue is:open",
+			// "is:issue is:open -has:estimate" and "is:issue is:open
+			// has:estimate": it accepts has:estimate without error and
+			// ignores it, so forwarding it neither fails the search nor
+			// changes what that query selects.
+			filters.search = append(filters.search, token)
+			filters.searchOnly = true
 		}
-		// Note: Unknown query components (not is:open/closed/all, label:, repo:, or state:)
-		// are passed through to Search API which may handle them or ignore them
 	}
 
 	return filters
@@ -329,6 +435,13 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 	// Parse query to extract filters
 	queryFilters := parseTriageQuery(query)
 
+	// A repo: qualifier does not choose the repositories; say so once, rather
+	// than drop it silently.
+	if len(queryFilters.unappliedRepo) > 0 {
+		fmt.Fprintf(os.Stderr, "Warning: query qualifier %s is not applied; searching %s (use --repo to target one repository)\n",
+			strings.Join(queryFilters.unappliedRepo, " "), strings.Join(repos, ", "))
+	}
+
 	var allIssues []api.Issue
 	// Track per-repo outcomes so a total failure is surfaced instead of silently
 	// returning an empty result (which reads as "no issues match").
@@ -345,68 +458,47 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 		}
 		owner, repo := parts[0], parts[1]
 
-		// Determine if we can use Search API optimization
-		// Use Search API when we have label filters (positive or negative)
-		useSearchAPI := len(queryFilters.labels) > 0 || len(queryFilters.negatedLabels) > 0
+		// Every query goes to the Search API: it is the only place the parts
+		// of the query this command does not evaluate itself are applied.
+		searchFilters := api.SearchFilters{
+			State:  queryFilters.state,
+			Labels: queryFilters.labels,
+			Search: strings.Join(queryFilters.search, " "),
+		}
 
-		var issues []api.Issue
-		var err error
-
-		if useSearchAPI {
-			// Build search filters for optimized query
-			searchFilters := api.SearchFilters{
-				State:  queryFilters.state,
-				Labels: queryFilters.labels,
+		issues, err := client.SearchRepositoryIssues(owner, repo, searchFilters, 0)
+		if err != nil {
+			if errors.Is(err, api.ErrInvalidInput) {
+				// Rejected input, not an outage: it fails the same way on
+				// every attempt, and the listing would run on a query or a
+				// repository the search refused. The command fails with it.
+				return nil, fmt.Errorf("cannot search issues in %s/%s: %w", owner, repo, err)
 			}
 
-			// Add negated labels to the Search field (Search API supports -label:X syntax)
-			var searchParts []string
-			for _, label := range queryFilters.negatedLabels {
-				searchParts = append(searchParts, fmt.Sprintf("-label:%s", label))
-			}
-			if len(searchParts) > 0 {
-				searchFilters.Search = strings.Join(searchParts, " ")
-			}
-
-			issues, err = client.SearchRepositoryIssues(owner, repo, searchFilters, 0)
-			if err != nil {
-				// Fall back to old method on Search API error
-				issues, err = client.GetRepositoryIssues(owner, repo, queryFilters.state)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Warning: failed to fetch issues from %s/%s: %v\n", owner, repo, err)
-					failed++
-					continue
-				}
-				// Filter client-side as fallback
-				for _, issue := range issues {
-					if matchesTriageQuery(issue, query) {
-						allIssues = append(allIssues, issue)
-					}
-				}
+			// Reported whether or not the listing below stands in for it.
+			fmt.Fprintf(os.Stderr, "Warning: failed to search issues in %s/%s: %v\n", owner, repo, err)
+			if !queryFilters.listingCanEvaluate() {
+				// Using the listing here would select issues the query
+				// excludes, so this repository is a failure instead.
+				failed++
 				continue
 			}
 
-			// Search API already filtered by labels, but still apply any other query filters
-			// that might exist (for robustness)
-			for _, issue := range issues {
-				if matchesTriageQuery(issue, query) {
-					allIssues = append(allIssues, issue)
-				}
-			}
-		} else {
-			// No label filters - use original method
+			// State alone can be filtered client-side: list the repository's
+			// issues instead.
 			issues, err = client.GetRepositoryIssues(owner, repo, queryFilters.state)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: failed to fetch issues from %s/%s: %v\n", owner, repo, err)
 				failed++
 				continue
 			}
+		}
 
-			// Filter based on query components
-			for _, issue := range issues {
-				if matchesTriageQuery(issue, query) {
-					allIssues = append(allIssues, issue)
-				}
+		// The Search API has already applied state and labels; on its results
+		// this is a cross-check, on the listing fallback it is the state filter.
+		for _, issue := range issues {
+			if matchesTriageQuery(issue, query) {
+				allIssues = append(allIssues, issue)
 			}
 		}
 	}
@@ -422,40 +514,41 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 }
 
 func matchesTriageQuery(issue api.Issue, query string) bool {
-	// Basic query matching - supports common GitHub search qualifiers
+	// Checks the parts of the query this command evaluates itself: state and
+	// plain label:X / -label:X tokens. Everything else is the Search API's.
+	filters := parseTriageQuery(query)
 
-	// Parse label requirements from query words
-	for _, word := range strings.Fields(query) {
-		if strings.HasPrefix(word, "-label:") {
-			// Negative label: issue must NOT have this label
-			labelName := strings.TrimPrefix(word, "-label:")
-			for _, label := range issue.Labels {
-				if label.Name == labelName {
-					return false
-				}
-			}
-		} else if strings.HasPrefix(word, "label:") {
-			// Positive label: issue MUST have this label
-			labelName := strings.TrimPrefix(word, "label:")
-			found := false
-			for _, label := range issue.Labels {
-				if label.Name == labelName {
-					found = true
-					break
-				}
-			}
-			if !found {
+	// Negative label: issue must NOT have this label
+	for _, labelName := range filters.negatedLabels {
+		for _, label := range issue.Labels {
+			if label.Name == labelName {
 				return false
 			}
 		}
 	}
 
-	// Check state
-	if strings.Contains(query, "is:open") && issue.State != "OPEN" {
-		return false
+	// Positive label: issue MUST have this label
+	for _, labelName := range filters.labels {
+		found := false
+		for _, label := range issue.Labels {
+			if label.Name == labelName {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
 	}
-	if strings.Contains(query, "is:closed") && issue.State != "CLOSED" {
-		return false
+
+	// Check state, when a whole token named one
+	if filters.stateSet {
+		if filters.state == "open" && issue.State != "OPEN" {
+			return false
+		}
+		if filters.state == "closed" && issue.State != "CLOSED" {
+			return false
+		}
 	}
 
 	return true
@@ -512,7 +605,7 @@ func ensureIssueInProject(client triageClient, projectID, issueID string) (strin
 }
 
 func outputTriageTable(cmd *cobra.Command, issues []api.Issue) error {
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "NUMBER\tTITLE\tSTATE\tLABELS")
 
 	for _, issue := range issues {
@@ -541,6 +634,11 @@ type triageJSONOutput struct {
 	ConfigName string            `json:"configName"`
 	Count      int               `json:"count"`
 	Issues     []triageJSONIssue `json:"issues"`
+	// Set only on the post-run summary (outputTriageCompletionJSON); the
+	// no-matches and dry-run documents omit them.
+	ProcessedCount *int   `json:"processedCount,omitempty"`
+	FailedCount    *int   `json:"failedCount,omitempty"`
+	Failed         *[]int `json:"failed,omitempty"`
 }
 
 type triageJSONIssue struct {
@@ -552,6 +650,35 @@ type triageJSONIssue struct {
 }
 
 func outputTriageJSON(cmd *cobra.Command, issues []api.Issue, status, configName string) error {
+	return encodeTriageJSON(cmd, newTriageJSONOutput(issues, status, configName))
+}
+
+// outputTriageCompletionJSON writes the post-run summary. issues lists only
+// the issues that were processed; failed names the issues that were not. The
+// status agrees with the exit code failures.result returns (#1004):
+// "completed" when nothing failed, "partial" when some failed, "failed" when
+// every issue failed.
+func outputTriageCompletionJSON(cmd *cobra.Command, processed []api.Issue, failed []int, configName string) error {
+	status := "completed"
+	switch {
+	case len(failed) > 0 && len(processed) == 0:
+		status = "failed"
+	case len(failed) > 0:
+		status = "partial"
+	}
+	if failed == nil {
+		failed = []int{}
+	}
+
+	output := newTriageJSONOutput(processed, status, configName)
+	processedCount, failedCount := len(processed), len(failed)
+	output.ProcessedCount = &processedCount
+	output.FailedCount = &failedCount
+	output.Failed = &failed
+	return encodeTriageJSON(cmd, output)
+}
+
+func newTriageJSONOutput(issues []api.Issue, status, configName string) triageJSONOutput {
 	output := triageJSONOutput{
 		Status:     status,
 		ConfigName: configName,
@@ -573,8 +700,11 @@ func outputTriageJSON(cmd *cobra.Command, issues []api.Issue, status, configName
 			Labels: labels,
 		})
 	}
+	return output
+}
 
-	encoder := json.NewEncoder(os.Stdout)
+func encodeTriageJSON(cmd *cobra.Command, output triageJSONOutput) error {
+	encoder := json.NewEncoder(cmd.OutOrStdout())
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(output)
 }
@@ -601,8 +731,12 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 		return nil
 	}
 
-	// Parse apply fields
-	applyFields := parseTriageApplyFields(opts.apply)
+	// Ad-hoc triage is a triage config with only fields to apply: --apply
+	// carries no labels.
+	adHocCfg := config.Triage{
+		Query: opts.query,
+		Apply: config.TriageApply{Fields: parseTriageApplyFields(opts.apply)},
+	}
 
 	// Dry run - show what would be changed
 	if opts.dryRun {
@@ -612,70 +746,13 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 		cmd.Printf("Would process %d issue(s) with query %q:\n\n", len(matchingIssues), opts.query)
 		_ = outputTriageTable(cmd, matchingIssues)
 		cmd.Println()
-		if len(applyFields) > 0 {
-			cmd.Println("Actions to apply:")
-			for field, value := range applyFields {
-				resolved := cfg.ResolveFieldValue(field, value)
-				cmd.Printf("  • Set %s: %s\n", field, resolved)
-			}
+		if len(adHocCfg.Apply.Fields) > 0 {
+			describeTriageActions(cmd, cfg, &adHocCfg)
 		}
 		return nil
 	}
 
-	// Process issues
-	var processed, skipped, failed int
-
-	for _, issue := range matchingIssues {
-		// Apply ad-hoc rules
-		err := applyAdHocTriageRules(client, cfg, project, &issue, applyFields)
-		if err != nil {
-			cmd.PrintErrf("Failed to process #%d: %v\n", issue.Number, err)
-			failed++
-			continue
-		}
-
-		processed++
-		cmd.Printf("Processed #%d: %s\n", issue.Number, issue.Title)
-	}
-
-	// Summary
-	if opts.json {
-		return outputTriageJSON(cmd, matchingIssues, "completed", "ad-hoc")
-	}
-
-	cmd.Printf("\nTriage complete: %d processed", processed)
-	if skipped > 0 {
-		cmd.Printf(", %d skipped", skipped)
-	}
-	if failed > 0 {
-		cmd.Printf(", %d failed", failed)
-	}
-	cmd.Println()
-
-	return nil
-}
-
-// applyAdHocTriageRules applies fields specified via --apply flag
-func applyAdHocTriageRules(client triageClient, cfg *config.Config, project *api.Project, issue *api.Issue, applyFields map[string]string) error {
-	// First, ensure issue is in the project
-	itemID, err := ensureIssueInProject(client, project.ID, issue.ID)
-	if err != nil {
-		return fmt.Errorf("failed to add issue to project: %w", err)
-	}
-
-	// Apply fields
-	for field, value := range applyFields {
-		fieldName := cfg.GetFieldName(field)
-		resolvedValue := cfg.ResolveFieldValue(field, value)
-
-		if err := api.WithRetry(func() error {
-			return client.SetProjectItemField(project.ID, itemID, fieldName, resolvedValue)
-		}, 3); err != nil {
-			return fmt.Errorf("failed to set %s: %w", field, err)
-		}
-	}
-
-	return nil
+	return processTriageIssues(cmd, opts, cfg, client, project, matchingIssues, "ad-hoc", &adHocCfg)
 }
 
 // parseTriageApplyFields parses a comma-separated list of key:value pairs

@@ -71,6 +71,11 @@ type viewOptions struct {
 	// boards surfaces only the configured project's field values (#856). Empty
 	// when the project could not be resolved, which disables the filter.
 	projectID string
+	// statusField and priorityField name the board fields --json status and
+	// --json priority read, as the config maps them (#1027). Empty means the
+	// default names, Status and Priority.
+	statusField   string
+	priorityField string
 }
 
 // viewAvailableFields lists all available JSON fields for the view command
@@ -176,6 +181,27 @@ func runView(cmd *cobra.Command, args []string, opts *viewOptions) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
+	return runViewWithConfig(cmd, args, opts, cfg, func() (viewProjectClient, error) {
+		client, err := api.NewClient()
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+	})
+}
+
+// viewProjectClient is viewClient plus the project lookup runViewWithConfig
+// makes before it fetches any issue.
+type viewProjectClient interface {
+	viewClient
+	GetProject(owner string, number int) (*api.Project, error)
+}
+
+// runViewWithConfig is runView from the loaded configuration on: it resolves
+// the issue references and everything view takes from the config, then creates
+// the client and shows the issues. newClient is called only once the arguments
+// have been accepted.
+func runViewWithConfig(cmd *cobra.Command, args []string, opts *viewOptions, cfg *config.Config, newClient func() (viewProjectClient, error)) error {
 	// Determine default repository (--repo flag takes precedence over config).
 	// view tolerates empty defaults because issue args may be fully qualified;
 	// an explicit --repo is validated with uniform empty-component rejection.
@@ -212,8 +238,13 @@ func runView(cmd *cobra.Command, args []string, opts *viewOptions) error {
 		refs = append(refs, viewIssueRef{owner, repo, number})
 	}
 
+	// The board fields --json status and --json priority read, as the config
+	// maps them (#1027).
+	opts.statusField = cfg.GetFieldNameOr("status", "Status")
+	opts.priorityField = cfg.GetFieldNameOr("priority", "Priority")
+
 	// Create API client
-	client, err := api.NewClient()
+	client, err := newClient()
 	if err != nil {
 		return err
 	}
@@ -347,7 +378,7 @@ func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs
 
 	// Fetch comments per-issue if requested (sequential, opt-in)
 	allComments := make(map[issueKey][]api.Comment)
-	if opts.comments {
+	if wantsComments(opts) {
 		for _, ref := range refs {
 			k := issueKey(ref)
 			if _, ok := allIssues[k]; ok {
@@ -409,7 +440,7 @@ func outputViewMultiJSON(cmd *cobra.Command, opts *viewOptions, results []viewRe
 	var jsonArray []map[string]interface{}
 	for _, r := range results {
 		fullOutput := buildViewJSONOutput(r.issue, r.fieldValues, r.subIssues, r.parentIssue, r.comments)
-		filteredOutput := filterViewJSONFields(fullOutput, requestedFields)
+		filteredOutput := filterViewJSONFields(fullOutput, requestedFields, opts.statusField, opts.priorityField)
 		jsonArray = append(jsonArray, filteredOutput)
 	}
 
@@ -513,7 +544,7 @@ func runViewWithDeps(cmd *cobra.Command, opts *viewOptions, client viewClient, o
 
 	// Fetch comments if requested (not parallelized - only when needed)
 	var comments []api.Comment
-	if opts.comments {
+	if wantsComments(opts) {
 		var commentsErr error
 		comments, commentsErr = client.GetIssueComments(owner, repo, number)
 		if commentsErr != nil {
@@ -589,7 +620,7 @@ func outputViewJSON(cmd *cobra.Command, opts *viewOptions, issue *api.Issue, fie
 	requestedFields := parseJSONFields(opts.jsonFields, viewAvailableFields)
 
 	// Filter output to only requested fields
-	filteredOutput := filterViewJSONFields(fullOutput, requestedFields)
+	filteredOutput := filterViewJSONFields(fullOutput, requestedFields, opts.statusField, opts.priorityField)
 
 	// Encode to JSON
 	jsonBytes, err := json.MarshalIndent(filteredOutput, "", "  ")
@@ -687,9 +718,39 @@ func buildViewJSONOutput(issue *api.Issue, fieldValues []api.FieldValue, subIssu
 	return output
 }
 
-// filterViewJSONFields returns a map with only the requested fields
-func filterViewJSONFields(output ViewJSONOutput, fields []string) map[string]interface{} {
+// viewFieldValue returns the value of the board field named name: the exact
+// name first, then the first non-empty value, in name order, of a field whose
+// name differs only in case, as list and board match a configured name.
+func viewFieldValue(values map[string]string, name string) string {
+	if val, ok := values[name]; ok {
+		return val
+	}
+	var folded []string
+	for key := range values {
+		if strings.EqualFold(key, name) {
+			folded = append(folded, key)
+		}
+	}
+	sort.Strings(folded)
+	for _, key := range folded {
+		if values[key] != "" {
+			return values[key]
+		}
+	}
+	return ""
+}
+
+// filterViewJSONFields returns a map with only the requested fields. The
+// "status" and "priority" keys read the board fields named statusField and
+// priorityField; an empty name means the default, Status or Priority.
+func filterViewJSONFields(output ViewJSONOutput, fields []string, statusField, priorityField string) map[string]interface{} {
 	result := make(map[string]interface{})
+	if statusField == "" {
+		statusField = "Status"
+	}
+	if priorityField == "" {
+		priorityField = "Priority"
+	}
 
 	for _, field := range fields {
 		switch field {
@@ -717,14 +778,14 @@ func filterViewJSONFields(output ViewJSONOutput, fields []string) map[string]int
 			result["fieldValues"] = output.FieldValues
 		case "status":
 			// Extract status from fieldValues (project field)
-			if val, ok := output.FieldValues["Status"]; ok && val != "" {
+			if val := viewFieldValue(output.FieldValues, statusField); val != "" {
 				result["status"] = val
 			} else {
 				result["status"] = nil
 			}
 		case "priority":
 			// Extract priority from fieldValues (project field)
-			if val, ok := output.FieldValues["Priority"]; ok && val != "" {
+			if val := viewFieldValue(output.FieldValues, priorityField); val != "" {
 				result["priority"] = val
 			} else {
 				result["priority"] = nil
@@ -1095,6 +1156,23 @@ func canonicalizeViewJSONFlag(cmd *cobra.Command) error {
 	return cmd.Flags().Set("json", strings.Join(fields, ","))
 }
 
+// wantsComments reports whether comments must be fetched: --comments is set,
+// or comments is among the requested --json fields (#962).
+func wantsComments(opts *viewOptions) bool {
+	if opts.comments {
+		return true
+	}
+	if opts.jsonFields == "" {
+		return false
+	}
+	for _, f := range parseJSONFields(opts.jsonFields, viewAvailableFields) {
+		if f == "comments" {
+			return true
+		}
+	}
+	return false
+}
+
 // parseJSONFields parses comma-separated field names and returns a slice
 // If input is empty or contains only whitespace, returns all available fields
 func parseJSONFields(input string, available []string) []string {
@@ -1120,6 +1198,9 @@ func parseJSONFields(input string, available []string) []string {
 
 // applyJQFilter applies a jq expression to JSON input and outputs the result
 func applyJQFilter(jsonBytes []byte, jqExpr string) error {
+	if err := validateJQFilter(jqExpr); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "jq", jqExpr)

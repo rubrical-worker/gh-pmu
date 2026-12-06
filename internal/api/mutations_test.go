@@ -1,13 +1,19 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
+	"io"
+	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	graphql "github.com/cli/shurcooL-graphql"
 )
 
 func TestResolveLabelIDs_LookupErrorPropagates(t *testing.T) {
@@ -30,6 +36,79 @@ func TestResolveLabelIDs_LookupErrorPropagates(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "look up") {
 		t.Errorf("expected the propagated lookup error, got: %v", err)
+	}
+}
+
+// TestGetLabelIDs_GraphQLErrorsReturnError guards #968: an HTTP 200 response
+// carrying GraphQL errors and null repository data must be an error, not an
+// empty map — an empty map reads as "every label absent", so resolveLabelIDs
+// would reject custom labels as non-standard and re-create existing ones.
+func TestGetLabelIDs_GraphQLErrorsReturnError(t *testing.T) {
+	client := &Client{rawGQL: &mockRawGraphQL{
+		response: []byte(`{"data":{"repository":null},"errors":[{"message":"x"}]}`),
+	}}
+
+	ids, err := client.getLabelIDs("owner", "repo", []string{"bug", "custom-existing-label"})
+	if err == nil {
+		t.Fatalf("expected an error for a response carrying GraphQL errors, got nil and %v", ids)
+	}
+	if ids != nil {
+		t.Errorf("expected no label map alongside the error, got %v", ids)
+	}
+	if !strings.Contains(err.Error(), "x") {
+		t.Errorf("expected the GraphQL error message in the error, got: %v", err)
+	}
+}
+
+// An alias-scoped error (one label's lookup failing) is still an error: reading
+// it as "absent" would make resolveLabelIDs re-create a label that exists (#968).
+func TestGetLabelIDs_AliasScopedGraphQLErrorReturnsError(t *testing.T) {
+	client := &Client{rawGQL: &mockRawGraphQL{
+		response: []byte(`{"data":{"repository":{"l0":{"id":"LA_1"},"l1":null}},"errors":[{"message":"label lookup failed","path":["repository","l1"]}]}`),
+	}}
+
+	if _, err := client.getLabelIDs("owner", "repo", []string{"bug", "enhancement"}); err == nil {
+		t.Fatal("expected an error for an alias-scoped GraphQL error, got nil")
+	}
+}
+
+// TestGetLabelIDs_PassesLabelNamesAsVariables guards #968: label names travel
+// as GraphQL variables, never interpolated into the query text, so GraphQL
+// receives them as values rather than Go-escaped string literals.
+func TestGetLabelIDs_PassesLabelNamesAsVariables(t *testing.T) {
+	raw := &mockRawGraphQL{
+		response: []byte(`{"data":{"repository":{"l0":{"id":"LA_1"},"l1":{"id":"LA_2"}}}}`),
+	}
+	client := &Client{rawGQL: raw}
+
+	ids, err := client.getLabelIDs("octo-org", "gh-pmu", []string{"bug", "priority:high"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ids["bug"] != "LA_1" || ids["priority:high"] != "LA_2" {
+		t.Errorf("expected both labels resolved from their aliases, got %v", ids)
+	}
+
+	var body struct {
+		Query     string            `json:"query"`
+		Variables map[string]string `json:"variables"`
+	}
+	if err := json.Unmarshal([]byte(raw.lastQuery), &body); err != nil {
+		t.Fatalf("expected a JSON request body carrying query and variables, got %q: %v", raw.lastQuery, err)
+	}
+	want := map[string]string{"owner": "octo-org", "repo": "gh-pmu", "l0": "bug", "l1": "priority:high"}
+	if !reflect.DeepEqual(body.Variables, want) {
+		t.Errorf("variables = %v, want %v", body.Variables, want)
+	}
+	for _, literal := range []string{"octo-org", "gh-pmu", "bug", "priority:high"} {
+		if strings.Contains(body.Query, literal) {
+			t.Errorf("query text interpolates %q instead of passing it as a variable: %s", literal, body.Query)
+		}
+	}
+	for _, decl := range []string{"$owner: String!", "$repo: String!", "$l0: String!", "$l1: String!"} {
+		if !strings.Contains(body.Query, decl) {
+			t.Errorf("query does not declare %s: %s", decl, body.Query)
+		}
 	}
 }
 
@@ -520,6 +599,16 @@ func TestSetProjectItemField_DateField_ClearWithEmpty(t *testing.T) {
 	mock.mutateFunc = func(name string, mutation interface{}, variables map[string]interface{}) error {
 		if name == "ClearProjectV2ItemFieldValue" {
 			clearCalled = true
+			// A named input type is required: the GraphQL library takes the
+			// variable's declared type from the Go type name, so an anonymous
+			// struct declares "$input:!" (#960).
+			input, ok := variables["input"].(ClearProjectV2ItemFieldValueInput)
+			if !ok {
+				t.Fatalf("Expected input to be ClearProjectV2ItemFieldValueInput, got %T", variables["input"])
+			}
+			if input.ProjectID != "proj-id" || input.ItemID != "item-id" {
+				t.Errorf("Unexpected input: %+v", input)
+			}
 		}
 		return nil
 	}
@@ -1124,6 +1213,57 @@ func TestCreateProjectField_SingleSelectSuccess(t *testing.T) {
 	}
 }
 
+// TestCreateProjectField_SingleSelectOptionsCarryColorAndDescription guards
+// #989: color and description are both non-null on
+// ProjectV2SingleSelectFieldOptionInput, so every option must send a valid
+// color and a description key — an empty description included.
+func TestCreateProjectField_SingleSelectOptionsCarryColorAndDescription(t *testing.T) {
+	validColors := map[string]bool{
+		"BLUE": true, "GRAY": true, "GREEN": true, "ORANGE": true,
+		"PINK": true, "PURPLE": true, "RED": true, "YELLOW": true,
+	}
+
+	var sent []map[string]interface{}
+	mock := &mockGraphQLClient{
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			if name != "CreateProjectV2Field" {
+				t.Fatalf("expected mutation CreateProjectV2Field, got %q", name)
+			}
+			// Marshal the input as the wire sees it, so omitempty is in effect.
+			raw, err := json.Marshal(variables["input"])
+			if err != nil {
+				t.Fatalf("cannot marshal input: %v", err)
+			}
+			var input struct {
+				SingleSelectOptions []map[string]interface{} `json:"singleSelectOptions"`
+			}
+			if err := json.Unmarshal(raw, &input); err != nil {
+				t.Fatalf("cannot unmarshal input: %v", err)
+			}
+			sent = input.SingleSelectOptions
+			return nil
+		},
+	}
+
+	client := NewClientWithGraphQL(mock)
+	if _, err := client.CreateProjectField("proj-id", "Environment", "SINGLE_SELECT", []string{"Dev", "Prod"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(sent) != 2 {
+		t.Fatalf("expected 2 options in the captured input, got %d", len(sent))
+	}
+	for _, opt := range sent {
+		color, _ := opt["color"].(string)
+		if !validColors[color] {
+			t.Errorf("option %v: color %q is not a ProjectV2SingleSelectFieldOptionColor value", opt["name"], color)
+		}
+		if _, ok := opt["description"].(string); !ok {
+			t.Errorf("option %v: no description key in the sent input; the schema declares it String!", opt["name"])
+		}
+	}
+}
+
 func TestCreateProjectField_MutationError(t *testing.T) {
 	mock := &mockGraphQLClient{
 		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
@@ -1146,36 +1286,6 @@ func TestCreateProjectField_MutationError(t *testing.T) {
 // Git Command Error Message Tests
 // ============================================================================
 
-func TestGitAdd_ErrorMessageIncludesGitOutput(t *testing.T) {
-	client, cErr := NewClient()
-	if cErr != nil {
-		t.Skipf("Skipping - requires auth: %v", cErr)
-	}
-
-	// Try to add a non-existent file - this will fail
-	err := client.GitAdd("/nonexistent/path/that/does/not/exist.txt")
-
-	if err == nil {
-		t.Fatal("Expected error when adding non-existent file")
-	}
-
-	// Verify error message includes "git add failed:" prefix
-	if !strings.Contains(err.Error(), "git add failed:") {
-		t.Errorf("Expected error to contain 'git add failed:', got: %v", err)
-	}
-
-	// Verify error message includes git's actual output
-	// Different git versions may say "pathspec", "Invalid path", or "No such file"
-	errMsg := err.Error()
-	hasGitOutput := strings.Contains(errMsg, "pathspec") ||
-		strings.Contains(errMsg, "Invalid path") ||
-		strings.Contains(errMsg, "No such file") ||
-		strings.Contains(errMsg, "fatal:")
-	if !hasGitOutput {
-		t.Errorf("Expected error to contain git's error output, got: %v", err)
-	}
-}
-
 func TestGitTag_ErrorMessageIncludesGitOutput(t *testing.T) {
 	client, cErr := NewClient()
 	if cErr != nil {
@@ -1193,43 +1303,6 @@ func TestGitTag_ErrorMessageIncludesGitOutput(t *testing.T) {
 	// Verify error message includes validation failure
 	if !strings.Contains(err.Error(), "invalid tag name:") {
 		t.Errorf("Expected error to contain 'invalid tag name:', got: %v", err)
-	}
-}
-
-func TestGitCommit_ErrorMessageIncludesGitOutput(t *testing.T) {
-	// Hermetic repo: git init into a TempDir and point GitCommit at it via its
-	// explicit working-directory argument, so the commit can never run in the
-	// developer's working repo — even if they have staged changes when running the
-	// suite. GitCommit shells out to git and uses no API, so construct the client
-	// directly rather than NewClient() (which may fail/skip without credentials).
-	dir := t.TempDir()
-	gitInDir(t, dir, "init")
-	// Configure identity so `git commit` reaches the deterministic "nothing to
-	// commit" failure rather than erroring earlier on a missing user.name/email.
-	gitInDir(t, dir, "config", "user.email", "test@example.com")
-	gitInDir(t, dir, "config", "user.name", "gh-pmu test")
-
-	client := &Client{}
-
-	// Nothing is staged in the hermetic repo, so the commit must fail. Assert
-	// unconditionally — the old `if err != nil` guard made success a silent pass,
-	// which is exactly the path that would have committed the developer's work.
-	err := client.GitCommit(dir, "test commit message")
-	if err == nil {
-		t.Fatal("expected git commit to fail with nothing staged, got nil")
-	}
-	if !strings.Contains(err.Error(), "git commit failed:") {
-		t.Errorf("expected error to contain 'git commit failed:', got: %v", err)
-	}
-}
-
-// gitInDir runs a git command in dir and fails the test if it errors.
-func gitInDir(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git %s failed in %s: %v\nOutput: %s", strings.Join(args, " "), dir, err, out)
 	}
 }
 
@@ -1285,6 +1358,22 @@ func TestValidateGitRef_DashDashPrefix(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "cannot start with '--'") {
 		t.Errorf("Expected error about '--' prefix, got: %v", err)
+	}
+}
+
+// TestValidateGitRef_SingleDashPrefix (#979): a ref with one leading dash is
+// read by git as an option (`git tag -a -f ...`, `git checkout -b -q`), so it
+// must be rejected like the `--` case.
+func TestValidateGitRef_SingleDashPrefix(t *testing.T) {
+	for _, ref := range []string{"-f", "-option", "-"} {
+		err := validateGitRef(ref)
+		if err == nil {
+			t.Errorf("validateGitRef(%q) should have returned error", ref)
+			continue
+		}
+		if !strings.Contains(err.Error(), "cannot start with '-'") {
+			t.Errorf("validateGitRef(%q): expected error about '-' prefix, got: %v", ref, err)
+		}
 	}
 }
 
@@ -1407,8 +1496,8 @@ func TestUpdateIssueBody_Success(t *testing.T) {
 			if input.ID.(string) != "issue-789" {
 				t.Errorf("Expected ID 'issue-789', got '%v'", input.ID)
 			}
-			if string(input.Body) != "updated body content" {
-				t.Errorf("Expected Body 'updated body content', got '%s'", input.Body)
+			if input.Body == nil || string(*input.Body) != "updated body content" {
+				t.Errorf("Expected Body 'updated body content', got %v", input.Body)
 			}
 			return nil
 		},
@@ -1459,8 +1548,8 @@ func TestUpdateIssueTitle_Success(t *testing.T) {
 			if input.ID.(string) != "issue-456" {
 				t.Errorf("Expected ID 'issue-456', got '%v'", input.ID)
 			}
-			if string(input.Title) != "updated title" {
-				t.Errorf("Expected Title 'updated title', got '%s'", input.Title)
+			if input.Title == nil || string(*input.Title) != "updated title" {
+				t.Errorf("Expected Title 'updated title', got %v", input.Title)
 			}
 			return nil
 		},
@@ -2873,6 +2962,209 @@ func TestCreateIssueWithOptions_MutationError(t *testing.T) {
 	}
 }
 
+// captureMilestoneStdout runs fn with os.Stdout redirected to a pipe and returns
+// what was written, so a test can assert create's stdout stays clean (#969).
+func captureMilestoneStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+	fn()
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+	return string(out)
+}
+
+// setMilestoneNodes fills the GetMilestones query result with the given
+// milestones (each {id, title, number}) and its page info.
+func setMilestoneNodes(query interface{}, nodes [][3]string, hasNext bool, endCursor string) {
+	milestones := reflect.ValueOf(query).Elem().FieldByName("Repository").FieldByName("Milestones")
+	field := milestones.FieldByName("Nodes")
+	slice := reflect.MakeSlice(field.Type(), len(nodes), len(nodes))
+	for i, n := range nodes {
+		node := slice.Index(i)
+		node.FieldByName("ID").SetString(n[0])
+		node.FieldByName("Title").SetString(n[1])
+		num := 0
+		_, _ = fmt.Sscanf(n[2], "%d", &num)
+		node.FieldByName("Number").SetInt(int64(num))
+	}
+	field.Set(slice)
+	pi := milestones.FieldByName("PageInfo")
+	if !pi.IsValid() {
+		return
+	}
+	pi.FieldByName("HasNextPage").SetBool(hasNext)
+	pi.FieldByName("EndCursor").SetString(endCursor)
+}
+
+func TestCreateIssueWithOptions_MilestoneLookupErrorIsReturned(t *testing.T) {
+	// #969: a lookup failure that is not "not found" (auth, rate limit, network)
+	// must be returned, not reported on stdout as "not found" with the issue
+	// created anyway.
+	var mutateCalled bool
+	mock := &mockGraphQLClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name == "GetRepositoryID" {
+				reflect.ValueOf(query).Elem().FieldByName("Repository").FieldByName("ID").SetString("repo-123")
+				return nil
+			}
+			if name == "GetMilestones" {
+				return errors.New("API rate limit exceeded")
+			}
+			return nil
+		},
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			mutateCalled = true
+			return nil
+		},
+	}
+	client := NewClientWithGraphQL(mock)
+	var warnings bytes.Buffer
+	client.warnOut = &warnings
+
+	var err error
+	stdout := captureMilestoneStdout(t, func() {
+		_, err = client.CreateIssueWithOptions("owner", "repo", "title", "body", nil, nil, "v1.0.0")
+	})
+
+	if err == nil {
+		t.Fatal("expected the milestone lookup error to be returned, got nil")
+	}
+	if !strings.Contains(err.Error(), "API rate limit exceeded") {
+		t.Errorf("expected the underlying lookup error, got: %v", err)
+	}
+	if stdout != "" {
+		t.Errorf("expected nothing on stdout, got %q", stdout)
+	}
+	if mutateCalled {
+		t.Error("expected no issue to be created when the milestone lookup fails")
+	}
+}
+
+func TestCreateIssueWithOptions_MilestoneNotFoundWarnsToWarnWriter(t *testing.T) {
+	// #969: a missing milestone still warns and creates the issue, but the
+	// warning goes to the client's warning writer, never stdout.
+	mock := &mockGraphQLClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name == "GetRepositoryID" {
+				reflect.ValueOf(query).Elem().FieldByName("Repository").FieldByName("ID").SetString("repo-123")
+			}
+			return nil
+		},
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			return nil
+		},
+	}
+	client := NewClientWithGraphQL(mock)
+	var warnings bytes.Buffer
+	client.warnOut = &warnings
+
+	var err error
+	stdout := captureMilestoneStdout(t, func() {
+		_, err = client.CreateIssueWithOptions("owner", "repo", "title", "body", nil, nil, "nonexistent")
+	})
+
+	if err != nil {
+		t.Fatalf("expected creation to proceed for a missing milestone, got: %v", err)
+	}
+	if stdout != "" {
+		t.Errorf("expected nothing on stdout, got %q", stdout)
+	}
+	if !strings.Contains(warnings.String(), `milestone "nonexistent" not found`) {
+		t.Errorf("expected the not-found warning on the warning writer, got %q", warnings.String())
+	}
+}
+
+func TestGetMilestoneID_FindsMilestoneOnSecondPage(t *testing.T) {
+	// #969: an open milestone beyond the first 100 must be found by paging.
+	var calls int
+	mock := &mockGraphQLClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name != "GetMilestones" {
+				return nil
+			}
+			calls++
+			cursor, _ := variables["cursor"].(graphql.String)
+			if cursor == "" {
+				setMilestoneNodes(query, [][3]string{{"M_1", "v1.0.0", "1"}}, true, "page1")
+				return nil
+			}
+			if cursor != "page1" {
+				t.Errorf("expected the second request to use cursor page1, got %q", cursor)
+			}
+			setMilestoneNodes(query, [][3]string{{"M_101", "v2.0.0", "101"}}, false, "")
+			return nil
+		},
+	}
+	client := NewClientWithGraphQL(mock)
+
+	id, err := client.getMilestoneID("owner", "repo", "v2.0.0")
+	if err != nil {
+		t.Fatalf("expected the second-page milestone to be found, got: %v", err)
+	}
+	if id != "M_101" {
+		t.Errorf("expected milestone ID M_101, got %q", id)
+	}
+	if calls != 2 {
+		t.Errorf("expected 2 paged requests, got %d", calls)
+	}
+}
+
+// #975: a milestone page that reports hasNextPage with an empty or unchanged
+// endCursor is a stalled connection, not a missing milestone. It returns
+// errPaginationStalled (which CreateIssue treats as fatal, before its
+// mutation) rather than looping or claiming "not found".
+func TestGetMilestoneID_StalledCursorReturnsError(t *testing.T) {
+	tests := []struct {
+		name      string
+		endCursor string
+		wantCalls int
+	}{
+		{"empty endCursor", "", 1},
+		{"unchanged endCursor", "page1", 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls int
+			mock := &mockGraphQLClient{
+				queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+					if name != "GetMilestones" {
+						return nil
+					}
+					calls++
+					if calls > 10 {
+						return errors.New("pagination loop did not stop")
+					}
+					setMilestoneNodes(query, [][3]string{{"M_1", "v1.0.0", "1"}}, true, tt.endCursor)
+					return nil
+				},
+			}
+			client := NewClientWithGraphQL(mock)
+
+			_, err := client.getMilestoneID("owner", "repo", "v2.0.0")
+			if !errors.Is(err, errPaginationStalled) {
+				t.Fatalf("expected errPaginationStalled, got %v", err)
+			}
+			// #1022: the stall error names the operation, like a fetch error.
+			if want := "failed to get milestones"; !strings.Contains(err.Error(), want) {
+				t.Errorf("stall error lacks context %q: %v", want, err)
+			}
+			var notFound *milestoneNotFoundError
+			if errors.As(err, &notFound) {
+				t.Error("a stalled connection must not be reported as a missing milestone")
+			}
+			if calls != tt.wantCalls {
+				t.Errorf("expected %d requests, got %d", tt.wantCalls, calls)
+			}
+		})
+	}
+}
+
 // ============================================================================
 // DeleteProjectField Tests
 // ============================================================================
@@ -3100,6 +3392,41 @@ func TestGetProjectItemID_Pagination_FindsItemOnPage2(t *testing.T) {
 	}
 }
 
+// #975: GetProjectItemID keeps its cursor as a *graphql.String; an unchanged
+// endCursor with hasNextPage must stop with errPaginationStalled.
+func TestGetProjectItemID_UnchangedCursorReturnsError(t *testing.T) {
+	callCount := 0
+	mock := &mockGraphQLClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name != "GetProjectItems" {
+				return nil
+			}
+			callCount++
+			if callCount > 10 {
+				return errors.New("pagination loop did not stop")
+			}
+			items := reflect.ValueOf(query).Elem().FieldByName("Node").FieldByName("ProjectV2").FieldByName("Items")
+			pageInfo := items.FieldByName("PageInfo")
+			pageInfo.FieldByName("HasNextPage").SetBool(true)
+			pageInfo.FieldByName("EndCursor").SetString("cursor-1")
+			return nil
+		},
+	}
+
+	client := NewClientWithGraphQL(mock)
+	_, err := client.GetProjectItemID("proj-123", "issue-BBB")
+	if !errors.Is(err, errPaginationStalled) {
+		t.Fatalf("Expected errPaginationStalled, got %v", err)
+	}
+	// #1022: the stall error names the operation, like a fetch error.
+	if want := "failed to get project items"; !strings.Contains(err.Error(), want) {
+		t.Errorf("stall error lacks context %q: %v", want, err)
+	}
+	if callCount != 2 {
+		t.Errorf("Expected the loop to stop on the second page, got %d calls", callCount)
+	}
+}
+
 func TestGetProjectItemID_FindsItemOnPage1(t *testing.T) {
 	callCount := 0
 	mock := &mockGraphQLClient{
@@ -3318,6 +3645,75 @@ func TestSetTextField_EmptyValueSerializes(t *testing.T) {
 	}
 }
 
+// marshalCapturedInput returns the JSON the wire would carry for the "input"
+// variable of the one mutation fn sends, so `omitempty` is in effect.
+func marshalCapturedInput(t *testing.T, labelID string, fn func(c *Client) error) string {
+	t.Helper()
+	var captured map[string]interface{}
+	mock := &mockGraphQLClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name == "GetLabelID" {
+				reflect.ValueOf(query).Elem().FieldByName("Repository").
+					FieldByName("Label").FieldByName("ID").SetString(labelID)
+			}
+			return nil
+		},
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			captured = variables
+			return nil
+		},
+	}
+	if err := fn(NewClientWithGraphQL(mock)); err != nil {
+		t.Fatalf("mutation error = %v", err)
+	}
+	data, err := json.Marshal(captured["input"])
+	if err != nil {
+		t.Fatalf("marshal input: %v", err)
+	}
+	return string(data)
+}
+
+// An explicitly empty label description must reach the wire as "" (#1030):
+// `omitempty` on a value-typed Description dropped it from the input. This
+// asserts the serialized input only, not what the server does with it.
+func TestUpdateLabel_EmptyDescriptionSerializes(t *testing.T) {
+	got := marshalCapturedInput(t, "label-123", func(c *Client) error {
+		return c.UpdateLabel("owner", "repo", "bug", "bug", "ff0000", "")
+	})
+	if !strings.Contains(got, `"description":""`) {
+		t.Errorf("expected the empty description to serialize, got %s", got)
+	}
+}
+
+// An empty issue body must reach the wire as "" (#1030) rather than be dropped
+// by `omitempty`. This asserts the serialized input only, not what the server
+// does with it.
+func TestUpdateIssueBody_EmptyBodySerializes(t *testing.T) {
+	got := marshalCapturedInput(t, "", func(c *Client) error {
+		return c.UpdateIssueBody("issue-789", "")
+	})
+	if !strings.Contains(got, `"body":""`) {
+		t.Errorf("expected the empty body to serialize, got %s", got)
+	}
+}
+
+// Pointer members must not start emitting the member the caller did not set:
+// a body update carries no title, and a title update carries no body.
+func TestUpdateIssue_UnsetMemberOmitted(t *testing.T) {
+	body := marshalCapturedInput(t, "", func(c *Client) error {
+		return c.UpdateIssueBody("issue-789", "new body")
+	})
+	if body != `{"id":"issue-789","body":"new body"}` {
+		t.Errorf("body update should carry only id and body, got %s", body)
+	}
+	title := marshalCapturedInput(t, "", func(c *Client) error {
+		return c.UpdateIssueTitle("issue-789", "new title")
+	})
+	if title != `{"id":"issue-789","title":"new title"}` {
+		t.Errorf("title update should carry only id and title, got %s", title)
+	}
+}
+
 // TestSetNumberField_UnsetMembersOmitted guards that the pointer change does not
 // start emitting the other members: setting a NUMBER must not carry text/date/etc.
 func TestSetNumberField_UnsetMembersOmitted(t *testing.T) {
@@ -3403,6 +3799,87 @@ func TestParseBatchMutationResponse_IntegerPathSegment(t *testing.T) {
 	}
 	if !results[1].Success {
 		t.Errorf("expected update u1 to succeed")
+	}
+}
+
+// TestParseBatchMutationResponse_NullOrMissingAliasIsFailure covers #966: an
+// update counts as successful only when its alias holds a non-null value and
+// no error is scoped to it. A null alias, a missing alias with no errors, and
+// top-level {} or null bodies must report every affected update as failed.
+func TestParseBatchMutationResponse_NullOrMissingAliasIsFailure(t *testing.T) {
+	updates := []FieldUpdate{
+		{ItemID: "item-0", FieldName: "Status"},
+		{ItemID: "item-1", FieldName: "Priority"},
+	}
+
+	tests := []struct {
+		name        string
+		body        string
+		wantSuccess []bool
+	}{
+		{
+			name:        "null alias value fails, non-null alias succeeds",
+			body:        `{"data": {"u0": null, "u1": {"projectV2Item": {"id": "item-1"}}}}`,
+			wantSuccess: []bool{false, true},
+		},
+		{
+			name:        "missing alias with no errors fails",
+			body:        `{"data": {"u1": {"projectV2Item": {"id": "item-1"}}}}`,
+			wantSuccess: []bool{false, true},
+		},
+		{
+			name:        "top-level empty object fails every update",
+			body:        `{}`,
+			wantSuccess: []bool{false, false},
+		},
+		{
+			name:        "top-level null fails every update",
+			body:        `null`,
+			wantSuccess: []bool{false, false},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			results, err := parseBatchMutationResponse([]byte(tt.body), updates)
+			if err != nil {
+				t.Fatalf("unexpected parse error: %v", err)
+			}
+			if len(results) != len(updates) {
+				t.Fatalf("expected %d results, got %d", len(updates), len(results))
+			}
+			for i, want := range tt.wantSuccess {
+				if results[i].Success != want {
+					t.Errorf("update u%d Success = %v, want %v", i, results[i].Success, want)
+				}
+				if !want && results[i].Error == "" {
+					t.Errorf("update u%d failed without an error message", i)
+				}
+			}
+		})
+	}
+}
+
+// #949: an update alias with neither data nor its own error reports
+// "no result returned for update", not a sibling alias's path-scoped error.
+func TestParseBatchMutationResponse_SiblingPathErrorNotInherited(t *testing.T) {
+	updates := []FieldUpdate{
+		{ItemID: "item-0", FieldName: "Status"},
+		{ItemID: "item-1", FieldName: "Priority"},
+	}
+	body := []byte(`{
+		"data": {"u0": null},
+		"errors": [{"message": "Field value is invalid", "path": ["u0"]}]
+	}`)
+	results, err := parseBatchMutationResponse(body, updates)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if results[0].Success || results[0].Error != "Field value is invalid" {
+		t.Errorf("u0 = %+v, want failure with its own path-scoped error", results[0])
+	}
+	if results[1].Success || results[1].Error != "no result returned for update" {
+		t.Errorf("u1 = %+v, want failure %q, not u0's message", results[1], "no result returned for update")
 	}
 }
 
@@ -3590,6 +4067,25 @@ func TestParseBatchAddResponse_MissingItemWithoutAliasError(t *testing.T) {
 	}
 }
 
+// #949: an add alias with neither data nor its own error reports
+// "no project item returned", not a sibling alias's path-scoped error.
+func TestParseBatchAddResponse_SiblingPathErrorNotInherited(t *testing.T) {
+	output := []byte(`{
+		"data": {"a0": null},
+		"errors": [{"message": "Could not resolve to a node", "path": ["a0"]}]
+	}`)
+	results, err := parseBatchAddResponse(output, []string{"I_a", "I_b"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if results[0].Success || results[0].Error != "Could not resolve to a node" {
+		t.Errorf("a0 = %+v, want failure with its own path-scoped error", results[0])
+	}
+	if results[1].Success || results[1].Error != "no project item returned" {
+		t.Errorf("a1 = %+v, want failure %q, not a0's message", results[1], "no project item returned")
+	}
+}
+
 // #945: batched addSubIssue.
 
 func TestBuildBatchAddSubIssuesRequest_Structure(t *testing.T) {
@@ -3658,6 +4154,47 @@ func TestParseBatchAddSubIssuesResponse_PerAliasErrors(t *testing.T) {
 	}
 }
 
+// #949: an alias with neither data nor its own error must not inherit a
+// sibling alias's path-scoped error message.
+func TestParseBatchAddSubIssuesResponse_SiblingPathErrorNotInherited(t *testing.T) {
+	output := []byte(`{
+		"data": {"a0": null},
+		"errors": [{"message": "Issue may not contain duplicate sub-issues", "path": ["a0"]}]
+	}`)
+	results, err := parseBatchAddSubIssuesResponse(output, []string{"I_a", "I_b"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if results[0].Success || !strings.Contains(results[0].Error, "duplicate") {
+		t.Errorf("a0 = %+v, want failure with its own path-scoped error", results[0])
+	}
+	if results[1].Success || results[1].Error != "no sub-issue returned" {
+		t.Errorf("a1 = %+v, want failure %q, not a0's message", results[1], "no sub-issue returned")
+	}
+}
+
+// #949: a request-level error (no path) still explains every alias that
+// returned no data, while an alias with its own path-scoped error keeps it.
+func TestParseBatchAddSubIssuesResponse_RequestLevelErrorStillApplies(t *testing.T) {
+	output := []byte(`{
+		"data": {"a0": null},
+		"errors": [
+			{"message": "Issue may not contain duplicate sub-issues", "path": ["a0"]},
+			{"message": "Something went wrong while executing your query"}
+		]
+	}`)
+	results, err := parseBatchAddSubIssuesResponse(output, []string{"I_a", "I_b"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(results[0].Error, "duplicate") {
+		t.Errorf("a0 = %+v, want its own path-scoped error", results[0])
+	}
+	if results[1].Success || results[1].Error != "Something went wrong while executing your query" {
+		t.Errorf("a1 = %+v, want the request-level error", results[1])
+	}
+}
+
 func TestBatchAddSubIssues_OneRequestPer50AndWholeChunkFailure(t *testing.T) {
 	childIDs := make([]string, 51)
 	firstData := make([]string, 50)
@@ -3696,6 +4233,55 @@ func TestBatchAddSubIssues_Empty(t *testing.T) {
 	results, err := client.BatchAddSubIssues("I_parent", nil)
 	if err != nil || len(results) != 0 || len(raw.bodies) != 0 {
 		t.Errorf("empty input should send nothing, got results=%v err=%v requests=%d", results, err, len(raw.bodies))
+	}
+}
+
+// ============================================================================
+// #974: create-style raw batches are not retried on an ambiguous 5xx
+// ============================================================================
+
+// newRetryingClientOver502 wraps a raw doer that always answers 502 in the
+// production retrying decorator, so a test sees how many sends a call makes.
+func newRetryingClientOver502() (*Client, *sequencedRawGraphQL) {
+	bg := &httpStatusError{code: 502, msg: "Bad Gateway"}
+	raw := &sequencedRawGraphQL{errs: []error{bg, bg, bg, bg}}
+	return &Client{rawGQL: newRetryingRawGraphQL(raw, 3, []time.Duration{time.Millisecond})}, raw
+}
+
+func TestBatchAddIssuesToProject_502IsSentOnce(t *testing.T) {
+	client, raw := newRetryingClientOver502()
+
+	results, err := client.BatchAddIssuesToProject("PVT_proj", []string{"I_a"})
+	if err != nil {
+		t.Fatalf("a failed chunk is reported per issue, not as an error: %v", err)
+	}
+	if len(raw.bodies) != 1 {
+		t.Errorf("a create-style batch add must be sent once on a 502, got %d sends", len(raw.bodies))
+	}
+	if len(results) != 1 || results[0].Success || !strings.Contains(results[0].Error, "Bad Gateway") {
+		t.Errorf("results = %+v, want the issue marked failed with the 502", results)
+	}
+}
+
+func TestBatchAddSubIssues_502IsSentOnce(t *testing.T) {
+	client, raw := newRetryingClientOver502()
+
+	results, err := client.BatchAddSubIssues("I_parent", []string{"I_a"})
+	if err != nil {
+		t.Fatalf("a failed chunk is reported per child, not as an error: %v", err)
+	}
+	if len(raw.bodies) != 1 {
+		t.Errorf("a create-style sub-issue batch must be sent once on a 502, got %d sends", len(raw.bodies))
+	}
+	if len(results) != 1 || results[0].Success || !strings.Contains(results[0].Error, "Bad Gateway") {
+		t.Errorf("results = %+v, want the child marked failed with the 502", results)
+	}
+}
+
+func TestDoRawGraphQLBodyNonIdempotent_NilClient(t *testing.T) {
+	client := &Client{rawGQL: nil}
+	if _, err := client.doRawGraphQLBodyNonIdempotent([]byte(`{}`), nil); err == nil {
+		t.Fatal("expected error for nil rawGQL")
 	}
 }
 
@@ -3766,6 +4352,66 @@ func TestBatchAddIssuesToProject_Empty(t *testing.T) {
 	results, err := client.BatchAddIssuesToProject("PVT_proj", nil)
 	if err != nil || len(results) != 0 || len(raw.bodies) != 0 {
 		t.Errorf("empty input should send nothing, got results=%v err=%v requests=%d", results, err, len(raw.bodies))
+	}
+}
+
+// ============================================================================
+// #976: every ID is validated before the first chunk is sent
+// ============================================================================
+
+// twoChunkIDsWithInvalidInSecond returns 51 IDs — two chunks of 50 — whose
+// second chunk holds the only invalid ID.
+func twoChunkIDsWithInvalidInSecond() []string {
+	ids := make([]string, 51)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("I_%d", i)
+	}
+	ids[50] = "bad id!"
+	return ids
+}
+
+func TestBatchAddSubIssues_InvalidIDInLaterChunkSendsNothing(t *testing.T) {
+	raw := &sequencedRawGraphQL{}
+	client := &Client{rawGQL: raw}
+
+	results, err := client.BatchAddSubIssues("I_parent", twoChunkIDsWithInvalidInSecond())
+	if err == nil || !strings.Contains(err.Error(), "childIDs[50]") {
+		t.Fatalf("err = %v, want the validation error naming childIDs[50]", err)
+	}
+	if len(raw.bodies) != 0 {
+		t.Errorf("an invalid ID in a later chunk must stop the call before any send, got %d requests", len(raw.bodies))
+	}
+	if results != nil {
+		t.Errorf("results = %+v, want nil when nothing was sent", results)
+	}
+}
+
+func TestBatchAddSubIssues_InvalidParentIDSendsNothing(t *testing.T) {
+	raw := &sequencedRawGraphQL{}
+	client := &Client{rawGQL: raw}
+
+	_, err := client.BatchAddSubIssues("bad parent!", []string{"I_a"})
+	if err == nil || !strings.Contains(err.Error(), "parentID") {
+		t.Fatalf("err = %v, want the parentID validation error", err)
+	}
+	if len(raw.bodies) != 0 {
+		t.Errorf("an invalid parent ID must stop the call before any send, got %d requests", len(raw.bodies))
+	}
+}
+
+func TestBatchAddIssuesToProject_InvalidIDInLaterChunkSendsNothing(t *testing.T) {
+	raw := &sequencedRawGraphQL{}
+	client := &Client{rawGQL: raw}
+
+	results, err := client.BatchAddIssuesToProject("PVT_proj", twoChunkIDsWithInvalidInSecond())
+	if err == nil || !strings.Contains(err.Error(), "issueIDs[50]") {
+		t.Fatalf("err = %v, want the validation error naming issueIDs[50]", err)
+	}
+	if len(raw.bodies) != 0 {
+		t.Errorf("an invalid ID in a later chunk must stop the call before any send, got %d requests", len(raw.bodies))
+	}
+	if results != nil {
+		t.Errorf("results = %+v, want nil when nothing was sent", results)
 	}
 }
 
@@ -3880,5 +4526,339 @@ func TestGetProjectItemFieldValue_Pagination(t *testing.T) {
 	}
 	if !found || value != "Done" {
 		t.Errorf("expected found Status=Done on page 2, got found=%v value=%q", found, value)
+	}
+}
+
+// A response that keeps reporting hasNextPage with the same endCursor must end
+// in an error, not an endless loop (#975). The mock fails after 10 calls so a
+// missing guard fails the test instead of hanging it.
+func TestGetProjectItemFieldValue_UnchangedCursorReturnsError(t *testing.T) {
+	calls := 0
+	mock := &mockGraphQLClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name != "GetProjectItemFieldValue" {
+				return nil
+			}
+			calls++
+			if calls > 10 {
+				return errors.New("pagination loop did not stop")
+			}
+			conn := fieldValuesConn(query)
+			nodes := conn.FieldByName("Nodes")
+			nodes.Set(reflect.MakeSlice(nodes.Type(), 1, 1))
+			setFieldValueNode(nodes.Index(0), "Other", "v")
+			pi := conn.FieldByName("PageInfo")
+			pi.FieldByName("HasNextPage").SetBool(true)
+			pi.FieldByName("EndCursor").SetString("c1")
+			return nil
+		},
+	}
+	client := NewClientWithGraphQL(mock)
+
+	_, found, err := client.GetProjectItemFieldValue("PVT", "PVTI", "Status")
+	if !errors.Is(err, errPaginationStalled) {
+		t.Fatalf("expected errPaginationStalled, got %v", err)
+	}
+	if found {
+		t.Error("expected found=false on error")
+	}
+	if calls != 2 {
+		t.Errorf("expected the loop to stop on the second page, got %d calls", calls)
+	}
+}
+
+// ============================================================================
+// Undecodable batch mutation responses (#956)
+// ============================================================================
+
+// stubBatchResponseTransport answers every request with one fixed status,
+// body and X-Github-Request-Id header, standing in for the GraphQL endpoint.
+type stubBatchResponseTransport struct {
+	status    int
+	body      string
+	requestID string
+	calls     int
+}
+
+func (s *stubBatchResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.calls++
+	header := make(http.Header)
+	header.Set("Content-Type", "application/json")
+	header.Set("X-Github-Request-Id", s.requestID)
+	return &http.Response{
+		StatusCode: s.status,
+		Status:     fmt.Sprintf("%d %s", s.status, http.StatusText(s.status)),
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader(s.body)),
+		Request:    req,
+	}, nil
+}
+
+// batchStatusFields is a project with one single-select Status field.
+var batchStatusFields = []ProjectField{
+	{ID: "field-status", Name: "Status", DataType: "SINGLE_SELECT", Options: []FieldOption{{ID: "opt-done", Name: "Done"}}},
+}
+
+func newStubbedBatchClient(t *testing.T, transport *stubBatchResponseTransport) *Client {
+	t.Helper()
+	c, err := NewClientWithOptions(ClientOptions{Host: "github.com", Transport: transport, AuthToken: "test-token"})
+	if err != nil {
+		t.Fatalf("NewClientWithOptions: %v", err)
+	}
+	return c
+}
+
+// assertBatchErrorNames runs a one-update batch against transport and asserts
+// the single failed result's error names every wanted fragment.
+func assertBatchErrorNames(t *testing.T, transport *stubBatchResponseTransport, wants ...string) {
+	t.Helper()
+	c := newStubbedBatchClient(t, transport)
+	results, err := c.BatchUpdateProjectItemFields("PVT_1", []FieldUpdate{
+		{ItemID: "PVTI_1", FieldName: "Status", Value: "Done"},
+	}, batchStatusFields)
+	if err != nil {
+		t.Fatalf("BatchUpdateProjectItemFields: %v", err)
+	}
+	if len(results) != 1 || results[0].Success {
+		t.Fatalf("results = %+v, want one failed result", results)
+	}
+	for _, want := range wants {
+		if !strings.Contains(results[0].Error, want) {
+			t.Errorf("batch error %q does not name %q", results[0].Error, want)
+		}
+	}
+}
+
+func TestBatchUpdateProjectItemFields_EmptyBody_ErrorNamesStatusRequestIDAndLength(t *testing.T) {
+	transport := &stubBatchResponseTransport{status: http.StatusOK, body: "", requestID: "C0DE:1A2B:3C4D:5E6F:7A8B"}
+	assertBatchErrorNames(t, transport, "status 200", "C0DE:1A2B:3C4D:5E6F:7A8B", "0 bytes")
+}
+
+func TestBatchUpdateProjectItemFields_NonJSONBody_ErrorNamesStatusRequestIDAndLength(t *testing.T) {
+	body := "<html>upstream reset</html>"
+	transport := &stubBatchResponseTransport{status: http.StatusOK, body: body, requestID: "REQ-42"}
+	assertBatchErrorNames(t, transport, "status 200", "REQ-42", fmt.Sprintf("%d bytes", len(body)))
+}
+
+func TestBatchUpdateProjectItemFields_ErrorStatusEmptyBody_ErrorNamesRequestIDAndLength(t *testing.T) {
+	// A 403 is not retried, so the stub answers once and its error reaches the result.
+	transport := &stubBatchResponseTransport{status: http.StatusForbidden, body: "", requestID: "REQ-403"}
+	assertBatchErrorNames(t, transport, "status 403", "REQ-403", "0 bytes")
+}
+
+func TestBatchUpdateProjectItemFields_WholeBatchFailure_MarksOnlyBatchedResults(t *testing.T) {
+	transport := &stubBatchResponseTransport{status: http.StatusOK, body: "", requestID: "REQ-BATCH"}
+	c := newStubbedBatchClient(t, transport)
+
+	results, err := c.BatchUpdateProjectItemFields("PVT_1", []FieldUpdate{
+		{ItemID: "PVTI_1", FieldName: "Status", Value: "Done"},
+		{ItemID: "PVTI_2", FieldName: "Status", Value: "Done"},
+		{ItemID: "PVTI_3", FieldName: "NoSuchField", Value: "x"},
+	}, batchStatusFields)
+	if err != nil {
+		t.Fatalf("BatchUpdateProjectItemFields: %v", err)
+	}
+
+	batchFailed := map[string]bool{}
+	for _, r := range results {
+		batchFailed[r.ItemID] = r.BatchFailed
+	}
+	want := map[string]bool{"PVTI_1": true, "PVTI_2": true, "PVTI_3": false}
+	if !reflect.DeepEqual(batchFailed, want) {
+		t.Errorf("BatchFailed by item = %v, want %v (only updates lost with the whole batch)", batchFailed, want)
+	}
+}
+
+// ============================================================================
+// ClearProjectItemField (#995)
+// ============================================================================
+
+func TestClearProjectItemField_SingleSelectSendsClearMutation(t *testing.T) {
+	var sent []ClearProjectV2ItemFieldValueInput
+	mock := &mockGraphQLClient{
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			if name != "ClearProjectV2ItemFieldValue" {
+				t.Fatalf("Expected ClearProjectV2ItemFieldValue, got %s", name)
+			}
+			input, ok := variables["input"].(ClearProjectV2ItemFieldValueInput)
+			if !ok {
+				t.Fatalf("Expected input to be ClearProjectV2ItemFieldValueInput, got %T", variables["input"])
+			}
+			sent = append(sent, input)
+			return nil
+		},
+	}
+	fields := []ProjectField{{ID: "PVTSSF_status", Name: "Status", DataType: "SINGLE_SELECT"}}
+
+	client := NewClientWithGraphQL(mock)
+	if err := client.ClearProjectItemField("PVT_1", "PVTI_1", "Status", fields); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	want := []ClearProjectV2ItemFieldValueInput{{ProjectID: "PVT_1", ItemID: "PVTI_1", FieldID: "PVTSSF_status"}}
+	if !reflect.DeepEqual(sent, want) {
+		t.Errorf("Clear mutation inputs = %+v, want %+v", sent, want)
+	}
+}
+
+func TestClearProjectItemField_RefusesOrgIssueField(t *testing.T) {
+	mock := &mockGraphQLClient{
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			t.Fatalf("No mutation may be sent for an org issue field, got %s", name)
+			return nil
+		},
+	}
+	fields := []ProjectField{{ID: "PVTF_pri", Name: "Priority", DataType: "TEXT",
+		IssueField: &IssueFieldInfo{ID: "IFSS_pri", DataType: "SINGLE_SELECT"}}}
+
+	client := NewClientWithGraphQL(mock)
+	err := client.ClearProjectItemField("PVT_1", "PVTI_1", "Priority", fields)
+	if err == nil {
+		t.Fatal("Expected an error clearing an org issue field")
+	}
+	if !strings.Contains(err.Error(), `"Priority"`) || !strings.Contains(err.Error(), "IFSS_pri") {
+		t.Errorf("Error should name the field and its issue-field source, got: %v", err)
+	}
+}
+
+func TestClearProjectItemField_RefusesCachedField(t *testing.T) {
+	mock := &mockGraphQLClient{
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			t.Fatalf("Cached metadata must never drive a mutation, got %s", name)
+			return nil
+		},
+	}
+	fields := []ProjectField{{ID: "PVTSSF_status", Name: "Status", DataType: "SINGLE_SELECT", FromCache: true}}
+
+	client := NewClientWithGraphQL(mock)
+	err := client.ClearProjectItemField("PVT_1", "PVTI_1", "Status", fields)
+	if err == nil || !strings.Contains(err.Error(), "cached") {
+		t.Errorf("Expected a cached-metadata refusal, got: %v", err)
+	}
+}
+
+func TestClearProjectItemField_UnknownField(t *testing.T) {
+	client := NewClientWithGraphQL(&mockGraphQLClient{})
+	err := client.ClearProjectItemField("PVT_1", "PVTI_1", "Nope", nil)
+	if err == nil || !strings.Contains(err.Error(), `field "Nope" not found`) {
+		t.Errorf("Expected a not-found error, got: %v", err)
+	}
+}
+
+func TestClearProjectItemField_MutationErrorIsWrapped(t *testing.T) {
+	mock := &mockGraphQLClient{
+		mutateFunc: func(name string, mutation interface{}, variables map[string]interface{}) error {
+			return errors.New("boom")
+		},
+	}
+	fields := []ProjectField{{ID: "PVTSSF_status", Name: "Status", DataType: "SINGLE_SELECT"}}
+
+	client := NewClientWithGraphQL(mock)
+	err := client.ClearProjectItemField("PVT_1", "PVTI_1", "Status", fields)
+	if err == nil || !strings.Contains(err.Error(), `failed to clear field "Status"`) || !strings.Contains(err.Error(), "boom") {
+		t.Errorf("Expected a wrapped clear error, got: %v", err)
+	}
+}
+
+// ============================================================================
+// Empty DATE values in a batch update (#967)
+// ============================================================================
+
+// capturingBatchTransport records each request body and answers every alias
+// u0..u<n-1> with a non-null projectV2Item, standing in for a GraphQL endpoint
+// that accepts the whole batch.
+type capturingBatchTransport struct {
+	bodies []string
+}
+
+func (s *capturingBatchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	raw, _ := io.ReadAll(req.Body)
+	s.bodies = append(s.bodies, string(raw))
+	var sent struct {
+		Variables map[string]interface{} `json:"variables"`
+	}
+	_ = json.Unmarshal(raw, &sent)
+	data := map[string]interface{}{}
+	for name := range sent.Variables {
+		data["u"+strings.TrimPrefix(name, "input")] = map[string]interface{}{"projectV2Item": map[string]string{"id": "x"}}
+	}
+	body, _ := json.Marshal(map[string]interface{}{"data": data})
+	header := make(http.Header)
+	header.Set("Content-Type", "application/json")
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Status:     "200 OK",
+		Header:     header,
+		Body:       io.NopCloser(bytes.NewReader(body)),
+		Request:    req,
+	}, nil
+}
+
+func TestBatchUpdateProjectItemFields_EmptyDateValue_SendsClearMutationNotEmptyDate(t *testing.T) {
+	transport := &capturingBatchTransport{}
+	c, err := NewClientWithOptions(ClientOptions{Host: "github.com", Transport: transport, AuthToken: "test-token"})
+	if err != nil {
+		t.Fatalf("NewClientWithOptions: %v", err)
+	}
+	fields := []ProjectField{{ID: "field-due", Name: "Due", DataType: "DATE"}}
+
+	results, err := c.BatchUpdateProjectItemFields("PVT_1", []FieldUpdate{
+		{ItemID: "PVTI_set", FieldName: "Due", Value: "2026-01-02"},
+		{ItemID: "PVTI_clear", FieldName: "Due", Value: ""},
+	}, fields)
+	if err != nil {
+		t.Fatalf("BatchUpdateProjectItemFields: %v", err)
+	}
+	if len(transport.bodies) != 1 {
+		t.Fatalf("sent %d requests, want 1", len(transport.bodies))
+	}
+
+	var sent struct {
+		Query     string                            `json:"query"`
+		Variables map[string]map[string]interface{} `json:"variables"`
+	}
+	if err := json.Unmarshal([]byte(transport.bodies[0]), &sent); err != nil {
+		t.Fatalf("unmarshal sent body: %v", err)
+	}
+
+	// No update input may carry an empty date.
+	for name, input := range sent.Variables {
+		if value, ok := input["value"].(map[string]interface{}); ok {
+			if d, ok := value["date"]; ok && d == "" {
+				t.Errorf("variable %s sends an empty date: %v", name, input)
+			}
+		}
+	}
+
+	// The cleared item rides a clearProjectV2ItemFieldValue alias, the set one an update alias.
+	var clearVar, setVar string
+	for name, input := range sent.Variables {
+		switch input["itemId"] {
+		case "PVTI_clear":
+			clearVar = name
+		case "PVTI_set":
+			setVar = name
+		}
+	}
+	if clearVar == "" || setVar == "" {
+		t.Fatalf("variables = %v, want one input per item", sent.Variables)
+	}
+	if _, hasValue := sent.Variables[clearVar]["value"]; hasValue {
+		t.Errorf("clear input %s carries a value: %v", clearVar, sent.Variables[clearVar])
+	}
+	if !strings.Contains(sent.Query, "clearProjectV2ItemFieldValue(input: $"+clearVar+")") {
+		t.Errorf("query does not clear via $%s: %s", clearVar, sent.Query)
+	}
+	if !strings.Contains(sent.Query, "$"+clearVar+": ClearProjectV2ItemFieldValueInput!") {
+		t.Errorf("query does not declare $%s as ClearProjectV2ItemFieldValueInput!: %s", clearVar, sent.Query)
+	}
+	if !strings.Contains(sent.Query, "updateProjectV2ItemFieldValue(input: $"+setVar+")") {
+		t.Errorf("query does not update via $%s: %s", setVar, sent.Query)
+	}
+
+	for _, r := range results {
+		if !r.Success {
+			t.Errorf("result %+v, want success", r)
+		}
 	}
 }

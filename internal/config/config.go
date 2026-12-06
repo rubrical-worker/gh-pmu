@@ -379,33 +379,6 @@ func LoadFromDirectory(dir string) (*Config, error) {
 	return Load(configPath)
 }
 
-// LoadFromDirectoryAndNormalize loads the config and normalizes the framework field.
-// If the framework field is empty, it sets it to "IDPF" and saves the config.
-// This ensures the config file is self-documenting about which framework is in use.
-func LoadFromDirectoryAndNormalize(dir string) (*Config, error) {
-	configPath, err := FindConfigFile(dir)
-	if err != nil {
-		return nil, err
-	}
-
-	cfg, err := Load(configPath)
-	if err != nil {
-		return nil, err
-	}
-
-	// Normalize: missing framework defaults to IDPF
-	if cfg.Framework == "" {
-		cfg.Framework = "IDPF"
-		if err := cfg.Save(filepath.Dir(configPath)); err != nil {
-			// Log warning but don't fail - config is still usable
-			// The next save operation will include the framework
-			return cfg, nil
-		}
-	}
-
-	return cfg, nil
-}
-
 // FindConfigFile searches for .gh-pmu.json starting from dir and walking up
 // the directory tree until found or filesystem root is reached.
 func FindConfigFile(startDir string) (string, error) {
@@ -441,8 +414,19 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("project.number is required")
 	}
 
+	if c.Project.Number < 0 {
+		return fmt.Errorf("project.number must be 1 or greater, got %d", c.Project.Number)
+	}
+
 	if len(c.Repositories) == 0 {
 		return fmt.Errorf("at least one repository is required")
+	}
+
+	for _, repo := range c.Repositories {
+		parts := strings.Split(repo, "/")
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(repo, " \t\r\n") {
+			return fmt.Errorf("invalid repository format %q: must be in owner/name form", repo)
+		}
 	}
 
 	return nil
@@ -577,11 +561,118 @@ func (c *Config) Save(dir string) error {
 	jsonData = append(jsonData, '\n')
 
 	jsonPath := filepath.Join(dir, ConfigFileName)
-	if err := os.WriteFile(jsonPath, jsonData, 0600); err != nil {
+	if err := WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
 	return nil
+}
+
+// atomicWriteFailpoint, when set, runs after WriteFileAtomic has written and
+// closed the temporary file and before it renames it over the target. A
+// non-nil return aborts the write exactly as a real failure at that point
+// would. It exists so tests can prove a failed write leaves the target intact.
+var atomicWriteFailpoint func(tmpPath string) error
+
+// SetAtomicWriteFailpoint installs fn as the failpoint WriteFileAtomic calls
+// before its rename and returns a function that restores the previous one.
+// It is a test seam: production code never calls it. It is exported so the
+// tests of packages that write through WriteFileAtomic (integrity) can force
+// a failure too.
+func SetAtomicWriteFailpoint(fn func(tmpPath string) error) (restore func()) {
+	previous := atomicWriteFailpoint
+	atomicWriteFailpoint = fn
+	return func() { atomicWriteFailpoint = previous }
+}
+
+// WriteFileAtomic writes data to path through a temporary file in the same
+// directory, then renames it over path. Unlike os.WriteFile, which truncates
+// the target in place, a reader never observes a partly written file, and a
+// write that fails leaves the previous content untouched and removes the
+// temporary file (#971).
+//
+// As with os.WriteFile, perm applies only when the file is created: an
+// existing file keeps its mode, and a symlink is written through to its
+// target rather than replaced. An existing file that cannot be opened for
+// writing (a read-only file) is refused with the same permission error
+// os.WriteFile returns: a rename needs only directory write permission, so
+// without that check a read-only file would be silently replaced.
+func WriteFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
+	if path, err = resolveSymlinkTarget(path); err != nil {
+		return err
+	}
+	if info, statErr := os.Stat(path); statErr == nil {
+		perm = info.Mode().Perm()
+		// Open without O_TRUNC: this only proves the file is writable and
+		// leaves its content untouched.
+		probe, openErr := os.OpenFile(path, os.O_WRONLY, 0)
+		if openErr != nil {
+			return openErr
+		}
+		if err = probe.Close(); err != nil {
+			return err
+		}
+	}
+	dir, base := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	tmp, err := os.CreateTemp(dir, "."+base+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err = tmp.Write(data); err != nil {
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if err = os.Chmod(tmpPath, perm); err != nil {
+		return err
+	}
+	if atomicWriteFailpoint != nil {
+		if err = atomicWriteFailpoint(tmpPath); err != nil {
+			return err
+		}
+	}
+	return os.Rename(tmpPath, path)
+}
+
+// maxSymlinkHops bounds resolveSymlinkTarget so a link cycle ends in an error.
+const maxSymlinkHops = 40
+
+// resolveSymlinkTarget follows path through any chain of symlinks to the file
+// a write should replace. Unlike filepath.EvalSymlinks it does not require the
+// final target to exist, so a dangling link resolves to the file os.WriteFile
+// would create. A path that is not a symlink, or does not exist, is returned
+// unchanged.
+func resolveSymlinkTarget(path string) (string, error) {
+	for hops := 0; hops < maxSymlinkHops; hops++ {
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			return path, nil
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "", fmt.Errorf("failed to read symlink %s: %w", path, err)
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		path = target
+	}
+	return "", fmt.Errorf("too many levels of symlinks resolving %s", path)
 }
 
 // RefreshVersion stamps the running version into the config in dir, recording
@@ -616,12 +707,23 @@ func RefreshVersion(dir string, currentVersion string) (bool, error) {
 	return true, nil
 }
 
-// IsIDPF returns true if the config uses IDPF framework validation.
-// Returns true for any framework value starting with "IDPF" (case-insensitive),
-// including "IDPF", "IDPF-Agile", "idpf", etc.
-// IDPF is the default framework when not specified.
+// IsIDPFFramework reports whether a framework value selects IDPF behavior. It
+// is true for any value starting with "IDPF" (case-insensitive), including
+// "IDPF", "IDPF-Agile", "idpf", etc., and false for an empty value: no default
+// is applied here.
+//
+// It is the one place that comparison is made. Config.IsIDPF and both init
+// paths call it, so a framework read from an existing config means the same
+// thing to init as to every command that loads the config (#1033).
+func IsIDPFFramework(framework string) bool {
+	return strings.HasPrefix(strings.ToUpper(framework), "IDPF")
+}
+
+// IsIDPF returns true if the config uses IDPF framework validation, as decided
+// by IsIDPFFramework. An empty framework returns false: IsIDPF does not apply a
+// default, and nothing writes "IDPF" into an empty field on load.
 func (c *Config) IsIDPF() bool {
-	return strings.HasPrefix(strings.ToUpper(c.Framework), "IDPF")
+	return IsIDPFFramework(c.Framework)
 }
 
 // AddFieldMetadata adds or updates field metadata in the config

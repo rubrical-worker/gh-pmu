@@ -26,12 +26,21 @@ func safeGraphQLInt(n int) (graphql.Int, error) {
 // project. If both fail, both errors are preserved (errors.Join) so a genuine
 // user-path failure (e.g. a transient error on a user-owned project) is not
 // masked by the org fallback's "Could not resolve to an Organization" (#861).
+//
+// A network or other retryable user-path failure (IsRetryable covers network
+// errors, rate limits and transient 5xx) is returned unchanged without trying
+// the org path: the lookup never got an answer, so it says nothing about who
+// owns the project, and the org query's "Could not resolve" would only bury
+// the real cause (#957).
 func (c *Client) GetProject(owner string, number int) (*Project, error) {
 
 	// First try as user project
 	project, userErr := c.getUserProject(owner, number)
 	if userErr == nil {
 		return project, nil
+	}
+	if IsRetryable(userErr) {
+		return nil, userErr
 	}
 
 	// If that fails, try as organization project
@@ -144,7 +153,7 @@ func (c *Client) GetProjectFields(projectID string) ([]ProjectField, error) {
 		fields, pInfo, owner, err := c.getProjectFieldsPageWithOwner(projectID, cursor)
 		if err != nil {
 			if errors.Is(err, ErrFieldResolverUnavailable) && !fallbackOptions.NoCacheFallback {
-				cached, fallbackErr := loadCachedProjectFieldsOrError(err)
+				cached, fallbackErr := loadCachedProjectFieldsOrError(projectID, err)
 				if fallbackErr != nil {
 					return nil, fallbackErr
 				}
@@ -173,7 +182,11 @@ func (c *Client) GetProjectFields(projectID string) ([]ProjectField, error) {
 		if !pInfo.HasNextPage {
 			break
 		}
-		cursor = &pInfo.EndCursor
+		next, err := nextCursor(cursor, pInfo.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 
 	// Only organization-owned projects can display org issue fields (#932);
@@ -1127,6 +1140,36 @@ func (c *Client) doRawGraphQLBody(body []byte, extraHeaders map[string]string) (
 	return c.rawGQL.DoRawBody(body, extraHeaders)
 }
 
+// doRawGraphQLBodyNonIdempotent sends a create-style batch mutation — one whose
+// repeat after an ambiguous 502/503/504 could apply it twice (#974). A doer
+// that can narrow its retries for such a request does so; one that cannot (a
+// test double, which does not retry) gets a plain DoRawBody.
+func (c *Client) doRawGraphQLBodyNonIdempotent(body []byte, extraHeaders map[string]string) ([]byte, error) {
+	if c.rawGQL == nil {
+		return nil, fmt.Errorf("raw GraphQL client not initialized")
+	}
+	if doer, ok := c.rawGQL.(nonIdempotentRawDoer); ok {
+		return doer.DoRawBodyNonIdempotent(body, extraHeaders)
+	}
+	return c.rawGQL.DoRawBody(body, extraHeaders)
+}
+
+// rawFieldValueSelection is the selection the raw (string-built) queries make
+// on each node of a project item's fieldValues connection: the type name plus
+// the single-select and text values with their field names. The typed queries
+// select the same through typedFieldValueNode. Each raw query follows it with
+// issueFieldValueSelection(), which is empty once the server has rejected it
+// and so stays out of the constant.
+const rawFieldValueSelection = `__typename
+... on ProjectV2ItemFieldSingleSelectValue {
+	name
+	field { ... on ProjectV2SingleSelectField { name } }
+}
+... on ProjectV2ItemFieldTextValue {
+	text
+	field { ... on ProjectV2Field { name } }
+}`
+
 // GetProjectItemsByIssues fetches project items for specific issues using a targeted query.
 // This is more efficient than GetProjectItems when you know which issues you need,
 // as it only fetches the specified issues rather than the entire project.
@@ -1182,15 +1225,7 @@ func (c *Client) GetProjectItemsByIssues(projectID string, refs []IssueRef) ([]P
 						project { id }
 						fieldValues(first: 20) {
 							nodes {
-								__typename
-								... on ProjectV2ItemFieldSingleSelectValue {
-									name
-									field { ... on ProjectV2SingleSelectField { name } }
-								}
-								... on ProjectV2ItemFieldTextValue {
-									text
-									field { ... on ProjectV2Field { name } }
-								}
+								`+rawFieldValueSelection+`
 								`+c.issueFieldValueSelection()+`
 							}
 						}
@@ -1350,16 +1385,28 @@ func (c *Client) GetProjectItemsByIssues(projectID string, refs []IssueRef) ([]P
 type BoardItemsFilter struct {
 	Repository string  // Filter by repository (owner/repo format)
 	State      *string // Filter by issue state: "OPEN", "CLOSED", or nil for all
+	// StatusField and PriorityField name the board fields read into
+	// BoardItem.Status and BoardItem.Priority, as the caller's config maps
+	// them (#1027). Empty means the default names, Status and Priority.
+	StatusField   string
+	PriorityField string
 }
 
 // GetProjectItemsForBoard fetches minimal project item data optimized for board display.
 // Only retrieves: Number, Title, Status, Priority, and Repository.
 // Uses cursor-based pagination to retrieve all items regardless of project size.
 func (c *Client) GetProjectItemsForBoard(projectID string, filter *BoardItemsFilter) ([]BoardItem, error) {
+	statusField, priorityField := "Status", "Priority"
+	if filter != nil && filter.StatusField != "" {
+		statusField = filter.StatusField
+	}
+	if filter != nil && filter.PriorityField != "" {
+		priorityField = filter.PriorityField
+	}
 
 	return collectPages(
 		func(cursor *string) ([]BoardItem, pageInfo, error) {
-			return c.getBoardItemsPage(projectID, cursor)
+			return c.getBoardItemsPageFor(projectID, cursor, statusField, priorityField)
 		},
 		func(item BoardItem) bool {
 			if filter != nil && filter.Repository != "" {
@@ -1381,20 +1428,27 @@ func (c *Client) GetProjectItemsForBoard(projectID string, filter *BoardItemsFil
 	)
 }
 
-// getBoardItemsPage fetches a single page of board items with minimal data
+// getBoardItemsPage fetches a single page of board items with minimal data,
+// reading status and priority from the fields with the default names.
 func (c *Client) getBoardItemsPage(projectID string, cursor *string) ([]BoardItem, pageInfo, error) {
+	return c.getBoardItemsPageFor(projectID, cursor, "Status", "Priority")
+}
+
+// getBoardItemsPageFor is getBoardItemsPage with the board fields read into
+// each item's Status and Priority named by the caller (#1027).
+func (c *Client) getBoardItemsPageFor(projectID string, cursor *string, statusField, priorityField string) ([]BoardItem, pageInfo, error) {
 	if !c.issueFieldsUnsupported {
-		items, page, err := getBoardItemsPageAs[typedFieldValueNode](c, projectID, cursor)
+		items, page, err := getBoardItemsPageAs[typedFieldValueNode](c, projectID, cursor, statusField, priorityField)
 		if !c.issueFieldsRejected(err) {
 			return items, page, err
 		}
 	}
-	return getBoardItemsPageAs[projectFieldValueNode](c, projectID, cursor)
+	return getBoardItemsPageAs[projectFieldValueNode](c, projectID, cursor, statusField, priorityField)
 }
 
-// getBoardItemsPageAs is getBoardItemsPage with the field-value node type
+// getBoardItemsPageAs is getBoardItemsPageFor with the field-value node type
 // chosen by the caller (#935).
-func getBoardItemsPageAs[N typedFieldValue](c *Client, projectID string, cursor *string) ([]BoardItem, pageInfo, error) {
+func getBoardItemsPageAs[N typedFieldValue](c *Client, projectID string, cursor *string, statusField, priorityField string) ([]BoardItem, pageInfo, error) {
 	var query struct {
 		Node struct {
 			ProjectV2 struct {
@@ -1457,13 +1511,14 @@ func getBoardItemsPageAs[N typedFieldValue](c *Client, projectID string, cursor 
 			FieldValuesTruncated: node.FieldValues.PageInfo.HasNextPage,
 		}
 
-		// Extract Status and Priority from field values. Priority may be an
-		// org issue field (#932), so go through the shared decoder.
+		// Extract status and priority from the field values, by the names the
+		// caller gave (#1027). Priority may be an org issue field (#932), so go
+		// through the shared decoder.
 		for _, fv := range appendTypedFieldValues(nil, node.FieldValues.Nodes) {
-			switch fv.Field {
-			case "Status":
+			switch {
+			case strings.EqualFold(fv.Field, statusField):
 				item.Status = fv.Value
-			case "Priority":
+			case strings.EqualFold(fv.Field, priorityField):
 				item.Priority = fv.Value
 			}
 		}
@@ -1550,8 +1605,11 @@ func (c *Client) GetSubIssues(owner, repo string, number int) ([]SubIssue, error
 			break
 		}
 
-		endCursor := graphql.String(query.Repository.Issue.SubIssues.PageInfo.EndCursor)
-		cursor = &endCursor
+		next, err := nextGraphQLCursor(cursor, query.Repository.Issue.SubIssues.PageInfo.EndCursor)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get sub-issues for %s/%s#%d: %w", owner, repo, number, err)
+		}
+		cursor = next
 
 		// Warn if we're fetching many pages (performance awareness)
 		if pageCount >= 2 {
@@ -1585,7 +1643,7 @@ func (c *Client) GetSubIssueCounts(owner, repo string, numbers []int) (map[int]i
 		owner, repo, strings.Join(queryParts, " "))
 
 	// Execute via go-gh HTTP client
-	output, err := c.doRawGraphQL(query, map[string]string{"X-Github-Next": "sub_issues"})
+	output, err := c.doRawGraphQL(query, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute batch sub-issue query: %w", err)
 	}
@@ -1675,7 +1733,7 @@ func (c *Client) GetSubIssuesBatch(owner, repo string, numbers []int) (map[int][
 		owner, repo, strings.Join(queryParts, " "))
 
 	// Execute via go-gh HTTP client
-	output, err := c.doRawGraphQL(query, map[string]string{"X-Github-Next": "sub_issues"})
+	output, err := c.doRawGraphQL(query, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute batch sub-issue query: %w", err)
 	}
@@ -1806,23 +1864,13 @@ func (c *Client) GetRepositoryIssues(owner, repo, state string) ([]Issue, error)
 	}
 
 	// Use cursor-based pagination to fetch all issues
-	var allIssues []Issue
-	var cursor *string
-
-	for {
-		issues, pi, err := c.getRepositoryIssuesPage(owner, repo, states, cursor)
-		if err != nil {
-			return nil, err
-		}
-		allIssues = append(allIssues, issues...)
-
-		if !pi.HasNextPage {
-			break
-		}
-		cursor = &pi.EndCursor
-	}
-
-	return allIssues, nil
+	return collectPages(
+		func(cursor *string) ([]Issue, pageInfo, error) {
+			return c.getRepositoryIssuesPage(owner, repo, states, cursor)
+		},
+		nil,
+		0,
+	)
 }
 
 // getRepositoryIssuesPage fetches a single page of repository issues
@@ -1881,6 +1929,43 @@ func (c *Client) getRepositoryIssuesPage(owner, repo string, states []IssueState
 	}, nil
 }
 
+// SearchTruncatedError reports a search whose connection ended (no next page)
+// before every match was returned (#1040). The Search API stops paginating at
+// 1000 results and reports no next page there, so without this check a larger
+// result set reads as complete. Match it with errors.As.
+type SearchTruncatedError struct {
+	// IssueCount is the number of matches the search connection reported.
+	IssueCount int
+	// Collected is the number of nodes the connection returned over all pages.
+	Collected int
+}
+
+func (e *SearchTruncatedError) Error() string {
+	return fmt.Sprintf("search results truncated: the search matched %d issues but returned only %d; narrow the query to get them all",
+		e.IssueCount, e.Collected)
+}
+
+// searchPageInfo is the pageInfo of a search connection together with the
+// counts searchTruncation needs.
+type searchPageInfo struct {
+	pageInfo
+	// IssueCount is the connection's issueCount: every match, not only this page's.
+	IssueCount int
+	// NodeCount is the number of nodes on this page, before any are filtered out.
+	NodeCount int
+}
+
+// searchTruncation returns a *SearchTruncatedError when a search connection
+// that reported no next page matched more issues than the collected nodes it
+// returned, and nil otherwise. collected counts every node, including those
+// the caller filtered out, since issueCount counts them too.
+func searchTruncation(last searchPageInfo, collected int) error {
+	if last.HasNextPage || last.IssueCount <= collected {
+		return nil
+	}
+	return &SearchTruncatedError{IssueCount: last.IssueCount, Collected: collected}
+}
+
 // SearchRepositoryIssues searches for issues in a repository using GitHub Search API.
 // This is more efficient than fetching all issues when filtering by state, labels, or text.
 // The limit parameter controls maximum results (0 = no limit, uses pagination).
@@ -1891,6 +1976,11 @@ func (c *Client) SearchRepositoryIssues(owner, repo string, filters SearchFilter
 	for i, label := range filters.Labels {
 		if err := validateLabelName(label); err != nil {
 			return nil, fmt.Errorf("filters.Labels[%d]: %w", i, err)
+		}
+	}
+	if filters.Assignee != "" {
+		if err := validateLogin(filters.Assignee); err != nil {
+			return nil, fmt.Errorf("filters.Assignee: %w", err)
 		}
 	}
 
@@ -1931,6 +2021,7 @@ func (c *Client) SearchRepositoryIssues(owner, repo string, filters SearchFilter
 
 	var allIssues []Issue
 	var cursor *string
+	collected := 0
 	pageSize := 100
 	if limit > 0 && limit < pageSize {
 		pageSize = limit
@@ -1941,6 +2032,7 @@ func (c *Client) SearchRepositoryIssues(owner, repo string, filters SearchFilter
 		if err != nil {
 			return nil, err
 		}
+		collected += pageInfo.NodeCount
 
 		for _, issue := range issues {
 			// Set repository info since search doesn't always include it
@@ -1949,16 +2041,24 @@ func (c *Client) SearchRepositoryIssues(owner, repo string, filters SearchFilter
 			}
 			allIssues = append(allIssues, issue)
 
-			// Check if we've reached the limit
+			// Check if we've reached the limit. A result cut short here is
+			// what the caller asked for, so it is never a truncation.
 			if limit > 0 && len(allIssues) >= limit {
 				return allIssues[:limit], nil
 			}
 		}
 
 		if !pageInfo.HasNextPage {
+			if err := searchTruncation(pageInfo, collected); err != nil {
+				return nil, err
+			}
 			break
 		}
-		cursor = &pageInfo.EndCursor
+		next, err := nextCursor(cursor, pageInfo.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 
 	return allIssues, nil
@@ -2014,15 +2114,7 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 						project { id }
 						fieldValues(first: 20) {
 							nodes {
-								__typename
-								... on ProjectV2ItemFieldSingleSelectValue {
-									name
-									field { ... on ProjectV2SingleSelectField { name } }
-								}
-								... on ProjectV2ItemFieldTextValue {
-									text
-									field { ... on ProjectV2Field { name } }
-								}
+								`+rawFieldValueSelection+`
 								`+c.issueFieldValueSelection()+`
 							}
 						}
@@ -2094,10 +2186,11 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 }
 
 // searchIssuesPage fetches a single page of search results
-func (c *Client) searchIssuesPage(query string, pageSize int, cursor *string) ([]Issue, pageInfo, error) {
+func (c *Client) searchIssuesPage(query string, pageSize int, cursor *string) ([]Issue, searchPageInfo, error) {
 	var gqlQuery struct {
 		Search struct {
-			Nodes []struct {
+			IssueCount int
+			Nodes      []struct {
 				TypeName string `graphql:"__typename"`
 				Issue    struct {
 					ID         string
@@ -2137,7 +2230,7 @@ func (c *Client) searchIssuesPage(query string, pageSize int, cursor *string) ([
 
 	gqlPageSize, err := safeGraphQLInt(pageSize)
 	if err != nil {
-		return nil, pageInfo{}, err
+		return nil, searchPageInfo{}, err
 	}
 
 	variables := map[string]interface{}{
@@ -2151,7 +2244,7 @@ func (c *Client) searchIssuesPage(query string, pageSize int, cursor *string) ([
 
 	err = c.gql.Query("SearchIssues", &gqlQuery, variables)
 	if err != nil {
-		return nil, pageInfo{}, fmt.Errorf("failed to search issues: %w", err)
+		return nil, searchPageInfo{}, fmt.Errorf("failed to search issues: %w", err)
 	}
 
 	var issues []Issue
@@ -2199,9 +2292,13 @@ func (c *Client) searchIssuesPage(query string, pageSize int, cursor *string) ([
 		issues = append(issues, issue)
 	}
 
-	return issues, pageInfo{
-		HasNextPage: gqlQuery.Search.PageInfo.HasNextPage,
-		EndCursor:   gqlQuery.Search.PageInfo.EndCursor,
+	return issues, searchPageInfo{
+		pageInfo: pageInfo{
+			HasNextPage: gqlQuery.Search.PageInfo.HasNextPage,
+			EndCursor:   gqlQuery.Search.PageInfo.EndCursor,
+		},
+		IssueCount: gqlQuery.Search.IssueCount,
+		NodeCount:  len(gqlQuery.Search.Nodes),
 	}, nil
 }
 
@@ -2286,11 +2383,13 @@ func (c *Client) SearchIntakeCandidates(owner, repo string, labels []string, pro
 
 	var candidates []IntakeCandidate
 	var cursor *string
+	collected := 0
 	for {
 		nodes, page, err := c.searchIntakeCandidatesPage(searchQuery, cursor)
 		if err != nil {
 			return nil, err
 		}
+		collected += page.NodeCount
 		for _, node := range nodes {
 			if node.TypeName != "Issue" {
 				continue
@@ -2298,21 +2397,28 @@ func (c *Client) SearchIntakeCandidates(owner, repo string, labels []string, pro
 			candidates = append(candidates, intakeCandidateFromNode(node, projectID, owner, repo))
 		}
 		if !page.HasNextPage {
+			if err := searchTruncation(page, collected); err != nil {
+				return nil, err
+			}
 			break
 		}
-		endCursor := page.EndCursor
-		cursor = &endCursor
+		next, err := nextCursor(cursor, page.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		cursor = next
 	}
 
 	return candidates, nil
 }
 
 // searchIntakeCandidatesPage fetches one page of intake search results.
-func (c *Client) searchIntakeCandidatesPage(searchQuery string, cursor *string) ([]intakeSearchNode, pageInfo, error) {
+func (c *Client) searchIntakeCandidatesPage(searchQuery string, cursor *string) ([]intakeSearchNode, searchPageInfo, error) {
 	var gqlQuery struct {
 		Search struct {
-			Nodes    []intakeSearchNode
-			PageInfo struct {
+			IssueCount int
+			Nodes      []intakeSearchNode
+			PageInfo   struct {
 				HasNextPage bool
 				EndCursor   string
 			}
@@ -2328,12 +2434,16 @@ func (c *Client) searchIntakeCandidatesPage(searchQuery string, cursor *string) 
 	}
 
 	if err := c.gql.Query("SearchIntakeCandidates", &gqlQuery, variables); err != nil {
-		return nil, pageInfo{}, fmt.Errorf("failed to search intake candidates: %w", err)
+		return nil, searchPageInfo{}, fmt.Errorf("failed to search intake candidates: %w", err)
 	}
 
-	return gqlQuery.Search.Nodes, pageInfo{
-		HasNextPage: gqlQuery.Search.PageInfo.HasNextPage,
-		EndCursor:   gqlQuery.Search.PageInfo.EndCursor,
+	return gqlQuery.Search.Nodes, searchPageInfo{
+		pageInfo: pageInfo{
+			HasNextPage: gqlQuery.Search.PageInfo.HasNextPage,
+			EndCursor:   gqlQuery.Search.PageInfo.EndCursor,
+		},
+		IssueCount: gqlQuery.Search.IssueCount,
+		NodeCount:  len(gqlQuery.Search.Nodes),
 	}, nil
 }
 
@@ -2397,21 +2507,13 @@ func (c *Client) GetOpenIssuesByLabels(owner, repo string, labels []string) ([]I
 		gqlLabels = append(gqlLabels, graphql.String(l))
 	}
 
-	var allIssues []Issue
-	var cursor *string
-	for {
-		issues, pi, err := c.getOpenIssuesByLabelsPage(owner, repo, labels, gqlLabels, cursor)
-		if err != nil {
-			return nil, err
-		}
-		allIssues = append(allIssues, issues...)
-		if !pi.HasNextPage {
-			break
-		}
-		cursor = &pi.EndCursor
-	}
-
-	return allIssues, nil
+	return collectPages(
+		func(cursor *string) ([]Issue, pageInfo, error) {
+			return c.getOpenIssuesByLabelsPage(owner, repo, labels, gqlLabels, cursor)
+		},
+		nil,
+		0,
+	)
 }
 
 // getOpenIssuesByLabelsPage fetches a single page of open issues carrying all of
@@ -2490,24 +2592,13 @@ func (c *Client) getOpenIssuesByLabelsPage(owner, repo string, labels []string, 
 
 // getIssuesByLabelPaginated fetches all issues with a specific label using cursor-based pagination
 func (c *Client) getIssuesByLabelPaginated(owner, repo, label string, states []IssueState) ([]Issue, error) {
-
-	var allIssues []Issue
-	var cursor *string
-
-	for {
-		issues, pi, err := c.getIssuesByLabelPage(owner, repo, label, states, cursor)
-		if err != nil {
-			return nil, err
-		}
-		allIssues = append(allIssues, issues...)
-
-		if !pi.HasNextPage {
-			break
-		}
-		cursor = &pi.EndCursor
-	}
-
-	return allIssues, nil
+	return collectPages(
+		func(cursor *string) ([]Issue, pageInfo, error) {
+			return c.getIssuesByLabelPage(owner, repo, label, states, cursor)
+		},
+		nil,
+		0,
+	)
 }
 
 // getIssuesByLabelPage fetches a single page of issues with a specific label
@@ -2639,6 +2730,12 @@ func (c *Client) GetParentIssue(owner, repo string, number int) (*Issue, error) 
 }
 
 // ListProjects fetches all projects for an owner (user or organization)
+//
+// A network or other retryable user-path failure (IsRetryable covers network
+// errors, rate limits and transient 5xx) is returned unchanged without trying
+// the org path: the lookup never got an answer, so it says nothing about
+// whether the owner is a user, and the org query's "Could not resolve" would
+// only bury the real cause (#997, mirroring GetProject's #957 short-circuit).
 func (c *Client) ListProjects(owner string) ([]Project, error) {
 
 	// First try as user projects. A successful user query means the owner IS a
@@ -2648,6 +2745,9 @@ func (c *Client) ListProjects(owner string) ([]Project, error) {
 	projects, userErr := c.listUserProjects(owner)
 	if userErr == nil {
 		return projects, nil
+	}
+	if IsRetryable(userErr) {
+		return nil, userErr
 	}
 
 	// User path failed (owner is likely an organization); try org projects.
@@ -2660,20 +2760,13 @@ func (c *Client) ListProjects(owner string) ([]Project, error) {
 }
 
 func (c *Client) listUserProjects(owner string) ([]Project, error) {
-	var projects []Project
-	var cursor *string
-	for {
-		page, pi, err := c.listUserProjectsPage(owner, cursor)
-		if err != nil {
-			return nil, err
-		}
-		projects = append(projects, page...)
-		if !pi.HasNextPage {
-			break
-		}
-		cursor = &pi.EndCursor
-	}
-	return projects, nil
+	return collectPages(
+		func(cursor *string) ([]Project, pageInfo, error) {
+			return c.listUserProjectsPage(owner, cursor)
+		},
+		nil,
+		0,
+	)
 }
 
 // listUserProjectsPage fetches a single page of a user's open projects, using
@@ -2754,18 +2847,15 @@ func (c *Client) GetIssueComments(owner, repo string, number int) ([]Comment, er
 		return nil, err
 	}
 
-	var comments []Comment
-	var cursor *string
-	for {
-		page, pi, err := c.getIssueCommentsPage(owner, repo, gqlNumber, cursor)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get comments for %s/%s#%d: %w", owner, repo, number, err)
-		}
-		comments = append(comments, page...)
-		if !pi.HasNextPage {
-			break
-		}
-		cursor = &pi.EndCursor
+	comments, err := collectPages(
+		func(cursor *string) ([]Comment, pageInfo, error) {
+			return c.getIssueCommentsPage(owner, repo, gqlNumber, cursor)
+		},
+		nil,
+		0,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get comments for %s/%s#%d: %w", owner, repo, number, err)
 	}
 
 	return comments, nil
@@ -2829,20 +2919,13 @@ func (c *Client) getIssueCommentsPage(owner, repo string, gqlNumber graphql.Int,
 }
 
 func (c *Client) listOrgProjects(owner string) ([]Project, error) {
-	var projects []Project
-	var cursor *string
-	for {
-		page, pi, err := c.listOrgProjectsPage(owner, cursor)
-		if err != nil {
-			return nil, err
-		}
-		projects = append(projects, page...)
-		if !pi.HasNextPage {
-			break
-		}
-		cursor = &pi.EndCursor
-	}
-	return projects, nil
+	return collectPages(
+		func(cursor *string) ([]Project, pageInfo, error) {
+			return c.listOrgProjectsPage(owner, cursor)
+		},
+		nil,
+		0,
+	)
 }
 
 // listOrgProjectsPage fetches a single page of an org's open projects, using
@@ -2941,15 +3024,7 @@ func (c *Client) GetIssuesWithProjectFieldsBatch(projectID, owner, repo string, 
 					project { id }
 					fieldValues(first: 20) {
 						nodes {
-							__typename
-							... on ProjectV2ItemFieldSingleSelectValue {
-								name
-								field { ... on ProjectV2SingleSelectField { name } }
-							}
-							... on ProjectV2ItemFieldTextValue {
-								text
-								field { ... on ProjectV2Field { name } }
-							}
+							`+rawFieldValueSelection+`
 							`+c.issueFieldValueSelection()+`
 						}
 					}
@@ -3158,7 +3233,7 @@ func (c *Client) GetParentIssueBatch(owner, repo string, numbers []int) (map[int
 		owner, repo, strings.Join(queryParts, " "))
 
 	// Execute via go-gh HTTP client
-	output, err := c.doRawGraphQL(query, map[string]string{"X-Github-Next": "sub_issues"})
+	output, err := c.doRawGraphQL(query, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute batch parent issue query: %w", err)
 	}
@@ -3278,8 +3353,11 @@ func (c *Client) ListLabels(owner, repo string) ([]RepoLabel, error) {
 		if !query.Repository.Labels.PageInfo.HasNextPage {
 			break
 		}
-		endCursor := query.Repository.Labels.PageInfo.EndCursor
-		cursor = &endCursor
+		next, err := nextCursor(cursor, query.Repository.Labels.PageInfo.EndCursor)
+		if err != nil {
+			return nil, fmt.Errorf("failed to list labels for %s/%s: %w", owner, repo, err)
+		}
+		cursor = next
 	}
 
 	return allLabels, nil

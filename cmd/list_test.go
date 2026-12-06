@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -233,6 +234,96 @@ func TestRunListWithDeps_WithStatusFilter(t *testing.T) {
 	}
 	if strings.Contains(output, "Progress Issue") {
 		t.Errorf("expected non-matching 'Progress Issue' (status=In Progress) to be filtered out, got: %s", output)
+	}
+}
+
+// mappedFieldsListFixture is a board whose status and priority live in fields
+// named Workflow and Urgency, plus the config that maps them (#1027). Each item
+// also carries a field with the default name and a different value, so reading
+// the default name instead of the mapped one is visible.
+func mappedFieldsListFixture() (*mockListClient, *config.Config) {
+	mock := newMockListClient()
+	mock.projectItems = []api.ProjectItem{
+		{
+			ID:    "item-1",
+			Issue: &api.Issue{Number: 1, Title: "First"},
+			FieldValues: []api.FieldValue{
+				{Field: "Status", Value: "Stale"},
+				{Field: "Priority", Value: "Old"},
+				{Field: "Workflow", Value: "Backlog"},
+				{Field: "Urgency", Value: "P1"},
+			},
+		},
+		{
+			ID:    "item-2",
+			Issue: &api.Issue{Number: 2, Title: "Second"},
+			FieldValues: []api.FieldValue{
+				{Field: "Status", Value: "Backlog"},
+				{Field: "Priority", Value: "P1"},
+				{Field: "Workflow", Value: "In Progress"},
+				{Field: "Urgency", Value: "P2"},
+			},
+		},
+	}
+	cfg := &config.Config{
+		Project: config.Project{Owner: "test-org", Number: 1},
+		Fields: map[string]config.Field{
+			"status":   {Field: "Workflow", Values: map[string]string{"backlog": "Backlog"}},
+			"priority": {Field: "Urgency", Values: map[string]string{"p1": "P1"}},
+		},
+	}
+	return mock, cfg
+}
+
+func TestRunListWithDeps_StatusFilterReadsConfiguredField(t *testing.T) {
+	mock, cfg := mappedFieldsListFixture()
+	cmd := newListCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	if err := runListWithDeps(cmd, &listOptions{status: "backlog"}, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	output := buf.String()
+	if !strings.Contains(output, "First") || strings.Contains(output, "Second") {
+		t.Errorf("--status backlog should keep only the item whose Workflow field is Backlog, got: %s", output)
+	}
+}
+
+func TestRunListWithDeps_PriorityFilterReadsConfiguredField(t *testing.T) {
+	mock, cfg := mappedFieldsListFixture()
+	cmd := newListCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	if err := runListWithDeps(cmd, &listOptions{priority: "p1"}, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	output := buf.String()
+	if !strings.Contains(output, "First") || strings.Contains(output, "Second") {
+		t.Errorf("--priority p1 should keep only the item whose Urgency field is P1, got: %s", output)
+	}
+}
+
+func TestRunListWithDeps_TableColumnsReadConfiguredFields(t *testing.T) {
+	mock, cfg := mappedFieldsListFixture()
+	mock.projectItems = mock.projectItems[:1]
+	cmd := newListCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	if err := runListWithDeps(cmd, &listOptions{}, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	output := buf.String()
+	if !strings.Contains(output, "Backlog") || !strings.Contains(output, "P1") {
+		t.Errorf("STATUS and PRIORITY columns should show the Workflow and Urgency values, got: %s", output)
+	}
+	if strings.Contains(output, "Stale") || strings.Contains(output, "Old") {
+		t.Errorf("columns should not show the default-named fields' values, got: %s", output)
 	}
 }
 
@@ -1430,7 +1521,7 @@ func TestOutputTable_EmptyItems(t *testing.T) {
 	buf := new(bytes.Buffer)
 	cmd := createTestCmd(buf)
 
-	err := outputTable(cmd, []api.ProjectItem{})
+	err := outputTable(cmd, []api.ProjectItem{}, "Status", "Priority")
 	if err != nil {
 		t.Fatalf("outputTable() error = %v", err)
 	}
@@ -1460,7 +1551,7 @@ func TestOutputTable_TitleTruncation(t *testing.T) {
 		},
 	}
 
-	err := outputTable(cmd, items)
+	err := outputTable(cmd, items, "Status", "Priority")
 	if err != nil {
 		t.Fatalf("outputTable() error = %v", err)
 	}
@@ -1498,7 +1589,7 @@ func TestOutputTable_WithAssignees(t *testing.T) {
 		},
 	}
 
-	err := outputTable(cmd, items)
+	err := outputTable(cmd, items, "Status", "Priority")
 	if err != nil {
 		t.Fatalf("outputTable() error = %v", err)
 	}
@@ -1529,7 +1620,7 @@ func TestOutputTable_NoAssignees(t *testing.T) {
 		},
 	}
 
-	err := outputTable(cmd, items)
+	err := outputTable(cmd, items, "Status", "Priority")
 	if err != nil {
 		t.Fatalf("outputTable() error = %v", err)
 	}
@@ -1551,7 +1642,7 @@ func TestOutputTable_NilIssue(t *testing.T) {
 		},
 	}
 
-	err := outputTable(cmd, items)
+	err := outputTable(cmd, items, "Status", "Priority")
 	if err != nil {
 		t.Fatalf("outputTable() error = %v", err)
 	}
@@ -2836,5 +2927,38 @@ func TestEnrichIssuesWithProjectFields_NoFieldValues(t *testing.T) {
 	}
 	if len(items[0].FieldValues) != 0 {
 		t.Errorf("Expected 0 field values, got %d", len(items[0].FieldValues))
+	}
+}
+
+// TestApplyListJQFilter_RejectsDashPrefixedFilter (#979): a --jq value that
+// starts with '-' would be read by jq as an option, and `--` before the
+// program is rejected by jq 1.6 and 1.7.0, so the value is refused before jq
+// runs. PATH is emptied so that running jq would fail with a different error.
+func TestApplyListJQFilter_RejectsDashPrefixedFilter(t *testing.T) {
+	t.Setenv("PATH", "")
+	for _, expr := range []string{"-n", "--arg", "-length"} {
+		_, err := applyListJQFilter([]byte(`[1,2,3]`), expr)
+		if err == nil {
+			t.Errorf("applyListJQFilter(%q) should have returned an error", expr)
+			continue
+		}
+		if !strings.Contains(err.Error(), "invalid --jq filter") || !strings.Contains(err.Error(), "starts with '-'") {
+			t.Errorf("applyListJQFilter(%q): expected invalid --jq filter error before jq runs, got: %v", expr, err)
+		}
+	}
+}
+
+// TestApplyListJQFilter_NormalFilterRuns (#979): the dash check leaves an
+// ordinary filter to jq, passed without a `--` terminator.
+func TestApplyListJQFilter_NormalFilterRuns(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("Skipping: jq not on PATH")
+	}
+	out, err := applyListJQFilter([]byte(`[1,2,3]`), "length")
+	if err != nil {
+		t.Fatalf("applyListJQFilter(\"length\") returned error: %v", err)
+	}
+	if got := strings.TrimSpace(string(out)); got != "3" {
+		t.Errorf("Expected jq to evaluate length to 3, got %q", got)
 	}
 }

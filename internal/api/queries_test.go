@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"reflect"
 	"strings"
@@ -1507,8 +1508,8 @@ func TestGetProjectFields_ResolverUnavailableWrapsSentinel(t *testing.T) {
 	// "resolver crashed and we couldn't recover" from other failure modes.
 	// Cache loader is stubbed to "no cache" so the fallback path can't engage.
 	resetFieldsCacheWarningForTesting()
-	restore := SetCachedFieldsLoaderForTesting(func() ([]ProjectField, error) {
-		return nil, nil
+	restore := SetCachedFieldsLoaderForTesting(func() (string, []ProjectField, error) {
+		return "proj-id", nil, nil
 	})
 	defer restore()
 
@@ -2392,6 +2393,128 @@ func TestGetSubIssues_Pagination(t *testing.T) {
 	}
 }
 
+// stallPageInfo walks a decoded GraphQL query struct and sets every PageInfo
+// it finds to hasNextPage=true with the given endCursor, so whichever
+// connection a loop paginates reports a page it cannot advance past (#975).
+func stallPageInfo(v reflect.Value, endCursor string) {
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Interface:
+		if !v.IsNil() {
+			stallPageInfo(v.Elem(), endCursor)
+		}
+	case reflect.Struct:
+		t := v.Type()
+		for i := 0; i < v.NumField(); i++ {
+			f := v.Field(i)
+			if !f.CanSet() {
+				continue
+			}
+			if t.Field(i).Name == "PageInfo" && f.Kind() == reflect.Struct {
+				if h := f.FieldByName("HasNextPage"); h.IsValid() && h.Kind() == reflect.Bool {
+					h.SetBool(true)
+				}
+				if e := f.FieldByName("EndCursor"); e.IsValid() && e.Kind() == reflect.String {
+					e.SetString(endCursor)
+				}
+				continue
+			}
+			stallPageInfo(f, endCursor)
+		}
+	}
+}
+
+// #975: every hand-written loop in queries.go must stop with
+// errPaginationStalled when its connection repeats its endCursor. The mock
+// fails after 10 queries so a loop without the guard fails instead of hanging.
+func TestQueriesLoops_UnchangedCursorReturnsError(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(c *Client) error
+		// wantMsg is the operation context the loop's fetch-error branch
+		// carries; #1022 requires the stall error to carry it too.
+		wantMsg string
+	}{
+		{"GetProjectFields", func(c *Client) error { _, err := c.GetProjectFields("PVT_1"); return err }, ""},
+		{"GetRepositoryIssues", func(c *Client) error { _, err := c.GetRepositoryIssues("owner", "repo", "open"); return err }, ""},
+		{"SearchRepositoryIssues", func(c *Client) error {
+			_, err := c.SearchRepositoryIssues("owner", "repo", SearchFilters{}, 0)
+			return err
+		}, ""},
+		{"SearchIntakeCandidates", func(c *Client) error {
+			_, err := c.SearchIntakeCandidates("owner", "repo", []string{"bug"}, "PVT_1")
+			return err
+		}, ""},
+		{"GetOpenIssuesByLabels", func(c *Client) error {
+			_, err := c.GetOpenIssuesByLabels("owner", "repo", []string{"bug"})
+			return err
+		}, ""},
+		{"getIssuesByLabelPaginated", func(c *Client) error {
+			_, err := c.getIssuesByLabelPaginated("owner", "repo", "bug", []IssueState{IssueStateOpen})
+			return err
+		}, ""},
+		{"listUserProjects", func(c *Client) error { _, err := c.listUserProjects("owner"); return err }, ""},
+		{"GetIssueComments", func(c *Client) error { _, err := c.GetIssueComments("owner", "repo", 1); return err }, "failed to get comments for owner/repo#1"},
+		{"listOrgProjects", func(c *Client) error { _, err := c.listOrgProjects("owner"); return err }, ""},
+		{"ListLabels", func(c *Client) error { _, err := c.ListLabels("owner", "repo"); return err }, "failed to list labels for owner/repo"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			mock := &queryMockClient{
+				queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+					calls++
+					if calls > 10 {
+						return errors.New("pagination loop did not stop")
+					}
+					stallPageInfo(reflect.ValueOf(query), "same-cursor")
+					return nil
+				},
+			}
+			err := tt.call(NewClientWithGraphQL(mock))
+			if !errors.Is(err, errPaginationStalled) {
+				t.Fatalf("expected errPaginationStalled, got %v (after %d queries)", err, calls)
+			}
+			if tt.wantMsg != "" && !strings.Contains(err.Error(), tt.wantMsg) {
+				t.Errorf("stall error lacks the loop's context %q: %v", tt.wantMsg, err)
+			}
+		})
+	}
+}
+
+// #975: a sub-issue connection that keeps reporting hasNextPage with the same
+// endCursor must stop with errPaginationStalled instead of looping.
+func TestGetSubIssues_UnchangedCursorReturnsError(t *testing.T) {
+	callCount := 0
+	mock := &queryMockClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name != "GetSubIssues" {
+				return nil
+			}
+			callCount++
+			if callCount > 10 {
+				return errors.New("pagination loop did not stop")
+			}
+			pageInfo := reflect.ValueOf(query).Elem().FieldByName("Repository").FieldByName("Issue").FieldByName("SubIssues").FieldByName("PageInfo")
+			pageInfo.FieldByName("HasNextPage").SetBool(true)
+			pageInfo.FieldByName("EndCursor").SetString("cursor1")
+			return nil
+		},
+	}
+
+	client := NewClientWithGraphQL(mock)
+	_, err := client.GetSubIssues("owner", "repo", 1)
+	if !errors.Is(err, errPaginationStalled) {
+		t.Fatalf("Expected errPaginationStalled, got %v", err)
+	}
+	// #1022: the stall error names the operation and issue, like a fetch error.
+	if want := "failed to get sub-issues for owner/repo#1"; !strings.Contains(err.Error(), want) {
+		t.Errorf("stall error lacks context %q: %v", want, err)
+	}
+	if callCount != 2 {
+		t.Errorf("Expected the loop to stop on the second page, got %d calls", callCount)
+	}
+}
+
 // ============================================================================
 // GetRepositoryIssues Tests - Improved Coverage
 // ============================================================================
@@ -3062,6 +3185,35 @@ func TestSearchRepositoryIssues_RejectsInvalidRepo(t *testing.T) {
 	}
 }
 
+// TestSearchRepositoryIssues_RejectsInvalidAssignee (#979): the assignee is
+// interpolated unquoted after "assignee:", so a value that is not a GitHub
+// login (a space adds a qualifier) must be rejected before any search runs.
+func TestSearchRepositoryIssues_RejectsInvalidAssignee(t *testing.T) {
+	for _, assignee := range []string{"alice is:closed", "alice\tlabel:x", "-alice", "alice-", "a\"b"} {
+		t.Run(assignee, func(t *testing.T) {
+			searched := false
+			mock := &queryMockClient{
+				queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+					searched = true
+					return nil
+				},
+			}
+			client := NewClientWithGraphQL(mock)
+
+			_, err := client.SearchRepositoryIssues("owner", "repo", SearchFilters{Assignee: assignee}, 0)
+			if err == nil {
+				t.Fatalf("expected assignee %q to be rejected", assignee)
+			}
+			if !strings.Contains(err.Error(), "assignee contains invalid characters") {
+				t.Errorf("expected validator error mentioning assignee, got: %v", err)
+			}
+			if searched {
+				t.Error("search ran with an invalid assignee")
+			}
+		})
+	}
+}
+
 func TestSearchRepositoryIssues_EmptyResult(t *testing.T) {
 	mock := &queryMockClient{
 		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
@@ -3127,6 +3279,152 @@ func TestSearchRepositoryIssues_WithLimit(t *testing.T) {
 	if callCount != 1 {
 		t.Errorf("Expected 1 API call with limit, got %d", callCount)
 	}
+}
+
+// searchIssuesMock answers SearchIssues pages from canned JSON, one entry per
+// page, and counts the requests made.
+func searchIssuesMock(t *testing.T, pages ...string) (*queryMockClient, *int) {
+	t.Helper()
+	calls := 0
+	mock := &queryMockClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			if name != "SearchIssues" {
+				t.Fatalf("unexpected operation %q", name)
+			}
+			calls++
+			if calls > len(pages) {
+				t.Fatalf("unexpected page request %d", calls)
+			}
+			return json.Unmarshal([]byte(pages[calls-1]), query)
+		},
+	}
+	return mock, &calls
+}
+
+// searchIssueNodes renders n Issue nodes numbered from start as the body of a
+// search connection's nodes array.
+func searchIssueNodes(start, n int) string {
+	nodes := make([]string, n)
+	for i := range nodes {
+		nodes[i] = fmt.Sprintf(`{"typeName":"Issue","issue":{"id":"I_%d","number":%d}}`, start+i, start+i)
+	}
+	return strings.Join(nodes, ",")
+}
+
+// assertSearchTruncated fails unless err is a *SearchTruncatedError carrying
+// the given counts and naming both in its message.
+func assertSearchTruncated(t *testing.T, err error, issueCount, collected int) {
+	t.Helper()
+	var truncated *SearchTruncatedError
+	if !errors.As(err, &truncated) {
+		t.Fatalf("expected a *SearchTruncatedError, got %v", err)
+	}
+	if truncated.IssueCount != issueCount || truncated.Collected != collected {
+		t.Errorf("truncation counts = issueCount %d, collected %d; want %d, %d",
+			truncated.IssueCount, truncated.Collected, issueCount, collected)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "truncated") ||
+		!strings.Contains(msg, fmt.Sprintf("matched %d", issueCount)) ||
+		!strings.Contains(msg, fmt.Sprintf("only %d", collected)) {
+		t.Errorf("error should name the truncation and both counts, got: %s", msg)
+	}
+}
+
+// #1040: the Search API reports no next page at its 1000-result cap, so a
+// connection that ends with issueCount above the nodes it returned is an
+// error, not a complete result.
+func TestSearchRepositoryIssues_TruncatedSearchIsAnError(t *testing.T) {
+	page := `{"search":{"issueCount":1500,"nodes":[` + searchIssueNodes(1, 2) + `],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := searchIssuesMock(t, page)
+
+	issues, err := NewClientWithGraphQL(mock).SearchRepositoryIssues("owner", "repo", SearchFilters{}, 0)
+
+	assertSearchTruncated(t, err, 1500, 2)
+	if issues != nil {
+		t.Errorf("expected no issues alongside the truncation error, got %d", len(issues))
+	}
+}
+
+// The count compared is every node over all pages, not the last page's alone.
+func TestSearchRepositoryIssues_TruncatedAfterSeveralPages(t *testing.T) {
+	page1 := `{"search":{"issueCount":7,"nodes":[` + searchIssueNodes(1, 2) + `],
+		"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}`
+	page2 := `{"search":{"issueCount":7,"nodes":[` + searchIssueNodes(3, 2) + `],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := searchIssuesMock(t, page1, page2)
+
+	_, err := NewClientWithGraphQL(mock).SearchRepositoryIssues("owner", "repo", SearchFilters{}, 0)
+
+	assertSearchTruncated(t, err, 7, 4)
+}
+
+func TestSearchRepositoryIssues_CompleteSearchOverSeveralPagesIsNotTruncated(t *testing.T) {
+	page1 := `{"search":{"issueCount":3,"nodes":[` + searchIssueNodes(1, 2) + `],
+		"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}`
+	page2 := `{"search":{"issueCount":3,"nodes":[` + searchIssueNodes(3, 1) + `],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := searchIssuesMock(t, page1, page2)
+
+	issues, err := NewClientWithGraphQL(mock).SearchRepositoryIssues("owner", "repo", SearchFilters{}, 0)
+
+	if err != nil {
+		t.Fatalf("a search that returned every match must not error, got: %v", err)
+	}
+	if len(issues) != 3 {
+		t.Errorf("expected 3 issues, got %d", len(issues))
+	}
+}
+
+// A node that is not an issue is dropped from the result but is still one of
+// the matches issueCount counts, so dropping it is not a truncation.
+func TestSearchRepositoryIssues_FilteredNodeIsNotTruncation(t *testing.T) {
+	page := `{"search":{"issueCount":3,"nodes":[` + searchIssueNodes(1, 2) + `,{"typeName":"PullRequest","issue":{}}],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := searchIssuesMock(t, page)
+
+	issues, err := NewClientWithGraphQL(mock).SearchRepositoryIssues("owner", "repo", SearchFilters{}, 0)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(issues) != 2 {
+		t.Errorf("expected 2 issues, got %d", len(issues))
+	}
+}
+
+// A result the caller's limit cut short is what the caller asked for: the
+// matches left behind are not reported, whether the limit ends the loop
+// mid-page or on the last node of the connection's last page.
+func TestSearchRepositoryIssues_LimitEndingTheLoopIsNotTruncation(t *testing.T) {
+	for _, limit := range []int{3, 5} {
+		t.Run(fmt.Sprintf("limit %d of 5 returned", limit), func(t *testing.T) {
+			page := `{"search":{"issueCount":1500,"nodes":[` + searchIssueNodes(1, 5) + `],
+				"pageInfo":{"hasNextPage":false}}}`
+			mock, _ := searchIssuesMock(t, page)
+
+			issues, err := NewClientWithGraphQL(mock).SearchRepositoryIssues("owner", "repo", SearchFilters{}, limit)
+
+			if err != nil {
+				t.Fatalf("a limit-bounded result must not report truncation, got: %v", err)
+			}
+			if len(issues) != limit {
+				t.Errorf("expected %d issues, got %d", limit, len(issues))
+			}
+		})
+	}
+}
+
+// A limit the search never reaches does not excuse a truncated connection.
+func TestSearchRepositoryIssues_TruncatedBelowLimitIsAnError(t *testing.T) {
+	page := `{"search":{"issueCount":1500,"nodes":[` + searchIssueNodes(1, 5) + `],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := searchIssuesMock(t, page)
+
+	_, err := NewClientWithGraphQL(mock).SearchRepositoryIssues("owner", "repo", SearchFilters{}, 1200)
+
+	assertSearchTruncated(t, err, 1500, 5)
 }
 
 // ============================================================================
@@ -3294,6 +3592,39 @@ func TestSearchIntakeCandidates_PaginatesAndBuildsQuery(t *testing.T) {
 	}
 	if cursor, ok := (*calls)[1]["cursor"].(graphql.String); !ok || string(cursor) != "c1" {
 		t.Errorf("second page should pass cursor c1, got %v", (*calls)[1]["cursor"])
+	}
+}
+
+// #1040: intake has no caller limit, so a connection that ends short of its
+// issueCount always means candidates were left out.
+func TestSearchIntakeCandidates_TruncatedSearchIsAnError(t *testing.T) {
+	page1 := `{"search":{"issueCount":1200,"nodes":[` + searchIssueNodes(1, 2) + `],
+		"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}`
+	page2 := `{"search":{"issueCount":1200,"nodes":[` + searchIssueNodes(3, 1) + `],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := intakeSearchMock(t, page1, page2)
+
+	candidates, err := NewClientWithGraphQL(mock).SearchIntakeCandidates("owner", "repo", nil, "PVT_target")
+
+	assertSearchTruncated(t, err, 1200, 3)
+	if candidates != nil {
+		t.Errorf("expected no candidates alongside the truncation error, got %d", len(candidates))
+	}
+}
+
+// A skipped pull-request node is still one of the matches issueCount counts.
+func TestSearchIntakeCandidates_FilteredNodeIsNotTruncation(t *testing.T) {
+	page := `{"search":{"issueCount":3,"nodes":[` + searchIssueNodes(1, 2) + `,{"typeName":"PullRequest","issue":{}}],
+		"pageInfo":{"hasNextPage":false}}}`
+	mock, _ := intakeSearchMock(t, page)
+
+	candidates, err := NewClientWithGraphQL(mock).SearchIntakeCandidates("owner", "repo", nil, "PVT_target")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(candidates) != 2 {
+		t.Errorf("expected 2 candidates, got %d", len(candidates))
 	}
 }
 
@@ -4527,6 +4858,41 @@ func TestDoRawGraphQL_WithHeaders(t *testing.T) {
 	}
 }
 
+// TestSubIssueQueries_SendClientDefaultFeatureHeader guards #978: the sub-issue
+// raw queries must not replace the client's default X-Github-Next value with a
+// narrower one, so a client that enables both features sends both on each.
+func TestSubIssueQueries_SendClientDefaultFeatureHeader(t *testing.T) {
+	calls := map[string]func(c *Client){
+		"GetSubIssueCounts":   func(c *Client) { _, _ = c.GetSubIssueCounts("o", "r", []int{1}) },
+		"GetSubIssuesBatch":   func(c *Client) { _, _ = c.GetSubIssuesBatch("o", "r", []int{1}) },
+		"GetParentIssueBatch": func(c *Client) { _, _ = c.GetParentIssueBatch("o", "r", []int{1}) },
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			transport := &headerCapturingTransport{}
+			client, err := NewClientWithOptions(ClientOptions{
+				EnableSubIssues:  true,
+				EnableIssueTypes: true,
+				Transport:        transport,
+				AuthToken:        "test-token",
+			})
+			if err != nil {
+				t.Fatalf("NewClientWithOptions: %v", err)
+			}
+
+			call(client)
+
+			if !transport.called {
+				t.Fatal("expected the query to reach the transport")
+			}
+			ghNext := transport.capturedHeaders.Get("X-Github-Next")
+			if !strings.Contains(ghNext, FeatureSubIssues) || !strings.Contains(ghNext, FeatureIssueTypes) {
+				t.Errorf("X-Github-Next must carry both %q and %q, got %q", FeatureSubIssues, FeatureIssueTypes, ghNext)
+			}
+		})
+	}
+}
+
 func TestDoRawGraphQL_Error(t *testing.T) {
 	mock := &mockRawGraphQL{
 		err: fmt.Errorf("network error"),
@@ -4673,6 +5039,237 @@ func TestGetProject_PreservesBothErrors(t *testing.T) {
 	}
 	if !strings.Contains(msg, "Could not resolve to an Organization") {
 		t.Errorf("expected the org-path error to be preserved, got: %v", msg)
+	}
+}
+
+// TestGetProject_NetworkUserErrorSkipsOrgFallback covers #957: a network or
+// other retryable failure on the user lookup says nothing about who owns the
+// project, so the org query is not tried and its "Could not resolve to an
+// Organization" does not bury the real cause.
+func TestGetProject_NetworkUserErrorSkipsOrgFallback(t *testing.T) {
+	cases := map[string]error{
+		"dial timeout": &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("i/o timeout")},
+		"string dial":  errors.New("Post \"https://api.github.com/graphql\": dial tcp 140.82.114.5:443: connectex: failed to respond"),
+		"HTTP 503":     &httpStatusError{code: 503, msg: "Service Unavailable"},
+		"rate limited": &httpStatusError{code: 429, msg: "Too Many Requests"},
+	}
+	for name, userErr := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := &queryMockClient{
+				queryFunc: func(qname string, query interface{}, variables map[string]interface{}) error {
+					if qname == "GetUserProject" {
+						return userErr
+					}
+					return errors.New("Could not resolve to an Organization with the login of 'rubrical-worker'")
+				},
+			}
+			client := NewClientWithGraphQL(mock)
+
+			_, err := client.GetProject("rubrical-worker", 7)
+			if err == nil {
+				t.Fatal("expected the user-lookup error")
+			}
+			if err != userErr {
+				t.Errorf("expected the user-lookup error to be returned unchanged, got: %v", err)
+			}
+			if strings.Contains(err.Error(), "Could not resolve to an Organization") {
+				t.Errorf("expected no org-fallback noise, got: %v", err)
+			}
+			if len(mock.queryCalls) != 1 {
+				t.Errorf("expected only GetUserProject to be queried, got: %v", mock.queryCalls)
+			}
+		})
+	}
+}
+
+// TestListProjects_RetryableUserErrorSkipsOrgFallback covers #997: ListProjects
+// has the same user-to-org fallback as GetProject, so a network or other
+// retryable failure on the user lookup is returned unchanged and the org query
+// is not tried, while a non-retryable user failure still falls back to it.
+func TestListProjects_RetryableUserErrorSkipsOrgFallback(t *testing.T) {
+	cases := map[string]error{
+		"dial timeout": &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("i/o timeout")},
+		"string dial":  errors.New("Post \"https://api.github.com/graphql\": dial tcp 140.82.114.5:443: connectex: failed to respond"),
+		"HTTP 503":     &httpStatusError{code: 503, msg: "Service Unavailable"},
+		"rate limited": &httpStatusError{code: 429, msg: "Too Many Requests"},
+	}
+	for name, userErr := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := &queryMockClient{
+				queryFunc: func(qname string, query interface{}, variables map[string]interface{}) error {
+					if qname == "ListUserProjects" {
+						return userErr
+					}
+					return errors.New("Could not resolve to an Organization with the login of 'rubrical-worker'")
+				},
+			}
+			client := NewClientWithGraphQL(mock)
+
+			projects, err := client.ListProjects("rubrical-worker")
+			if err == nil {
+				t.Fatal("expected the user-lookup error")
+			}
+			if projects != nil {
+				t.Errorf("expected nil projects, got: %v", projects)
+			}
+			if err != userErr {
+				t.Errorf("expected the user-lookup error to be returned unchanged, got: %v", err)
+			}
+			if !IsRetryable(err) {
+				t.Errorf("expected the returned error to stay retryable, got: %v", err)
+			}
+			if strings.Contains(err.Error(), "Could not resolve to an Organization") {
+				t.Errorf("expected no org-fallback noise, got: %v", err)
+			}
+			for _, call := range mock.queryCalls {
+				if call == "ListOrgProjects" {
+					t.Errorf("expected ListOrgProjects not to be queried, got: %v", mock.queryCalls)
+				}
+			}
+		})
+	}
+
+	t.Run("non-retryable user error falls back to org", func(t *testing.T) {
+		userErr := errors.New("Could not resolve to a User with the login of 'myorg'")
+		if IsRetryable(userErr) {
+			t.Fatalf("test premise: %v must not be retryable", userErr)
+		}
+		mock := &queryMockClient{
+			queryFunc: func(qname string, query interface{}, variables map[string]interface{}) error {
+				if qname == "ListUserProjects" {
+					return userErr
+				}
+				return errors.New("Could not resolve to an Organization with the login of 'myorg'")
+			},
+		}
+		client := NewClientWithGraphQL(mock)
+
+		_, err := client.ListProjects("myorg")
+		if err == nil {
+			t.Fatal("expected an error when both paths fail")
+		}
+		queriedOrg := false
+		for _, call := range mock.queryCalls {
+			if call == "ListOrgProjects" {
+				queriedOrg = true
+			}
+		}
+		if !queriedOrg {
+			t.Errorf("expected the org fallback to be queried, got: %v", mock.queryCalls)
+		}
+		if !errors.Is(err, userErr) {
+			t.Errorf("expected the user-path error to be preserved, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "Could not resolve to an Organization") {
+			t.Errorf("expected the org-path error to be joined in, got: %v", err)
+		}
+	})
+}
+
+// TestGetOwnerID_NetworkOrgErrorSkipsUserFallback covers #957: GetOwnerID's
+// org-to-user fallback is the mirror of GetProject's. A network failure on the
+// org lookup is reported, not swapped for a user lookup.
+func TestGetOwnerID_NetworkOrgErrorSkipsUserFallback(t *testing.T) {
+	netErr := errors.New("Post \"https://api.github.com/graphql\": dial tcp 140.82.114.5:443: connectex: failed to respond")
+	mock := &queryMockClient{
+		queryFunc: func(qname string, query interface{}, variables map[string]interface{}) error {
+			if qname == "GetOrganizationID" {
+				return netErr
+			}
+			return errors.New("Could not resolve to a User with the login of 'someone'")
+		},
+	}
+	client := NewClientWithGraphQL(mock)
+
+	_, err := client.GetOwnerID("someone")
+	if err == nil {
+		t.Fatal("expected the network error")
+	}
+	if !errors.Is(err, netErr) {
+		t.Errorf("expected the org-lookup network error to be reported, got: %v", err)
+	}
+	if len(mock.queryCalls) != 1 {
+		t.Errorf("expected only GetOrganizationID to be queried, got: %v", mock.queryCalls)
+	}
+}
+
+// TestGetOwnerID_BothLookupsFailJoinsBothCauses covers #977: when the org
+// lookup fails with a non-retryable error (here a 401) and the user fallback
+// fails too, the returned error carries both causes rather than only the
+// user lookup's.
+func TestGetOwnerID_BothLookupsFailJoinsBothCauses(t *testing.T) {
+	orgErr := &httpStatusError{code: 401, msg: "Bad credentials"}
+	userErr := errors.New("Could not resolve to a User with the login of 'someone'")
+	mock := &queryMockClient{
+		queryFunc: func(qname string, query interface{}, variables map[string]interface{}) error {
+			if qname == "GetOrganizationID" {
+				return orgErr
+			}
+			return userErr
+		},
+	}
+	client := NewClientWithGraphQL(mock)
+
+	_, err := client.GetOwnerID("someone")
+	if err == nil {
+		t.Fatal("expected an error when both lookups fail")
+	}
+	if !errors.Is(err, orgErr) {
+		t.Errorf("expected the org-lookup 401 to be preserved, got: %v", err)
+	}
+	if !errors.Is(err, userErr) {
+		t.Errorf("expected the user-lookup not-found to be preserved, got: %v", err)
+	}
+}
+
+// TestGetOwnerID_EmptyUserResultKeepsOrgCause covers #977's sibling branch:
+// when the user fallback answers without error but with no ID, the "owner not
+// found" error still carries the org lookup's failure.
+func TestGetOwnerID_EmptyUserResultKeepsOrgCause(t *testing.T) {
+	orgErr := &httpStatusError{code: 401, msg: "Bad credentials"}
+	mock := &queryMockClient{
+		queryFunc: func(qname string, query interface{}, variables map[string]interface{}) error {
+			if qname == "GetOrganizationID" {
+				return orgErr
+			}
+			return nil
+		},
+	}
+	client := NewClientWithGraphQL(mock)
+
+	_, err := client.GetOwnerID("someone")
+	if err == nil {
+		t.Fatal("expected an owner-not-found error")
+	}
+	if !errors.Is(err, orgErr) {
+		t.Errorf("expected the org-lookup 401 to be preserved, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "owner not found: someone") {
+		t.Errorf("expected the owner-not-found message, got: %v", err)
+	}
+}
+
+// TestGetOwnerID_OrgNotFoundFallsBackToUser covers #977: an org lookup that
+// cannot resolve the login still falls back to the user lookup, and a user
+// hit is returned without error.
+func TestGetOwnerID_OrgNotFoundFallsBackToUser(t *testing.T) {
+	mock := &queryMockClient{
+		queryFunc: func(qname string, query interface{}, variables map[string]interface{}) error {
+			if qname == "GetOrganizationID" {
+				return errors.New("Could not resolve to an Organization with the login of 'someone'")
+			}
+			reflect.ValueOf(query).Elem().FieldByName("User").FieldByName("ID").SetString("U_someone")
+			return nil
+		},
+	}
+	client := NewClientWithGraphQL(mock)
+
+	id, err := client.GetOwnerID("someone")
+	if err != nil {
+		t.Fatalf("expected the user fallback to succeed, got: %v", err)
+	}
+	if id != "U_someone" {
+		t.Errorf("expected user ID U_someone, got: %q", id)
 	}
 }
 
@@ -4865,5 +5462,65 @@ func TestGetProjectItemIDForIssue_TruncationWarning(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "Warning") || !strings.Contains(stderr, "more than 20 projects") {
 		t.Errorf("expected a truncation warning on stderr, got: %q", stderr)
+	}
+}
+
+// boardItemsWithMappedFields is one board item whose status and priority live
+// in fields named Workflow and Urgency, next to fields with the default names
+// holding other values (#1027).
+func boardItemsWithMappedFields(t *testing.T, filter *BoardItemsFilter) []BoardItem {
+	t.Helper()
+	nodes := strings.Join([]string{
+		`{"__typename":"ProjectV2ItemFieldSingleSelectValue","name":"Stale","field":{"name":"Status"}}`,
+		`{"__typename":"ProjectV2ItemFieldSingleSelectValue","name":"Old","field":{"name":"Priority"}}`,
+		`{"__typename":"ProjectV2ItemFieldSingleSelectValue","name":"In review","field":{"name":"Workflow"}}`,
+		`{"__typename":"ProjectV2ItemFieldSingleSelectValue","name":"P0","field":{"name":"Urgency"}}`,
+	}, ",")
+	c, _ := newScriptedClient(t, func(req scriptedRequest) string {
+		if req.Op != "GetProjectItemsForBoard" {
+			return ""
+		}
+		return `{"data":{"node":{"items":{"nodes":[{"content":{"__typename":"Issue","number":7,"title":"t","state":"OPEN","repository":{"nameWithOwner":"acme/app"}},"fieldValues":{"nodes":[` + nodes + `]}}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`
+	})
+
+	items, err := c.GetProjectItemsForBoard("PVT_org", filter)
+	if err != nil {
+		t.Fatalf("GetProjectItemsForBoard: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("items = %d, want 1", len(items))
+	}
+	return items
+}
+
+func TestGetProjectItemsForBoard_ReadsConfiguredStatusAndPriorityFields(t *testing.T) {
+	items := boardItemsWithMappedFields(t, &BoardItemsFilter{StatusField: "Workflow", PriorityField: "Urgency"})
+
+	if items[0].Status != "In review" {
+		t.Errorf("board Status = %q, want the Workflow field's value In review", items[0].Status)
+	}
+	if items[0].Priority != "P0" {
+		t.Errorf("board Priority = %q, want the Urgency field's value P0", items[0].Priority)
+	}
+}
+
+// A configured name differing from the board's field name only in case still
+// finds the field, as the board's search path and list do.
+func TestGetProjectItemsForBoard_FieldNamesMatchIgnoringCase(t *testing.T) {
+	items := boardItemsWithMappedFields(t, &BoardItemsFilter{StatusField: "workflow", PriorityField: "URGENCY"})
+
+	if items[0].Status != "In review" || items[0].Priority != "P0" {
+		t.Errorf("board Status/Priority = %q/%q, want the Workflow and Urgency values In review/P0", items[0].Status, items[0].Priority)
+	}
+}
+
+func TestGetProjectItemsForBoard_FieldNamesFallBackToStatusAndPriority(t *testing.T) {
+	for name, filter := range map[string]*BoardItemsFilter{"nil filter": nil, "empty names": {}} {
+		t.Run(name, func(t *testing.T) {
+			items := boardItemsWithMappedFields(t, filter)
+			if items[0].Status != "Stale" || items[0].Priority != "Old" {
+				t.Errorf("board Status/Priority = %q/%q, want the Status and Priority fields' values Stale/Old", items[0].Status, items[0].Priority)
+			}
+		})
 	}
 }

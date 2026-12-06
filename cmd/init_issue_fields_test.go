@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,7 +70,7 @@ func TestWriteConfigWithMetadata_CachesIssueFieldKind(t *testing.T) {
 		},
 	}
 
-	if err := writeConfigWithMetadata(tmpDir, cfg, metadata); err != nil {
+	if err := writeConfigWithMetadata(tmpDir, cfg, metadata, io.Discard); err != nil {
 		t.Fatalf("writeConfigWithMetadata: %v", err)
 	}
 
@@ -115,7 +116,7 @@ func TestWriteConfigWithMetadata_ReInitKeepsIssueFieldOverride(t *testing.T) {
 			Options: []OptionMetadata{{ID: "opt_p2", Name: "P2"}},
 		}},
 	}
-	if err := writeConfigWithMetadata(tmpDir, cfg, metadata); err != nil {
+	if err := writeConfigWithMetadata(tmpDir, cfg, metadata, io.Discard); err != nil {
 		t.Fatalf("writeConfigWithMetadata: %v", err)
 	}
 
@@ -149,7 +150,7 @@ func TestWriteConfigWithMetadata_ReInitKeepsOverrideOnUngeneratedAlias(t *testin
 			Options: []OptionMetadata{{ID: "opt_backlog", Name: "Backlog"}},
 		}},
 	}
-	if err := writeConfigWithMetadata(tmpDir, cfg, metadata); err != nil {
+	if err := writeConfigWithMetadata(tmpDir, cfg, metadata, io.Discard); err != nil {
 		t.Fatalf("writeConfigWithMetadata: %v", err)
 	}
 
@@ -182,7 +183,7 @@ func TestWriteConfigWithMetadata_ReInitKeepsUnwrittenTopLevelKeys(t *testing.T) 
 	}
 
 	cfg := &InitConfig{ProjectOwner: "acme", ProjectNumber: 2, Repositories: []string{"acme/app"}}
-	if err := writeConfigWithMetadata(tmpDir, cfg, &ProjectMetadata{ProjectID: "PVT_org"}); err != nil {
+	if err := writeConfigWithMetadata(tmpDir, cfg, &ProjectMetadata{ProjectID: "PVT_org"}, io.Discard); err != nil {
 		t.Fatalf("writeConfigWithMetadata: %v", err)
 	}
 

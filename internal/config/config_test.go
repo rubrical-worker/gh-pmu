@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -174,6 +175,42 @@ func TestValidate_MissingRepositories_ReturnsError(t *testing.T) {
 	// ASSERT: Error mentions repositories
 	if err == nil {
 		t.Fatal("Expected validation error for missing repositories, got nil")
+	}
+}
+
+func TestValidate_NegativeNumber_ReturnsError(t *testing.T) {
+	cfg := &Config{
+		Project:      Project{Owner: "rubrical-works", Number: -1},
+		Repositories: []string{"rubrical-works/gh-pm-test"},
+	}
+
+	err := cfg.Validate()
+
+	if err == nil {
+		t.Fatal("Expected validation error for project number -1, got nil")
+	}
+	if !strings.Contains(err.Error(), "project.number") {
+		t.Errorf("Expected error to name project.number, got: %v", err)
+	}
+}
+
+func TestValidate_RepositoryNotOwnerName_ReturnsError(t *testing.T) {
+	for _, repo := range []string{"gh-pm-test", "/gh-pm-test", "rubrical-works/", "a/b/c", "", " rubrical-works/gh-pm-test", "rubrical-works/gh-pm-test\r"} {
+		t.Run(repo, func(t *testing.T) {
+			cfg := &Config{
+				Project:      Project{Owner: "rubrical-works", Number: 13},
+				Repositories: []string{"rubrical-works/gh-pm-test", repo},
+			}
+
+			err := cfg.Validate()
+
+			if err == nil {
+				t.Fatalf("Expected validation error for repository %q, got nil", repo)
+			}
+			if !strings.Contains(err.Error(), "owner/name") {
+				t.Errorf("Expected error to name the owner/name form, got: %v", err)
+			}
+		})
 	}
 }
 
@@ -1050,6 +1087,231 @@ func TestConfig_Save_InvalidPath(t *testing.T) {
 	}
 }
 
+// assertOnlyEntry fails unless dir holds exactly the one entry name, so a
+// temporary file left behind by a failed atomic write is caught.
+func assertOnlyEntry(t *testing.T, dir, name string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("failed to list %s: %v", dir, err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if len(names) != 1 || names[0] != name {
+		t.Errorf("expected only %s in the directory, found %v", name, names)
+	}
+}
+
+func TestConfig_Save_FailureBeforeRename_LeavesPreviousContentAndNoTempFile(t *testing.T) {
+	// ARRANGE: an existing config file and a failpoint that aborts every
+	// atomic write before its rename
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, ConfigFileName)
+	previous := []byte("{\n  \"version\": \"previous\"\n}\n")
+	if err := os.WriteFile(configPath, previous, 0600); err != nil {
+		t.Fatalf("failed to seed config: %v", err)
+	}
+	restore := SetAtomicWriteFailpoint(func(string) error {
+		return fmt.Errorf("forced failure before rename")
+	})
+	defer restore()
+
+	cfg := &Config{Version: "next", Project: Project{Owner: "test", Number: 1}}
+
+	// ACT
+	err := cfg.Save(dir)
+
+	// ASSERT: the error surfaces, the old file is intact, no temp file remains
+	if err == nil {
+		t.Fatal("expected Save to return the forced error, got nil")
+	}
+	got, readErr := os.ReadFile(configPath)
+	if readErr != nil {
+		t.Fatalf("failed to read config after failed save: %v", readErr)
+	}
+	if !bytes.Equal(got, previous) {
+		t.Errorf("config content changed by a failed save:\n got: %q\nwant: %q", got, previous)
+	}
+	assertOnlyEntry(t, dir, ConfigFileName)
+}
+
+func TestWriteFileAtomic_ReplacesExistingContent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "target.json")
+	if err := os.WriteFile(path, []byte("old content that is longer"), 0600); err != nil {
+		t.Fatalf("failed to seed file: %v", err)
+	}
+
+	if err := WriteFileAtomic(path, []byte("new"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic returned error: %v", err)
+	}
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("failed to read file: %v", err)
+	}
+	if string(got) != "new" {
+		t.Errorf("expected content %q, got %q", "new", got)
+	}
+	assertOnlyEntry(t, dir, "target.json")
+}
+
+func TestWriteFileAtomic_KeepsExistingFileMode(t *testing.T) {
+	// os.WriteFile applies perm only when it creates the file; the atomic
+	// write must not tighten or loosen the mode of a file that already exists.
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission bits are not represented on Windows")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "target.json")
+	if err := os.WriteFile(path, []byte("old"), 0644); err != nil {
+		t.Fatalf("failed to seed file: %v", err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatalf("failed to set mode: %v", err)
+	}
+
+	if err := WriteFileAtomic(path, []byte("new"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic returned error: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("failed to stat file: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0644 {
+		t.Errorf("expected existing mode 0644 to be kept, got %o", got)
+	}
+}
+
+func TestWriteFileAtomic_WritesThroughSymlink(t *testing.T) {
+	// os.WriteFile follows a symlink; renaming over the link instead would
+	// replace it with a regular file and leave its target stale.
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.json")
+	link := filepath.Join(dir, "link.json")
+	if err := os.WriteFile(target, []byte("old"), 0600); err != nil {
+		t.Fatalf("failed to seed target: %v", err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+
+	if err := WriteFileAtomic(link, []byte("new"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic returned error: %v", err)
+	}
+
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatalf("failed to lstat link: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Error("expected the symlink to remain a symlink")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("failed to read target: %v", err)
+	}
+	if string(got) != "new" {
+		t.Errorf("expected the link's target to hold %q, got %q", "new", got)
+	}
+}
+
+func TestWriteFileAtomic_DanglingSymlinkCreatesItsTarget(t *testing.T) {
+	// os.WriteFile follows a link whose target does not exist yet and creates
+	// the target; the atomic write must not replace the link instead.
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.json")
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink("real.json", link); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+
+	if err := WriteFileAtomic(link, []byte("new"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic returned error: %v", err)
+	}
+
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatalf("failed to lstat link: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Error("expected the dangling symlink to remain a symlink")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("expected the link's target to be created: %v", err)
+	}
+	if string(got) != "new" {
+		t.Errorf("expected the link's target to hold %q, got %q", "new", got)
+	}
+}
+
+func TestWriteFileAtomic_SymlinkCycleReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.json")
+	b := filepath.Join(dir, "b.json")
+	if err := os.Symlink("b.json", a); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+	if err := os.Symlink("a.json", b); err != nil {
+		t.Fatalf("failed to create second link: %v", err)
+	}
+
+	err := WriteFileAtomic(a, []byte("new"), 0600)
+
+	if err == nil || !strings.Contains(err.Error(), "too many levels of symlinks") {
+		t.Fatalf("expected a symlink-cycle error, got %v", err)
+	}
+	entries, readErr := os.ReadDir(dir)
+	if readErr != nil {
+		t.Fatalf("failed to list %s: %v", dir, readErr)
+	}
+	if len(entries) != 2 {
+		t.Errorf("expected only the two links in the directory, found %d entries", len(entries))
+	}
+}
+
+func TestWriteFileAtomic_ReadOnlyTargetIsRefusedAndKept(t *testing.T) {
+	// os.WriteFile fails on a read-only file. A rename needs only directory
+	// write permission, so without an explicit check the atomic write would
+	// silently replace a file the user made read-only.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "target.json")
+	previous := []byte("read-only content")
+	if err := os.WriteFile(path, previous, 0600); err != nil {
+		t.Fatalf("failed to seed file: %v", err)
+	}
+	if err := os.Chmod(path, 0444); err != nil {
+		t.Fatalf("failed to make file read-only: %v", err)
+	}
+	// Restore write permission so TempDir cleanup can remove it on Windows.
+	t.Cleanup(func() { _ = os.Chmod(path, 0600) })
+	if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+		t.Skip("read-only permission is not enforced for this user (e.g. root)")
+	}
+
+	err := WriteFileAtomic(path, []byte("new"), 0600)
+
+	if err == nil {
+		t.Fatal("expected an error writing a read-only file, got nil")
+	}
+	if !os.IsPermission(err) {
+		t.Errorf("expected a permission error, got %v", err)
+	}
+	got, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("failed to read file: %v", readErr)
+	}
+	if string(got) != string(previous) {
+		t.Errorf("read-only file content changed: got %q, want %q", got, previous)
+	}
+	assertOnlyEntry(t, dir, "target.json")
+}
+
 // ============================================================================
 // AddFieldMetadata Tests
 // ============================================================================
@@ -1180,10 +1442,12 @@ func TestConfig_IsIDPF_WithNone(t *testing.T) {
 	}
 }
 
+// The IsIDPF doc comment states that an empty framework returns false: IsIDPF
+// applies no default (#983).
 func TestConfig_IsIDPF_WithEmpty(t *testing.T) {
 	cfg := &Config{Framework: ""}
 	if cfg.IsIDPF() {
-		t.Error("Expected IsIDPF() to return false for empty string")
+		t.Error("Expected IsIDPF() to return false for empty string, as its doc comment states")
 	}
 }
 
@@ -1205,61 +1469,6 @@ func TestConfig_IsIDPF_WithMixedCase(t *testing.T) {
 	cfg := &Config{Framework: "Idpf"}
 	if !cfg.IsIDPF() {
 		t.Error("Expected IsIDPF() to return true for 'Idpf'")
-	}
-}
-
-// ============================================================================
-// LoadFromDirectoryAndNormalize Tests
-// ============================================================================
-
-func TestLoadFromDirectoryAndNormalize_NormalizesEmptyFramework(t *testing.T) {
-	// ARRANGE: Create temp dir with config without framework
-	testDir := t.TempDir()
-	configPath := filepath.Join(testDir, ConfigFileName)
-	configContent := `{"project":{"owner":"test-owner","number":1},"repositories":["test-owner/test-repo"]}`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("Failed to create config file: %v", err)
-	}
-
-	// ACT: Load and normalize
-	cfg, err := LoadFromDirectoryAndNormalize(testDir)
-
-	// ASSERT: Framework is set to IDPF
-	if err != nil {
-		t.Fatalf("Expected no error, got: %v", err)
-	}
-	if cfg.Framework != "IDPF" {
-		t.Errorf("Expected framework 'IDPF', got '%s'", cfg.Framework)
-	}
-
-	// ASSERT: File was updated
-	loadedCfg, err := Load(configPath)
-	if err != nil {
-		t.Fatalf("Failed to reload config: %v", err)
-	}
-	if loadedCfg.Framework != "IDPF" {
-		t.Errorf("Expected saved framework 'IDPF', got '%s'", loadedCfg.Framework)
-	}
-}
-
-func TestLoadFromDirectoryAndNormalize_PreservesExistingFramework(t *testing.T) {
-	// ARRANGE: Create temp dir with config with framework: none
-	testDir := t.TempDir()
-	configPath := filepath.Join(testDir, ConfigFileName)
-	configContent := `{"project":{"owner":"test-owner","number":1},"repositories":["test-owner/test-repo"],"framework":"none"}`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("Failed to create config file: %v", err)
-	}
-
-	// ACT: Load and normalize
-	cfg, err := LoadFromDirectoryAndNormalize(testDir)
-
-	// ASSERT: Framework is preserved as 'none'
-	if err != nil {
-		t.Fatalf("Expected no error, got: %v", err)
-	}
-	if cfg.Framework != "none" {
-		t.Errorf("Expected framework 'none', got '%s'", cfg.Framework)
 	}
 }
 
@@ -2107,14 +2316,27 @@ type configWriteSite struct {
 	line int
 }
 
+// skipGuardWalkDir reports whether a source-scanning guard walk should skip a
+// directory. Vendored and fixture trees are not ours to police, and a
+// .tmp-wt-* directory is a /work --concurrent member worktree: another
+// checkout of this repository, not new code (#996).
+func skipGuardWalkDir(name string) bool {
+	switch name {
+	case ".git", "vendor", "testdata", "node_modules":
+		return true
+	}
+	return strings.HasPrefix(name, ".tmp-wt-")
+}
+
 // findConfigWriteSites walks the module for non-test Go files containing an
-// os.WriteFile call whose destination is built from ConfigFileName.
+// os.WriteFile or WriteFileAtomic call whose destination is built from
+// ConfigFileName.
 //
 // The destination is identified by looking a few lines above the call for a
 // ConfigFileName reference, which is how all known writers are shaped:
 //
 //	jsonPath := filepath.Join(dir, ConfigFileName)
-//	if err := os.WriteFile(jsonPath, jsonData, 0600); err != nil {
+//	if err := WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
 func findConfigWriteSites(t *testing.T, root string) []configWriteSite {
 	t.Helper()
 	const lookback = 5
@@ -2125,9 +2347,7 @@ func findConfigWriteSites(t *testing.T, root string) []configWriteSite {
 			return err
 		}
 		if info.IsDir() {
-			// Vendored and fixture trees are not ours to police.
-			switch info.Name() {
-			case ".git", "vendor", "testdata", "node_modules":
+			if path != root && skipGuardWalkDir(info.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -2141,7 +2361,10 @@ func findConfigWriteSites(t *testing.T, root string) []configWriteSite {
 		}
 		lines := strings.Split(string(data), "\n")
 		for i, line := range lines {
-			if !strings.Contains(line, "os.WriteFile(") {
+			// Writers go through WriteFileAtomic since #971; a bare
+			// os.WriteFile of the config is still counted so a regression to
+			// the truncating write is caught here too.
+			if !strings.Contains(line, "os.WriteFile(") && !strings.Contains(line, "WriteFileAtomic(") {
 				continue
 			}
 			start := i - lookback
@@ -2242,5 +2465,46 @@ func TestSave_DoesNotWriteYAMLCompanion(t *testing.T) {
 	yamlPath := filepath.Join(testDir, ".gh-pmu.yml")
 	if _, err := os.Stat(yamlPath); !os.IsNotExist(err) {
 		t.Error("Expected .gh-pmu.yml to NOT be created by Save(), but it exists")
+	}
+}
+
+// TestLoad_PriorityP0ToP2Config_Unchanged (#955): a config written before P3
+// existed — priority values p0–p2 only — loads and validates as before. Adding
+// P3 to the defaults introduces no implicit p3 alias and no new requirement.
+func TestLoad_PriorityP0ToP2Config_Unchanged(t *testing.T) {
+	body := `{
+  "project": {"owner": "test", "number": 46},
+  "repositories": ["test/repo"],
+  "defaults": {"priority": "p2", "status": "backlog"},
+  "fields": {
+    "priority": {"field": "Priority", "values": {"p0": "P0", "p1": "P1", "p2": "P2"}},
+    "status": {"field": "Status", "values": {"backlog": "Backlog"}}
+  }
+}`
+	path := filepath.Join(t.TempDir(), ".gh-pmu.json")
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate: %v", err)
+	}
+	if got := cfg.Fields["priority"].Values; len(got) != 3 {
+		t.Errorf("priority values = %v, want exactly p0–p2", got)
+	}
+	for _, alias := range []string{"p0", "p1", "p2"} {
+		if err := cfg.ValidateFieldValue("priority", alias); err != nil {
+			t.Errorf("ValidateFieldValue(priority, %s): %v", alias, err)
+		}
+	}
+	if got := cfg.ResolveFieldValue("priority", cfg.Defaults.Priority); got != "P2" {
+		t.Errorf("default priority resolves to %q, want P2", got)
+	}
+	if err := cfg.ValidateFieldValue("priority", "p3"); err == nil {
+		t.Error("p3 must stay invalid for a config that does not declare it")
 	}
 }

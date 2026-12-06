@@ -1195,8 +1195,7 @@ func printSubIssueList(w io.Writer, subIssues []api.SubIssue, referenceIssue *ap
 }
 
 type subRemoveOptions struct {
-	force bool
-	repo  string
+	repo string
 }
 
 func newSubRemoveCommand() *cobra.Command {
@@ -1216,7 +1215,6 @@ Examples:
   gh pmu sub remove 10 15           # Unlink issue #15 from parent #10
   gh pmu sub remove #10 #15         # Same, with # prefix
   gh pmu sub remove 10 15 16 17     # Unlink multiple sub-issues at once
-  gh pmu sub remove 10 15 --force   # Skip any confirmation prompts
   gh pmu sub remove owner/repo#10 owner/repo#15  # Full references`,
 		Args: cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -1224,7 +1222,6 @@ Examples:
 		},
 	}
 
-	cmd.Flags().BoolVarP(&opts.force, "force", "f", false, "Skip confirmation prompts")
 	cmd.Flags().StringVarP(&opts.repo, "repo", "R", "", "Default repository for issues (owner/repo format)")
 
 	return cmd

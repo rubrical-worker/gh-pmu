@@ -3,9 +3,16 @@ package api
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+
+	ghapi "github.com/cli/go-gh/v2/pkg/api"
+	graphql "github.com/cli/shurcooL-graphql"
 )
 
 // Common errors
@@ -127,7 +134,8 @@ type retryAfterProvider interface {
 //   - Sentinel ErrRateLimited
 //   - HTTP 429 status code (any 429 is a rate limit)
 //   - HTTP 403 with rate-limit messaging (GitHub secondary rate limits)
-//   - Error message containing "rate limit" or "RATE_LIMITED"
+//   - Error message containing "rate limit", "RATE_LIMITED" or
+//     "non-200 OK status code: 429", matched case-insensitively
 //
 // Non-rate-limit 403 errors (e.g., permission denied) are NOT retried.
 func IsRateLimited(err error) bool {
@@ -146,15 +154,33 @@ func IsRateLimited(err error) bool {
 			return true
 		}
 		if code == 403 {
-			msg := strings.ToLower(err.Error())
-			return strings.Contains(msg, "rate limit") || strings.Contains(msg, "rate_limited")
+			return mentionsRateLimit(err.Error())
 		}
 	}
 
-	// Fallback: string-based detection for non-HTTP errors
-	msg := err.Error()
-	return strings.Contains(msg, "rate limit") ||
-		strings.Contains(msg, "RATE_LIMITED")
+	// Fallback: string-based detection for non-HTTP errors. shurcooL-graphql
+	// surfaces a typed-client 429 as "non-200 OK status code: 429 ..." (#961),
+	// and message checks ignore case.
+	return strings.Contains(strings.ToLower(err.Error()), "non-200 ok status code: 429") ||
+		mentionsRateLimit(err.Error())
+}
+
+// rateLimitWordings are the lowercase phrases that mark a message as reporting
+// a rate limit. It is the one list: IsRateLimited and the note rawHTTPError
+// adds when it truncates a body both match through mentionsRateLimit, so a
+// wording added here reaches both (#1038).
+var rateLimitWordings = []string{"rate limit", "rate_limited"}
+
+// mentionsRateLimit reports whether s carries any of rateLimitWordings,
+// ignoring case.
+func mentionsRateLimit(s string) bool {
+	s = strings.ToLower(s)
+	for _, wording := range rateLimitWordings {
+		if strings.Contains(s, wording) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsTransient5xx checks if an error indicates a transient server-side failure
@@ -188,21 +214,203 @@ func IsTransient5xx(err error) bool {
 		strings.Contains(msg, "non-200 OK status code: 504")
 }
 
+// Winsock error numbers. On Windows a refused or reset connection carries these,
+// not Go's invented syscall.ECONNREFUSED / ECONNRESET, so errors.Is against the
+// syscall names alone misses them. Defined as plain Errno values so the checks
+// compile, and are tested, on every platform (#957).
+const (
+	wsaeConnAborted syscall.Errno = 10053
+	wsaeConnReset   syscall.Errno = 10054
+	wsaeTimedOut    syscall.Errno = 10060
+	wsaeConnRefused syscall.Errno = 10061
+)
+
+// netOpTextRe matches the text Go's *net.OpError produces once a client has
+// flattened it into a string: "dial tcp 140.82.114.5:443: ...",
+// "read tcp 10.0.0.1:5000->140.82.114.5:443: ..." or "dial tcp: lookup ...".
+// Group 1 is the operation. Matching that shape rather than a bare phrase such
+// as "connection refused" keeps free text that mentions a phrase from being
+// read as a network failure (#957).
+var netOpTextRe = regexp.MustCompile(`(?:^|[\s:"])(dial|read|write) (?:tcp|udp)[46]?(?: \S+)?: `)
+
+// dnsTextRe matches a flattened *net.DNSError: "lookup api.github.com: no such
+// host" or "lookup api.github.com on 8.8.8.8:53: no such host".
+var dnsTextRe = regexp.MustCompile(`lookup \S+(?: on \S+)?: no such host`)
+
+func isConnRefused(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, wsaeConnRefused)
+}
+
+func isConnReset(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, wsaeConnReset) ||
+		errors.Is(err, wsaeConnAborted)
+}
+
+// isGraphQLResponseError reports whether err is a GraphQL errors[] answer from
+// the server, as shurcooL-graphql or go-gh return it. The server answered, so
+// it is never a network error, whatever its message text says.
+func isGraphQLResponseError(err error) bool {
+	var shurcoolErrs graphql.Errors
+	if errors.As(err, &shurcoolErrs) {
+		return true
+	}
+	var ghErr *ghapi.GraphQLError
+	return errors.As(err, &ghErr)
+}
+
+// IsNetworkError reports whether err is a connection-level failure: a dial
+// timeout, a refused or reset connection, a DNS failure or a body cut short.
+// Such an error carries no HTTP status, because no response arrived. An error
+// that does carry one (4xx, 5xx) is never a network error, and neither is a
+// GraphQL response error (#957).
+//
+// Typed errors are checked first. A plain-text error counts only when its text
+// has the shape of a flattened *net.OpError or *net.DNSError (netOpTextRe,
+// dnsTextRe), never for a phrase found elsewhere in the message.
+func IsNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sc httpStatusCoder
+	if errors.As(err, &sc) {
+		return false
+	}
+	if isGraphQLResponseError(err) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	if isConnRefused(err) || isConnReset(err) || errors.Is(err, wsaeTimedOut) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	msg := err.Error()
+	return netOpTextRe.MatchString(msg) || dnsTextRe.MatchString(msg)
+}
+
+// networkErrorCause returns a short description of a network error's cause for
+// the retry warning, e.g. "dial timeout" or "connection reset" (#957). It
+// assumes IsNetworkError(err) is true.
+func networkErrorCause(err error) string {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "DNS lookup failed"
+	}
+	isTimeout := errors.Is(err, wsaeTimedOut)
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		isTimeout = true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		switch {
+		case isTimeout:
+			return "dial timeout"
+		case isConnRefused(err):
+			return "connection refused"
+		}
+		return "dial failed"
+	}
+	switch {
+	case isConnRefused(err):
+		return "connection refused"
+	case isConnReset(err):
+		return "connection reset"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "connection closed unexpectedly"
+	case isTimeout:
+		return "timeout"
+	}
+	// Plain text: Unix and Windows wordings of the same failures.
+	msg := err.Error()
+	m := netOpTextRe.FindStringSubmatch(msg)
+	isDial := m != nil && m[1] == "dial"
+	switch {
+	case dnsTextRe.MatchString(msg):
+		return "DNS lookup failed"
+	case strings.Contains(msg, "connection refused") || strings.Contains(msg, "actively refused"):
+		return "connection refused"
+	case strings.Contains(msg, "connection reset by peer") || strings.Contains(msg, "forcibly closed by the remote host"):
+		return "connection reset"
+	case isDial && strings.Contains(msg, "i/o timeout"):
+		return "dial timeout"
+	case isDial:
+		return "dial failed"
+	case strings.Contains(msg, "i/o timeout"):
+		return "timeout"
+	}
+	return "connection failed"
+}
+
+// IsDialNetworkError reports whether err is a network failure that provably
+// happened before the request reached the server: a failed dial (timeout,
+// refused) or a DNS lookup failure. A reset, read timeout or truncated body
+// after the request was written is excluded — like a 502/504, the server may
+// already have applied it. Non-idempotent mutations retry only on this
+// (#858, #957).
+func IsDialNetworkError(err error) bool {
+	if !IsNetworkError(err) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return opErr.Op == "dial"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	if isConnRefused(err) {
+		return true
+	}
+	// Plain text: the flattened OpError names its operation; a DNS failure
+	// happens before the dial.
+	msg := err.Error()
+	if m := netOpTextRe.FindStringSubmatch(msg); m != nil && m[1] == "dial" {
+		return true
+	}
+	return dnsTextRe.MatchString(msg)
+}
+
 // IsRetryable returns true if an error should trigger automatic retry. It
-// composes IsRateLimited (429, rate-limited 403) with IsTransient5xx
-// (502/503/504). Callers that need rate-limit-only semantics should keep
-// using IsRateLimited directly.
+// composes IsRateLimited (429, rate-limited 403), IsTransient5xx
+// (502/503/504) and IsNetworkError (connection-level failures, #957).
+// Callers that need rate-limit-only semantics should keep using
+// IsRateLimited directly.
 func IsRetryable(err error) bool {
-	return IsRateLimited(err) || IsTransient5xx(err)
+	return IsRateLimited(err) || IsTransient5xx(err) || IsNetworkError(err)
 }
 
 // GetRetryAfter extracts a Retry-After duration from an error, if available.
-// Returns 0 if no Retry-After information is present.
+// Returns 0 if no Retry-After information is present. A positive number of
+// seconds too large for a time.Duration — or for an int64 — saturates at
+// retryAfterSaturated rather than overflowing or reading as absent (#1041).
 func GetRetryAfter(err error) time.Duration {
 	var rap retryAfterProvider
 	if errors.As(err, &rap) {
 		if s := rap.RetryAfterSeconds(); s != "" {
-			if seconds, parseErr := strconv.Atoi(s); parseErr == nil && seconds > 0 {
+			seconds, parseErr := strconv.ParseInt(s, 10, 64)
+			switch {
+			case errors.Is(parseErr, strconv.ErrRange):
+				// ParseInt clamps an out-of-range value to the nearest bound, so
+				// the sign survives: only a positive one is a wait.
+				if seconds > 0 {
+					return retryAfterSaturated
+				}
+			case parseErr != nil || seconds <= 0:
+			case seconds > int64(retryAfterSaturated/time.Second):
+				return retryAfterSaturated
+			default:
 				return time.Duration(seconds) * time.Second
 			}
 		}
@@ -248,7 +456,8 @@ func IsFieldResolverUnavailable(err error) bool {
 // Detects auth errors via:
 //   - Sentinel ErrNotAuthenticated
 //   - HTTP 401 status code (via httpStatusCoder interface)
-//   - Error message containing "authentication" or "not authenticated" (fallback)
+//   - Error message containing "non-200 OK status code: 401", "authentication"
+//     or "not authenticated" (fallback)
 func IsAuthError(err error) bool {
 	if errors.Is(err, ErrNotAuthenticated) {
 		return true
@@ -263,9 +472,12 @@ func IsAuthError(err error) bool {
 		return sc.HTTPStatusCode() == 401
 	}
 
-	// Fallback: string-based detection for non-HTTP errors
+	// Fallback: string-based detection for non-HTTP errors. A bare "401" is
+	// never matched (an issue number or timestamp can contain it); only the
+	// shurcooL-graphql status prefix for a typed-client 401 counts (#961).
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "authentication") ||
+	return strings.Contains(msg, "non-200 ok status code: 401") ||
+		strings.Contains(msg, "authentication") ||
 		strings.Contains(msg, "not authenticated")
 }
 

@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -111,11 +112,23 @@ type ReopenIssueInput struct {
 	IssueID graphql.ID `json:"issueId"`
 }
 
-// UpdateIssueInput represents the input for updating an issue
+// UpdateIssueInput represents the input for updating an issue.
+//
+// Body and Title are pointers (#1030), as in ProjectV2FieldValue (#857): nil
+// means "not supplied" and is omitted, so a title update leaves the body alone;
+// a non-nil pointer always serializes, so an intentionally empty body is sent
+// as "". As value types with omitempty, an empty body was dropped and the
+// mutation changed nothing while reporting success.
+//
+// Checked: the vendored schema (testdata/graphql/schema.docs.graphql, input
+// UpdateIssueInput) declares `body: String` and `title: String`, both nullable,
+// so "" is a valid value distinct from an omitted member. Not verified in this
+// change: that the server clears the body on "" was not observed (no live
+// mutation was made); that is left to an e2e check.
 type UpdateIssueInput struct {
-	ID    graphql.ID     `json:"id"`
-	Body  graphql.String `json:"body,omitempty"`
-	Title graphql.String `json:"title,omitempty"`
+	ID    graphql.ID      `json:"id"`
+	Body  *graphql.String `json:"body,omitempty"`
+	Title *graphql.String `json:"title,omitempty"`
 }
 
 // AddIssueToProject adds an issue to a GitHub Project V2
@@ -305,29 +318,71 @@ func (c *Client) setNumberField(projectID, itemID, fieldID, value string) error 
 	return nil
 }
 
+// ClearProjectV2ItemFieldValueInput is the input for clearing a project item's
+// field value. It must be a named type: the GraphQL library declares the
+// variable's type from the Go type name, and an anonymous struct has none, which
+// sends "$input:!" (#960).
+type ClearProjectV2ItemFieldValueInput struct {
+	ProjectID graphql.ID `json:"projectId"`
+	ItemID    graphql.ID `json:"itemId"`
+	FieldID   graphql.ID `json:"fieldId"`
+}
+
+// clearItemFieldValue sends ClearProjectV2ItemFieldValue for one project item
+// field. It returns the mutation's error unwrapped; callers add their context.
+func (c *Client) clearItemFieldValue(projectID, itemID, fieldID string) error {
+	var mutation struct {
+		ClearProjectV2ItemFieldValue struct {
+			ClientMutationID string `graphql:"clientMutationId"`
+		} `graphql:"clearProjectV2ItemFieldValue(input: $input)"`
+	}
+
+	input := ClearProjectV2ItemFieldValueInput{
+		ProjectID: graphql.ID(projectID),
+		ItemID:    graphql.ID(itemID),
+		FieldID:   graphql.ID(fieldID),
+	}
+
+	return c.gql.Mutate("ClearProjectV2ItemFieldValue", &mutation, map[string]interface{}{
+		"input": input,
+	})
+}
+
+// ClearProjectItemField unsets a field on a project item using pre-fetched
+// project fields (#995). It works for any ordinary project field type. A
+// field the project shows from an organization issue field (#932) is written
+// through the issue, not the project item, so ClearProjectV2ItemFieldValue
+// cannot clear it: such a field is refused, and nothing is sent. Cached field
+// metadata never drives a mutation (#917).
+func (c *Client) ClearProjectItemField(projectID, itemID, fieldName string, fields []ProjectField) error {
+	var field *ProjectField
+	for i := range fields {
+		if fields[i].Name == fieldName {
+			field = &fields[i]
+			break
+		}
+	}
+	if field == nil {
+		return fmt.Errorf("field %q not found in project", fieldName)
+	}
+
+	if field.IssueField != nil {
+		return fmt.Errorf("cannot clear field %q: it shows organization issue field %s, which is written through the issue rather than the project item", field.Name, field.IssueField.ID)
+	}
+	if field.FromCache {
+		return fmt.Errorf("cannot clear field %q: its ID came from cached .gh-pmu.json metadata because the live field query was unavailable; cached metadata cannot drive a write — retry when GitHub is reachable", field.Name)
+	}
+
+	if err := c.clearItemFieldValue(projectID, itemID, field.ID); err != nil {
+		return fmt.Errorf("failed to clear field %q: %w", field.Name, err)
+	}
+	return nil
+}
+
 func (c *Client) setDateField(projectID, itemID, fieldID, value string) error {
 	// Handle empty value to clear the date field
 	if value == "" {
-		var mutation struct {
-			ClearProjectV2ItemFieldValue struct {
-				ClientMutationID string `graphql:"clientMutationId"`
-			} `graphql:"clearProjectV2ItemFieldValue(input: $input)"`
-		}
-
-		input := struct {
-			ProjectID graphql.ID `json:"projectId"`
-			ItemID    graphql.ID `json:"itemId"`
-			FieldID   graphql.ID `json:"fieldId"`
-		}{
-			ProjectID: graphql.ID(projectID),
-			ItemID:    graphql.ID(itemID),
-			FieldID:   graphql.ID(fieldID),
-		}
-
-		err := c.gql.Mutate("ClearProjectV2ItemFieldValue", &mutation, map[string]interface{}{
-			"input": input,
-		})
-		if err != nil {
+		if err := c.clearItemFieldValue(projectID, itemID, fieldID); err != nil {
 			return fmt.Errorf("failed to clear date field: %w", err)
 		}
 		return nil
@@ -524,7 +579,9 @@ func (c *Client) CreateProjectField(projectID, name, dataType string, singleSele
 		var options []ProjectV2SingleSelectFieldOptionInput
 		for _, opt := range singleSelectOptions {
 			options = append(options, ProjectV2SingleSelectFieldOptionInput{
-				Name: graphql.String(opt),
+				Name:        graphql.String(opt),
+				Color:       graphql.String(defaultSingleSelectOptionColor),
+				Description: graphql.String(""),
 			})
 		}
 		input.SingleSelectOptions = &options
@@ -571,11 +628,17 @@ type CreateProjectV2FieldInput struct {
 	SingleSelectOptions *[]ProjectV2SingleSelectFieldOptionInput `json:"singleSelectOptions,omitempty"`
 }
 
-// ProjectV2SingleSelectFieldOptionInput represents an option for a single select field
+// defaultSingleSelectOptionColor is the color CreateProjectField gives each
+// option it creates: the schema requires one, and callers supply only names.
+const defaultSingleSelectOptionColor = "GRAY"
+
+// ProjectV2SingleSelectFieldOptionInput represents an option for a single select field.
+// Color and Description have no omitempty: both are non-null in the schema, so
+// an empty description must be sent as "" rather than dropped (#989).
 type ProjectV2SingleSelectFieldOptionInput struct {
 	Name        graphql.String `json:"name"`
-	Color       graphql.String `json:"color,omitempty"`
-	Description graphql.String `json:"description,omitempty"`
+	Color       graphql.String `json:"color"`
+	Description graphql.String `json:"description"`
 }
 
 // FieldOptionUpdate is one option in the full list sent to
@@ -758,9 +821,15 @@ func (c *Client) GetOwnerID(owner string) (string, error) {
 		"login": graphql.String(owner),
 	}
 
-	err := c.gql.Query("GetOrganizationID", &orgQuery, variables)
-	if err == nil && orgQuery.Organization.ID != "" {
+	orgErr := c.gql.Query("GetOrganizationID", &orgQuery, variables)
+	if orgErr == nil && orgQuery.Organization.ID != "" {
 		return orgQuery.Organization.ID, nil
+	}
+	// A network or other retryable failure never got an answer about the
+	// owner, so the user lookup would only replace the real cause with a
+	// misleading "Could not resolve to a User" (#957).
+	if orgErr != nil && IsRetryable(orgErr) {
+		return "", fmt.Errorf("failed to get owner ID for %s: %w", owner, orgErr)
 	}
 
 	// Fall back to user
@@ -770,12 +839,18 @@ func (c *Client) GetOwnerID(owner string) (string, error) {
 		} `graphql:"user(login: $login)"`
 	}
 
-	err = c.gql.Query("GetUserID", &userQuery, variables)
-	if err != nil {
-		return "", fmt.Errorf("failed to get owner ID for %s: %w", owner, err)
+	// If both lookups fail, both errors are preserved (errors.Join) so an org
+	// failure such as a 401 is not hidden behind the user lookup's
+	// "Could not resolve to a User" (#977).
+	userErr := c.gql.Query("GetUserID", &userQuery, variables)
+	if userErr != nil {
+		return "", fmt.Errorf("failed to get owner ID for %s: %w", owner, errors.Join(orgErr, userErr))
 	}
 
 	if userQuery.User.ID == "" {
+		if orgErr != nil {
+			return "", fmt.Errorf("owner not found: %s: %w", owner, orgErr)
+		}
 		return "", fmt.Errorf("owner not found: %s", owner)
 	}
 
@@ -944,18 +1019,30 @@ func (c *Client) getLabelIDs(owner, repo string, labelNames []string) (map[strin
 		return nil, err
 	}
 
-	// Build a GraphQL query with aliases for each label
-	// Example: query { repository(owner:"o", name:"r") { l0: label(name:"bug") { id } l1: label(name:"help") { id } } }
+	// Build a GraphQL query with an alias per label. Every name is a declared
+	// variable, never interpolated into the query text (#968), e.g.:
+	// query GetLabelIDs($owner: String!, $repo: String!, $l0: String!) {
+	//   repository(owner: $owner, name: $repo) { l0: label(name: $l0) { id } } }
+	varDecls := []string{"$owner: String!", "$repo: String!"}
+	variables := map[string]interface{}{"owner": owner, "repo": repo}
 	var queryParts []string
 	for i, name := range labelNames {
-		queryParts = append(queryParts, fmt.Sprintf(`l%d: label(name: %q) { id }`, i, name))
+		alias := fmt.Sprintf("l%d", i)
+		varDecls = append(varDecls, fmt.Sprintf("$%s: String!", alias))
+		variables[alias] = name
+		queryParts = append(queryParts, fmt.Sprintf(`%s: label(name: $%s) { id }`, alias, alias))
 	}
 
-	query := fmt.Sprintf(`query { repository(owner: %q, name: %q) { %s } }`,
-		owner, repo, strings.Join(queryParts, " "))
+	query := fmt.Sprintf(`query GetLabelIDs(%s) { repository(owner: $owner, name: $repo) { %s } }`,
+		strings.Join(varDecls, ", "), strings.Join(queryParts, " "))
+
+	body, err := json.Marshal(map[string]interface{}{"query": query, "variables": variables})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal batch label query: %w", err)
+	}
 
 	// Execute via go-gh HTTP client
-	output, err := c.doRawGraphQL(query, nil)
+	output, err := c.doRawGraphQLBody(body, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute batch label query: %w", err)
 	}
@@ -967,10 +1054,18 @@ func (c *Client) getLabelIDs(owner, repo string, labelNames []string) (map[strin
 				ID string `json:"id"`
 			} `json:"repository"`
 		} `json:"data"`
+		Errors []rawGraphQLError `json:"errors"`
 	}
 
 	if err := json.Unmarshal(output, &response); err != nil {
 		return nil, fmt.Errorf("failed to parse batch label response: %w", err)
+	}
+	// The raw transport fails only on non-200, so a rate limit or a bad token
+	// arrives as HTTP 200 with an errors array. Any error fails the lookup,
+	// alias-scoped ones included: read as "label absent", it would make
+	// resolveLabelIDs reject a custom label or re-create an existing one (#968).
+	if len(response.Errors) > 0 {
+		return nil, fmt.Errorf("batch label query returned GraphQL errors: %s", response.Errors[0].Message)
 	}
 
 	// Build result map
@@ -1096,7 +1191,8 @@ func (c *Client) getUserID(login string) (string, error) {
 	return query.User.ID, nil
 }
 
-// getMilestoneID gets a milestone ID from the repository
+// getMilestoneID gets an open milestone's ID from the repository, matching by
+// title or number. It pages through every open milestone (#969).
 func (c *Client) getMilestoneID(owner, repo, milestone string) (string, error) {
 	var query struct {
 		Repository struct {
@@ -1106,28 +1202,57 @@ func (c *Client) getMilestoneID(owner, repo, milestone string) (string, error) {
 					Title  string
 					Number int
 				}
-			} `graphql:"milestones(first: 100, states: OPEN)"`
+				PageInfo struct {
+					HasNextPage bool
+					EndCursor   string
+				}
+			} `graphql:"milestones(first: 100, after: $cursor, states: OPEN)"`
 		} `graphql:"repository(owner: $owner, name: $repo)"`
 	}
 
 	variables := map[string]interface{}{
-		"owner": graphql.String(owner),
-		"repo":  graphql.String(repo),
+		"owner":  graphql.String(owner),
+		"repo":   graphql.String(repo),
+		"cursor": (*graphql.String)(nil),
 	}
 
-	err := c.gql.Query("GetMilestones", &query, variables)
-	if err != nil {
-		return "", fmt.Errorf("failed to get milestones: %w", err)
-	}
-
-	// Try to match by title or number
-	for _, m := range query.Repository.Milestones.Nodes {
-		if m.Title == milestone || fmt.Sprintf("%d", m.Number) == milestone {
-			return m.ID, nil
+	var cursor *string
+	for {
+		err := c.gql.Query("GetMilestones", &query, variables)
+		if err != nil {
+			return "", fmt.Errorf("failed to get milestones: %w", err)
 		}
+
+		// Try to match by title or number
+		for _, m := range query.Repository.Milestones.Nodes {
+			if m.Title == milestone || fmt.Sprintf("%d", m.Number) == milestone {
+				return m.ID, nil
+			}
+		}
+
+		page := query.Repository.Milestones.PageInfo
+		if !page.HasNextPage {
+			break
+		}
+		next, err := nextCursor(cursor, page.EndCursor)
+		if err != nil {
+			return "", fmt.Errorf("failed to get milestones: %w", err)
+		}
+		cursor = next
+		variables["cursor"] = graphql.String(*next)
 	}
 
-	return "", fmt.Errorf("milestone %q not found", milestone)
+	return "", &milestoneNotFoundError{milestone: milestone}
+}
+
+// milestoneNotFoundError marks a getMilestoneID miss, so a caller can tell it
+// apart from a failed lookup (#969).
+type milestoneNotFoundError struct {
+	milestone string
+}
+
+func (e *milestoneNotFoundError) Error() string {
+	return fmt.Sprintf("milestone %q not found", e.milestone)
 }
 
 // CreateIssueWithOptions creates an issue with extended options
@@ -1163,9 +1288,19 @@ func (c *Client) CreateIssueWithOptions(owner, repo, title, body string, labels,
 	var milestoneID *graphql.ID
 	if milestone != "" {
 		mID, err := c.getMilestoneID(owner, repo, milestone)
-		if err != nil {
-			// Non-fatal, just warn
-			fmt.Printf("Warning: milestone %q not found\n", milestone)
+		var notFound *milestoneNotFoundError
+		if errors.As(err, &notFound) {
+			// A missing milestone is non-fatal: warn on the warning writer, never
+			// stdout, which carries create's own output that scripts capture (#969).
+			w := c.warnOut
+			if w == nil {
+				w = os.Stderr
+			}
+			fmt.Fprintf(w, "Warning: milestone %q not found\n", milestone)
+		} else if err != nil {
+			// Any other failure (auth, rate limit, network) is not "not found".
+			// This runs before the createIssue mutation, so returning creates nothing.
+			return nil, err
 		} else {
 			gqlID := graphql.ID(mID)
 			milestoneID = &gqlID
@@ -1284,7 +1419,8 @@ func (c *Client) ReopenIssue(issueID string) error {
 	return nil
 }
 
-// UpdateIssueBody updates the body of an issue
+// UpdateIssueBody updates the body of an issue. An empty body is sent as ""
+// (a request to clear it; see UpdateIssueInput for what was checked).
 func (c *Client) UpdateIssueBody(issueID, body string) error {
 
 	var mutation struct {
@@ -1295,9 +1431,10 @@ func (c *Client) UpdateIssueBody(issueID, body string) error {
 		} `graphql:"updateIssue(input: $input)"`
 	}
 
+	bodyValue := graphql.String(body)
 	input := UpdateIssueInput{
 		ID:   graphql.ID(issueID),
-		Body: graphql.String(body),
+		Body: &bodyValue,
 	}
 
 	variables := map[string]interface{}{
@@ -1323,9 +1460,10 @@ func (c *Client) UpdateIssueTitle(issueID, title string) error {
 		} `graphql:"updateIssue(input: $input)"`
 	}
 
+	titleValue := graphql.String(title)
 	input := UpdateIssueInput{
 		ID:    graphql.ID(issueID),
-		Title: graphql.String(title),
+		Title: &titleValue,
 	}
 
 	variables := map[string]interface{}{
@@ -1395,8 +1533,11 @@ func (c *Client) GetProjectItemID(projectID, issueID string) (string, error) {
 		if !query.Node.ProjectV2.Items.PageInfo.HasNextPage {
 			break
 		}
-		next := graphql.String(query.Node.ProjectV2.Items.PageInfo.EndCursor)
-		cursor = &next
+		next, err := nextGraphQLCursor(cursor, query.Node.ProjectV2.Items.PageInfo.EndCursor)
+		if err != nil {
+			return "", fmt.Errorf("failed to get project items: %w", err)
+		}
+		cursor = next
 	}
 
 	return "", fmt.Errorf("issue not found in project")
@@ -1416,7 +1557,11 @@ func (c *Client) GetProjectItemFieldValue(projectID, itemID, fieldName string) (
 		if !pi.HasNextPage {
 			return "", false, nil
 		}
-		cursor = &pi.EndCursor
+		next, err := nextCursor(cursor, pi.EndCursor)
+		if err != nil {
+			return "", false, err
+		}
+		cursor = next
 	}
 }
 
@@ -1511,19 +1656,11 @@ func validateGitRef(name string) error {
 	if strings.HasPrefix(name, "--") {
 		return fmt.Errorf("git ref name cannot start with '--': %s", name)
 	}
+	if strings.HasPrefix(name, "-") {
+		return fmt.Errorf("git ref name cannot start with '-': %s", name)
+	}
 	if !validGitRef.MatchString(name) {
 		return fmt.Errorf("git ref name contains invalid characters: %s", name)
-	}
-	return nil
-}
-
-// GitAdd stages files to git
-func (c *Client) GitAdd(paths ...string) error {
-	args := append([]string{"add"}, paths...)
-	cmd := exec.Command("git", args...)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("git add failed: %s", strings.TrimSpace(string(output)))
 	}
 	return nil
 }
@@ -1537,22 +1674,6 @@ func (c *Client) GitTag(tag, message string) error {
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("git tag failed: %s", strings.TrimSpace(string(output)))
-	}
-	return nil
-}
-
-// GitCommit creates a git commit with the given message in the given working
-// directory. When dir is empty the command runs in the process's current
-// directory (the historical behavior). Passing an explicit dir lets callers and
-// tests target a specific repository without mutating the process cwd.
-func (c *Client) GitCommit(dir, message string) error {
-	cmd := exec.Command("git", "commit", "-m", message)
-	if dir != "" {
-		cmd.Dir = dir
-	}
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("git commit failed: %s", strings.TrimSpace(string(output)))
 	}
 	return nil
 }
@@ -1746,7 +1867,10 @@ type DeleteLabelInput struct {
 	ID graphql.ID `json:"id"`
 }
 
-// UpdateLabel updates a label's properties in a repository
+// UpdateLabel updates a label's properties in a repository. newDescription is
+// the description the label should end up with: an empty string is sent as ""
+// (a request to clear it; see UpdateLabelInput for what was checked). An empty
+// newName or newColor is omitted from the input.
 func (c *Client) UpdateLabel(owner, repo, labelName, newName, newColor, newDescription string) error {
 	if newName != "" {
 		if err := validateLabelName(newName); err != nil {
@@ -1788,12 +1912,24 @@ func (c *Client) UpdateLabel(owner, repo, labelName, newName, newColor, newDescr
 	return nil
 }
 
-// UpdateLabelInput represents the input for updating a label
+// UpdateLabelInput represents the input for updating a label.
+//
+// Description deliberately has no omitempty (#1030): UpdateLabel's callers
+// always pass the description the label should end up with, so an empty one is
+// a request to clear it and must reach the wire as "". With omitempty it was
+// dropped from the input. Name and Color keep omitempty: an empty value for
+// either is never a valid label, so it means "not supplied".
+//
+// Checked: the vendored schema (testdata/graphql/schema.docs.graphql, input
+// UpdateLabelInput) declares `description: String`, nullable, so "" is a valid
+// value distinct from an omitted member. Not verified in this change: that the
+// server clears the description on "" was not observed (no live mutation was
+// made); that is left to an e2e check.
 type UpdateLabelInput struct {
 	ID          graphql.ID     `json:"id"`
 	Name        graphql.String `json:"name,omitempty"`
 	Color       graphql.String `json:"color,omitempty"`
-	Description graphql.String `json:"description,omitempty"`
+	Description graphql.String `json:"description"`
 }
 
 // FieldUpdate represents a single field update for batch operations
@@ -1813,6 +1949,11 @@ type BatchUpdateResult struct {
 	FieldName string
 	Success   bool
 	Error     string
+	// BatchFailed is set when the whole aliased mutation this update rode in
+	// failed (transport error, error status, undecodable body), so Error is the
+	// batch's error rather than one about this update. A caller reports it once
+	// for the batch instead of repeating it per issue (#956).
+	BatchFailed bool
 }
 
 // BatchUpdateProjectItemFields executes multiple field updates in a single GraphQL mutation.
@@ -1926,13 +2067,14 @@ func (c *Client) BatchUpdateProjectItemFields(projectID string, updates []FieldU
 
 		batchResults, err := c.executeBatchMutation(projectID, batch)
 		if err != nil {
-			// If batch fails entirely, mark all as failed
+			// If batch fails entirely, mark all as failed with the batch's error
 			for _, update := range batch {
 				results = append(results, BatchUpdateResult{
-					ItemID:    update.ItemID,
-					FieldName: update.FieldName,
-					Success:   false,
-					Error:     err.Error(),
+					ItemID:      update.ItemID,
+					FieldName:   update.FieldName,
+					Success:     false,
+					Error:       err.Error(),
+					BatchFailed: true,
 				})
 			}
 			continue
@@ -1955,6 +2097,8 @@ func (c *Client) BatchUpdateProjectItemFields(projectID string, updates []FieldU
 
 // buildBatchMutationRequest constructs the GraphQL mutation and JSON request body
 // for batch field updates. Returns the mutation query string and marshaled JSON body.
+// An empty DATE value is sent as a clearProjectV2ItemFieldValue alias rather than
+// an update carrying an empty date (#967).
 // This function is extracted for testability.
 func buildBatchMutationRequest(projectID string, updates []FieldUpdate) (mutation string, requestBody string, err error) {
 	if len(updates) == 0 {
@@ -1963,11 +2107,27 @@ func buildBatchMutationRequest(projectID string, updates []FieldUpdate) (mutatio
 
 	// Build mutation with aliases
 	var mutationParts []string
+	var varDecls []string
 	variablesMap := make(map[string]interface{})
 
 	for i, update := range updates {
 		alias := fmt.Sprintf("u%d", i)
 		varName := fmt.Sprintf("input%d", i)
+
+		// An empty DATE value clears the field: updateProjectV2ItemFieldValue
+		// cannot take an empty date, so it rides a clear alias instead (#967).
+		if update.dataType == "DATE" && update.Value == "" {
+			mutationParts = append(mutationParts, fmt.Sprintf(
+				`%s: clearProjectV2ItemFieldValue(input: $%s) { projectV2Item { id } }`,
+				alias, varName))
+			varDecls = append(varDecls, fmt.Sprintf("$%s: ClearProjectV2ItemFieldValueInput!", varName))
+			variablesMap[varName] = map[string]interface{}{
+				"projectId": projectID,
+				"itemId":    update.ItemID,
+				"fieldId":   update.fieldID,
+			}
+			continue
+		}
 
 		// Build the value object based on field type
 		var valueObj map[string]interface{}
@@ -1990,6 +2150,7 @@ func buildBatchMutationRequest(projectID string, updates []FieldUpdate) (mutatio
 		mutationParts = append(mutationParts, fmt.Sprintf(
 			`%s: updateProjectV2ItemFieldValue(input: $%s) { projectV2Item { id } }`,
 			alias, varName))
+		varDecls = append(varDecls, fmt.Sprintf("$%s: UpdateProjectV2ItemFieldValueInput!", varName))
 
 		// Build input variable using proper Go map (json.Marshal will escape properly)
 		variablesMap[varName] = map[string]interface{}{
@@ -1998,12 +2159,6 @@ func buildBatchMutationRequest(projectID string, updates []FieldUpdate) (mutatio
 			"fieldId":   update.fieldID,
 			"value":     valueObj,
 		}
-	}
-
-	// Build variable declarations for the mutation signature
-	var varDecls []string
-	for i := range updates {
-		varDecls = append(varDecls, fmt.Sprintf("$input%d: UpdateProjectV2ItemFieldValueInput!", i))
 	}
 
 	mutation = fmt.Sprintf(`mutation BatchUpdate(%s) { %s }`,
@@ -2044,18 +2199,34 @@ func (c *Client) executeBatchMutation(projectID string, updates []FieldUpdate) (
 	return parseBatchMutationResponse(output, updates)
 }
 
+// batchGraphQLError is one entry of a batched mutation response's errors array.
+type batchGraphQLError struct {
+	Message string `json:"message"`
+	// Path segments may be strings (alias names) or integers (list indices);
+	// decode as []interface{} so a numeric segment does not abort the whole
+	// response unmarshal (#861).
+	Path []interface{} `json:"path"`
+}
+
+// requestLevelError returns the first error with no path — one that concerns
+// the whole request rather than a single alias. An alias that returned no data
+// and has no error of its own is explained by such an error, never by a sibling
+// alias's path-scoped one (#949).
+func requestLevelError(errs []batchGraphQLError) (string, bool) {
+	for _, e := range errs {
+		if len(e.Path) == 0 {
+			return e.Message, true
+		}
+	}
+	return "", false
+}
+
 // parseBatchMutationResponse decodes a batch mutation response into per-update
 // results. Extracted for testability, mirroring parseIssuesBatchResponse.
 func parseBatchMutationResponse(output []byte, updates []FieldUpdate) ([]BatchUpdateResult, error) {
 	var response struct {
 		Data   map[string]json.RawMessage `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-			// Path segments may be strings (alias names) or integers (list
-			// indices); decode as []interface{} so a numeric segment does not
-			// abort the whole response unmarshal (#861).
-			Path []interface{} `json:"path"`
-		} `json:"errors"`
+		Errors []batchGraphQLError        `json:"errors"`
 	}
 
 	if err := json.Unmarshal(output, &response); err != nil {
@@ -2069,27 +2240,32 @@ func parseBatchMutationResponse(output []byte, updates []FieldUpdate) ([]BatchUp
 		result := BatchUpdateResult{
 			ItemID:    update.ItemID,
 			FieldName: update.FieldName,
-			Success:   true,
 		}
 
 		// Check if this specific update failed. The leading path segment is the
 		// alias (a string); non-string segments never match an alias.
+		aliasErr := false
 		for _, graphErr := range response.Errors {
 			if len(graphErr.Path) > 0 {
 				if seg, ok := graphErr.Path[0].(string); ok && seg == alias {
-					result.Success = false
+					aliasErr = true
 					result.Error = graphErr.Message
 					break
 				}
 			}
 		}
 
-		// Check if we got a response for this alias
-		if _, ok := response.Data[alias]; !ok && result.Success {
-			// No data and no specific error - might have failed silently
-			if len(response.Errors) > 0 {
-				result.Success = false
-				result.Error = response.Errors[0].Message
+		// Success requires a non-null value under this alias and no
+		// alias-scoped error. A missing or JSON-null alias is a failure even
+		// when the response carries no errors (#966).
+		if !aliasErr {
+			raw, ok := response.Data[alias]
+			if ok && len(raw) > 0 && string(raw) != "null" {
+				result.Success = true
+			} else if msg, ok := requestLevelError(response.Errors); ok {
+				result.Error = msg
+			} else {
+				result.Error = "no result returned for update"
 			}
 		}
 
@@ -2125,6 +2301,11 @@ func (c *Client) BatchAddIssuesToProject(projectID string, issueIDs []string) ([
 	if projectID == "" {
 		return nil, fmt.Errorf("project ID is required")
 	}
+	// Validate every ID before the first chunk is sent, so an invalid ID in a
+	// later chunk cannot leave earlier chunks applied (#976).
+	if err := validateNodeIDs("issueIDs", issueIDs); err != nil {
+		return nil, err
+	}
 
 	for start := 0; start < len(issueIDs); start += batchAddChunkSize {
 		end := start + batchAddChunkSize
@@ -2153,7 +2334,7 @@ func (c *Client) executeBatchAdd(projectID string, issueIDs []string) ([]BatchAd
 		return nil, err
 	}
 
-	output, err := c.doRawGraphQLBody([]byte(requestBody), nil)
+	output, err := c.doRawGraphQLBodyNonIdempotent([]byte(requestBody), nil)
 	if err != nil {
 		return nil, fmt.Errorf("batch add failed: %w", err)
 	}
@@ -2201,6 +2382,17 @@ func buildBatchAddRequest(projectID string, issueIDs []string) (mutation string,
 	return mutation, string(bodyBytes), nil
 }
 
+// validateNodeIDs validates every ID, naming a failure by its index in ids
+// under name (e.g. "childIDs[50]").
+func validateNodeIDs(name string, ids []string) error {
+	for i, id := range ids {
+		if err := validateNodeID(id); err != nil {
+			return fmt.Errorf("%s[%d]: %w", name, i, err)
+		}
+	}
+	return nil
+}
+
 // parseBatchAddResponse decodes a batch add response into one result per issue.
 // An issue succeeds only when its alias returned an item ID — without one the
 // caller has nothing to set fields on.
@@ -2211,11 +2403,7 @@ func parseBatchAddResponse(output []byte, issueIDs []string) ([]BatchAddResult, 
 				ID string `json:"id"`
 			} `json:"item"`
 		} `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-			// Segments may be strings (aliases) or integers (list indices) (#861).
-			Path []interface{} `json:"path"`
-		} `json:"errors"`
+		Errors []batchGraphQLError `json:"errors"`
 	}
 
 	if err := json.Unmarshal(output, &response); err != nil {
@@ -2240,8 +2428,8 @@ func parseBatchAddResponse(output []byte, issueIDs []string) ([]BatchAddResult, 
 			if node := response.Data[alias]; node != nil && node.Item.ID != "" {
 				result.ItemID = node.Item.ID
 				result.Success = true
-			} else if len(response.Errors) > 0 {
-				result.Error = response.Errors[0].Message
+			} else if msg, ok := requestLevelError(response.Errors); ok {
+				result.Error = msg
 			} else {
 				result.Error = "no project item returned"
 			}
@@ -2277,6 +2465,14 @@ func (c *Client) BatchAddSubIssues(parentID string, childIDs []string) ([]BatchS
 	if len(childIDs) == 0 {
 		return results, nil
 	}
+	// Validate every ID before the first chunk is sent, so no error return can
+	// discard the results of chunks already applied (#976).
+	if err := validateNodeID(parentID); err != nil {
+		return nil, fmt.Errorf("parentID: %w", err)
+	}
+	if err := validateNodeIDs("childIDs", childIDs); err != nil {
+		return nil, err
+	}
 
 	for start := 0; start < len(childIDs); start += batchSubIssueChunkSize {
 		end := start + batchSubIssueChunkSize
@@ -2287,9 +2483,14 @@ func (c *Client) BatchAddSubIssues(parentID string, childIDs []string) ([]BatchS
 
 		_, requestBody, err := buildBatchAddSubIssuesRequest(parentID, chunk)
 		if err != nil {
-			return nil, err
+			// Unreachable for validated IDs; reported per child so the results
+			// of chunks already sent are never discarded.
+			for _, id := range chunk {
+				results = append(results, BatchSubIssueResult{ChildID: id, Error: err.Error()})
+			}
+			continue
 		}
-		output, err := c.doRawGraphQLBody([]byte(requestBody), nil)
+		output, err := c.doRawGraphQLBodyNonIdempotent([]byte(requestBody), nil)
 		if err != nil {
 			for _, id := range chunk {
 				results = append(results, BatchSubIssueResult{ChildID: id, Error: fmt.Sprintf("batch add sub-issues failed: %v", err)})
@@ -2361,11 +2562,7 @@ func parseBatchAddSubIssuesResponse(output []byte, childIDs []string) ([]BatchSu
 				ID string `json:"id"`
 			} `json:"subIssue"`
 		} `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-			// Segments may be strings (aliases) or integers (list indices) (#861).
-			Path []interface{} `json:"path"`
-		} `json:"errors"`
+		Errors []batchGraphQLError `json:"errors"`
 	}
 
 	if err := json.Unmarshal(output, &response); err != nil {
@@ -2389,8 +2586,8 @@ func parseBatchAddSubIssuesResponse(output []byte, childIDs []string) ([]BatchSu
 		if result.Error == "" {
 			if node := response.Data[alias]; node != nil && node.SubIssue.ID != "" {
 				result.Success = true
-			} else if len(response.Errors) > 0 {
-				result.Error = response.Errors[0].Message
+			} else if msg, ok := requestLevelError(response.Errors); ok {
+				result.Error = msg
 			} else {
 				result.Error = "no sub-issue returned"
 			}

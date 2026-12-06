@@ -20,6 +20,49 @@ type configVerifyOptions struct {
 	dir         string
 	remote      bool
 	resolveView bool
+	fix         bool
+	json        bool
+}
+
+// configVerifyJSON is the object `config verify --json` writes to stdout, the
+// contract idpf-praxis-dev consumes (#958). Fixed and Skipped are present —
+// as arrays, possibly empty — only under --fix; Advisories is always an array.
+type configVerifyJSON struct {
+	Drifted       bool                    `json:"drifted"`
+	CriticalDrift bool                    `json:"criticalDrift"`
+	Strict        bool                    `json:"strict"`
+	Advisories    []defaultOptionAdvisory `json:"advisories"`
+	Fixed         *[]configFixChange      `json:"fixed,omitempty"`
+	Skipped       *[]configFixSkip        `json:"skipped,omitempty"`
+}
+
+// writeConfigVerifyJSON writes the --json report as one indented object.
+func writeConfigVerifyJSON(w io.Writer, drifted, criticalDrift, strict bool, advisories []defaultOptionAdvisory, fix *configFixReport) error {
+	report := configVerifyJSON{
+		Drifted:       drifted,
+		CriticalDrift: criticalDrift,
+		Strict:        strict,
+		Advisories:    advisories,
+	}
+	if report.Advisories == nil {
+		report.Advisories = []defaultOptionAdvisory{}
+	}
+	if fix != nil {
+		fixed, skipped := fix.Fixed, fix.Skipped
+		if fixed == nil {
+			fixed = []configFixChange{}
+		}
+		if skipped == nil {
+			skipped = []configFixSkip{}
+		}
+		report.Fixed, report.Skipped = &fixed, &skipped
+	}
+	data, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to encode the verify report: %w", err)
+	}
+	_, err = fmt.Fprintf(w, "%s\n", data)
+	return err
 }
 
 func newConfigCommand() *cobra.Command {
@@ -47,9 +90,24 @@ and reports any differences. Optionally compares against origin/main.
 In strict mode (configIntegrity: "strict" in .gh-pmu.json), returns
 a non-zero exit code when drift is detected.
 
-Verification is read-only. Pass --resolve-view to additionally resolve
-the Backlog board view number from the API and write it to project.view;
-that is the one mode in which this command modifies the config.`,
+Verification is read-only and offline unless asked otherwise. It reports
+default field options (such as Priority P3) missing from .gh-pmu.json as an
+advisory that never changes the exit code.
+
+Two flags write, and only when given:
+
+  --resolve-view  resolves the Backlog board view number from the API and
+                  writes it to project.view.
+  --fix           adds missing default field options to the project board
+                  (add-only: existing options keep their IDs, so items keep
+                  their values), then writes the new aliases and refreshed
+                  field metadata to .gh-pmu.json. An API failure exits
+                  non-zero. Both run before the comparison, so the rewritten
+                  file shows as drift until it is committed.
+
+--json writes one JSON object to stdout — drifted, criticalDrift, strict and
+advisories[], plus fixed[] and skipped[] under --fix — and moves the human
+report to stderr. Exit codes are the same as without it.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runConfigVerify(cmd, opts)
 		},
@@ -58,6 +116,8 @@ that is the one mode in which this command modifies the config.`,
 	cmd.Flags().StringVar(&opts.dir, "dir", "", "Directory to search for config (default: current directory)")
 	cmd.Flags().BoolVar(&opts.remote, "remote", false, "Also compare against origin/main")
 	cmd.Flags().BoolVar(&opts.resolveView, "resolve-view", false, "Re-resolve project.view even when it is already set")
+	cmd.Flags().BoolVar(&opts.fix, "fix", false, "Add missing default field options to the board and refresh .gh-pmu.json")
+	cmd.Flags().BoolVar(&opts.json, "json", false, "Write the result to stdout as one JSON object (the human report goes to stderr)")
 
 	return cmd
 }
@@ -79,7 +139,12 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 
 	configDir := filepath.Dir(configPath)
 	configName := filepath.Base(configPath)
+	// Under --json, stdout carries the one JSON object and nothing else, so the
+	// human report moves to stderr beside the boxed alerts.
 	out := cmd.OutOrStdout()
+	if opts.json {
+		out = cmd.ErrOrStderr()
+	}
 
 	// project.view resolution is opt-in. Plain `config verify` stays read-only,
 	// as its name and help text promise — a verification run that rewrites the
@@ -102,6 +167,26 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 		} else if err := resolveAndPersistView(cfg, configPath, client, out, true); err != nil {
 			return err
 		}
+	}
+
+	// --fix follows the same write model (#958): explicit, network, and before
+	// the local file is read, so the comparison below sees the repaired file.
+	// Unlike --resolve-view it fails loud: a repair the user asked for that
+	// did not happen must not exit 0.
+	var fixReport *configFixReport
+	if opts.fix {
+		cfg, cfgErr := config.Load(configPath)
+		if cfgErr != nil {
+			return fmt.Errorf("config verify --fix: %w", cfgErr)
+		}
+		client, clientErr := newConfigFixClient()
+		if clientErr != nil {
+			return fmt.Errorf("config verify --fix: %w", clientErr)
+		}
+		if fixReport, err = runConfigFix(cfg, configPath, client, out); err != nil {
+			return err
+		}
+		fmt.Fprintln(out)
 	}
 
 	// Read local config
@@ -214,13 +299,293 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 		writeMissingStatusAlert(cmd.ErrOrStderr(), missing)
 	}
 
+	// Default field options (#958), the same kind of offline advisory: it
+	// names the remedy and never affects the exit code, strict mode included.
+	advisories := missingDefaultOptions(localContent)
+	if len(advisories) > 0 {
+		writeMissingDefaultOptionsAlert(cmd.ErrOrStderr(), advisories)
+	}
+
+	// Last line, so it is not lost above the report: the repair is drift
+	// until it is committed.
+	if fixReport != nil && fixReport.ConfigChanged {
+		fmt.Fprintf(out, "\n.gh-pmu.json changed: the repair must be committed (until then config verify reports it as drift).\n")
+	}
+
+	strict := isStrictModeEither(localContent, committedContent)
+	if opts.json {
+		if err := writeConfigVerifyJSON(cmd.OutOrStdout(), result.Drifted, hasCriticalDrift, strict, advisories, fixReport); err != nil {
+			return err
+		}
+	}
+
 	// Strict mode check — decided from HEAD-or-local so removing the strict key
 	// locally cannot disable enforcement while HEAD still declares it.
-	if (result.Drifted || hasCriticalDrift) && isStrictModeEither(localContent, committedContent) {
+	if (result.Drifted || hasCriticalDrift) && strict {
 		return fmt.Errorf("config integrity check failed (strict mode) — resolve drift before continuing")
 	}
 
 	return nil
+}
+
+// configFixClient is the API surface `config verify --fix` uses (#958).
+type configFixClient interface {
+	GetProject(owner string, number int) (*api.Project, error)
+	GetProjectFields(projectID string) ([]api.ProjectField, error)
+	UpdateProjectFieldOptions(fieldID string, options []api.FieldOptionUpdate) ([]api.FieldOption, error)
+}
+
+// newConfigFixClient builds the --fix client. Only --fix calls it, so a plain
+// verify stays offline and unauthenticated; tests replace it with a fake.
+var newConfigFixClient = func() (configFixClient, error) {
+	client, err := api.NewClient()
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
+}
+
+// configFixChange is one change `config verify --fix` made; also the shape of
+// a fixed[] entry in `config verify --json`.
+type configFixChange struct {
+	Field  string `json:"field"`
+	Action string `json:"action"` // added-option, added-alias or refreshed-metadata
+	Value  string `json:"value,omitempty"`
+}
+
+// configFixSkip is a repair --fix could not make, with its reason; also the
+// shape of a skipped[] entry in `config verify --json`.
+type configFixSkip struct {
+	Field  string `json:"field"`
+	Reason string `json:"reason"`
+	Detail string `json:"detail"`
+}
+
+// configFixReport is what one --fix run did. ConfigChanged is true when
+// .gh-pmu.json was rewritten.
+type configFixReport struct {
+	Fixed         []configFixChange
+	Skipped       []configFixSkip
+	ConfigChanged bool
+}
+
+// Actions reported in fixed[].
+const (
+	fixActionAddedOption       = "added-option"
+	fixActionAddedAlias        = "added-alias"
+	fixActionRefreshedMetadata = "refreshed-metadata"
+)
+
+// fixSkipAliasTaken is the skipped[] reason for a board option --fix could not
+// alias because the alias optionNameToAlias derives for it already maps to
+// another value. Aliases are never repointed, so the user adds one by hand.
+const fixSkipAliasTaken = "alias-taken"
+
+// runConfigFix adds missing default Priority options to the board field
+// fields.priority maps to (priorityFieldName) and brings .gh-pmu.json's
+// Priority aliases and cached metadata in line with the board (#958). Every API failure is returned: --fix was asked for explicitly,
+// so a repair that did not happen must not look like one that did. A field
+// --fix cannot repair (an org issue field, cached or unclassified field data)
+// is reported in Skipped and is not an error; the config is then left as is.
+//
+// The config is rewritten only when an alias or the cached metadata actually
+// differs, so a second run on a repaired project sends nothing and writes
+// nothing.
+func runConfigFix(cfg *config.Config, configPath string, client configFixClient, w io.Writer) (*configFixReport, error) {
+	report := &configFixReport{}
+	defs, err := defaults.Load()
+	if err != nil {
+		return nil, fmt.Errorf("config verify --fix: failed to load embedded defaults: %w", err)
+	}
+	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
+	if err != nil {
+		return nil, fmt.Errorf("config verify --fix: could not fetch project %s/%d: %w", cfg.Project.Owner, cfg.Project.Number, err)
+	}
+	fields, err := client.GetProjectFields(project.ID)
+	if err != nil {
+		return nil, fmt.Errorf("config verify --fix: could not fetch project fields: %w", err)
+	}
+
+	// The board field is the one fields.priority maps to, as in
+	// missingDefaultOptions, so --fix repairs the field the advisory names.
+	fieldName := priorityFieldName(cfg)
+	res := reconcilePriorityOptions(client, fields, fieldName, defs.Fields.CreateIfMissing)
+	if res.Err != nil {
+		return nil, fmt.Errorf("config verify --fix: failed to add default %s values: %w", fieldName, res.Err)
+	}
+	if res.Skip != nil {
+		report.Skipped = append(report.Skipped, configFixSkip{Field: fieldName, Reason: res.Skip.Code, Detail: res.Skip.Detail})
+		fmt.Fprintf(w, "%s: skipped — %s%s\n", fieldName, res.Skip.Detail, res.Skip.retryHint("gh pmu config verify --fix"))
+		return report, nil
+	}
+	if res.Field == nil {
+		// No Priority field on the board: init creates it with every default.
+		fmt.Fprintf(w, "Nothing to fix: project has no %s field (run 'gh pmu init' to create it).\n", fieldName)
+		return report, nil
+	}
+
+	field := res.Field
+	for _, name := range res.Added {
+		report.Fixed = append(report.Fixed, configFixChange{Field: field.Name, Action: fixActionAddedOption, Value: name})
+		fmt.Fprintf(w, "%s: added %q\n", field.Name, name)
+	}
+	if len(res.Added) > 0 {
+		// Re-read the board, as init's refetch does, so the cached metadata
+		// carries the IDs GitHub assigned to the new options.
+		refetched, err := client.GetProjectFields(project.ID)
+		if err != nil {
+			return nil, fmt.Errorf("config verify --fix: options were added to the board but its fields could not be re-fetched, so .gh-pmu.json was not updated (re-run 'gh pmu config verify --fix'): %w", err)
+		}
+		if field = findFieldByName(refetched, fieldName); field == nil {
+			return nil, fmt.Errorf("config verify --fix: options were added to the board but the re-fetched project has no %s field, so .gh-pmu.json was not updated", fieldName)
+		}
+	}
+
+	changes, aliasSkips := refreshFieldConfig(cfg, "priority", field, defaultPriorityOptionNames(defs.Fields.CreateIfMissing))
+	for _, c := range changes {
+		if c.Action == fixActionAddedAlias {
+			fmt.Fprintf(w, "%s: added alias %s\n", c.Field, c.Value)
+		} else {
+			fmt.Fprintf(w, "%s: refreshed cached field metadata\n", c.Field)
+		}
+	}
+	report.Fixed = append(report.Fixed, changes...)
+	for _, s := range aliasSkips {
+		report.Skipped = append(report.Skipped, s.skip)
+		fmt.Fprintf(w, "%s: skipped — %s; add an alias for %s to fields.priority.values by hand\n", s.skip.Field, s.skip.Detail, s.option)
+	}
+
+	if len(changes) > 0 {
+		written, err := persistLoadedConfig(cfg, configPath)
+		if !written {
+			return nil, fmt.Errorf("config verify --fix: failed to write .gh-pmu.json: %w", err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("config verify --fix: .gh-pmu.json was written but its checksum could not be updated: %w", err)
+		}
+		report.ConfigChanged = true
+	}
+	if len(report.Fixed) == 0 && len(report.Skipped) == 0 {
+		fmt.Fprintf(w, "Nothing to fix: default field options are on the board and in .gh-pmu.json.\n")
+	}
+	return report, nil
+}
+
+// defaultPriorityOptionNames is the template's default Priority options
+// (create_if_missing), in template order: the one set missingDefaultOptions
+// detects against and refreshFieldConfig aliases, so detection and repair
+// cover the same options (#1023).
+func defaultPriorityOptionNames(createIfMissing []defaults.FieldDef) []string {
+	var names []string
+	for _, def := range createIfMissing {
+		if def.Name == "Priority" {
+			names = append(names, def.Options...)
+		}
+	}
+	return names
+}
+
+// priorityFieldName is the board field fields.priority maps to, "Priority"
+// when the config names none. missingDefaultOptions resolves it the same way.
+func priorityFieldName(cfg *config.Config) string {
+	if name := cfg.Fields["priority"].Field; name != "" {
+		return name
+	}
+	return "Priority"
+}
+
+// refreshFieldConfig brings the alias map fields[key] and the cached metadata
+// for field in line with the field's options on the board, and returns what it
+// changed. Only the options named in defaultOptions (matched
+// case-insensitively) are aliased: they are the options missingDefaultOptions
+// reports, and a board option outside them may be unaliased on purpose, so it
+// is neither aliased nor reported as a skip (#1023). The cached metadata still
+// carries every board option. Aliases are added, never removed or repointed:
+// an existing alias may be deliberate. Aliases are derived with optionNameToAlias, as init's
+// buildFieldMappingsFromMetadata derives them, and the metadata entry with
+// configFieldMetadata, which carries init's field classification.
+//
+// An option whose derived alias already maps to another value is not aliased;
+// it is returned as an alias-taken skip, so --fix reports it rather than
+// claiming there is nothing to fix while the advisory still names the option.
+func refreshFieldConfig(cfg *config.Config, key string, field *api.ProjectField, defaultOptions []string) ([]configFixChange, []aliasTakenSkip) {
+	var changes []configFixChange
+	var skips []aliasTakenSkip
+	if cfg.Fields == nil {
+		cfg.Fields = map[string]config.Field{}
+	}
+	mapping := cfg.Fields[key]
+	if mapping.Field == "" {
+		mapping.Field = field.Name
+	}
+	if mapping.Values == nil {
+		mapping.Values = map[string]string{}
+	}
+	present := map[string]bool{}
+	for _, value := range mapping.Values {
+		present[strings.ToLower(value)] = true
+	}
+	isDefault := map[string]bool{}
+	for _, name := range defaultOptions {
+		isDefault[strings.ToLower(name)] = true
+	}
+	for _, opt := range field.Options {
+		alias := optionNameToAlias(opt.Name)
+		if !isDefault[strings.ToLower(opt.Name)] || present[strings.ToLower(opt.Name)] || alias == "" {
+			continue
+		}
+		if current, taken := mapping.Values[alias]; taken {
+			skips = append(skips, aliasTakenSkip{option: opt.Name, skip: configFixSkip{
+				Field:  field.Name,
+				Reason: fixSkipAliasTaken,
+				Detail: fmt.Sprintf("alias %q already maps to %q, so %s was not aliased", alias, current, opt.Name),
+			}})
+			continue
+		}
+		mapping.Values[alias] = opt.Name
+		present[strings.ToLower(opt.Name)] = true
+		changes = append(changes, configFixChange{Field: field.Name, Action: fixActionAddedAlias, Value: fmt.Sprintf("%s: %s", alias, opt.Name)})
+	}
+	cfg.Fields[key] = mapping
+
+	fresh := configFieldMetadata(*field, field.Options)
+	if !cachedFieldMetadataEqual(cfg, fresh) {
+		cfg.AddFieldMetadata(fresh)
+		changes = append(changes, configFixChange{Field: field.Name, Action: fixActionRefreshedMetadata})
+	}
+	return changes, skips
+}
+
+// aliasTakenSkip is an option refreshFieldConfig could not alias, with the
+// skipped[] entry that reports it.
+type aliasTakenSkip struct {
+	option string
+	skip   configFixSkip
+}
+
+// cachedFieldMetadataEqual reports whether cfg already caches fresh exactly,
+// comparing the modeled keys only.
+func cachedFieldMetadataEqual(cfg *config.Config, fresh config.FieldMetadata) bool {
+	if cfg.Metadata == nil {
+		return false
+	}
+	for _, f := range cfg.Metadata.Fields {
+		if f.Name != fresh.Name {
+			continue
+		}
+		if f.ID != fresh.ID || f.DataType != fresh.DataType || f.Kind != fresh.Kind ||
+			f.IssueFieldID != fresh.IssueFieldID || f.IssueFieldDataType != fresh.IssueFieldDataType ||
+			len(f.Options) != len(fresh.Options) {
+			return false
+		}
+		for i := range f.Options {
+			if f.Options[i] != fresh.Options[i] {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // backlogViewResolver is the slice of the API client that view resolution
@@ -268,19 +633,30 @@ func resolveAndPersistView(cfg *config.Config, configPath string, resolver backl
 	}
 
 	cfg.Project.View = number
-	if err := cfg.Save(filepath.Dir(configPath)); err != nil {
-		// Fail loud. The checksum is deliberately not touched: recording a
-		// checksum for a file that was not written would describe a state that
-		// does not exist on disk.
-		return fmt.Errorf("failed to persist project.view: %w", err)
-	}
-
-	if err := integrity.UpdateChecksumForConfig(configPath); err != nil {
+	if written, err := persistLoadedConfig(cfg, configPath); err != nil {
+		if !written {
+			return fmt.Errorf("failed to persist project.view: %w", err)
+		}
 		return fmt.Errorf("project.view was written but its checksum could not be updated: %w", err)
 	}
 
 	fmt.Fprintf(w, "Resolved project.view = %d (Backlog board view).\n", number)
 	return nil
+}
+
+// persistLoadedConfig writes cfg to configPath and refreshes the stored
+// checksum: the one write path of `config verify`, shared by --resolve-view
+// and --fix. cfg must be the Config loaded from configPath, so Save writes back
+// the keys it does not model (#910). written reports whether the file was
+// saved; a non-nil err with written false is the save failing, with written
+// true the checksum update. A failed save leaves the checksum untouched:
+// recording a checksum for a file that was not written would describe a state
+// that does not exist on disk.
+func persistLoadedConfig(cfg *config.Config, configPath string) (written bool, err error) {
+	if err := cfg.Save(filepath.Dir(configPath)); err != nil {
+		return false, err
+	}
+	return true, integrity.UpdateChecksumForConfig(configPath)
 }
 
 // criticalFieldChange represents a change to a critical config field.
@@ -380,6 +756,165 @@ func missingRequiredStatusValues(content []byte) []string {
 		}
 	}
 	return missing
+}
+
+// Advisory ids and remedies for missing default field options (#958).
+const (
+	advisoryMissingDefaultOption = "missing-default-option"
+	remedyConfigVerifyFix        = "gh pmu config verify --fix"
+	remedyOrgSettings            = "manage the field's options in the organization settings"
+)
+
+// defaultOptionAdvisory reports default options a field's aliases lack. It is
+// also the shape of one advisories[] entry in `config verify --json`.
+type defaultOptionAdvisory struct {
+	ID         string   `json:"id"`
+	Field      string   `json:"field"`
+	Missing    []string `json:"missing"`
+	Repairable bool     `json:"repairable"`
+	Remedy     string   `json:"remedy"`
+}
+
+// missingDefaultOptions reports each default Priority option (embedded
+// create_if_missing) with no case-insensitive match among the config's
+// fields.priority.values, in template order. It reads the config's contents
+// only, so it needs no network and fires on every run until the config is
+// repaired — unlike a version-based trigger, which RefreshVersion consumes on
+// the first command after an upgrade.
+//
+// A config with no fields.priority mapping reports nothing: init creates the
+// field. When the cached Priority metadata has kind ISSUE_FIELD the advisory
+// is not repairable: an organization issue field's options are managed in
+// organization settings, not through the project field. Unparseable content
+// reports nothing; verify's drift checks already cover a broken file.
+func missingDefaultOptions(content []byte) []defaultOptionAdvisory {
+	var cfg struct {
+		Fields map[string]struct {
+			Field  string            `json:"field"`
+			Values map[string]string `json:"values"`
+		} `json:"fields"`
+		Metadata struct {
+			Fields []struct {
+				Name string `json:"name"`
+				Kind string `json:"kind"`
+			} `json:"fields"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(content, &cfg); err != nil {
+		return nil
+	}
+	mapping, ok := cfg.Fields["priority"]
+	if !ok {
+		return nil
+	}
+	defs, err := defaults.Load()
+	if err != nil {
+		return nil
+	}
+
+	fieldName := mapping.Field
+	if fieldName == "" {
+		fieldName = "Priority"
+	}
+	present := map[string]bool{}
+	for _, value := range mapping.Values {
+		present[strings.ToLower(value)] = true
+	}
+
+	// An option whose derived alias already maps to another value is one
+	// --fix cannot alias (refreshFieldConfig never repoints an alias), so it
+	// is reported apart, with the manual edit as its remedy.
+	var missing, aliasTaken []string
+	for _, name := range defaultPriorityOptionNames(defs.Fields.CreateIfMissing) {
+		if present[strings.ToLower(name)] {
+			continue
+		}
+		if _, taken := mapping.Values[optionNameToAlias(name)]; taken {
+			aliasTaken = append(aliasTaken, name)
+		} else {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 && len(aliasTaken) == 0 {
+		return nil
+	}
+
+	for _, f := range cfg.Metadata.Fields {
+		if strings.EqualFold(f.Name, fieldName) && f.Kind == api.FieldKindIssueField {
+			return []defaultOptionAdvisory{{
+				ID:      advisoryMissingDefaultOption,
+				Field:   fieldName,
+				Missing: append(missing, aliasTaken...),
+				Remedy:  remedyOrgSettings,
+			}}
+		}
+	}
+
+	var advisories []defaultOptionAdvisory
+	if len(missing) > 0 {
+		advisories = append(advisories, defaultOptionAdvisory{
+			ID:         advisoryMissingDefaultOption,
+			Field:      fieldName,
+			Missing:    missing,
+			Repairable: true,
+			Remedy:     remedyConfigVerifyFix,
+		})
+	}
+	if len(aliasTaken) > 0 {
+		advisories = append(advisories, defaultOptionAdvisory{
+			ID:      advisoryMissingDefaultOption,
+			Field:   fieldName,
+			Missing: aliasTaken,
+			Remedy:  remedyManualAlias(aliasTaken),
+		})
+	}
+	return advisories
+}
+
+// remedyManualAlias is the remedy for default options whose derived alias is
+// taken: --fix cannot alias them, so the user adds an alias by hand.
+func remedyManualAlias(options []string) string {
+	return fmt.Sprintf("add an alias for %s to fields.priority.values by hand (the derived alias is taken)", strings.Join(options, ", "))
+}
+
+// writeMissingDefaultOptionsAlert writes a boxed advisory naming each missing
+// default option and its remedy. Same box as writeMissingStatusAlert.
+func writeMissingDefaultOptionsAlert(w io.Writer, advisories []defaultOptionAdvisory) {
+	const width = 63
+	border := strings.Repeat("─", width)
+	row := func(text string) {
+		padding := width + 2 - len([]rune(text))
+		if padding < 1 {
+			padding = 1
+		}
+		fmt.Fprintf(w, "│%s%s│\n", text, strings.Repeat(" ", padding))
+	}
+
+	fmt.Fprintf(w, "\n┌─%s─┐\n", border)
+	row("  ⚠ DEFAULT FIELD OPTIONS MISSING")
+	fmt.Fprintf(w, "├─%s─┤\n", border)
+	row("")
+	row("  .gh-pmu.json has no alias for these default options:")
+	row("")
+	for _, a := range advisories {
+		row(fmt.Sprintf("    • %s: %s", a.Field, strings.Join(a.Missing, ", ")))
+	}
+	row("")
+	for _, a := range advisories {
+		if a.Repairable {
+			row("  Add them to the project board and refresh the aliases with:")
+			row("    " + remedyConfigVerifyFix)
+		} else if a.Remedy != remedyOrgSettings {
+			row(fmt.Sprintf("  The alias derived for %s is taken, so --fix", strings.Join(a.Missing, ", ")))
+			row("  cannot add one; add an alias for it to")
+			row("  fields.priority.values by hand.")
+		} else {
+			row(fmt.Sprintf("  %s is an organization issue field: its options are", a.Field))
+			row("  managed in organization settings, not by gh pmu.")
+		}
+	}
+	row("")
+	fmt.Fprintf(w, "└─%s─┘\n", border)
 }
 
 // writeMissingStatusAlert writes a boxed warning naming each missing required

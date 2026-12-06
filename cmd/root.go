@@ -5,10 +5,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
+	"github.com/rubrical-works/gh-pmu/internal/integrity"
 	pkgversion "github.com/rubrical-works/gh-pmu/internal/version"
 	"github.com/spf13/cobra"
 )
@@ -67,6 +69,11 @@ Use 'gh pmu <command> --help' for more information about a command.`,
 		},
 	}
 
+	// Cobra's Print/Println/Printf write to OutOrStderr, which falls back to
+	// stderr when no writer is set; route normal output to stdout (#963).
+	cmd.SetOut(os.Stdout)
+	cmd.SetErr(os.Stderr)
+
 	cmd.SetVersionTemplate("{{.CommandPath}} version {{.Version}}\nRubrical Works (c) 2026\n")
 
 	// Persistent flags wired from #853 — resilience controls for the
@@ -119,13 +126,40 @@ func applyFallbackFlags(cmd *cobra.Command) {
 	})
 }
 
+// preRunExemptCommands are the commands, with every subcommand beneath them,
+// that skip the version refresh and the daily integrity check. The config
+// subtree is read-only and is what the integrity warning tells the user to run,
+// so it must neither be blocked by strict mode nor rewrite the config (#964).
+var preRunExemptCommands = map[string]bool{
+	"config": true,
+}
+
+// isPreRunExempt reports whether cmd or any of its ancestors is an exempt
+// command. Cobra passes PersistentPreRunE the leaf command ('verify' for
+// 'gh pmu config verify'), so the leaf name alone cannot decide the exemption.
+func isPreRunExempt(cmd *cobra.Command) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		name := c.Name()
+		if exemptCommands[name] || preRunExemptCommands[name] {
+			return true
+		}
+	}
+	return false
+}
+
 // shouldRefreshVersion reports whether the version refresh runs for a command.
 //
-// It mirrors the guard checkAcceptance and runDailyIntegrityCheck already apply:
-// the commands a user reaches for before a repo is configured must not write to
-// the config as a side effect of being run.
-func shouldRefreshVersion(name string) bool {
-	return !exemptCommands[name]
+// It mirrors the guard runDailyIntegrityCheck applies: the commands a user
+// reaches for before a repo is configured, and the read-only config subtree,
+// must not write to the config as a side effect of being run.
+func shouldRefreshVersion(cmd *cobra.Command) bool {
+	return !isPreRunExempt(cmd)
+}
+
+// shouldRunIntegrityCheck reports whether the daily integrity check runs for a
+// command.
+func shouldRunIntegrityCheck(cmd *cobra.Command) bool {
+	return !isPreRunExempt(cmd)
 }
 
 // refreshConfigVersion stamps the running version into .gh-pmu.json so the file
@@ -135,7 +169,7 @@ func shouldRefreshVersion(name string) bool {
 // stored version is stale (see config.RefreshVersion). Failures warn and never
 // abort the command — a version stamp is bookkeeping, not a precondition.
 func refreshConfigVersion(cmd *cobra.Command) {
-	if !shouldRefreshVersion(cmd.Name()) {
+	if !shouldRefreshVersion(cmd) {
 		return
 	}
 
@@ -161,6 +195,11 @@ func refreshConfigVersion(cmd *cobra.Command) {
 	refreshConfigVersionInDir(filepath.Dir(jsonPath), getVersion(), cmd.ErrOrStderr())
 }
 
+// readConfigForHint reads the just-stamped config for the missing default
+// options hint. A test seam: the file was written a moment earlier, so a read
+// failure cannot be provoked portably through the file system.
+var readConfigForHint = os.ReadFile
+
 // refreshConfigVersionInDir is the testable half of refreshConfigVersion: it
 // takes the config directory outright rather than resolving it from the process
 // working directory.
@@ -178,9 +217,91 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 		return
 	}
 
-	if _, err := config.RefreshVersion(dir, currentVersion); err != nil {
+	// Read before the stamp rewrites the file: afterwards the pre-stamp content
+	// is gone and a mismatch that was already there cannot be told from the one
+	// the stamp causes (#1037).
+	checksumState := preStampChecksumState(dir)
+
+	wrote, err := config.RefreshVersion(dir, currentVersion)
+	if err != nil {
 		fmt.Fprintf(w, "Warning: config version refresh failed: %v\n", err)
+		return
 	}
+	if !wrote {
+		return
+	}
+
+	// A new version was just stamped. The upgrade may have added default field
+	// options (P3, #955) this config lacks; say how to add them, once. The check
+	// reads the file's contents, so `config verify` keeps reporting the gap
+	// after this one-time stamp is gone (#958). An unrepairable gap (an org
+	// issue field, or an option whose derived alias is already taken) is left
+	// to that advisory: --fix cannot help with it.
+	if content, err := readConfigForHint(filepath.Join(dir, config.ConfigFileName)); err != nil {
+		fmt.Fprintf(w, "Warning: could not check the config for missing default field options: %v\n", err)
+	} else {
+		for _, a := range missingDefaultOptions(content) {
+			if a.Repairable {
+				fmt.Fprintf(w, "Note: %s lacks default option(s) %s; run '%s' to add them.\n",
+					a.Field, strings.Join(a.Missing, ", "), remedyConfigVerifyFix)
+			}
+		}
+	}
+
+	// Keep an existing stored checksum in step with the rewritten file, or
+	// config verify reports a MISMATCH after an upgrade (#972). A project with
+	// no checksum file does not gain one from an ordinary command, and a
+	// checksum that did not match the config before the stamp is left as it
+	// was: recomputing it would vouch for content nobody verified and hide the
+	// mismatch from config verify (#1037).
+	switch checksumState {
+	case checksumMatched:
+		if err := integrity.UpdateChecksumForConfig(filepath.Join(dir, config.ConfigFileName)); err != nil {
+			fmt.Fprintf(w, "Warning: could not update checksum: %v\n", err)
+		}
+	case checksumMismatched:
+		fmt.Fprintln(w, "Warning: stored checksum did not match the config before the version refresh; left unchanged — run 'gh pmu config verify' to review.")
+	case checksumUnknown:
+		fmt.Fprintln(w, "Warning: could not compare the config with its stored checksum before the version refresh; checksum left unchanged — run 'gh pmu config verify' to review.")
+	}
+}
+
+// preStampChecksum is how the stored checksum stood against the config before
+// the version stamp rewrote it.
+type preStampChecksum int
+
+const (
+	// checksumAbsent: no checksum is stored, so there is none to keep in step.
+	checksumAbsent preStampChecksum = iota
+	// checksumMatched: the stored checksum matched the pre-stamp config.
+	checksumMatched
+	// checksumMismatched: the stored checksum already differed from the config.
+	checksumMismatched
+	// checksumUnknown: the comparison could not be made (a read failed).
+	checksumUnknown
+)
+
+// preStampChecksumState compares the config in dir with its stored checksum.
+// An empty checksum file reads as absent, as config verify reads it.
+func preStampChecksumState(dir string) preStampChecksum {
+	if _, err := os.Stat(filepath.Join(dir, integrity.ChecksumFileName)); err != nil {
+		return checksumAbsent
+	}
+	stored, err := integrity.LoadChecksum(dir)
+	if err != nil {
+		return checksumUnknown
+	}
+	if stored == "" {
+		return checksumAbsent
+	}
+	current, err := integrity.ComputeChecksum(filepath.Join(dir, config.ConfigFileName))
+	if err != nil {
+		return checksumUnknown
+	}
+	if current != stored {
+		return checksumMismatched
+	}
+	return checksumMatched
 }
 
 // checkAcceptance verifies terms have been accepted before running commands.
@@ -236,8 +357,7 @@ func checkAcceptance(cmd *cobra.Command) error {
 // Runs silently if no config exists or if already checked today.
 func runDailyIntegrityCheck(cmd *cobra.Command) error {
 	// Skip for exempt commands
-	name := cmd.Name()
-	if exemptCommands[name] || name == "config" {
+	if !shouldRunIntegrityCheck(cmd) {
 		return nil
 	}
 

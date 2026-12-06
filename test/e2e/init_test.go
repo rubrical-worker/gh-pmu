@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -33,8 +34,24 @@ func TestInitNonInteractiveMode(t *testing.T) {
 		assertExitCode(t, result, 0)
 
 		// Clean up the created project
-		if projNum := extractProjectNumber(t, result.Stdout); projNum > 0 {
+		projNum := extractProjectNumber(t, result.Stdout)
+		if projNum > 0 {
 			t.Cleanup(func() { deleteTestProject(t, projNum) })
+		}
+
+		// The link step warns rather than fails, so check it explicitly (#1007).
+		if strings.Contains(result.Stderr, "could not link repository") {
+			t.Errorf("Expected no link warning on stderr\n%s", describeResult(result))
+		}
+		if projNum <= 0 {
+			t.Fatalf("Expected a new project number in init output\n%s", describeResult(result))
+		}
+		linked, err := repoLinkedProjects(f.Repo)
+		if err != nil {
+			t.Fatalf("Could not read the projects linked to %s: %v", f.Repo, err)
+		}
+		if !containsInt(linked, projNum) {
+			t.Errorf("Expected %s to be linked to new project #%d, linked projects: %v", f.Repo, projNum, linked)
 		}
 
 		// Verify config file was created
@@ -238,6 +255,207 @@ func TestInitNonInteractiveOverwrite(t *testing.T) {
 	}
 }
 
+// TestInitRollbackOnPostCreateFailure checks against real GitHub that init
+// deletes the project it created when a later step fails (#847, #1009).
+//
+// The failure is natural, with no product hook (approach (a) of #1009): the
+// pre-existing .gh-pmu.json is made read-only, so the write-config step — the
+// last one, after the project is created — fails when config.WriteFileAtomic
+// opens the file for writing. Read-only blocks that open on Windows (the
+// read-only attribute) and on Linux/macOS (mode 0444) alike; only a process
+// that bypasses permissions, such as root, can still open it, and the test
+// skips there. write-config sets configRewritten=true defensively
+// (cmd/init_atomic.go), although the refused open leaves the file unchanged.
+func TestInitRollbackOnPostCreateFailure(t *testing.T) {
+	f := requireFixture(t, userFixture)
+	tmpDir := t.TempDir()
+	initGitRepo(t, tmpDir)
+
+	// The existing config names a project, so --source-project needs --force
+	// as well as --yes (sourceProjectGuard).
+	existingConfig := []byte(`{"project":{"name":"existing","owner":"test","number":999}}`)
+	configPath := filepath.Join(tmpDir, ".gh-pmu.json")
+	if err := os.WriteFile(configPath, existingConfig, 0644); err != nil {
+		t.Fatalf("Failed to write existing config: %v", err)
+	}
+	if err := os.Chmod(configPath, 0444); err != nil {
+		t.Fatalf("Failed to make config read-only: %v", err)
+	}
+	// Registered after t.TempDir, so it runs first: a read-only file can
+	// block the temp directory's removal on Windows.
+	t.Cleanup(func() { _ = os.Chmod(configPath, 0644) })
+	if probe, err := os.OpenFile(configPath, os.O_WRONLY, 0); err == nil {
+		_ = probe.Close()
+		t.Skip("read-only config is still writable by this process (running as root?); write-config cannot be made to fail")
+	}
+
+	result := runPMU(t, tmpDir, "init",
+		"--non-interactive",
+		"--source-project", strconv.Itoa(f.TemplateProject),
+		"--repo", f.Repo,
+		"--yes",
+		"--force",
+	)
+
+	trailer, ok := parseInitFailureTrailer(result.Stderr)
+	// The trailer names the project on failure; stdout names it if init
+	// unexpectedly succeeded.
+	projNum := extractProjectNumber(t, result.Stdout)
+	if ok {
+		projNum, _ = strconv.Atoi(trailer["destinationProjectNumber"])
+	}
+	// Backstop: a project left behind is deleted however the test fails.
+	t.Cleanup(func() {
+		if projNum <= 0 {
+			return
+		}
+		if exists, err := projectExists(f, projNum); err != nil || exists {
+			deleteTestProject(t, projNum)
+		}
+	})
+
+	if result.ExitCode == 0 {
+		t.Fatalf("Expected init to fail at write-config, got exit 0\n%s", describeResult(result))
+	}
+	if !ok {
+		t.Fatalf("Expected the init failure trailer on stderr\n%s", describeResult(result))
+	}
+	if projNum <= 0 {
+		t.Fatalf("Expected a positive destinationProjectNumber, got %q\n%s", trailer["destinationProjectNumber"], describeResult(result))
+	}
+	if trailer["failedStep"] != "write-config" {
+		t.Errorf("Expected failedStep=write-config, got %q", trailer["failedStep"])
+	}
+	if trailer["configRewritten"] != "true" {
+		t.Errorf("Expected configRewritten=true (set defensively when write-config fails), got %q", trailer["configRewritten"])
+	}
+
+	exists, err := projectExists(f, projNum)
+	if err != nil {
+		t.Fatalf("Could not check whether project #%d was rolled back: %v", projNum, err)
+	}
+	if exists {
+		t.Errorf("Expected rollback to delete project #%d under %s, but it still exists", projNum, f.Owner)
+	}
+
+	after, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("Failed to read config after the failed init: %v", err)
+	}
+	if !bytes.Equal(after, existingConfig) {
+		t.Errorf("Expected the refused write to leave the config unchanged, got: %s", after)
+	}
+}
+
+// TestInitNonInteractiveConnectExisting checks against real GitHub that
+// `init --project <N>` connects a repository to an existing project (#1008,
+// retiring manual QA #829). N is a throwaway project this test creates from the
+// template and deletes; the template itself is never connected.
+func TestInitNonInteractiveConnectExisting(t *testing.T) {
+	f := requireFixture(t, userFixture)
+
+	// Setup: a throwaway project to connect to.
+	setupDir := t.TempDir()
+	initGitRepo(t, setupDir)
+	created := runPMU(t, setupDir, "init",
+		"--non-interactive",
+		"--source-project", strconv.Itoa(f.TemplateProject),
+		"--repo", f.Repo,
+	)
+	assertExitCode(t, created, 0)
+	projNum := extractProjectNumber(t, created.Stdout)
+	if projNum <= 0 || projNum == f.TemplateProject {
+		t.Fatalf("Expected a new throwaway project number, got %d\n%s", projNum, describeResult(created))
+	}
+	t.Cleanup(func() { deleteTestProject(t, projNum) })
+
+	// The setup init linked f.Repo to the new project. Unlink it so the link
+	// assertion below can only pass if `init --project` itself links it.
+	_, repoName, _ := strings.Cut(f.Repo, "/")
+	if stdout, stderr, err := runGH("project", "unlink", strconv.Itoa(projNum),
+		"--owner", f.Owner, "--repo", repoName); err != nil {
+		t.Fatalf("Failed to unlink %s from project #%d: %v\n%s%s", f.Repo, projNum, err, stdout, stderr)
+	}
+	if linked, err := repoLinkedProjects(f.Repo); err != nil {
+		t.Fatalf("Could not read the projects linked to %s: %v", f.Repo, err)
+	} else if containsInt(linked, projNum) {
+		t.Fatalf("Expected %s to be unlinked from project #%d before the connect run, linked projects: %v", f.Repo, projNum, linked)
+	}
+
+	tmpDir := t.TempDir()
+	initGitRepo(t, tmpDir)
+	configPath := filepath.Join(tmpDir, ".gh-pmu.json")
+	connectArgs := []string{"init",
+		"--non-interactive",
+		"--project", strconv.Itoa(projNum),
+		"--repo", f.Repo,
+	}
+
+	t.Run("connects_and_writes_config", func(t *testing.T) {
+		result := runPMU(t, tmpDir, connectArgs...)
+		assertExitCode(t, result, 0)
+		if strings.Contains(result.Stderr, "could not link repository") {
+			t.Errorf("Expected no link warning on stderr\n%s", describeResult(result))
+		}
+
+		project, repos, metadata := readInitConfig(t, configPath)
+		if num, _ := project["number"].(float64); int(num) != projNum {
+			t.Errorf("Expected project.number %d, got %v", projNum, project["number"])
+		}
+		if project["owner"] != f.Owner {
+			t.Errorf("Expected project.owner %q, got %v", f.Owner, project["owner"])
+		}
+		if len(repos) == 0 || repos[0] != f.Repo {
+			t.Errorf("Expected repositories[0] %q, got %v", f.Repo, repos)
+		}
+		if fields, _ := metadata["fields"].([]interface{}); len(fields) == 0 {
+			t.Errorf("Expected a metadata section with fields, got %v", metadata)
+		}
+
+		linked, err := repoLinkedProjects(f.Repo)
+		if err != nil {
+			t.Fatalf("Could not read the projects linked to %s: %v", f.Repo, err)
+		}
+		if !containsInt(linked, projNum) {
+			t.Errorf("Expected %s to be linked to project #%d, linked projects: %v", f.Repo, projNum, linked)
+		}
+	})
+
+	t.Run("rerun_without_yes_refuses", func(t *testing.T) {
+		before, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatalf("Failed to read config: %v", err)
+		}
+		result := runPMU(t, tmpDir, connectArgs...)
+		assertExitCode(t, result, 1)
+		assertResultStderrContains(t, result, "already exists")
+		assertResultStderrContains(t, result, "--yes")
+		after, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatalf("Failed to read config: %v", err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Error("Expected the refused re-run to leave the config unchanged")
+		}
+	})
+
+	t.Run("rerun_with_yes_rewrites_config", func(t *testing.T) {
+		// Replace the config with a stale marker so a rewrite is observable.
+		stale := []byte(`{"project":{"name":"stale","owner":"stale","number":` + strconv.Itoa(projNum) + `},"repositories":["stale/stale"]}`)
+		if err := os.WriteFile(configPath, stale, 0644); err != nil {
+			t.Fatalf("Failed to write stale config: %v", err)
+		}
+		result := runPMU(t, tmpDir, append(connectArgs, "--yes")...)
+		assertExitCode(t, result, 0)
+
+		project, repos, _ := readInitConfig(t, configPath)
+		if project["owner"] != f.Owner || len(repos) == 0 || repos[0] != f.Repo {
+			t.Errorf("Expected --yes to rewrite the config with owner %q and repo %q, got owner %v repos %v",
+				f.Owner, f.Repo, project["owner"], repos)
+		}
+	})
+}
+
 // TestInitNonInteractiveMissingFlags tests error handling for missing flags.
 func TestInitNonInteractiveMissingFlags(t *testing.T) {
 	f := requireFixture(t, userFixture)
@@ -246,8 +464,8 @@ func TestInitNonInteractiveMissingFlags(t *testing.T) {
 	t.Run("missing_both_flags", func(t *testing.T) {
 		result := runPMU(t, tmpDir, "init", "--non-interactive")
 		assertExitCode(t, result, 1)
-		assertContains(t, result.Stderr, "--source-project")
-		assertContains(t, result.Stderr, "--repo")
+		assertResultStderrContains(t, result, "--source-project")
+		assertResultStderrContains(t, result, "--repo")
 	})
 
 	t.Run("missing_project", func(t *testing.T) {
@@ -256,7 +474,7 @@ func TestInitNonInteractiveMissingFlags(t *testing.T) {
 			"--repo", "owner/repo",
 		)
 		assertExitCode(t, result, 1)
-		assertContains(t, result.Stderr, "--source-project")
+		assertResultStderrContains(t, result, "--source-project")
 	})
 
 	t.Run("missing_repo", func(t *testing.T) {
@@ -265,7 +483,7 @@ func TestInitNonInteractiveMissingFlags(t *testing.T) {
 			"--source-project", strconv.Itoa(f.TemplateProject),
 		)
 		assertExitCode(t, result, 1)
-		assertContains(t, result.Stderr, "--repo")
+		assertResultStderrContains(t, result, "--repo")
 	})
 }
 

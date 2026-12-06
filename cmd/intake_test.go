@@ -33,6 +33,7 @@ type mockIntakeClient struct {
 	// Error injection
 	getProjectErr             error
 	searchRepositoryIssuesErr error
+	searchErrFor              map[string]error // "owner/repo" -> error, for per-repository failures
 	getProjectFieldsErr       error
 
 	// Bulk field-setting tracking (#833)
@@ -45,6 +46,7 @@ type mockIntakeClient struct {
 	batchUpdateCalls [][]api.FieldUpdate
 	addFailures      map[string]string // issueID -> error
 	updateFailures   map[string]string // itemID -> error
+	batchFailure     string            // when set, every update result is a whole-batch failure with this error
 }
 
 func (m *mockIntakeClient) BatchAddIssuesToProject(projectID string, issueIDs []string) ([]api.BatchAddResult, error) {
@@ -65,6 +67,10 @@ func (m *mockIntakeClient) BatchUpdateProjectItemFields(projectID string, update
 	m.lastFieldsPassed = fields
 	results := make([]api.BatchUpdateResult, 0, len(updates))
 	for _, u := range updates {
+		if m.batchFailure != "" {
+			results = append(results, api.BatchUpdateResult{ItemID: u.ItemID, FieldName: u.FieldName, Error: m.batchFailure, BatchFailed: true})
+			continue
+		}
 		if msg, failed := m.updateFailures[u.ItemID]; failed {
 			results = append(results, api.BatchUpdateResult{ItemID: u.ItemID, FieldName: u.FieldName, Error: msg})
 			continue
@@ -104,6 +110,9 @@ func (m *mockIntakeClient) SearchIntakeCandidates(owner, repo string, labels []s
 	m.intakeSearchCalls = append(m.intakeSearchCalls, intakeSearchCall{owner: owner, repo: repo, labels: labels, projectID: projectID})
 	if m.searchRepositoryIssuesErr != nil {
 		return nil, m.searchRepositoryIssuesErr
+	}
+	if err, ok := m.searchErrFor[owner+"/"+repo]; ok {
+		return nil, err
 	}
 	onBoard := make(map[string]bool)
 	for _, item := range m.projectItems {
@@ -750,22 +759,107 @@ func TestRunIntakeWithDeps_GetProjectError(t *testing.T) {
 
 func TestRunIntakeWithDeps_SearchErrorWarnsAndContinues(t *testing.T) {
 	mock := newMockIntakeClient()
-	mock.searchRepositoryIssuesErr = errors.New("search failed")
+	mock.searchErrFor = map[string]error{"owner/repo": errors.New("search failed")}
+	mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
 	cfg := &config.Config{
 		Project:      config.Project{Owner: "test-org", Number: 1},
-		Repositories: []string{"owner/repo"},
+		Repositories: []string{"owner/repo", "owner/other"},
 	}
 
 	cmd := newIntakeCommand()
-	var stderr bytes.Buffer
-	cmd.SetOut(new(bytes.Buffer))
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
 	opts := &intakeOptions{}
-	if err := runIntakeWithDeps(cmd, opts, cfg, mock); err != nil {
-		t.Fatalf("a per-repository search failure should warn, not abort: %v", err)
-	}
+	err := runIntakeWithDeps(cmd, opts, cfg, mock)
 	if !strings.Contains(stderr.String(), "failed to get issues from owner/repo") {
 		t.Errorf("expected per-repository warning, got: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Found 1 untracked issue(s)") {
+		t.Errorf("expected the remaining repository to be listed, got: %s", stdout.String())
+	}
+	// The run carried on, but one repository was not searched (#980).
+	if !api.IsPartialSuccess(err) {
+		t.Errorf("expected a partial-success error, got: %v", err)
+	}
+}
+
+// Intake reported a failed repository search and failed adds on stderr and
+// returned nil, so the run exited 0 (#980). Some failing is a partial success;
+// all failing is a failure.
+func TestRunIntakeWithDeps_SearchFailuresSetExitCode(t *testing.T) {
+	cases := map[string]struct {
+		failFor     map[string]error
+		wantPartial bool
+	}{
+		"some repositories fail": {failFor: map[string]error{"owner/repo2": errors.New("search failed")}, wantPartial: true},
+		"every repository fails": {failFor: map[string]error{"owner/repo1": errors.New("search failed"), "owner/repo2": errors.New("search failed")}, wantPartial: false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockIntakeClient()
+			mock.searchErrFor = tc.failFor
+			mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo1", "owner/repo2"},
+			}
+			cmd := newIntakeCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+
+			err := runIntakeWithDeps(cmd, &intakeOptions{dryRun: true}, cfg, mock)
+
+			if err == nil {
+				t.Fatal("expected an error when a repository search fails, got nil")
+			}
+			if got := api.IsPartialSuccess(err); got != tc.wantPartial {
+				t.Errorf("IsPartialSuccess = %v, want %v; err: %v", got, tc.wantPartial, err)
+			}
+			if !strings.Contains(err.Error(), "owner/repo2") {
+				t.Errorf("expected the error to name owner/repo2, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunIntakeWithDeps_ApplyFailuresSetExitCode(t *testing.T) {
+	cases := map[string]struct {
+		addFailures map[string]string
+		wantPartial bool
+	}{
+		"some issues fail":  {addFailures: map[string]string{"issue-2": "permission denied"}, wantPartial: true},
+		"every issue fails": {addFailures: map[string]string{"issue-1": "permission denied", "issue-2": "permission denied"}, wantPartial: false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockIntakeClient()
+			mock.repositoryIssues = []api.Issue{
+				{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"},
+				{ID: "issue-2", Number: 2, Title: "Two", State: "OPEN"},
+			}
+			mock.addFailures = tc.addFailures
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+			}
+			cmd := newIntakeCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+			_ = cmd.Flags().Set("apply", " ")
+
+			err := runIntakeWithDeps(cmd, &intakeOptions{apply: " "}, cfg, mock)
+
+			if err == nil {
+				t.Fatal("expected an error when adds fail, got nil")
+			}
+			if got := api.IsPartialSuccess(err); got != tc.wantPartial {
+				t.Errorf("IsPartialSuccess = %v, want %v; err: %v", got, tc.wantPartial, err)
+			}
+			if !strings.Contains(err.Error(), "#2") {
+				t.Errorf("expected the error to name #2, got: %v", err)
+			}
+		})
 	}
 }
 
@@ -923,6 +1017,50 @@ func TestRunIntakeWithDeps_FilterByAssigneeAtMe(t *testing.T) {
 	}
 	if out.Count != 1 || out.Issues[0].Number != 1 {
 		t.Errorf("@me should resolve and match only #1, got %+v", out)
+	}
+}
+
+// An --assignee value that cannot be resolved must abort intake with an error
+// naming the login, never fall through to the filter and report a false-clean
+// "nothing untracked" result (#895, #897).
+func TestRunIntakeWithDeps_UnresolvableAssigneeAborts(t *testing.T) {
+	const unknownLogin = "no-such-user"
+
+	for _, jsonMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("json=%v", jsonMode), func(t *testing.T) {
+			mock := newMockIntakeClient()
+			mock.unknown = map[string]bool{unknownLogin: true}
+			mock.repositoryIssues = []api.Issue{
+				{ID: "issue-1", Number: 1, Title: "Untracked", Assignees: []api.Actor{{Login: "bob"}}},
+			}
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+			}
+
+			cmd := newIntakeCommand()
+			var stdout bytes.Buffer
+			cmd.SetOut(&stdout)
+			cmd.SetErr(io.Discard)
+			opts := &intakeOptions{assignee: []string{unknownLogin}, json: jsonMode}
+
+			err := runIntakeWithDeps(cmd, opts, cfg, mock)
+			if err == nil {
+				t.Errorf("expected an error for unresolvable assignee %q, got nil", unknownLogin)
+			} else if !strings.Contains(err.Error(), unknownLogin) {
+				t.Errorf("error should name the login %q, got: %v", unknownLogin, err)
+			}
+			if strings.Contains(stdout.String(), "All issues are already tracked in the project") {
+				t.Errorf("must not report a false-clean result, got stdout:\n%s", stdout.String())
+			}
+			var empty struct {
+				Count  *int          `json:"count"`
+				Issues []interface{} `json:"issues"`
+			}
+			if json.Unmarshal(stdout.Bytes(), &empty) == nil && empty.Count != nil && *empty.Count == 0 {
+				t.Errorf("must not print an empty JSON result, got stdout:\n%s", stdout.String())
+			}
+		})
 	}
 }
 
@@ -1342,6 +1480,78 @@ func TestRunIntakeWithDeps_ApplyBuildsFieldUpdates(t *testing.T) {
 	}
 }
 
+// A config that maps status and priority to differently named board fields has
+// both written under the mapped names, from --apply and from the defaults (#1027).
+func TestRunIntakeWithDeps_ApplyWritesConfiguredStatusAndPriorityFields(t *testing.T) {
+	mock := newMockIntakeClient()
+	mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"owner/repo"},
+		Defaults:     config.Defaults{Status: "backlog", Priority: "p2"},
+		Fields: map[string]config.Field{
+			"status":   {Field: "Workflow", Values: map[string]string{"backlog": "Backlog", "ready": "Ready"}},
+			"priority": {Field: "Urgency", Values: map[string]string{"p1": "P1", "p2": "P2"}},
+		},
+	}
+
+	cmd := newIntakeCommand()
+	cmd.SetOut(new(bytes.Buffer))
+	_ = cmd.Flags().Set("apply", "status:ready")
+	opts := &intakeOptions{apply: "status:ready"}
+	if err := runIntakeWithDeps(cmd, opts, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(mock.batchUpdateCalls) != 1 {
+		t.Fatalf("expected 1 batched update, got %d", len(mock.batchUpdateCalls))
+	}
+	got := map[string]string{}
+	for _, u := range mock.batchUpdateCalls[0] {
+		got[u.FieldName] = u.Value
+	}
+	want := map[string]string{"Workflow": "Ready", "Urgency": "P2"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("field updates = %v, want the configured field names %v", got, want)
+	}
+}
+
+// The other two branches: priority from --apply and status from the config
+// default are written under the mapped names as well (#1027).
+func TestRunIntakeWithDeps_ApplyPriorityAndDefaultStatusWriteConfiguredFields(t *testing.T) {
+	mock := newMockIntakeClient()
+	mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"owner/repo"},
+		Defaults:     config.Defaults{Status: "backlog", Priority: "p2"},
+		Fields: map[string]config.Field{
+			"status":   {Field: "Workflow", Values: map[string]string{"backlog": "Backlog", "ready": "Ready"}},
+			"priority": {Field: "Urgency", Values: map[string]string{"p1": "P1", "p2": "P2"}},
+		},
+	}
+
+	cmd := newIntakeCommand()
+	cmd.SetOut(new(bytes.Buffer))
+	_ = cmd.Flags().Set("apply", "priority:p1")
+	opts := &intakeOptions{apply: "priority:p1"}
+	if err := runIntakeWithDeps(cmd, opts, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(mock.batchUpdateCalls) != 1 {
+		t.Fatalf("expected 1 batched update, got %d", len(mock.batchUpdateCalls))
+	}
+	got := map[string]string{}
+	for _, u := range mock.batchUpdateCalls[0] {
+		got[u.FieldName] = u.Value
+	}
+	want := map[string]string{"Workflow": "Backlog", "Urgency": "P1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("field updates = %v, want the configured field names %v", got, want)
+	}
+}
+
 // TestRunIntakeWithDeps_ApplyPartialBatchFailure: one issue fails to add, one is
 // added but a field fails; each is reported on stderr and counted as failed.
 func TestRunIntakeWithDeps_ApplyPartialBatchFailure(t *testing.T) {
@@ -1365,8 +1575,8 @@ func TestRunIntakeWithDeps_ApplyPartialBatchFailure(t *testing.T) {
 	cmd.SetErr(&stderr)
 	_ = cmd.Flags().Set("apply", " ")
 	opts := &intakeOptions{apply: " "}
-	if err := runIntakeWithDeps(cmd, opts, cfg, mock); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err := runIntakeWithDeps(cmd, opts, cfg, mock); !api.IsPartialSuccess(err) {
+		t.Fatalf("expected a partial-success error when some issues fail, got: %v", err)
 	}
 
 	if !strings.Contains(stderr.String(), "Failed to add #2: permission denied") {
@@ -1382,6 +1592,40 @@ func TestRunIntakeWithDeps_ApplyPartialBatchFailure(t *testing.T) {
 		if u.ItemID == "item-issue-2" {
 			t.Error("an issue that failed to add must not receive field updates")
 		}
+	}
+}
+
+// TestRunIntakeWithDeps_ApplyWholeBatchFailureReportedOnce: a whole-batch field
+// update failure is one error about the batch, so it is reported once rather
+// than per issue/field, and every issue it touched is counted as failed (#1002).
+func TestRunIntakeWithDeps_ApplyWholeBatchFailureReportedOnce(t *testing.T) {
+	mock := newMockIntakeClient()
+	mock.repositoryIssues = []api.Issue{
+		{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"},
+		{ID: "issue-2", Number: 2, Title: "Two", State: "OPEN"},
+	}
+	mock.batchFailure = "batch request failed: HTTP 502"
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"owner/repo"},
+		Defaults:     config.Defaults{Status: "backlog", Priority: "p2"},
+	}
+
+	cmd := newIntakeCommand()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	_ = cmd.Flags().Set("apply", " ")
+	opts := &intakeOptions{apply: " "}
+	if err := runIntakeWithDeps(cmd, opts, cfg, mock); err == nil || api.IsPartialSuccess(err) {
+		t.Fatalf("expected a non-partial failure when every issue fails, got: %v", err)
+	}
+
+	if n := strings.Count(stderr.String(), mock.batchFailure); n != 1 {
+		t.Errorf("expected the batch error once on stderr, got %d times: %s", n, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Added 0 issue(s) to project (2 failed)") {
+		t.Errorf("expected both issues counted as failed, got: %s", stdout.String())
 	}
 }
 

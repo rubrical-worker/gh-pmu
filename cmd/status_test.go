@@ -264,6 +264,8 @@ type mockStatusClient struct {
 	fieldsErr   error
 	updateErr   error
 	updateCalls [][]api.FieldOptionUpdate
+	// updateFieldIDs is the field ID of each UpdateProjectFieldOptions call.
+	updateFieldIDs []string
 }
 
 func (m *mockStatusClient) GetProject(owner string, number int) (*api.Project, error) {
@@ -277,6 +279,7 @@ func (m *mockStatusClient) GetProjectFields(projectID string) ([]api.ProjectFiel
 // UpdateProjectFieldOptions echoes the sent list back with ids for new options.
 func (m *mockStatusClient) UpdateProjectFieldOptions(fieldID string, options []api.FieldOptionUpdate) ([]api.FieldOption, error) {
 	m.updateCalls = append(m.updateCalls, options)
+	m.updateFieldIDs = append(m.updateFieldIDs, fieldID)
 	if m.updateErr != nil {
 		return nil, m.updateErr
 	}
@@ -475,6 +478,118 @@ func TestRunStatusUpdate_NoChangeSendsNothing(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "already") {
 		t.Errorf("expected an up-to-date message, got: %s", out.String())
+	}
+}
+
+// A config that maps status to a differently named board field has that field
+// reconciled, not one that happens to be called Status (#1027).
+func TestRunStatusUpdate_UpdatesConfiguredStatusField(t *testing.T) {
+	client := &mockStatusClient{fields: []api.ProjectField{
+		{ID: "S", Name: "Status", DataType: "SINGLE_SELECT", Options: project11Status()},
+		{ID: "W", Name: "Workflow", DataType: "SINGLE_SELECT", Options: project7Status()},
+	}}
+	cfg, dir := statusTestConfig(t)
+	mapping := cfg.Fields["status"]
+	mapping.Field = "Workflow"
+	cfg.Fields["status"] = mapping
+
+	cmd := newStatusCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	if err := runStatusUpdateWithDeps(cmd, cfg, dir, client); err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out.String())
+	}
+
+	if !reflect.DeepEqual(client.updateFieldIDs, []string{"W"}) {
+		t.Errorf("updated field IDs = %v, want only the configured Workflow field [W]", client.updateFieldIDs)
+	}
+}
+
+// workflowStatusConfig is statusTestConfig with status mapped to the board
+// field named name.
+func workflowStatusConfig(t *testing.T, name string) (*config.Config, string) {
+	t.Helper()
+	cfg, dir := statusTestConfig(t)
+	mapping := cfg.Fields["status"]
+	mapping.Field = name
+	cfg.Fields["status"] = mapping
+	return cfg, dir
+}
+
+// Every message names the field that was reconciled, not "Status" (#1027).
+func TestRunStatusUpdate_MessagesNameConfiguredField(t *testing.T) {
+	var upToDate []api.FieldOption
+	for i, def := range canonicalStatusDefs(t) {
+		upToDate = append(upToDate, api.FieldOption{ID: string(rune('a' + i)), Name: def.Name, Color: def.Color, Description: def.Description})
+	}
+	tests := []struct {
+		name  string
+		field api.ProjectField
+		want  string
+	}{
+		{"updated", api.ProjectField{ID: "W", Name: "Workflow", DataType: "SINGLE_SELECT", Options: project7Status()}, "Updated Workflow field on"},
+		{"already up to date", api.ProjectField{ID: "W", Name: "Workflow", DataType: "SINGLE_SELECT", Options: upToDate}, "Workflow field on Test already has"},
+		{"cached data", api.ProjectField{ID: "W", Name: "Workflow", DataType: "SINGLE_SELECT", FromCache: true, Options: []api.FieldOption{{ID: "bl", Name: "Backlog"}}}, "Workflow options were not updated"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &mockStatusClient{fields: []api.ProjectField{tt.field}}
+			cfg, dir := workflowStatusConfig(t, "Workflow")
+			cmd := newStatusCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			// The cached-data case reports through the error, the others on stdout.
+			text := ""
+			if err := runStatusUpdateWithDeps(cmd, cfg, dir, client); err != nil {
+				text = err.Error()
+			}
+			text += out.String()
+			if !strings.Contains(text, tt.want) {
+				t.Errorf("message should contain %q, got: %s", tt.want, text)
+			}
+			if strings.Contains(text, "Status field") || strings.Contains(text, "Status options") {
+				t.Errorf("message should not call the Workflow field Status, got: %s", text)
+			}
+		})
+	}
+}
+
+// A configured name differing from the board's field name only in case still
+// finds the field, as list and board do.
+func TestRunStatusUpdate_ConfiguredFieldNameMatchesIgnoringCase(t *testing.T) {
+	client := &mockStatusClient{fields: []api.ProjectField{
+		{ID: "W", Name: "Workflow", DataType: "SINGLE_SELECT", Options: project7Status()},
+	}}
+	cfg, dir := workflowStatusConfig(t, "workflow")
+
+	cmd := newStatusCommand()
+	cmd.SetOut(new(bytes.Buffer))
+	if err := runStatusUpdateWithDeps(cmd, cfg, dir, client); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !reflect.DeepEqual(client.updateFieldIDs, []string{"W"}) {
+		t.Errorf("updated field IDs = %v, want the Workflow field [W]", client.updateFieldIDs)
+	}
+}
+
+func TestRunStatusUpdate_NoConfiguredStatusFieldNamesIt(t *testing.T) {
+	client := &mockStatusClient{fields: []api.ProjectField{
+		{ID: "S", Name: "Status", DataType: "SINGLE_SELECT", Options: project11Status()},
+	}}
+	cfg, dir := statusTestConfig(t)
+	mapping := cfg.Fields["status"]
+	mapping.Field = "Workflow"
+	cfg.Fields["status"] = mapping
+
+	cmd := newStatusCommand()
+	cmd.SetOut(new(bytes.Buffer))
+	err := runStatusUpdateWithDeps(cmd, cfg, dir, client)
+	if err == nil || !strings.Contains(err.Error(), "Workflow") {
+		t.Errorf("expected an error naming the missing Workflow field, got %v", err)
+	}
+	if len(client.updateCalls) != 0 {
+		t.Errorf("the unmapped Status field must not be updated, got %d update(s)", len(client.updateCalls))
 	}
 }
 

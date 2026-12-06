@@ -70,7 +70,6 @@ type mockBranchClient struct {
 	setFieldCalls                []setFieldCall
 	updateIssueBodyCalls         []updateIssueBodyCall
 	writeFileCalls               []writeFileCall
-	gitAddCalls                  []gitAddCall
 	closeIssueCalls              []closeIssueCall
 	gitTagCalls                  []gitTagCall
 	getProjectItemsCalls         []getProjectItemsCall
@@ -151,10 +150,6 @@ type updateIssueBodyCall struct {
 type writeFileCall struct {
 	path    string
 	content string
-}
-
-type gitAddCall struct {
-	paths []string
 }
 
 type gitTagCall struct {
@@ -389,13 +384,6 @@ func (m *mockBranchClient) WriteFile(path, content string) error {
 }
 
 func (m *mockBranchClient) MkdirAll(path string) error {
-	return nil
-}
-
-func (m *mockBranchClient) GitAdd(paths ...string) error {
-	m.gitAddCalls = append(m.gitAddCalls, gitAddCall{
-		paths: paths,
-	})
 	return nil
 }
 
@@ -3990,6 +3978,32 @@ func TestSortBranchesByVersionDesc_SortedOrder(t *testing.T) {
 	}
 }
 
+// TestCompareVersions_ReleasePrefixOrdersHigherAbove verifies that a version
+// behind a "release/" prefix is compared on its version segment (#970).
+func TestCompareVersions_ReleasePrefixOrdersHigherAbove(t *testing.T) {
+	if got := compareVersions("release/v2.0.0", "release/v1.0.0"); got <= 0 {
+		t.Errorf("compareVersions(%q, %q) = %d, want > 0", "release/v2.0.0", "release/v1.0.0", got)
+	}
+}
+
+// TestSortBranchesByVersionDesc_PrefixedVersions verifies descending order for
+// tracker versions that carry a "release/" prefix (#970).
+func TestSortBranchesByVersionDesc_PrefixedVersions(t *testing.T) {
+	releases := []branchInfo{
+		{version: "release/v1.0.0"},
+		{version: "release/v3.0.0"},
+		{version: "release/v2.0.0"},
+		{version: "release/v1.5.0"},
+	}
+	sortBranchesByVersionDesc(releases)
+	expected := []string{"release/v3.0.0", "release/v2.0.0", "release/v1.5.0", "release/v1.0.0"}
+	for i, r := range releases {
+		if r.version != expected[i] {
+			t.Errorf("index %d: got %s, want %s", i, r.version, expected[i])
+		}
+	}
+}
+
 func TestSortBranchesByVersionDesc_EqualVersions(t *testing.T) {
 	releases := []branchInfo{
 		{version: "1.0.0", codename: "alpha"},
@@ -4018,5 +4032,46 @@ func TestSortBranchesByVersionDesc_SingleElement(t *testing.T) {
 	sortBranchesByVersionDesc(releases)
 	if releases[0].version != "1.0.0" {
 		t.Errorf("expected 1.0.0, got %s", releases[0].version)
+	}
+}
+
+// TestBranchAddRemove_RejectNonPositiveIntegerIssueNumber verifies that
+// `branch add` and `branch remove` reject an argument that is not entirely a
+// positive integer (#985). The parse error is returned before configuration
+// is loaded or an API client is created, so no API call is made. The test runs
+// from an empty temp directory, so a regression fails at config load instead
+// of reaching the live API.
+func TestBranchAddRemove_RejectNonPositiveIntegerIssueNumber(t *testing.T) {
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatalf("failed to chdir to temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+	commands := map[string]func() *cobra.Command{
+		"add":    newBranchAddCommand,
+		"remove": newBranchRemoveCommand,
+	}
+	for name, newCmd := range commands {
+		for _, arg := range []string{"123abc", "0", "-1"} {
+			t.Run(name+"_"+arg, func(t *testing.T) {
+				cmd := newCmd()
+				// "--" ends flag parsing, so "-1" reaches the command as an argument
+				cmd.SetArgs([]string{"--", arg})
+				cmd.SetOut(&bytes.Buffer{})
+				cmd.SetErr(&bytes.Buffer{})
+				err := cmd.Execute()
+				if err == nil {
+					t.Fatalf("expected error for issue number %q, got nil", arg)
+				}
+				want := "invalid issue number: " + arg
+				if err.Error() != want {
+					t.Errorf("expected error %q (returned before any config or API access), got %q", want, err.Error())
+				}
+			})
+		}
 	}
 }

@@ -103,15 +103,23 @@ func runLabelSyncWithDeps(cmd *cobra.Command, opts *labelSyncOptions, client lab
 func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string, labels []defaults.LabelDef, dryRun, update bool) error {
 	u.Info("Checking repository labels...")
 
-	var created, updated, skipped int
+	// An API error is a failure, not a skip: it is reported as it happens and
+	// returned at the end so the exit code reflects it (#980). unchanged counts
+	// the labels already in the wanted state.
+	var created, updated, unchanged, failed int
+	var failures partialFailures
+	fail := func(step string, err error) {
+		u.Warning(fmt.Sprintf("Could not %s: %v", step, err))
+		failures.add(step, err)
+		failed++
+	}
 
 	for _, labelDef := range labels {
 		if update {
 			// In update mode, check current state and update if different
 			existing, err := client.GetLabel(owner, repo, labelDef.Name)
 			if err != nil {
-				u.Warning(fmt.Sprintf("Could not check %s label: %v", labelDef.Name, err))
-				skipped++
+				fail(fmt.Sprintf("check %s label", labelDef.Name), err)
 				continue
 			}
 
@@ -127,8 +135,7 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 				err := client.CreateLabel(owner, repo, labelDef.Name, labelDef.Color, labelDef.Description)
 				spinner.Stop()
 				if err != nil {
-					u.Warning(fmt.Sprintf("Could not create %s label: %v", labelDef.Name, err))
-					skipped++
+					fail(fmt.Sprintf("create %s label", labelDef.Name), err)
 				} else {
 					u.Success(fmt.Sprintf("Created %s label", labelDef.Name))
 					created++
@@ -157,25 +164,25 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 				err := client.UpdateLabel(owner, repo, labelDef.Name, labelDef.Name, labelDef.Color, labelDef.Description)
 				spinner.Stop()
 				if err != nil {
-					u.Warning(fmt.Sprintf("Could not update %s label: %v", labelDef.Name, err))
-					skipped++
+					fail(fmt.Sprintf("update %s label", labelDef.Name), err)
 				} else {
 					u.Success(fmt.Sprintf("Updated %s label", labelDef.Name))
 					updated++
 				}
 			} else {
 				u.Success(fmt.Sprintf("%s label up to date", labelDef.Name))
+				unchanged++
 			}
 		} else {
 			// Default mode: only create missing labels
 			exists, err := client.LabelExists(owner, repo, labelDef.Name)
 			if err != nil {
-				u.Warning(fmt.Sprintf("Could not check %s label: %v", labelDef.Name, err))
-				skipped++
+				fail(fmt.Sprintf("check %s label", labelDef.Name), err)
 				continue
 			}
 			if exists {
 				u.Success(fmt.Sprintf("%s label exists", labelDef.Name))
+				unchanged++
 				continue
 			}
 
@@ -190,8 +197,7 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 			err = client.CreateLabel(owner, repo, labelDef.Name, labelDef.Color, labelDef.Description)
 			spinner.Stop()
 			if err != nil {
-				u.Warning(fmt.Sprintf("Could not create %s label: %v", labelDef.Name, err))
-				skipped++
+				fail(fmt.Sprintf("create %s label", labelDef.Name), err)
 			} else {
 				u.Success(fmt.Sprintf("Created %s label", labelDef.Name))
 				created++
@@ -202,10 +208,11 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 	if dryRun {
 		fmt.Fprintf(out, "\nDry run: %d to create, %d to update\n", created, updated)
 	} else {
-		fmt.Fprintf(out, "\nSync complete: %d created, %d updated, %d skipped\n", created, updated, skipped)
+		fmt.Fprintf(out, "\nSync complete: %d created, %d updated, %d failed\n", created, updated, failed)
 	}
 
-	return nil
+	ok := created + updated + unchanged
+	return failures.result(fmt.Sprintf("synced %d label(s)", ok), ok)
 }
 
 // --- list ---

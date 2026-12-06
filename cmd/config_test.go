@@ -2,13 +2,16 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/integrity"
 )
@@ -733,5 +736,919 @@ func TestConfigVerify_Remote_CriticalAlert_CapturedOnStderr(t *testing.T) {
 	}
 	if !containsStr(errOutput, "project.owner") {
 		t.Errorf("Expected 'project.owner' in remote alert on stderr, got: %q", errOutput)
+	}
+}
+
+// ============================================================================
+// Missing default field options (#958)
+// ============================================================================
+
+// p0ToP2Values is a Priority alias map without P3, as written before v1.8.0.
+const p0ToP2Values = `{"p0":"P0","p1":"P1","p2":"P2"}`
+
+// priorityConfig builds a committed-config body whose fields.priority.values is
+// values and whose metadata carries metadataJSON (empty for none).
+func priorityConfig(values, metadataJSON, extra string) string {
+	body := `{"project":{"owner":"test","number":1},"repositories":["test/repo"]` + extra
+	if values != "" {
+		body += `,"fields":{"priority":{"field":"Priority","values":` + values + `}}`
+	}
+	if metadataJSON != "" {
+		body += `,"metadata":` + metadataJSON
+	}
+	return body + "}"
+}
+
+func TestMissingDefaultOptions(t *testing.T) {
+	issueFieldMeta := `{"project":{"id":"PVT_1"},"fields":[{"name":"Priority","id":"PVTSSF_pri","data_type":"SINGLE_SELECT","kind":"ISSUE_FIELD","issue_field_id":"IFSS_pri"}]}`
+	projectFieldMeta := `{"project":{"id":"PVT_1"},"fields":[{"name":"Priority","id":"PVTSSF_pri","data_type":"SINGLE_SELECT","kind":"PROJECT_FIELD"}]}`
+	cases := []struct {
+		name           string
+		content        string
+		wantMissing    []string
+		wantRepairable bool
+	}{
+		{"P3 missing", priorityConfig(p0ToP2Values, "", ""), []string{"P3"}, true},
+		{"P3 missing, project field metadata", priorityConfig(p0ToP2Values, projectFieldMeta, ""), []string{"P3"}, true},
+		{"P3 present", priorityConfig(`{"p0":"P0","p1":"P1","p2":"P2","p3":"P3"}`, "", ""), nil, false},
+		{"lowercase p3 counts as present", priorityConfig(`{"p0":"P0","p1":"P1","p2":"P2","p3":"p3"}`, "", ""), nil, false},
+		{"Priority is an org issue field", priorityConfig(p0ToP2Values, issueFieldMeta, ""), []string{"P3"}, false},
+		{"no Priority field", priorityConfig("", "", ""), nil, false},
+		{"unparseable content", "{not json", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := missingDefaultOptions([]byte(tc.content))
+			if len(tc.wantMissing) == 0 {
+				if len(got) != 0 {
+					t.Fatalf("expected no advisory, got %+v", got)
+				}
+				return
+			}
+			if len(got) != 1 {
+				t.Fatalf("expected one advisory, got %+v", got)
+			}
+			a := got[0]
+			if a.ID != "missing-default-option" || a.Field != "Priority" {
+				t.Errorf("advisory id/field = %q/%q, want missing-default-option/Priority", a.ID, a.Field)
+			}
+			if strings.Join(a.Missing, ",") != strings.Join(tc.wantMissing, ",") {
+				t.Errorf("missing = %v, want %v", a.Missing, tc.wantMissing)
+			}
+			if a.Repairable != tc.wantRepairable {
+				t.Errorf("repairable = %v, want %v", a.Repairable, tc.wantRepairable)
+			}
+			if a.Remedy == "" {
+				t.Error("an advisory must name its remedy")
+			}
+		})
+	}
+}
+
+// failOnFixClient swaps the --fix client factory for one that fails the test,
+// proving a plain verify makes no API call.
+func failOnFixClient(t *testing.T) {
+	t.Helper()
+	prev := newConfigFixClient
+	newConfigFixClient = func() (configFixClient, error) {
+		t.Error("plain config verify must not construct an API client")
+		return nil, errors.New("no client")
+	}
+	t.Cleanup(func() { newConfigFixClient = prev })
+}
+
+func TestConfigVerify_MissingDefaultOption_Advisory(t *testing.T) {
+	failOnFixClient(t)
+	for _, strict := range []bool{false, true} {
+		extra := ""
+		if strict {
+			extra = `,"configIntegrity":"strict"`
+		}
+		t.Run(fmt.Sprintf("strict=%v", strict), func(t *testing.T) {
+			stdout, stderr, err := runVerifyOnCommittedConfig(t, priorityConfig(p0ToP2Values, "", extra))
+			if err != nil {
+				t.Fatalf("the advisory never changes the exit code; got: %v", err)
+			}
+			if !strings.Contains(stderr, "┌") || !strings.Contains(stderr, "DEFAULT FIELD OPTIONS MISSING") {
+				t.Errorf("expected a boxed advisory on stderr, got: %s", stderr)
+			}
+			for _, want := range []string{"Priority: P3", "gh pmu config verify --fix"} {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("advisory should mention %q, got: %s", want, stderr)
+				}
+			}
+			if strings.Contains(stdout, "DEFAULT FIELD OPTIONS MISSING") {
+				t.Error("the advisory belongs on stderr, not stdout")
+			}
+		})
+	}
+}
+
+func TestConfigVerify_MissingDefaultOption_OrgIssueField_NamesOrgSettings(t *testing.T) {
+	failOnFixClient(t)
+	meta := `{"project":{"id":"PVT_1"},"fields":[{"name":"Priority","id":"PVTSSF_pri","data_type":"SINGLE_SELECT","kind":"ISSUE_FIELD","issue_field_id":"IFSS_pri"}]}`
+	_, stderr, err := runVerifyOnCommittedConfig(t, priorityConfig(p0ToP2Values, meta, ""))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(stderr, "organization settings") {
+		t.Errorf("an org issue field's options are managed in organization settings; got: %s", stderr)
+	}
+	if strings.Contains(stderr, "config verify --fix") {
+		t.Errorf("--fix cannot repair an org issue field and must not be suggested; got: %s", stderr)
+	}
+}
+
+func TestConfigVerify_DefaultOptionsPresent_NoAdvisory(t *testing.T) {
+	_, stderr, err := runVerifyOnCommittedConfig(t, priorityConfig(`{"p0":"P0","p1":"P1","p2":"P2","p3":"P3"}`, "", ""))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(stderr, "DEFAULT FIELD OPTIONS MISSING") {
+		t.Errorf("no advisory expected when every default option is present; got: %s", stderr)
+	}
+}
+
+// ============================================================================
+// config verify --fix (#958)
+// ============================================================================
+
+// fakeConfigFixClient stands in for the API client under --fix. An options
+// update replaces the field's options on the fake board, assigning IDs to the
+// new ones, so a later GetProjectFields sees the repaired field.
+//
+// fieldsErr fails every GetProjectFields call; fieldsErrOnCall fails only the
+// call with that 1-based number, so the re-fetch after an update can fail on
+// its own. fieldsAfterUpdate, when set, is what GetProjectFields returns once
+// an update was sent.
+type fakeConfigFixClient struct {
+	fields            []api.ProjectField
+	projectErr        error
+	fieldsErr         error
+	fieldsErrOnCall   int
+	fieldsAfterUpdate []api.ProjectField
+	updateErr         error
+	updates           [][]api.FieldOptionUpdate
+	updatedFieldID    string
+	getFieldsCalls    int
+}
+
+func (f *fakeConfigFixClient) GetProject(owner string, number int) (*api.Project, error) {
+	if f.projectErr != nil {
+		return nil, f.projectErr
+	}
+	return &api.Project{ID: "PVT_1", Number: number, Title: "Test"}, nil
+}
+
+func (f *fakeConfigFixClient) GetProjectFields(projectID string) ([]api.ProjectField, error) {
+	f.getFieldsCalls++
+	if f.fieldsErr != nil && (f.fieldsErrOnCall == 0 || f.fieldsErrOnCall == f.getFieldsCalls) {
+		return nil, f.fieldsErr
+	}
+	if f.fieldsAfterUpdate != nil && len(f.updates) > 0 {
+		out := make([]api.ProjectField, len(f.fieldsAfterUpdate))
+		copy(out, f.fieldsAfterUpdate)
+		return out, nil
+	}
+	out := make([]api.ProjectField, len(f.fields))
+	copy(out, f.fields)
+	return out, nil
+}
+
+func (f *fakeConfigFixClient) UpdateProjectFieldOptions(fieldID string, options []api.FieldOptionUpdate) ([]api.FieldOption, error) {
+	f.updates = append(f.updates, options)
+	f.updatedFieldID = fieldID
+	if f.updateErr != nil {
+		return nil, f.updateErr
+	}
+	var result []api.FieldOption
+	for i, o := range options {
+		id := o.ID
+		if id == "" {
+			id = fmt.Sprintf("new%d", i)
+		}
+		result = append(result, api.FieldOption{ID: id, Name: o.Name, Color: o.Color, Description: o.Description})
+	}
+	for i := range f.fields {
+		if f.fields[i].ID == fieldID {
+			f.fields[i].Options = result
+		}
+	}
+	return result, nil
+}
+
+// useFakeFixClient installs fake as the --fix client for the test.
+func useFakeFixClient(t *testing.T, fake *fakeConfigFixClient) {
+	t.Helper()
+	prev := newConfigFixClient
+	newConfigFixClient = func() (configFixClient, error) { return fake, nil }
+	t.Cleanup(func() { newConfigFixClient = prev })
+}
+
+// fixTestMetadata caches the Priority field with P0–P2, as init wrote it before v1.8.0.
+const fixTestMetadata = `{"project":{"id":"PVT_1"},"fields":[{"name":"Priority","id":"PVTSSF_prio","data_type":"SINGLE_SELECT","kind":"PROJECT_FIELD","options":[{"name":"P0","id":"op0"},{"name":"P1","id":"op1"},{"name":"P2","id":"op2"}]}]}`
+
+// commitConfig commits content as .gh-pmu.json in a fresh repo and returns the dir.
+func commitConfig(t *testing.T, content string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init")
+	runGit(t, dir, "add", ".gh-pmu.json")
+	runGit(t, dir, "commit", "-m", "init")
+	return dir
+}
+
+// runVerifyIn runs `config verify` in dir with extra args.
+func runVerifyIn(t *testing.T, dir string, args ...string) (string, string, error) {
+	t.Helper()
+	cmd := NewRootCommand()
+	stdout, stderr := new(bytes.Buffer), new(bytes.Buffer)
+	cmd.SetOut(stdout)
+	cmd.SetErr(stderr)
+	cmd.SetArgs(append([]string{"config", "verify", "--dir", dir}, args...))
+	err := cmd.Execute()
+	return stdout.String(), stderr.String(), err
+}
+
+func TestConfigVerifyFix_AddsP3KeepingIDsAndWritesAliasBeforeComparison(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+
+	stdout, stderr, err := runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("--fix: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+	}
+
+	// The options sent: P0–P2 unchanged with their IDs, P3 appended.
+	if len(fake.updates) != 1 || fake.updatedFieldID != "PVTSSF_prio" {
+		t.Fatalf("expected one update of the Priority field, got %d on %q", len(fake.updates), fake.updatedFieldID)
+	}
+	sent := fake.updates[0]
+	for i, opt := range priorityP0ToP2().Options {
+		if sent[i] != api.FieldOptionUpdate(opt) {
+			t.Errorf("option %d sent as %+v, want unchanged %+v", i, sent[i], opt)
+		}
+	}
+	if len(sent) != 4 || sent[3].ID != "" || sent[3].Name != "P3" {
+		t.Errorf("expected P3 appended as a new option, got %+v", sent)
+	}
+
+	// The alias and refreshed metadata written to .gh-pmu.json.
+	cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := cfg.Fields["priority"].Values
+	if values["p3"] != "P3" || values["p0"] != "P0" || values["p2"] != "P2" {
+		t.Errorf("expected p3: P3 added and p0–p2 kept, got %v", values)
+	}
+	var meta *config.FieldMetadata
+	for i := range cfg.Metadata.Fields {
+		if cfg.Metadata.Fields[i].Name == "Priority" {
+			meta = &cfg.Metadata.Fields[i]
+		}
+	}
+	if meta == nil || len(meta.Options) != 4 || meta.Options[0].ID != "op0" || meta.Options[3].Name != "P3" || meta.Options[3].ID == "" {
+		t.Errorf("expected the cached Priority metadata refreshed with P3 and existing IDs kept, got %+v", meta)
+	}
+
+	// The checksum follows the write.
+	want, _ := integrity.ComputeChecksum(filepath.Join(dir, ".gh-pmu.json"))
+	if got, _ := integrity.LoadChecksum(dir); got != want {
+		t.Errorf("stored checksum %q does not match the written config %q", got, want)
+	}
+
+	// The write happened before the comparison: this run reports its own write
+	// as drift, and the change line precedes the verification report.
+	if !strings.Contains(stdout, `Priority: added "P3"`) {
+		t.Errorf("expected the addition reported, got: %s", stdout)
+	}
+	if !strings.Contains(stdout, "Drift detected") {
+		t.Errorf("the repaired file must be compared, so drift is reported; got: %s", stdout)
+	}
+	if strings.Index(stdout, `Priority: added "P3"`) > strings.Index(stdout, "Config:") {
+		t.Errorf("the fix must run before the comparison; got: %s", stdout)
+	}
+	if strings.Contains(stderr, "DEFAULT FIELD OPTIONS MISSING") {
+		t.Errorf("the advisory reads the repaired file and must be gone; got: %s", stderr)
+	}
+}
+
+func TestConfigVerifyFix_SecondRunIsNoOp(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+	if _, _, err := runVerifyIn(t, dir, "--fix"); err != nil {
+		t.Fatalf("first --fix: %v", err)
+	}
+	before, _ := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+
+	stdout, _, err := runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("second --fix: %v", err)
+	}
+	if len(fake.updates) != 1 {
+		t.Errorf("the second run must send no update; got %d updates in total", len(fake.updates))
+	}
+	after, _ := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+	if !bytes.Equal(before, after) {
+		t.Error("the second run must not rewrite .gh-pmu.json")
+	}
+	if !strings.Contains(stdout, "Nothing to fix") {
+		t.Errorf("expected the run to say there is nothing to fix, got: %s", stdout)
+	}
+	if strings.Contains(stdout, "must be committed") {
+		t.Errorf("no commit reminder when nothing changed; got: %s", stdout)
+	}
+}
+
+func TestConfigVerifyFix_UnrepairableFieldsSkipWithReason(t *testing.T) {
+	orgField := priorityP0ToP2()
+	orgField.IssueField = &api.IssueFieldInfo{ID: "IFSS_prio", DataType: "SINGLE_SELECT"}
+	cached := priorityP0ToP2()
+	cached.FromCache = true
+	unclassified := priorityP0ToP2()
+	unclassified.Unclassified = true
+	cases := []struct {
+		name, wantReason string
+		field            api.ProjectField
+	}{
+		{"org issue field", "organization issue field", orgField},
+		{"cached metadata", "cached metadata", cached},
+		{"unclassified", "classification", unclassified},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeConfigFixClient{fields: []api.ProjectField{tc.field}}
+			useFakeFixClient(t, fake)
+			content := priorityConfig(p0ToP2Values, fixTestMetadata, "")
+			dir := commitConfig(t, content)
+
+			stdout, stderr, err := runVerifyIn(t, dir, "--fix")
+			if err != nil {
+				t.Fatalf("a skip is not an error; got: %v", err)
+			}
+			if len(fake.updates) != 0 {
+				t.Errorf("nothing may be sent for a skipped field; got %+v", fake.updates)
+			}
+			after, _ := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+			if string(after) != content {
+				t.Error("a skipped field must leave .gh-pmu.json unchanged")
+			}
+			if !strings.Contains(stdout, "Priority: skipped") || !strings.Contains(stdout, tc.wantReason) {
+				t.Errorf("expected the skip and its reason (%q) reported, got: %s\n%s", tc.wantReason, stdout, stderr)
+			}
+		})
+	}
+}
+
+func TestConfigVerifyFix_APIFailureExitsNonZero(t *testing.T) {
+	cases := map[string]*fakeConfigFixClient{
+		"project lookup": {fields: []api.ProjectField{priorityP0ToP2()}, projectErr: errors.New("project boom")},
+		"field fetch":    {fields: []api.ProjectField{priorityP0ToP2()}, fieldsErr: errors.New("fields boom")},
+		"options update": {fields: []api.ProjectField{priorityP0ToP2()}, updateErr: errors.New("update boom")},
+	}
+	for name, fake := range cases {
+		t.Run(name, func(t *testing.T) {
+			useFakeFixClient(t, fake)
+			dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+			_, _, err := runVerifyIn(t, dir, "--fix")
+			if err == nil || !strings.Contains(err.Error(), "boom") {
+				t.Errorf("an API failure under --fix must fail loud with the error; got: %v", err)
+			}
+		})
+	}
+}
+
+func TestConfigVerifyFix_ClientUnavailableExitsNonZero(t *testing.T) {
+	prev := newConfigFixClient
+	newConfigFixClient = func() (configFixClient, error) { return nil, errors.New("no auth token") }
+	t.Cleanup(func() { newConfigFixClient = prev })
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+	if _, _, err := runVerifyIn(t, dir, "--fix"); err == nil || !strings.Contains(err.Error(), "no auth token") {
+		t.Errorf("--fix without a client must fail loud; got: %v", err)
+	}
+}
+
+// After options are added, the board is re-read for the IDs GitHub assigned.
+// When that re-read fails, or returns no Priority field, the run fails naming
+// what happened and leaves .gh-pmu.json as it was.
+func TestConfigVerifyFix_RefetchAfterAddFailsLoud(t *testing.T) {
+	cases := []struct {
+		name    string
+		fake    *fakeConfigFixClient
+		wantErr []string
+	}{
+		{
+			name: "re-fetch error",
+			fake: &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()},
+				fieldsErr: errors.New("refetch boom"), fieldsErrOnCall: 2},
+			wantErr: []string{"could not be re-fetched", "re-run 'gh pmu config verify --fix'", "refetch boom"},
+		},
+		{
+			name: "re-fetched project has no Priority field",
+			fake: &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()},
+				fieldsAfterUpdate: []api.ProjectField{{ID: "PVTSSF_size", Name: "Size", DataType: "SINGLE_SELECT"}}},
+			wantErr: []string{"re-fetched project has no", "Priority", "was not updated"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useFakeFixClient(t, tc.fake)
+			content := priorityConfig(p0ToP2Values, fixTestMetadata, "")
+			dir := commitConfig(t, content)
+
+			_, _, err := runVerifyIn(t, dir, "--fix")
+			if err == nil {
+				t.Fatal("a failed re-fetch after adding options must fail the run")
+			}
+			for _, want := range tc.wantErr {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error must contain %q; got: %v", want, err)
+				}
+			}
+			if len(tc.fake.updates) != 1 || tc.fake.getFieldsCalls != 2 {
+				t.Errorf("expected the update sent and the board re-read; got %d updates, %d field fetches",
+					len(tc.fake.updates), tc.fake.getFieldsCalls)
+			}
+			after, _ := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+			if string(after) != content {
+				t.Error(".gh-pmu.json must be left unchanged when the re-fetch fails")
+			}
+		})
+	}
+}
+
+// When fields.priority maps to a board field with another name, the advisory
+// names that field and recommends --fix, and --fix repairs that same field:
+// detection and repair resolve the field from fields.priority.field alike.
+func TestConfigVerifyFix_RenamedPriorityFieldIsRepaired(t *testing.T) {
+	urgency := priorityP0ToP2()
+	urgency.ID, urgency.Name = "PVTSSF_urg", "Urgency"
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{urgency, {ID: "PVTSSF_size", Name: "Size", DataType: "SINGLE_SELECT"}}}
+	useFakeFixClient(t, fake)
+	content := strings.Replace(priorityConfig(p0ToP2Values, strings.ReplaceAll(fixTestMetadata, `"Priority"`, `"Urgency"`), ""),
+		`"field":"Priority"`, `"field":"Urgency"`, 1)
+
+	// Detection: the advisory names Urgency and is repairable by --fix.
+	advisories := missingDefaultOptions([]byte(content))
+	if len(advisories) != 1 || advisories[0].Field != "Urgency" || !advisories[0].Repairable || advisories[0].Remedy != remedyConfigVerifyFix {
+		t.Fatalf("expected a repairable Urgency advisory recommending --fix, got %+v", advisories)
+	}
+
+	// Repair: --fix adds P3 to the Urgency field and writes the alias.
+	dir := commitConfig(t, content)
+	stdout, stderr, err := runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("--fix: %v\n%s\n%s", err, stdout, stderr)
+	}
+	if fake.updatedFieldID != "PVTSSF_urg" || len(fake.updates) != 1 {
+		t.Fatalf("expected one update of the Urgency field, got %d on %q\n%s", len(fake.updates), fake.updatedFieldID, stdout)
+	}
+	if !strings.Contains(stdout, `Urgency: added "P3"`) {
+		t.Errorf("expected the addition reported against Urgency, got: %s", stdout)
+	}
+	cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Fields["priority"]; got.Field != "Urgency" || got.Values["p3"] != "P3" {
+		t.Errorf("expected fields.priority kept on Urgency with p3: P3 added, got %+v", got)
+	}
+
+	// The advisory reads the repaired file and is gone.
+	repaired, _ := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+	if got := missingDefaultOptions(repaired); len(got) != 0 {
+		t.Errorf("the advisory must clear after --fix, got %+v", got)
+	}
+}
+
+// A board with no Priority field has nothing for --fix to repair: init creates
+// the field. The run says so and succeeds without sending or writing anything.
+func TestConfigVerifyFix_NoPriorityFieldIsNothingToFix(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{{ID: "PVTSSF_size", Name: "Size", DataType: "SINGLE_SELECT"}}}
+	useFakeFixClient(t, fake)
+	content := priorityConfig(p0ToP2Values, fixTestMetadata, "")
+	dir := commitConfig(t, content)
+
+	stdout, stderr, err := runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("a board without Priority is not an error; got: %v\n%s", err, stderr)
+	}
+	if !strings.Contains(stdout, "Nothing to fix: project has no") || !strings.Contains(stdout, "gh pmu init") {
+		t.Errorf("expected the no-Priority-field message naming gh pmu init, got: %s", stdout)
+	}
+	if len(fake.updates) != 0 {
+		t.Errorf("nothing may be sent; got %+v", fake.updates)
+	}
+	after, _ := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+	if string(after) != content {
+		t.Error(".gh-pmu.json must be left unchanged")
+	}
+}
+
+// A repair whose .gh-pmu.json write fails, or whose checksum update fails after
+// the write, fails the run naming which. The write failure is provoked through
+// config.SetAtomicWriteFailpoint, the portable seam WriteFileAtomic offers.
+func TestConfigVerifyFix_WriteFailuresFailLoud(t *testing.T) {
+	cases := []struct {
+		name, failFile, wantErr string
+	}{
+		{"config write", config.ConfigFileName, "failed to write .gh-pmu.json"},
+		{"checksum write", integrity.ChecksumFileName, "checksum could not be updated"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useFakeFixClient(t, &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}})
+			dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+			prefix := "." + tc.failFile + ".tmp-"
+			restore := config.SetAtomicWriteFailpoint(func(tmpPath string) error {
+				if strings.HasPrefix(filepath.Base(tmpPath), prefix) {
+					return errors.New("disk boom")
+				}
+				return nil
+			})
+			t.Cleanup(restore)
+
+			_, _, err := runVerifyIn(t, dir, "--fix")
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "disk boom") {
+				t.Errorf("expected an error containing %q and the cause; got: %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestConfigVerifyFix_ChangedConfigMustBeCommitted(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+	stdout, _, err := runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("--fix: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
+	last := lines[len(lines)-1]
+	if !strings.Contains(last, ".gh-pmu.json changed") || !strings.Contains(last, "must be committed") {
+		t.Errorf("the final line must say .gh-pmu.json changed and must be committed; got %q", last)
+	}
+}
+
+// In strict mode the repaired file is drift until committed, so the run fails
+// — after saying so.
+func TestConfigVerifyFix_StrictModeFailsUntilCommitted(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, `,"configIntegrity":"strict"`))
+	stdout, _, err := runVerifyIn(t, dir, "--fix")
+	if err == nil {
+		t.Error("strict mode reports the uncommitted repair as drift")
+	}
+	if !strings.Contains(stdout, "must be committed") {
+		t.Errorf("expected the commit reminder before the strict failure; got: %s", stdout)
+	}
+}
+
+// ============================================================================
+// config verify --json (#958)
+// ============================================================================
+
+// decodeVerifyJSON asserts stdout is exactly one JSON object and returns it.
+func decodeVerifyJSON(t *testing.T, stdout string) map[string]json.RawMessage {
+	t.Helper()
+	dec := json.NewDecoder(strings.NewReader(stdout))
+	var obj map[string]json.RawMessage
+	if err := dec.Decode(&obj); err != nil {
+		t.Fatalf("stdout is not a JSON object: %v\n%s", err, stdout)
+	}
+	if dec.More() {
+		t.Fatalf("stdout must hold one JSON object only, got: %s", stdout)
+	}
+	return obj
+}
+
+func TestConfigVerifyJSON_PlainRunShape(t *testing.T) {
+	failOnFixClient(t)
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, "", `,"configIntegrity":"strict"`))
+	stdout, _, err := runVerifyIn(t, dir, "--json")
+	if err != nil {
+		t.Fatalf("--json: %v", err)
+	}
+	obj := decodeVerifyJSON(t, stdout)
+	for _, key := range []string{"drifted", "criticalDrift", "strict", "advisories"} {
+		if _, ok := obj[key]; !ok {
+			t.Errorf("missing key %q in %s", key, stdout)
+		}
+	}
+	for _, key := range []string{"fixed", "skipped"} {
+		if _, ok := obj[key]; ok {
+			t.Errorf("%q belongs to --fix runs only; got %s", key, stdout)
+		}
+	}
+	var report struct {
+		Drifted, CriticalDrift, Strict bool
+		Advisories                     []struct {
+			ID         string   `json:"id"`
+			Field      string   `json:"field"`
+			Missing    []string `json:"missing"`
+			Repairable bool     `json:"repairable"`
+			Remedy     string   `json:"remedy"`
+		}
+	}
+	if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Drifted || report.CriticalDrift || !report.Strict {
+		t.Errorf("drifted/criticalDrift/strict = %v/%v/%v, want false/false/true", report.Drifted, report.CriticalDrift, report.Strict)
+	}
+	if len(report.Advisories) != 1 {
+		t.Fatalf("expected one advisory, got %s", stdout)
+	}
+	a := report.Advisories[0]
+	if a.ID != "missing-default-option" || a.Field != "Priority" || strings.Join(a.Missing, ",") != "P3" ||
+		!a.Repairable || a.Remedy != "gh pmu config verify --fix" {
+		t.Errorf("unexpected advisory %+v", a)
+	}
+}
+
+func TestConfigVerifyJSON_NoAdvisoriesIsEmptyArray(t *testing.T) {
+	dir := commitConfig(t, priorityConfig(`{"p0":"P0","p1":"P1","p2":"P2","p3":"P3"}`, "", ""))
+	stdout, _, err := runVerifyIn(t, dir, "--json")
+	if err != nil {
+		t.Fatalf("--json: %v", err)
+	}
+	if got := string(decodeVerifyJSON(t, stdout)["advisories"]); got != "[]" {
+		t.Errorf("advisories must be an empty array, got %s", got)
+	}
+}
+
+func TestConfigVerifyJSON_FixRunShape(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+	stdout, stderr, err := runVerifyIn(t, dir, "--fix", "--json")
+	if err != nil {
+		t.Fatalf("--fix --json: %v\n%s", err, stderr)
+	}
+	obj := decodeVerifyJSON(t, stdout)
+	var fixed []configFixChange
+	if err := json.Unmarshal(obj["fixed"], &fixed); err != nil {
+		t.Fatalf("fixed[]: %v in %s", err, stdout)
+	}
+	if string(obj["skipped"]) != "[]" {
+		t.Errorf("skipped must be an empty array under --fix, got %s", obj["skipped"])
+	}
+	want := map[string]string{"added-option": "P3", "added-alias": "p3: P3"}
+	for _, f := range fixed {
+		if v, ok := want[f.Action]; ok && f.Field == "Priority" && f.Value == v {
+			delete(want, f.Action)
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("fixed[] lacks %v: %s", want, obj["fixed"])
+	}
+	if string(obj["drifted"]) != "true" {
+		t.Errorf("the repaired file is drift until committed; got drifted=%s", obj["drifted"])
+	}
+	if string(obj["advisories"]) != "[]" {
+		t.Errorf("advisories read the repaired file and must be empty, got %s", obj["advisories"])
+	}
+	if !strings.Contains(stderr, `Priority: added "P3"`) || !strings.Contains(stderr, "must be committed") {
+		t.Errorf("under --json the human report moves to stderr; got: %s", stderr)
+	}
+}
+
+func TestConfigVerifyJSON_FixSkipShape(t *testing.T) {
+	field := priorityP0ToP2()
+	field.IssueField = &api.IssueFieldInfo{ID: "IFSS_prio", DataType: "SINGLE_SELECT"}
+	useFakeFixClient(t, &fakeConfigFixClient{fields: []api.ProjectField{field}})
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+	stdout, _, err := runVerifyIn(t, dir, "--fix", "--json")
+	if err != nil {
+		t.Fatalf("a skip is not an error; got %v", err)
+	}
+	obj := decodeVerifyJSON(t, stdout)
+	var skipped []configFixSkip
+	if err := json.Unmarshal(obj["skipped"], &skipped); err != nil || len(skipped) != 1 {
+		t.Fatalf("expected one skipped[] entry, got %s (%v)", obj["skipped"], err)
+	}
+	if skipped[0].Field != "Priority" || skipped[0].Reason != "org-issue-field" || skipped[0].Detail == "" {
+		t.Errorf("unexpected skip %+v", skipped[0])
+	}
+	if string(obj["fixed"]) != "[]" {
+		t.Errorf("fixed must be an empty array, got %s", obj["fixed"])
+	}
+}
+
+// Plain-run exit codes are unchanged under --json: strict mode still fails on
+// drift, after writing the report.
+func TestConfigVerifyJSON_StrictDriftStillFails(t *testing.T) {
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, "", `,"configIntegrity":"strict"`))
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(priorityConfig(p0ToP2Values, "", `,"configIntegrity":"strict","x":1`)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, _, err := runVerifyIn(t, dir, "--json")
+	if err == nil {
+		t.Error("strict mode with drift must still fail under --json")
+	}
+	if string(decodeVerifyJSON(t, stdout)["drifted"]) != "true" {
+		t.Errorf("expected drifted=true, got %s", stdout)
+	}
+}
+
+// takenP3Values maps the alias p3 to another option, so --fix cannot derive
+// an alias for the board's P3 (#958).
+const takenP3Values = `{"p0":"P0","p1":"P1","p2":"P2","p3":"Low"}`
+
+// priorityP0ToP3 is the board's Priority field with every default option.
+func priorityP0ToP3() api.ProjectField {
+	f := priorityP0ToP2()
+	f.Options = append(f.Options, api.FieldOption{ID: "op3", Name: "P3", Color: "GRAY"})
+	return f
+}
+
+// When the alias P3 derives (p3) already maps to another value, --fix cannot
+// alias P3: it reports the conflict as a skip, never "Nothing to fix", exits 0
+// and leaves the alias as it is — even once the board and metadata match.
+func TestConfigVerifyFix_TakenAliasIsSkippedNotNothingToFix(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP3()}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(takenP3Values, fixTestMetadata, ""))
+
+	// The first run refreshes the cached metadata; the second finds the board
+	// and metadata in line, so only the alias conflict is left.
+	for run := 1; run <= 2; run++ {
+		stdout, stderr, err := runVerifyIn(t, dir, "--fix", "--json")
+		if err != nil {
+			t.Fatalf("run %d: a skip is not an error; got %v\n%s", run, err, stderr)
+		}
+		if len(fake.updates) != 0 {
+			t.Errorf("run %d: P3 is on the board; nothing may be sent, got %+v", run, fake.updates)
+		}
+		if strings.Contains(stderr, "Nothing to fix") {
+			t.Errorf("run %d: an alias --fix could not add is not 'Nothing to fix'; got: %s", run, stderr)
+		}
+		obj := decodeVerifyJSON(t, stdout)
+		var skipped []configFixSkip
+		if err := json.Unmarshal(obj["skipped"], &skipped); err != nil || len(skipped) != 1 {
+			t.Fatalf("run %d: expected one skipped[] entry, got %s (%v)", run, obj["skipped"], err)
+		}
+		s := skipped[0]
+		if s.Field != "Priority" || s.Reason != "alias-taken" {
+			t.Errorf("run %d: unexpected skip %+v", run, s)
+		}
+		for _, want := range []string{`"p3"`, `"Low"`, "P3"} {
+			if !strings.Contains(s.Detail, want) {
+				t.Errorf("run %d: skip detail should name %s, got %q", run, want, s.Detail)
+			}
+		}
+		if !strings.Contains(stderr, "Priority: skipped") || !strings.Contains(stderr, "fields.priority.values by hand") {
+			t.Errorf("run %d: expected a skip line telling the user to add the alias by hand; got: %s", run, stderr)
+		}
+		if run == 2 && string(obj["fixed"]) != "[]" {
+			t.Errorf("run 2: nothing is left to fix, got fixed=%s", obj["fixed"])
+		}
+		cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Fields["priority"].Values["p3"]; got != "Low" {
+			t.Errorf("run %d: the taken alias must not be rewritten; p3 = %q", run, got)
+		}
+	}
+}
+
+// The advisory for an option whose derived alias is taken does not recommend
+// --fix, which cannot alias it: it names the manual alias edit instead (#958).
+func TestMissingDefaultOptions_TakenAliasIsNotRepairable(t *testing.T) {
+	got := missingDefaultOptions([]byte(priorityConfig(takenP3Values, "", "")))
+	if len(got) != 1 {
+		t.Fatalf("expected one advisory, got %+v", got)
+	}
+	a := got[0]
+	if a.ID != "missing-default-option" || a.Field != "Priority" || strings.Join(a.Missing, ",") != "P3" {
+		t.Errorf("unexpected advisory %+v", a)
+	}
+	if a.Repairable || strings.Contains(a.Remedy, "--fix") {
+		t.Errorf("--fix cannot alias P3 while p3 is taken; got repairable=%v remedy=%q", a.Repairable, a.Remedy)
+	}
+	if !strings.Contains(a.Remedy, "P3") || !strings.Contains(a.Remedy, "fields.priority.values") {
+		t.Errorf("the remedy should name the manual alias edit for P3, got %q", a.Remedy)
+	}
+}
+
+// An option --fix can alias and one it cannot are reported apart, each with
+// its own remedy.
+func TestMissingDefaultOptions_TakenAliasSplitsFromRepairable(t *testing.T) {
+	got := missingDefaultOptions([]byte(priorityConfig(`{"p0":"P0","p1":"P1","p3":"Low"}`, "", "")))
+	if len(got) != 2 {
+		t.Fatalf("expected a repairable and a manual advisory, got %+v", got)
+	}
+	if !got[0].Repairable || strings.Join(got[0].Missing, ",") != "P2" || got[0].Remedy != remedyConfigVerifyFix {
+		t.Errorf("unexpected repairable advisory %+v", got[0])
+	}
+	if got[1].Repairable || strings.Join(got[1].Missing, ",") != "P3" || strings.Contains(got[1].Remedy, "--fix") {
+		t.Errorf("unexpected manual advisory %+v", got[1])
+	}
+}
+
+// p0ToP3Values aliases every default Priority option.
+const p0ToP3Values = `{"p0":"P0","p1":"P1","p2":"P2","p3":"P3"}`
+
+// priorityWithCustomOption is the board's Priority field with every default
+// option and one non-default option, which the advisory never names (#1023).
+func priorityWithCustomOption(name string) api.ProjectField {
+	f := priorityP0ToP3()
+	f.Options = append(f.Options, api.FieldOption{ID: "opx", Name: name, Color: "BLUE"})
+	return f
+}
+
+// --fix repairs what missingDefaultOptions detects: the template's default
+// options. A non-default board option the user left unaliased gets no alias.
+func TestConfigVerifyFix_NonDefaultBoardOptionIsNotAliased(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityWithCustomOption("Urgent")}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(p0ToP3Values, fixTestMetadata, ""))
+
+	stdout, stderr, err := runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("--fix: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+	}
+	cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := cfg.Fields["priority"].Values["urgent"]; ok {
+		t.Errorf("Urgent is not a default option and the advisory never named it; --fix must not alias it, got urgent: %q", got)
+	}
+	if strings.Contains(stdout, "added alias") {
+		t.Errorf("no alias may be reported as added; got: %s", stdout)
+	}
+}
+
+// A non-default board option whose derived alias is taken is outside what the
+// advisory reports, so it is not an alias-taken skip: once the default options
+// are repaired, --fix reaches "Nothing to fix".
+func TestConfigVerifyFix_NonDefaultOptionAliasCollisionIsNotASkip(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityWithCustomOption("Low")}}
+	useFakeFixClient(t, fake)
+	// The alias Low derives (low) already maps to P3.
+	values := `{"p0":"P0","p1":"P1","p2":"P2","p3":"P3","low":"P3"}`
+	dir := commitConfig(t, priorityConfig(values, fixTestMetadata, ""))
+	if got := missingDefaultOptions([]byte(priorityConfig(values, fixTestMetadata, ""))); got != nil {
+		t.Fatalf("fixture: the advisory must report nothing for this config, got %+v", got)
+	}
+
+	// The first run refreshes the cached metadata; the second has nothing left.
+	if _, stderr, err := runVerifyIn(t, dir, "--fix"); err != nil {
+		t.Fatalf("first --fix: %v\n%s", err, stderr)
+	}
+	stdout, _, err := runVerifyIn(t, dir, "--fix", "--json")
+	if err != nil {
+		t.Fatalf("second --fix: %v", err)
+	}
+	obj := decodeVerifyJSON(t, stdout)
+	if string(obj["skipped"]) != "[]" {
+		t.Errorf("a non-default option is not --fix's to alias, so it is no skip; got skipped=%s", obj["skipped"])
+	}
+	if string(obj["fixed"]) != "[]" {
+		t.Errorf("nothing is left to fix on the second run; got fixed=%s", obj["fixed"])
+	}
+	stdout, _, err = runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("third --fix: %v", err)
+	}
+	if !strings.Contains(stdout, "Nothing to fix") {
+		t.Errorf("expected the repaired project to reach 'Nothing to fix', got: %s", stdout)
+	}
+}
+
+func TestConfigVerify_TakenAlias_AdvisoryNamesManualEdit(t *testing.T) {
+	failOnFixClient(t)
+	dir := commitConfig(t, priorityConfig(takenP3Values, "", ""))
+	_, stderr, err := runVerifyIn(t, dir)
+	if err != nil {
+		t.Fatalf("the advisory never changes the exit code; got: %v", err)
+	}
+	if !strings.Contains(stderr, "DEFAULT FIELD OPTIONS MISSING") || !strings.Contains(stderr, "fields.priority.values") {
+		t.Errorf("expected the advisory to name the manual alias edit, got: %s", stderr)
+	}
+	if strings.Contains(stderr, "config verify --fix") {
+		t.Errorf("--fix cannot alias P3 while p3 is taken and must not be suggested; got: %s", stderr)
+	}
+
+	stdout, _, err := runVerifyIn(t, dir, "--json")
+	if err != nil {
+		t.Fatalf("--json: %v", err)
+	}
+	var advisories []defaultOptionAdvisory
+	if err := json.Unmarshal(decodeVerifyJSON(t, stdout)["advisories"], &advisories); err != nil || len(advisories) != 1 {
+		t.Fatalf("expected one advisory, got %s (%v)", stdout, err)
+	}
+	if a := advisories[0]; a.Repairable || strings.Contains(a.Remedy, "--fix") {
+		t.Errorf("--json must not mark the taken-alias advisory --fix-repairable; got %+v", a)
 	}
 }

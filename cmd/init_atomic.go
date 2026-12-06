@@ -5,6 +5,7 @@ import (
 	"io"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
+	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
 )
 
@@ -55,7 +56,7 @@ func runInitPostCreate(client initPostCreateClient, in *initPostCreateInputs) er
 		return rollback(FailedStepGetFields, fmt.Errorf("could not fetch project fields: %w", err), false)
 	}
 
-	if in.Framework == "IDPF" {
+	if config.IsIDPFFramework(in.Framework) {
 		// The stderr hint is intentionally discarded: this path reports failures
 		// through the rollback trailer, not a bare stderr line (#874).
 		if _, err := validateRequiredFields(projectFields, in.Defs.Fields.Required); err != nil {
@@ -65,6 +66,8 @@ func runInitPostCreate(client initPostCreateClient, in *initPostCreateInputs) er
 		if err := reconcileInitStatus(client, projectFields, in.Defs.Fields.Required, in.ErrOut); err != nil {
 			return rollback(FailedStepValidateRequiredFields, err, false)
 		}
+		// Missing default Priority values are added; warn-only, never rolls back (#955).
+		reconcileInitPriority(client, projectFields, in.Defs.Fields.CreateIfMissing, in.ErrOut)
 
 		ensureOptionalProjectFields(client, in.NewProject.ID, in.Defs.Fields.CreateIfMissing, in.ErrOut)
 
@@ -97,7 +100,7 @@ func runInitPostCreate(client initPostCreateClient, in *initPostCreateInputs) er
 		metadata.Fields = append(metadata.Fields, fieldMetadataFromProjectField(f))
 	}
 
-	if err := writeConfigWithMetadata(in.Cwd, in.Cfg, metadata); err != nil {
+	if err := writeConfigWithMetadata(in.Cwd, in.Cfg, metadata, in.ErrOut); err != nil {
 		// File may be partially written on error — flag configRewritten=true defensively.
 		return rollback(FailedStepWriteConfig, fmt.Errorf("failed to write config: %w", err), true)
 	}

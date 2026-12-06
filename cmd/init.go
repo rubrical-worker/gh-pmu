@@ -14,6 +14,7 @@ import (
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
+	"github.com/rubrical-works/gh-pmu/internal/integrity"
 	"github.com/spf13/cobra"
 )
 
@@ -77,10 +78,32 @@ Flags --project and --source-project are mutually exclusive.`,
 	cmd.Flags().StringVar(&opts.owner, "owner", "", "Project owner (defaults to repo owner)")
 	cmd.Flags().StringVar(&opts.framework, "framework", "IDPF", "Framework type (IDPF or none)")
 	cmd.Flags().BoolVarP(&opts.yes, "yes", "y", false, "Auto-confirm prompts")
-	cmd.Flags().BoolVar(&opts.force, "force", false, "Allow --source-project to replace an existing project pointer in .gh-pmu.json (otherwise refused; prefer --project <existing>)")
+	cmd.Flags().BoolVar(&opts.force, "force", false, "Allow --source-project to replace an existing project pointer in .gh-pmu.json (otherwise refused; prefer --project <existing>), and allow init to replace a .gh-pmu.json it cannot read or parse")
 	cmd.MarkFlagsMutuallyExclusive("project", "source-project")
 
 	return cmd
+}
+
+// initClient is the API surface the init command uses on either path. It lets
+// a test run init to success against a fake and see which config it rewrites
+// (#1026).
+type initClient interface {
+	initPostCreateClient
+	GetOwnerID(owner string) (string, error)
+	GetProject(owner string, number int) (*api.Project, error)
+	CopyProjectFromTemplate(ownerID, sourceProjectID, title string) (*api.Project, error)
+	GetRepositoryID(owner, repo string) (string, error)
+	LinkProjectToRepository(projectID, repositoryID string) error
+	FetchFieldsByNames(projectID string, names []string) (fields []api.ProjectField, missing []string)
+}
+
+// newInitClient builds the client both init paths use; tests replace it.
+var newInitClient = func() (initClient, error) {
+	client, err := api.NewClient()
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
 }
 
 func runInit(cmd *cobra.Command, args []string, opts *initOptions) error {
@@ -105,15 +128,13 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	if len(missingFlags) > 0 {
-		fmt.Fprintf(os.Stderr, "error: required flags: %s\n", strings.Join(missingFlags, ", "))
 		return fmt.Errorf("missing required flags: %s", strings.Join(missingFlags, ", "))
 	}
 
 	// Validate repo format
 	repoOwner, repoName := splitRepository(opts.repo)
 	if repoOwner == "" || repoName == "" {
-		fmt.Fprintf(os.Stderr, "error: --repo must be in owner/repo format\n")
-		return fmt.Errorf("invalid repo format: %s", opts.repo)
+		return fmt.Errorf("invalid repo format: %s (--repo must be in owner/repo format)", opts.repo)
 	}
 
 	// Determine owner (from --owner flag or infer from repo)
@@ -122,32 +143,28 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 		owner = repoOwner
 	}
 
-	// Determine framework (defaults to IDPF)
-	framework := opts.framework
-	if framework == "" {
-		framework = "IDPF"
+	// Determine framework (defaults to IDPF); an unknown value is rejected here,
+	// before any API call.
+	framework, err := normalizeInitFramework(opts.framework)
+	if err != nil {
+		return err
 	}
 
-	// Check if a config already exists in the current directory OR any parent
-	// (config.FindConfigFile walks up). Running init from a subdirectory of an
-	// initialized project must not silently create a shadowing nested config or
-	// bypass the sourceProjectGuard.
-	var existingFramework string
-	var existingProjectNumber int
-	if existingPath, findErr := config.FindConfigFile("."); findErr == nil {
-		if existingRaw, err := loadExistingRaw("."); err == nil {
-			existingFramework = existingRaw.Framework
-			existingProjectNumber = existingRaw.Project.Number
-		}
-		if !opts.yes {
-			fmt.Fprintf(os.Stderr, "error: config already exists at %s (use --yes to overwrite)\n", existingPath)
-			return fmt.Errorf("config already exists")
-		}
+	// Resolve the directory init writes to, once. A config in a parent directory
+	// refuses (resolveInitTarget), so the guards below, the preserved-state reads
+	// and the write all address the config in that one directory.
+	target, err := resolveInitTarget(".")
+	if err != nil {
+		return err
 	}
+	if err := target.guardExisting(opts.yes, opts.force); err != nil {
+		return err
+	}
+	existingFramework := target.Existing.Framework
+	existingProjectNumber := target.Existing.Project.Number
 
 	// Stricter guard: --source-project + existing project pointer requires --force
 	if err := sourceProjectGuard(existingProjectNumber, opts.sourceProject, opts.force); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return err
 	}
 
@@ -157,7 +174,7 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Initialize API client
-	client, clientErr := api.NewClient()
+	client, clientErr := newInitClient()
 	if clientErr != nil {
 		return clientErr
 	}
@@ -165,16 +182,14 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	// Get owner ID for the new project (no project created yet — no rollback needed on failure)
 	ownerID, err := client.GetOwnerID(owner)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to get owner ID for %s: %v\n", owner, err)
-		return fmt.Errorf("failed to get owner ID: %w", err)
+		return fmt.Errorf("failed to get owner ID for %s: %w", owner, err)
 	}
 
 	// Fetch source project to copy from
 	sourceProject, err := client.GetProject(owner, opts.sourceProject)
 	if err != nil {
 		printInitFailureTrailer(os.Stderr, 0, FailedStepSourceCopy, false)
-		fmt.Fprintf(os.Stderr, "error: failed to find source project %s/%d: %v\n", owner, opts.sourceProject, err)
-		return fmt.Errorf("failed to find source project: %w", err)
+		return fmt.Errorf("failed to find source project %s/%d: %w", owner, opts.sourceProject, err)
 	}
 
 	projectTitle := deriveProjectTitle(repoName)
@@ -184,7 +199,6 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	newProject, err := client.CopyProjectFromTemplate(ownerID, sourceProject.ID, projectTitle)
 	if err != nil {
 		printInitFailureTrailer(os.Stderr, 0, FailedStepCreateProject, false)
-		fmt.Fprintf(os.Stderr, "error: failed to create project from source: %v\n", err)
 		return fmt.Errorf("failed to create project from source: %w", err)
 	}
 
@@ -206,7 +220,6 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 		if delErr := client.DeleteProject(newProject.ID); delErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: rollback DeleteProject(%s) failed: %v\n", newProject.ID, delErr)
 		}
-		fmt.Fprintf(os.Stderr, "error: failed to load defaults: %v\n", err)
 		return fmt.Errorf("failed to load embedded defaults: %w", err)
 	}
 
@@ -218,9 +231,8 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 		Framework:     framework,
 	}
 
-	cwd, _ := os.Getwd()
 	if err := runInitPostCreate(client, &initPostCreateInputs{
-		Cwd:        cwd,
+		Cwd:        target.Dir,
 		RepoOwner:  repoOwner,
 		RepoName:   repoName,
 		Framework:  framework,
@@ -244,15 +256,13 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	// Validate --repo is required
 	if opts.repo == "" {
-		fmt.Fprintf(os.Stderr, "error: --project requires --repo flag\n")
-		return fmt.Errorf("missing required flag: --repo")
+		return fmt.Errorf("missing required flag: --repo (--project requires --repo)")
 	}
 
 	// Validate repo format
 	repoOwner, repoName := splitRepository(opts.repo)
 	if repoOwner == "" || repoName == "" {
-		fmt.Fprintf(os.Stderr, "error: --repo must be in owner/repo format\n")
-		return fmt.Errorf("invalid repo format: %s", opts.repo)
+		return fmt.Errorf("invalid repo format: %s (--repo must be in owner/repo format)", opts.repo)
 	}
 
 	// Determine owner
@@ -261,33 +271,31 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		owner = repoOwner
 	}
 
-	// Determine framework
-	framework := opts.framework
-	if framework == "" {
-		framework = "IDPF"
+	// Determine framework (defaults to IDPF); an unknown value is rejected here,
+	// before any API call.
+	framework, err := normalizeInitFramework(opts.framework)
+	if err != nil {
+		return err
 	}
 
-	// Check if a config already exists in the current directory OR any parent
-	// (config.FindConfigFile walks up). Running init from a subdirectory of an
-	// initialized project must not silently create a shadowing nested config.
-	var existingFramework string
-	if existingPath, findErr := config.FindConfigFile("."); findErr == nil {
-		if existingCfg, err := loadExistingFramework("."); err == nil {
-			existingFramework = existingCfg
-		}
-		if !opts.yes {
-			fmt.Fprintf(os.Stderr, "error: config already exists at %s (use --yes to overwrite)\n", existingPath)
-			return fmt.Errorf("config already exists")
-		}
+	// Resolve the directory init writes to, once. A config in a parent directory
+	// refuses (resolveInitTarget), so the framework read here, the preserved-state
+	// reads and the write all address the config in that one directory.
+	target, err := resolveInitTarget(".")
+	if err != nil {
+		return err
+	}
+	if err := target.guardExisting(opts.yes, opts.force); err != nil {
+		return err
 	}
 
 	// Preserve existing framework on re-init
-	if existingFramework != "" {
-		framework = existingFramework
+	if target.Existing.Framework != "" {
+		framework = target.Existing.Framework
 	}
 
 	// Initialize API client
-	client, clientErr := api.NewClient()
+	client, clientErr := newInitClient()
 	if clientErr != nil {
 		return clientErr
 	}
@@ -295,14 +303,12 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	// Fetch existing project
 	project, err := client.GetProject(owner, opts.project)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: project %s/%d not found: %v\n", owner, opts.project, err)
-		return fmt.Errorf("project not found: %w", err)
+		return fmt.Errorf("project %s/%d not found: %w", owner, opts.project, err)
 	}
 
 	// Load embedded defaults for field validation
 	defs, err := defaults.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to load defaults: %v\n", err)
 		return fmt.Errorf("failed to load embedded defaults: %w", err)
 	}
 
@@ -330,26 +336,23 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 					strings.Join(missing, ", "))
 			}
 			if len(recovered) == 0 {
-				fmt.Fprintf(os.Stderr, "error: could not fetch any project fields (resolver unavailable, no fields recovered)\n")
-				return fmt.Errorf("could not fetch project fields: %w", err)
+				return fmt.Errorf("could not fetch project fields (resolver unavailable, no fields recovered): %w", err)
 			}
 			projectFields = recovered
 		} else {
-			fmt.Fprintf(os.Stderr, "error: could not fetch project fields: %v\n", err)
 			return fmt.Errorf("could not fetch project fields: %w", err)
 		}
 	}
 
 	// Validate required fields exist (IDPF only)
-	if framework == "IDPF" {
+	if config.IsIDPFFramework(framework) {
 		if hint, err := validateRequiredFields(projectFields, defs.Fields.Required); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v%s\n", err, hint)
-			return err
+			return fmt.Errorf("%w%s", err, hint)
 		}
 		if err := reconcileInitStatus(client, projectFields, defs.Fields.Required, cmd.ErrOrStderr()); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return err
 		}
+		reconcileInitPriority(client, projectFields, defs.Fields.CreateIfMissing, cmd.ErrOrStderr())
 
 		// Create optional fields if missing (Priority, Branch, …) and refetch
 		// so metadata captures any newly-created field IDs.
@@ -390,9 +393,7 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Write config
-	cwd, _ := os.Getwd()
-	if err := writeConfigWithMetadata(cwd, cfg, metadata); err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to write config: %v\n", err)
+	if err := writeConfigWithMetadata(target.Dir, cfg, metadata, cmd.ErrOrStderr()); err != nil {
 		return fmt.Errorf("failed to write config: %w", err)
 	}
 
@@ -400,6 +401,29 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		project.Title, project.Number)
 
 	return nil
+}
+
+// initFrameworks is the set of values --framework accepts, in their canonical
+// spelling. The first is the default.
+var initFrameworks = []string{"IDPF", "none"}
+
+// normalizeInitFramework maps a --framework value to its canonical spelling,
+// matching the accepted set case-insensitively. An empty value takes the
+// default, IDPF. Anything else is an error, an IDPF-prefixed value such as
+// IDPF-Agile included: config.IsIDPFFramework would read such a value as IDPF,
+// but init only ever writes the spellings it documents (#1033). A framework
+// preserved from an existing config on re-init does not pass through here and
+// is written back as found.
+func normalizeInitFramework(value string) (string, error) {
+	if value == "" {
+		return initFrameworks[0], nil
+	}
+	for _, accepted := range initFrameworks {
+		if strings.EqualFold(value, accepted) {
+			return accepted, nil
+		}
+	}
+	return "", fmt.Errorf("invalid --framework value %q: must be %s", value, strings.Join(initFrameworks, " or "))
 }
 
 // existingConfigRaw is used for JSON unmarshaling to get framework + project number
@@ -427,22 +451,10 @@ func sourceProjectGuard(existingProjectNumber, sourceProject int, force bool) er
 	)
 }
 
-// loadExistingFramework loads framework from existing config
-func loadExistingFramework(dir string) (string, error) {
-	raw, err := loadExistingRaw(dir)
-	if err != nil {
-		return "", err
-	}
-	return raw.Framework, nil
-}
-
-// loadExistingRaw reads the existing .gh-pmu.json (if present) and returns
-// the fields needed for re-init guards: framework and current project number.
-func loadExistingRaw(dir string) (*existingConfigRaw, error) {
-	configPath, err := config.FindConfigFile(dir)
-	if err != nil {
-		return nil, err
-	}
+// readExistingRaw reads the fields needed for re-init guards, framework and
+// current project number, from the config at configPath. It reads that one
+// file and never searches parent directories.
+func readExistingRaw(configPath string) (*existingConfigRaw, error) {
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, err
@@ -452,6 +464,69 @@ func loadExistingRaw(dir string) (*existingConfigRaw, error) {
 		return nil, err
 	}
 	return &raw, nil
+}
+
+// initTarget is where one init run reads and writes its config: Dir is the
+// directory the config is written to, ExistingPath the config already there
+// ("" when there is none), and Existing the guard fields read from it. Existing
+// is never nil, and zero-valued when there is no config. A config that exists
+// but cannot be read or parsed sets ExistingErr, which names the file, and
+// leaves Existing zero-valued: callers go through guardExisting, so that zero
+// value is never taken for "no existing project" unless --force says to
+// replace the file.
+type initTarget struct {
+	Dir          string
+	ExistingPath string
+	Existing     *existingConfigRaw
+	ExistingErr  error
+}
+
+// resolveInitTarget resolves the directory init writes to from startDir. Init
+// only ever writes to startDir itself: a config found in a parent directory
+// (config.FindConfigFile walks up) is refused, with or without --yes, because
+// writing to startDir would create a nested config that shadows the parent's
+// while the guards and preserved state were read from the parent's (#1026).
+func resolveInitTarget(startDir string) (*initTarget, error) {
+	dir, err := filepath.Abs(startDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve the directory to initialize: %w", err)
+	}
+	target := &initTarget{Dir: dir, Existing: &existingConfigRaw{}}
+
+	existingPath, findErr := config.FindConfigFile(dir)
+	if findErr != nil {
+		return target, nil
+	}
+	if existingDir := filepath.Dir(existingPath); existingDir != dir {
+		return nil, fmt.Errorf(
+			"config already exists at %s, in a parent directory of %s; init does not create a nested %s.\n"+
+				"  To re-initialize that project, run init from %s",
+			existingPath, dir, config.ConfigFileName, existingDir,
+		)
+	}
+	target.ExistingPath = existingPath
+	raw, err := readExistingRaw(existingPath)
+	if err != nil {
+		target.ExistingErr = fmt.Errorf("existing config %s cannot be read or parsed: %w", existingPath, err)
+		return target, nil
+	}
+	target.Existing = raw
+	return target, nil
+}
+
+// guardExisting is the check both init paths make on the config already in the
+// target directory, before any API call. A config that cannot be read or parsed
+// is refused unless --force is passed: its project number and framework are
+// unknown, so the re-init guards cannot be applied to it. A readable one needs
+// --yes to be overwritten.
+func (t *initTarget) guardExisting(yes, force bool) error {
+	if t.ExistingErr != nil && !force {
+		return fmt.Errorf("%w\n  Fix or remove the file, or rerun with --force to replace it", t.ExistingErr)
+	}
+	if t.ExistingPath != "" && !yes {
+		return fmt.Errorf("config already exists at %s (use --yes to overwrite)", t.ExistingPath)
+	}
+	return nil
 }
 
 // splitRepository splits "owner/repo" into owner and repo parts.
@@ -693,7 +768,7 @@ func writeConfig(dir string, cfg *InitConfig) error {
 	}
 	jsonData = append(jsonData, '\n')
 	jsonPath := filepath.Join(dir, config.ConfigFileName)
-	if err := os.WriteFile(jsonPath, jsonData, 0600); err != nil {
+	if err := config.WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
@@ -701,7 +776,8 @@ func writeConfig(dir string, cfg *InitConfig) error {
 }
 
 // writeConfigWithMetadata writes the configuration with project metadata.
-func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetadata) error {
+// Non-fatal warnings go to warn, the caller's error stream.
+func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetadata, warn io.Writer) error {
 	// Safety check: prevent accidental writes to repo root during tests
 	if protectRepoRoot.Load() && isRepoRoot(dir) {
 		return ErrRepoRootProtected
@@ -804,8 +880,17 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 	}
 	jsonData := append(indented.Bytes(), '\n')
 	jsonPath := filepath.Join(dir, config.ConfigFileName)
-	if err := os.WriteFile(jsonPath, jsonData, 0600); err != nil {
+	if err := config.WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
+	}
+
+	// Keep the stored checksum in step with the file just written, as accept,
+	// field create and config do; otherwise config verify reports a MISMATCH
+	// after a re-init (#972). A failure here warns rather than returns: the
+	// config is already written, and runInitPostCreate rolls back (deleting the
+	// new project) on any error from this function.
+	if err := integrity.UpdateChecksumForConfig(jsonPath); err != nil {
+		fmt.Fprintf(warn, "Warning: config was written but its checksum could not be updated: %v\n", err)
 	}
 
 	return nil
@@ -1011,6 +1096,126 @@ func reconcileInitStatus(client statusOptionsUpdater, projectFields []api.Projec
 		}
 	}
 	return nil
+}
+
+// reconcileInitPriority adds missing default Priority values (P3, #955) to an
+// existing project-level Priority field, add-only: existing options are sent
+// unchanged with their IDs, so items keep their values, and nothing is renamed,
+// recolored, reordered or removed. Works the same for org- and user-owned
+// projects.
+//
+// Skipped with a warning when Priority is an organization issue field (its
+// options are managed in organization settings), when the field is served from
+// cached metadata, or when it was fetched without issue-field classification.
+// Priority is optional, so every failure warns rather than failing init. The
+// decision is made by reconcilePriorityOptions, which `config verify --fix`
+// also calls and reports from (#958); this wrapper keeps init's warn-only
+// output.
+func reconcileInitPriority(client statusOptionsUpdater, projectFields []api.ProjectField, createIfMissing []defaults.FieldDef, errOut io.Writer) {
+	res := reconcilePriorityOptions(client, projectFields, "Priority", createIfMissing)
+	switch {
+	case res.Skip != nil:
+		fmt.Fprintf(errOut, "Warning: skipping Priority reconcile: %s%s\n", res.Skip.Detail, res.Skip.retryHint("gh pmu init"))
+	case res.Err != nil:
+		fmt.Fprintf(errOut, "Warning: failed to add default Priority values: %v\n", res.Err)
+	default:
+		for _, name := range res.Added {
+			fmt.Fprintf(errOut, "Priority: added %q\n", name)
+		}
+	}
+}
+
+// Reasons a Priority reconcile is skipped (#958). They are also the reason
+// codes `config verify --fix --json` reports in skipped[].
+const (
+	prioritySkipOrgIssueField   = "org-issue-field"
+	prioritySkipCachedMetadata  = "cached-metadata"
+	prioritySkipUnclassified    = "unclassified"
+	prioritySkipNotSingleSelect = "not-single-select"
+	prioritySkipInvalidOptions  = "invalid-options"
+)
+
+// priorityReconcileSkip says why a Priority reconcile changed nothing.
+type priorityReconcileSkip struct {
+	Code   string
+	Detail string
+}
+
+// retryHint returns the advice appended to a skip that clears once GitHub
+// serves live, classified field data again; command names the command to
+// re-run. Other skips need no retry and get none.
+func (s *priorityReconcileSkip) retryHint(command string) string {
+	if s.Code == prioritySkipCachedMetadata || s.Code == prioritySkipUnclassified {
+		return fmt.Sprintf("; re-run '%s' once GitHub recovers", command)
+	}
+	return ""
+}
+
+// priorityReconcileResult is what reconcilePriorityOptions did. At most one of
+// Skip and Err is set; Added lists the options added, in template order.
+// Field is the live Priority field the reconcile read, nil when the project
+// has none.
+type priorityReconcileResult struct {
+	Field *api.ProjectField
+	Added []string
+	Skip  *priorityReconcileSkip
+	Err   error
+}
+
+// reconcilePriorityOptions is the add-only Priority reconcile behind
+// reconcileInitPriority and `config verify --fix`. It never prints: init warns
+// from the result, --fix reports it and fails on Err.
+//
+// fieldName is the board field that holds the Priority values: init passes
+// "Priority", the field it creates; --fix passes fields.priority.field, the
+// name missingDefaultOptions reports the gap against, so detection and repair
+// address the same field. The default options are always those of the
+// template's Priority field.
+func reconcilePriorityOptions(client statusOptionsUpdater, projectFields []api.ProjectField, fieldName string, createIfMissing []defaults.FieldDef) priorityReconcileResult {
+	var canonical []defaults.OptionDef
+	for _, def := range createIfMissing {
+		if def.Name == "Priority" {
+			canonical = def.OptionDefs
+		}
+	}
+	field := findFieldByName(projectFields, fieldName)
+	res := priorityReconcileResult{Field: field}
+	if len(canonical) == 0 || field == nil {
+		return res
+	}
+
+	switch {
+	case field.IssueField != nil:
+		res.Skip = &priorityReconcileSkip{prioritySkipOrgIssueField, fmt.Sprintf("%s is an organization issue field; manage its options in the organization's settings", fieldName)}
+	case field.FromCache:
+		res.Skip = &priorityReconcileSkip{prioritySkipCachedMetadata, "live field data is unavailable (cached metadata in use)"}
+	case field.Unclassified:
+		res.Skip = &priorityReconcileSkip{prioritySkipUnclassified, "the field was fetched without organization issue field classification"}
+	case field.DataType != "SINGLE_SELECT":
+		res.Skip = &priorityReconcileSkip{prioritySkipNotSingleSelect, fmt.Sprintf("field has type %s, expected SINGLE_SELECT", field.DataType)}
+	}
+	if res.Skip != nil {
+		return res
+	}
+
+	plan, err := planStatusReconcile(field.Options, canonical, statusReconcileAddOnly)
+	if err != nil {
+		res.Skip = &priorityReconcileSkip{prioritySkipInvalidOptions, err.Error()}
+		return res
+	}
+	if !plan.Changed {
+		return res
+	}
+	if _, err := client.UpdateProjectFieldOptions(field.ID, plan.Options); err != nil {
+		res.Err = err
+		return res
+	}
+	for _, entry := range plan.Entries {
+		if entry.has(statusActionAdded) {
+			res.Added = append(res.Added, entry.Name)
+		}
+	}
+	return res
 }
 
 // findFieldByName searches for a field by name in a slice of ProjectFields.
