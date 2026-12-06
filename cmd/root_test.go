@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -555,6 +556,24 @@ func TestRefreshConfigVersionInDir_NewVersionWithMissingDefaults_HintsFix(t *tes
 	out := buf.String()
 	if strings.Count(out, "\n") != 1 || !strings.Contains(out, "gh pmu config verify --fix") || !strings.Contains(out, "P3") {
 		t.Errorf("expected one line naming P3 and gh pmu config verify --fix, got: %q", out)
+	}
+}
+
+// When the stamped config cannot be read back for the missing-options check,
+// the failure is reported, not dropped (#958).
+func TestRefreshConfigVersionInDir_HintReadFailure_Warns(t *testing.T) {
+	dir := t.TempDir()
+	writeTestConfig(t, dir, priorityWithoutP3("1.7.0"))
+	prev := readConfigForHint
+	readConfigForHint = func(string) ([]byte, error) { return nil, errors.New("read boom") }
+	t.Cleanup(func() { readConfigForHint = prev })
+
+	var buf bytes.Buffer
+	refreshConfigVersionInDir(dir, "1.8.0", &buf)
+
+	want := "Warning: could not check the config for missing default field options: read boom\n"
+	if buf.String() != want {
+		t.Errorf("expected exactly the read-failure warning %q, got: %q", want, buf.String())
 	}
 }
 

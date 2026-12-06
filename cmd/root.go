@@ -195,6 +195,11 @@ func refreshConfigVersion(cmd *cobra.Command) {
 	refreshConfigVersionInDir(filepath.Dir(jsonPath), getVersion(), cmd.ErrOrStderr())
 }
 
+// readConfigForHint reads the just-stamped config for the missing default
+// options hint. A test seam: the file was written a moment earlier, so a read
+// failure cannot be provoked portably through the file system.
+var readConfigForHint = os.ReadFile
+
 // refreshConfigVersionInDir is the testable half of refreshConfigVersion: it
 // takes the config directory outright rather than resolving it from the process
 // working directory.
@@ -226,7 +231,7 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 	// reads the file's contents, so `config verify` keeps reporting the gap
 	// after this one-time stamp is gone (#958). An unrepairable gap (an org
 	// issue field) is left to that advisory: --fix cannot help with it.
-	if content, err := os.ReadFile(filepath.Join(dir, config.ConfigFileName)); err != nil {
+	if content, err := readConfigForHint(filepath.Join(dir, config.ConfigFileName)); err != nil {
 		fmt.Fprintf(w, "Warning: could not check the config for missing default field options: %v\n", err)
 	} else {
 		for _, a := range missingDefaultOptions(content) {
