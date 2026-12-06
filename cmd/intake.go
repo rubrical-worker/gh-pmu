@@ -336,8 +336,12 @@ type intakeFieldValue struct {
 // intakeFieldValues resolves the fields to set on each added issue: --apply
 // key:value pairs first (status and priority resolved through config aliases),
 // then config defaults for status and priority when --apply did not set them.
-// Keys are sorted so updates are sent in a stable order.
+// Keys are sorted so updates are sent in a stable order. Status and priority
+// are written to the board fields the config maps them to (#1027).
 func intakeFieldValues(cfg *config.Config, applyFields map[string]string) []intakeFieldValue {
+	statusFieldName := cfg.GetFieldNameOr("status", "Status")
+	priorityFieldName := cfg.GetFieldNameOr("priority", "Priority")
+
 	keys := make([]string, 0, len(applyFields))
 	for k := range applyFields {
 		keys = append(keys, k)
@@ -350,20 +354,20 @@ func intakeFieldValues(cfg *config.Config, applyFields map[string]string) []inta
 		value := applyFields[field]
 		switch strings.ToLower(field) {
 		case "status":
-			values = append(values, intakeFieldValue{"Status", cfg.ResolveFieldValue("status", value)})
+			values = append(values, intakeFieldValue{statusFieldName, cfg.ResolveFieldValue("status", value)})
 			statusSet = true
 		case "priority":
-			values = append(values, intakeFieldValue{"Priority", cfg.ResolveFieldValue("priority", value)})
+			values = append(values, intakeFieldValue{priorityFieldName, cfg.ResolveFieldValue("priority", value)})
 			prioritySet = true
 		default:
 			values = append(values, intakeFieldValue{field, value})
 		}
 	}
 	if !statusSet && cfg.Defaults.Status != "" {
-		values = append(values, intakeFieldValue{"Status", cfg.ResolveFieldValue("status", cfg.Defaults.Status)})
+		values = append(values, intakeFieldValue{statusFieldName, cfg.ResolveFieldValue("status", cfg.Defaults.Status)})
 	}
 	if !prioritySet && cfg.Defaults.Priority != "" {
-		values = append(values, intakeFieldValue{"Priority", cfg.ResolveFieldValue("priority", cfg.Defaults.Priority)})
+		values = append(values, intakeFieldValue{priorityFieldName, cfg.ResolveFieldValue("priority", cfg.Defaults.Priority)})
 	}
 	return values
 }

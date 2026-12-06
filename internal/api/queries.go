@@ -1377,16 +1377,28 @@ func (c *Client) GetProjectItemsByIssues(projectID string, refs []IssueRef) ([]P
 type BoardItemsFilter struct {
 	Repository string  // Filter by repository (owner/repo format)
 	State      *string // Filter by issue state: "OPEN", "CLOSED", or nil for all
+	// StatusField and PriorityField name the board fields read into
+	// BoardItem.Status and BoardItem.Priority, as the caller's config maps
+	// them (#1027). Empty means the default names, Status and Priority.
+	StatusField   string
+	PriorityField string
 }
 
 // GetProjectItemsForBoard fetches minimal project item data optimized for board display.
 // Only retrieves: Number, Title, Status, Priority, and Repository.
 // Uses cursor-based pagination to retrieve all items regardless of project size.
 func (c *Client) GetProjectItemsForBoard(projectID string, filter *BoardItemsFilter) ([]BoardItem, error) {
+	statusField, priorityField := "Status", "Priority"
+	if filter != nil && filter.StatusField != "" {
+		statusField = filter.StatusField
+	}
+	if filter != nil && filter.PriorityField != "" {
+		priorityField = filter.PriorityField
+	}
 
 	return collectPages(
 		func(cursor *string) ([]BoardItem, pageInfo, error) {
-			return c.getBoardItemsPage(projectID, cursor)
+			return c.getBoardItemsPageFor(projectID, cursor, statusField, priorityField)
 		},
 		func(item BoardItem) bool {
 			if filter != nil && filter.Repository != "" {
@@ -1408,20 +1420,27 @@ func (c *Client) GetProjectItemsForBoard(projectID string, filter *BoardItemsFil
 	)
 }
 
-// getBoardItemsPage fetches a single page of board items with minimal data
+// getBoardItemsPage fetches a single page of board items with minimal data,
+// reading status and priority from the fields with the default names.
 func (c *Client) getBoardItemsPage(projectID string, cursor *string) ([]BoardItem, pageInfo, error) {
+	return c.getBoardItemsPageFor(projectID, cursor, "Status", "Priority")
+}
+
+// getBoardItemsPageFor is getBoardItemsPage with the board fields read into
+// each item's Status and Priority named by the caller (#1027).
+func (c *Client) getBoardItemsPageFor(projectID string, cursor *string, statusField, priorityField string) ([]BoardItem, pageInfo, error) {
 	if !c.issueFieldsUnsupported {
-		items, page, err := getBoardItemsPageAs[typedFieldValueNode](c, projectID, cursor)
+		items, page, err := getBoardItemsPageAs[typedFieldValueNode](c, projectID, cursor, statusField, priorityField)
 		if !c.issueFieldsRejected(err) {
 			return items, page, err
 		}
 	}
-	return getBoardItemsPageAs[projectFieldValueNode](c, projectID, cursor)
+	return getBoardItemsPageAs[projectFieldValueNode](c, projectID, cursor, statusField, priorityField)
 }
 
-// getBoardItemsPageAs is getBoardItemsPage with the field-value node type
+// getBoardItemsPageAs is getBoardItemsPageFor with the field-value node type
 // chosen by the caller (#935).
-func getBoardItemsPageAs[N typedFieldValue](c *Client, projectID string, cursor *string) ([]BoardItem, pageInfo, error) {
+func getBoardItemsPageAs[N typedFieldValue](c *Client, projectID string, cursor *string, statusField, priorityField string) ([]BoardItem, pageInfo, error) {
 	var query struct {
 		Node struct {
 			ProjectV2 struct {
@@ -1484,13 +1503,14 @@ func getBoardItemsPageAs[N typedFieldValue](c *Client, projectID string, cursor 
 			FieldValuesTruncated: node.FieldValues.PageInfo.HasNextPage,
 		}
 
-		// Extract Status and Priority from field values. Priority may be an
-		// org issue field (#932), so go through the shared decoder.
+		// Extract status and priority from the field values, by the names the
+		// caller gave (#1027). Priority may be an org issue field (#932), so go
+		// through the shared decoder.
 		for _, fv := range appendTypedFieldValues(nil, node.FieldValues.Nodes) {
-			switch fv.Field {
-			case "Status":
+			switch {
+			case strings.EqualFold(fv.Field, statusField):
 				item.Status = fv.Value
-			case "Priority":
+			case strings.EqualFold(fv.Field, priorityField):
 				item.Priority = fv.Value
 			}
 		}

@@ -105,12 +105,15 @@ func runStatusUpdateWithDeps(cmd *cobra.Command, cfg *config.Config, configDir s
 	if err != nil {
 		return fmt.Errorf("failed to get project fields: %w", err)
 	}
-	field := findFieldByName(fields, "Status")
+	// The board field holding status, as the config maps it (#1027), matched
+	// exactly first and then ignoring case; messages name it as the board does.
+	statusFieldName := cfg.GetFieldNameOr("status", "Status")
+	field := findProjectField(fields, statusFieldName)
 	if field == nil {
-		return fmt.Errorf("project has no Status field")
+		return fmt.Errorf("project has no %s field", statusFieldName)
 	}
 	if field.FromCache {
-		return fmt.Errorf("live field data is unavailable (the ProjectV2 field resolver failed and only cached metadata could be read); Status options were not updated — retry once GitHub recovers")
+		return fmt.Errorf("live field data is unavailable (the ProjectV2 field resolver failed and only cached metadata could be read); %s options were not updated — retry once GitHub recovers", field.Name)
 	}
 
 	plan, err := planStatusReconcile(field.Options, canonical, statusReconcileUpdate)
@@ -126,9 +129,9 @@ func runStatusUpdateWithDeps(cmd *cobra.Command, cfg *config.Config, configDir s
 			return err
 		}
 		current = updated
-		fmt.Fprintf(out, "Updated Status field on %s:\n", project.Title)
+		fmt.Fprintf(out, "Updated %s field on %s:\n", field.Name, project.Title)
 	} else {
-		fmt.Fprintf(out, "Status field on %s already has the required values and default colors.\n", project.Title)
+		fmt.Fprintf(out, "%s field on %s already has the required values and default colors.\n", field.Name, project.Title)
 	}
 	for _, entry := range plan.Entries {
 		line := fmt.Sprintf("  %-18s %s", entry.Name, strings.Join(entry.Actions, ", "))

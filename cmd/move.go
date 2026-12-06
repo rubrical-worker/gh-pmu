@@ -430,6 +430,12 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 		changeDescriptions = append(changeDescriptions, fmt.Sprintf("Branch -> %s", releaseValue))
 	}
 
+	// The board fields --status and --priority write, as the config maps them
+	// (#1027). Resolved once, so the batch updates, the sequential fallback and
+	// the --clear conflict check all name the same fields.
+	statusFieldName := cfg.GetFieldNameOr("status", "Status")
+	priorityFieldName := cfg.GetFieldNameOr("priority", "Priority")
+
 	// Project fields are fetched once for the whole move. --clear needs them
 	// before any change is shown or made, to resolve and vet each field (#995).
 	var projectFields []api.ProjectField
@@ -445,7 +451,7 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 		if err != nil {
 			return err
 		}
-		if err := checkClearConflicts(opts, clearFields, ResolveBranchFieldName(projectFields)); err != nil {
+		if err := checkClearConflicts(opts, clearFields, ResolveBranchFieldName(projectFields), statusFieldName, priorityFieldName); err != nil {
 			return err
 		}
 		for _, name := range clearFields {
@@ -608,14 +614,14 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 		if statusValue != "" {
 			allUpdates = append(allUpdates, api.FieldUpdate{
 				ItemID:    info.ItemID,
-				FieldName: "Status",
+				FieldName: statusFieldName,
 				Value:     statusValue,
 			})
 		}
 		if priorityValue != "" {
 			allUpdates = append(allUpdates, api.FieldUpdate{
 				ItemID:    info.ItemID,
-				FieldName: "Priority",
+				FieldName: priorityFieldName,
 				Value:     priorityValue,
 			})
 		}
@@ -717,7 +723,7 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 
 			if statusValue != "" {
 				if err := api.WithRetry(func() error {
-					return client.SetProjectItemFieldWithFields(project.ID, info.ItemID, "Status", statusValue, projectFields)
+					return client.SetProjectItemFieldWithFields(project.ID, info.ItemID, statusFieldName, statusValue, projectFields)
 				}, 3); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: failed to set status for #%d: %v\n", info.Number, err)
 					moveFailures.add(fmt.Sprintf("set status on #%d", info.Number), err)
@@ -727,7 +733,7 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 
 			if priorityValue != "" && !updateFailed {
 				if err := api.WithRetry(func() error {
-					return client.SetProjectItemFieldWithFields(project.ID, info.ItemID, "Priority", priorityValue, projectFields)
+					return client.SetProjectItemFieldWithFields(project.ID, info.ItemID, priorityFieldName, priorityValue, projectFields)
 				}, 3); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: failed to set priority for #%d: %v\n", info.Number, err)
 					moveFailures.add(fmt.Sprintf("set priority on #%d", info.Number), err)
@@ -876,28 +882,31 @@ func resolveClearFields(cfg *config.Config, names []string, fields []api.Project
 // checkClearConflicts refuses a --clear of a field another flag of the same
 // call also sets, because the order of the two writes would be ambiguous
 // (#995). The fields each flag writes match the update loop: --status writes
-// Status, --priority writes Priority, --branch writes the branch field, and
-// --backlog clears the branch field and, without --status, sets Status.
-func checkClearConflicts(opts *moveOptions, clearFields []string, branchFieldName string) error {
-	setBy := make(map[string]string) // field name -> flag that sets it
+// the configured status field, --priority the configured priority field,
+// --branch the branch field, and --backlog clears the branch field and,
+// without --status, sets the status field. The caller passes the names the
+// update loop uses (#1027). Names are compared ignoring case: clearFields
+// carries the board's spelling, the set names the config's.
+func checkClearConflicts(opts *moveOptions, clearFields []string, branchFieldName, statusFieldName, priorityFieldName string) error {
+	setBy := make(map[string]string) // lowercased field name -> flag that sets it
 	if opts.status != "" {
-		setBy["Status"] = "--status"
+		setBy[strings.ToLower(statusFieldName)] = "--status"
 	}
 	if opts.priority != "" {
-		setBy["Priority"] = "--priority"
+		setBy[strings.ToLower(priorityFieldName)] = "--priority"
 	}
 	if opts.branch != "" {
-		setBy[branchFieldName] = "--branch"
+		setBy[strings.ToLower(branchFieldName)] = "--branch"
 	}
 	if opts.backlog {
-		setBy[branchFieldName] = "--backlog"
+		setBy[strings.ToLower(branchFieldName)] = "--backlog"
 		if opts.status == "" {
-			setBy["Status"] = "--backlog"
+			setBy[strings.ToLower(statusFieldName)] = "--backlog"
 		}
 	}
 
 	for _, name := range clearFields {
-		if flag, ok := setBy[name]; ok {
+		if flag, ok := setBy[strings.ToLower(name)]; ok {
 			return fmt.Errorf("--clear %s cannot be combined with %s: both change %s, and their order would be ambiguous; run --clear and %s as two calls", name, flag, name, flag)
 		}
 	}

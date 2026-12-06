@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -3949,5 +3950,124 @@ func TestMoveCommand_HasClearFlag(t *testing.T) {
 	}
 	if flag.Value.Type() != "stringSlice" {
 		t.Errorf("--clear should be a string slice (repeatable, comma-separated), got %s", flag.Value.Type())
+	}
+}
+
+// mappedFieldsMoveConfig maps the status and priority keys to board fields
+// named differently from the defaults (#1027).
+func mappedFieldsMoveConfig() *config.Config {
+	cfg := testMoveConfig()
+	status := cfg.Fields["status"]
+	status.Field = "Workflow"
+	cfg.Fields["status"] = status
+	priority := cfg.Fields["priority"]
+	priority.Field = "Urgency"
+	cfg.Fields["priority"] = priority
+	return cfg
+}
+
+func mappedFieldsMoveMock() *mockMoveClient {
+	mock := newMockMoveClient()
+	mock.project = &api.Project{ID: "proj-1", Number: 1, Title: "Test Project"}
+	mock.projectItems = []api.ProjectItem{
+		{ID: "item-1", Issue: &api.Issue{Number: 1, Title: "Issue 1", Repository: api.Repository{Owner: "testowner", Name: "testrepo"}}},
+	}
+	mock.projectFields = []api.ProjectField{
+		{ID: "WORKFLOW_FIELD", Name: "Workflow", DataType: "SINGLE_SELECT"},
+		{ID: "URGENCY_FIELD", Name: "Urgency", DataType: "SINGLE_SELECT"},
+		{ID: "BRANCH_FIELD", Name: "Branch", DataType: "TEXT"},
+	}
+	return mock
+}
+
+func moveFieldsWritten(mock *mockMoveClient) map[string]string {
+	written := map[string]string{}
+	for _, u := range mock.fieldUpdates {
+		written[u.fieldName] = u.value
+	}
+	return written
+}
+
+func TestRunMoveWithDeps_BatchWritesConfiguredStatusAndPriorityFields(t *testing.T) {
+	mock := mappedFieldsMoveMock()
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(new(bytes.Buffer))
+
+	opts := &moveOptions{status: "in_progress", priority: "high", yes: true}
+	if err := runMoveWithDeps(cmd, []string{"1"}, opts, mappedFieldsMoveConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := map[string]string{"Workflow": "In Progress", "Urgency": "High"}
+	if got := moveFieldsWritten(mock); !reflect.DeepEqual(got, want) {
+		t.Errorf("batch updates wrote fields %v, want the configured field names %v", got, want)
+	}
+}
+
+func TestRunMoveWithDeps_SequentialFallbackWritesConfiguredStatusAndPriorityFields(t *testing.T) {
+	mock := mappedFieldsMoveMock()
+	mock.batchUpdateErr = fmt.Errorf("batch failed")
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(new(bytes.Buffer))
+
+	opts := &moveOptions{status: "in_progress", priority: "high", yes: true}
+	if err := runMoveWithDeps(cmd, []string{"1"}, opts, mappedFieldsMoveConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := map[string]string{"Workflow": "In Progress", "Urgency": "High"}
+	if got := moveFieldsWritten(mock); !reflect.DeepEqual(got, want) {
+		t.Errorf("sequential fallback wrote fields %v, want the configured field names %v", got, want)
+	}
+}
+
+func TestCheckClearConflicts_UsesConfiguredStatusAndPriorityFieldNames(t *testing.T) {
+	tests := []struct {
+		name  string
+		opts  *moveOptions
+		clear string
+		flag  string
+	}{
+		{"status flag", &moveOptions{status: "in_progress"}, "Workflow", "--status"},
+		{"priority flag", &moveOptions{priority: "high"}, "Urgency", "--priority"},
+		{"backlog flag", &moveOptions{backlog: true}, "Workflow", "--backlog"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkClearConflicts(tt.opts, []string{tt.clear}, "Branch", "Workflow", "Urgency")
+			if err == nil {
+				t.Fatalf("clearing %s while %s sets it should be refused", tt.clear, tt.flag)
+			}
+			if !strings.Contains(err.Error(), tt.flag) || !strings.Contains(err.Error(), tt.clear) {
+				t.Errorf("error should name %s and %s, got: %v", tt.clear, tt.flag, err)
+			}
+		})
+	}
+}
+
+// The cleared names are the board's own spelling and the set names the
+// config's; one that differs only in case is still the same field.
+func TestCheckClearConflicts_ConfiguredFieldNameMatchesIgnoringCase(t *testing.T) {
+	err := checkClearConflicts(&moveOptions{status: "in_progress"}, []string{"Workflow"}, "Branch", "workflow", "urgency")
+	if err == nil || !strings.Contains(err.Error(), "--status") {
+		t.Errorf("clearing Workflow while --status sets the configured field workflow should be refused, got: %v", err)
+	}
+}
+
+func TestRunMoveWithDeps_ClearOfConfiguredStatusFieldConflictsWithStatusFlag(t *testing.T) {
+	mock := mappedFieldsMoveMock()
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(new(bytes.Buffer))
+
+	opts := &moveOptions{status: "in_progress", clear: []string{"Workflow"}, yes: true}
+	err := runMoveWithDeps(cmd, []string{"1"}, opts, mappedFieldsMoveConfig(), mock)
+	if err == nil || !strings.Contains(err.Error(), "cannot be combined with --status") {
+		t.Fatalf("expected --clear Workflow to conflict with --status, got: %v", err)
+	}
+	if len(mock.fieldUpdates) != 0 || len(mock.clearCalls) != 0 {
+		t.Errorf("a refused move must change nothing, got updates %v and clears %v", mock.fieldUpdates, mock.clearCalls)
 	}
 }
