@@ -3066,3 +3066,225 @@ func callOrderIn(t *testing.T, file, fn string) []string {
 	}
 	return calls
 }
+
+// ============================================================================
+// #1026 — init never writes a nested config that shadows a parent's
+// ============================================================================
+
+// seedParentConfigWithSubdir writes a config declaring project #1 into a fresh
+// temp directory and returns that directory and a subdirectory two levels down.
+func seedParentConfigWithSubdir(t *testing.T) (parent, subdir string) {
+	t.Helper()
+	parent = t.TempDir()
+	body := `{"project":{"owner":"test","number":1},"repositories":["test/repo"],"framework":"none"}`
+	if err := os.WriteFile(filepath.Join(parent, ".gh-pmu.json"), []byte(body), 0644); err != nil {
+		t.Fatalf("Failed to write parent config: %v", err)
+	}
+	subdir = filepath.Join(parent, "packages", "app")
+	if err := os.MkdirAll(subdir, 0755); err != nil {
+		t.Fatalf("Failed to create subdir: %v", err)
+	}
+	return parent, subdir
+}
+
+// init --yes from a subdirectory of an initialized project refuses before any
+// API call, on both init paths, and leaves no nested .gh-pmu.json behind.
+func TestInit_YesFromSubdirectory_RefusesAndCreatesNoNestedConfig(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "1", "--repo", "owner/repo", "--yes"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "owner/repo", "--yes", "--force"},
+	}
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			parent, subdir := seedParentConfigWithSubdir(t)
+			parentConfig := filepath.Join(parent, ".gh-pmu.json")
+			before, err := os.ReadFile(parentConfig)
+			if err != nil {
+				t.Fatalf("Failed to read parent config: %v", err)
+			}
+
+			oldWd, _ := os.Getwd()
+			if err := os.Chdir(subdir); err != nil {
+				t.Fatalf("Failed to chdir: %v", err)
+			}
+			defer func() { _ = os.Chdir(oldWd) }()
+
+			cmd := NewRootCommand()
+			cmd.SetArgs(args)
+			errBuf := new(bytes.Buffer)
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(errBuf)
+
+			if err := cmd.Execute(); err == nil {
+				t.Fatal("Expected init --yes to refuse from a subdirectory of an initialized project")
+			}
+			if !strings.Contains(errBuf.String(), "parent directory") {
+				t.Errorf("Expected the refusal to name the parent-directory config, got: %s", errBuf.String())
+			}
+			if _, err := os.Stat(filepath.Join(subdir, ".gh-pmu.json")); !os.IsNotExist(err) {
+				t.Errorf("Expected no nested .gh-pmu.json in %s, stat returned: %v", subdir, err)
+			}
+			if _, err := os.Stat(filepath.Join(parent, "packages", ".gh-pmu.json")); !os.IsNotExist(err) {
+				t.Errorf("Expected no .gh-pmu.json in the intermediate directory, stat returned: %v", err)
+			}
+			after, err := os.ReadFile(parentConfig)
+			if err != nil {
+				t.Fatalf("Failed to re-read parent config: %v", err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Errorf("Expected the parent config untouched by the refusal, got:\n%s", after)
+			}
+		})
+	}
+}
+
+// Without --yes the subdirectory refusal does not offer --yes as the remedy:
+// --yes refuses there too.
+func TestInit_FromSubdirectoryWithoutYes_DoesNotSuggestYes(t *testing.T) {
+	_, subdir := seedParentConfigWithSubdir(t)
+	oldWd, _ := os.Getwd()
+	if err := os.Chdir(subdir); err != nil {
+		t.Fatalf("Failed to chdir: %v", err)
+	}
+	defer func() { _ = os.Chdir(oldWd) }()
+
+	cmd := NewRootCommand()
+	cmd.SetArgs([]string{"init", "--project", "1", "--repo", "owner/repo"})
+	errBuf := new(bytes.Buffer)
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(errBuf)
+
+	if err := cmd.Execute(); err == nil {
+		t.Fatal("Expected init to refuse from a subdirectory of an initialized project")
+	}
+	if strings.Contains(errBuf.String(), "--yes") {
+		t.Errorf("Expected no --yes remedy for a parent-directory config, got: %s", errBuf.String())
+	}
+}
+
+func TestResolveInitTarget_NoConfig_TargetsStartDir(t *testing.T) {
+	dir := t.TempDir()
+	// A temp directory below another project's config would resolve that config.
+	if found, err := config.FindConfigFile(dir); err == nil {
+		t.Skipf("temp directory sits below an existing config (%s)", found)
+	}
+
+	target, err := resolveInitTarget(dir)
+	if err != nil {
+		t.Fatalf("resolveInitTarget failed: %v", err)
+	}
+	if target.Dir != dir {
+		t.Errorf("Expected target dir %q, got %q", dir, target.Dir)
+	}
+	if target.ExistingPath != "" {
+		t.Errorf("Expected no existing config, got %q", target.ExistingPath)
+	}
+}
+
+// The directory init writes to is the directory holding the config its guards
+// read, so the preserved state comes from the file that is rewritten.
+func TestResolveInitTarget_ConfigInStartDir_ReadsTheFileItTargets(t *testing.T) {
+	dir := t.TempDir()
+	body := `{"project":{"owner":"test","number":46},"framework":"none"}`
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(body), 0644); err != nil {
+		t.Fatalf("Failed to write config: %v", err)
+	}
+
+	target, err := resolveInitTarget(dir)
+	if err != nil {
+		t.Fatalf("resolveInitTarget failed: %v", err)
+	}
+	if target.Dir != dir {
+		t.Errorf("Expected target dir %q, got %q", dir, target.Dir)
+	}
+	if want := filepath.Join(dir, ".gh-pmu.json"); target.ExistingPath != want {
+		t.Errorf("Expected the existing config to be the file in the target dir %q, got %q", want, target.ExistingPath)
+	}
+	if target.Existing.Framework != "none" || target.Existing.Project.Number != 46 {
+		t.Errorf("Expected framework none and project #46 read from the target file, got %+v", target.Existing)
+	}
+}
+
+func TestResolveInitTarget_ConfigInParent_Refuses(t *testing.T) {
+	parent, subdir := seedParentConfigWithSubdir(t)
+
+	_, err := resolveInitTarget(subdir)
+	if err == nil {
+		t.Fatal("Expected a refusal when the config is in a parent directory")
+	}
+	if !strings.Contains(err.Error(), filepath.Join(parent, ".gh-pmu.json")) {
+		t.Errorf("Expected the refusal to name the parent config path, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "already exists") {
+		t.Errorf("Expected the refusal to say the config already exists, got: %v", err)
+	}
+}
+
+// An existing config that cannot be parsed still resolves its own directory as
+// the target, with zero-valued guard fields, as before #1026.
+func TestResolveInitTarget_UnparsableConfig_KeepsTargetWithEmptyExisting(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte("not json"), 0644); err != nil {
+		t.Fatalf("Failed to write config: %v", err)
+	}
+
+	target, err := resolveInitTarget(dir)
+	if err != nil {
+		t.Fatalf("resolveInitTarget failed: %v", err)
+	}
+	if target.Dir != dir || target.ExistingPath == "" {
+		t.Errorf("Expected target %q with an existing config, got %+v", dir, target)
+	}
+	if target.Existing.Framework != "" || target.Existing.Project.Number != 0 {
+		t.Errorf("Expected zero-valued guard fields for an unparsable config, got %+v", target.Existing)
+	}
+}
+
+// Preserved state survives a re-init addressed through the resolved target: the
+// acceptance, the branch alias, an issue_field override and an unowned key are
+// all read from the file writeConfigWithMetadata rewrites.
+func TestResolveInitTarget_ReinitThroughTarget_PreservesState(t *testing.T) {
+	dir := t.TempDir()
+	body := `{"version":"` + getVersion() + `","project":{"owner":"test","number":46},"repositories":["test/repo"],"framework":"none",` +
+		`"defaults":{"priority":"p2","status":"backlog"},` +
+		`"fields":{"branch":{"field":"Release"},"status":{"field":"Status","values":{"backlog":"Backlog"},"issue_field":"Stage"}},` +
+		`"acceptance":{"accepted":true,"user":"tester","date":"2026-01-01","version":"` + getVersion() + `"},` +
+		`"customKey":{"kept":true}}`
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(body), 0644); err != nil {
+		t.Fatalf("Failed to write config: %v", err)
+	}
+
+	target, err := resolveInitTarget(dir)
+	if err != nil {
+		t.Fatalf("resolveInitTarget failed: %v", err)
+	}
+	cfg := &InitConfig{ProjectName: "p", ProjectOwner: "test", ProjectNumber: 46, Repositories: []string{"test/repo"}, Framework: target.Existing.Framework}
+	if err := writeConfigWithMetadata(target.Dir, cfg, &ProjectMetadata{ProjectID: "PVT_1"}, io.Discard); err != nil {
+		t.Fatalf("writeConfigWithMetadata failed: %v", err)
+	}
+
+	data, err := os.ReadFile(target.ExistingPath)
+	if err != nil {
+		t.Fatalf("Failed to read rewritten config: %v", err)
+	}
+	var got struct {
+		Fields     map[string]FieldMapping `json:"fields"`
+		Acceptance *config.Acceptance      `json:"acceptance"`
+		CustomKey  map[string]bool         `json:"customKey"`
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("Failed to parse rewritten config: %v", err)
+	}
+	if got.Acceptance == nil || got.Acceptance.User != "tester" {
+		t.Errorf("Expected acceptance preserved, got %+v", got.Acceptance)
+	}
+	if got.Fields["branch"].Field != "Release" {
+		t.Errorf("Expected branch alias Release preserved, got %q", got.Fields["branch"].Field)
+	}
+	if got.Fields["status"].IssueField != "Stage" {
+		t.Errorf("Expected status issue_field override preserved, got %q", got.Fields["status"].IssueField)
+	}
+	if !got.CustomKey["kept"] {
+		t.Errorf("Expected unowned key customKey preserved, got: %s", data)
+	}
+}
