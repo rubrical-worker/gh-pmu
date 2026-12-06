@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
@@ -218,6 +219,20 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 	}
 	if !wrote {
 		return
+	}
+
+	// A new version was just stamped. The upgrade may have added default field
+	// options (P3, #955) this config lacks; say how to add them, once. The check
+	// reads the file's contents, so `config verify` keeps reporting the gap
+	// after this one-time stamp is gone (#958). An unrepairable gap (an org
+	// issue field) is left to that advisory: --fix cannot help with it.
+	if content, err := os.ReadFile(filepath.Join(dir, config.ConfigFileName)); err == nil {
+		for _, a := range missingDefaultOptions(content) {
+			if a.Repairable {
+				fmt.Fprintf(w, "Note: %s lacks default option(s) %s; run '%s' to add them.\n",
+					a.Field, strings.Join(a.Missing, ", "), remedyConfigVerifyFix)
+			}
+		}
 	}
 
 	// Keep an existing stored checksum in step with the rewritten file, or

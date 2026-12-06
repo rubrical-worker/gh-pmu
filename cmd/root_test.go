@@ -532,3 +532,60 @@ func TestNewRootCommand_NoWriterOverride_PrintlnReachesStdout(t *testing.T) {
 		t.Errorf("cmd.Println output did not reach os.Stdout; stdout=%q stderr=%q", stdout, stderr)
 	}
 }
+
+// priorityWithoutP3 is a config whose Priority aliases predate P3 (#958).
+func priorityWithoutP3(version string) *config.Config {
+	cfg := baseConfig()
+	cfg.Version = version
+	cfg.Fields = map[string]config.Field{
+		"priority": {Field: "Priority", Values: map[string]string{"p0": "P0", "p1": "P1", "p2": "P2"}},
+	}
+	return cfg
+}
+
+// After an upgrade stamps a new version, missing default options get one
+// stderr line naming the repair (#958).
+func TestRefreshConfigVersionInDir_NewVersionWithMissingDefaults_HintsFix(t *testing.T) {
+	dir := t.TempDir()
+	writeTestConfig(t, dir, priorityWithoutP3("1.7.0"))
+
+	var buf bytes.Buffer
+	refreshConfigVersionInDir(dir, "1.8.0", &buf)
+
+	out := buf.String()
+	if strings.Count(out, "\n") != 1 || !strings.Contains(out, "gh pmu config verify --fix") || !strings.Contains(out, "P3") {
+		t.Errorf("expected one line naming P3 and gh pmu config verify --fix, got: %q", out)
+	}
+}
+
+func TestRefreshConfigVersionInDir_CurrentVersionWithMissingDefaults_NoHint(t *testing.T) {
+	dir := t.TempDir()
+	writeTestConfig(t, dir, priorityWithoutP3("1.8.0"))
+
+	var buf bytes.Buffer
+	refreshConfigVersionInDir(dir, "1.8.0", &buf)
+
+	if buf.Len() != 0 {
+		t.Errorf("no hint when the version was already current, got: %q", buf.String())
+	}
+}
+
+// The hint is printed by the pre-run hook, which never fails the command: the
+// exit code is unchanged.
+func TestRefreshConfigVersion_HintLeavesExitCodeUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	writeTestConfig(t, dir, priorityWithoutP3("0.0.1"))
+	chdirTemp(t, dir)
+
+	cmd := &cobra.Command{Use: "list", RunE: func(*cobra.Command, []string) error { return nil }}
+	var stderr bytes.Buffer
+	cmd.SetErr(&stderr)
+	cmd.SetOut(io.Discard)
+	refreshConfigVersion(cmd)
+	if err := cmd.Execute(); err != nil {
+		t.Errorf("the hint must not change the exit code; got %v", err)
+	}
+	if !strings.Contains(stderr.String(), "gh pmu config verify --fix") {
+		t.Errorf("expected the hint on stderr, got: %q", stderr.String())
+	}
+}
