@@ -68,6 +68,11 @@ Use 'gh pmu <command> --help' for more information about a command.`,
 		},
 	}
 
+	// Cobra's Print/Println/Printf write to OutOrStderr, which falls back to
+	// stderr when no writer is set; route normal output to stdout (#963).
+	cmd.SetOut(os.Stdout)
+	cmd.SetErr(os.Stderr)
+
 	cmd.SetVersionTemplate("{{.CommandPath}} version {{.Version}}\nRubrical Works (c) 2026\n")
 
 	// Persistent flags wired from #853 — resilience controls for the
