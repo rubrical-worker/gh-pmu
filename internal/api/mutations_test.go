@@ -1496,8 +1496,8 @@ func TestUpdateIssueBody_Success(t *testing.T) {
 			if input.ID.(string) != "issue-789" {
 				t.Errorf("Expected ID 'issue-789', got '%v'", input.ID)
 			}
-			if string(input.Body) != "updated body content" {
-				t.Errorf("Expected Body 'updated body content', got '%s'", input.Body)
+			if input.Body == nil || string(*input.Body) != "updated body content" {
+				t.Errorf("Expected Body 'updated body content', got %v", input.Body)
 			}
 			return nil
 		},
@@ -1548,8 +1548,8 @@ func TestUpdateIssueTitle_Success(t *testing.T) {
 			if input.ID.(string) != "issue-456" {
 				t.Errorf("Expected ID 'issue-456', got '%v'", input.ID)
 			}
-			if string(input.Title) != "updated title" {
-				t.Errorf("Expected Title 'updated title', got '%s'", input.Title)
+			if input.Title == nil || string(*input.Title) != "updated title" {
+				t.Errorf("Expected Title 'updated title', got %v", input.Title)
 			}
 			return nil
 		},
@@ -3681,6 +3681,34 @@ func TestUpdateLabel_EmptyDescriptionSerializes(t *testing.T) {
 	})
 	if !strings.Contains(got, `"description":""`) {
 		t.Errorf("expected the empty description to serialize, got %s", got)
+	}
+}
+
+// An empty issue body is a request to clear it (#1030), so it must reach the
+// wire rather than be dropped by `omitempty`.
+func TestUpdateIssueBody_EmptyBodySerializes(t *testing.T) {
+	got := marshalCapturedInput(t, "", func(c *Client) error {
+		return c.UpdateIssueBody("issue-789", "")
+	})
+	if !strings.Contains(got, `"body":""`) {
+		t.Errorf("expected the empty body to serialize, got %s", got)
+	}
+}
+
+// Pointer members must not start emitting the member the caller did not set:
+// a body update carries no title, and a title update carries no body.
+func TestUpdateIssue_UnsetMemberOmitted(t *testing.T) {
+	body := marshalCapturedInput(t, "", func(c *Client) error {
+		return c.UpdateIssueBody("issue-789", "new body")
+	})
+	if body != `{"id":"issue-789","body":"new body"}` {
+		t.Errorf("body update should carry only id and body, got %s", body)
+	}
+	title := marshalCapturedInput(t, "", func(c *Client) error {
+		return c.UpdateIssueTitle("issue-789", "new title")
+	})
+	if title != `{"id":"issue-789","title":"new title"}` {
+		t.Errorf("title update should carry only id and title, got %s", title)
 	}
 }
 

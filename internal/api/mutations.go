@@ -112,11 +112,17 @@ type ReopenIssueInput struct {
 	IssueID graphql.ID `json:"issueId"`
 }
 
-// UpdateIssueInput represents the input for updating an issue
+// UpdateIssueInput represents the input for updating an issue.
+//
+// Body and Title are pointers (#1030), as in ProjectV2FieldValue (#857): nil
+// means "not supplied" and is omitted, so a title update leaves the body alone;
+// a non-nil pointer always serializes, so an intentionally empty body is sent
+// as "" and clears it. As value types with omitempty, an empty body was dropped
+// and the mutation changed nothing while reporting success.
 type UpdateIssueInput struct {
-	ID    graphql.ID     `json:"id"`
-	Body  graphql.String `json:"body,omitempty"`
-	Title graphql.String `json:"title,omitempty"`
+	ID    graphql.ID      `json:"id"`
+	Body  *graphql.String `json:"body,omitempty"`
+	Title *graphql.String `json:"title,omitempty"`
 }
 
 // AddIssueToProject adds an issue to a GitHub Project V2
@@ -1407,7 +1413,7 @@ func (c *Client) ReopenIssue(issueID string) error {
 	return nil
 }
 
-// UpdateIssueBody updates the body of an issue
+// UpdateIssueBody updates the body of an issue. An empty body clears it.
 func (c *Client) UpdateIssueBody(issueID, body string) error {
 
 	var mutation struct {
@@ -1418,9 +1424,10 @@ func (c *Client) UpdateIssueBody(issueID, body string) error {
 		} `graphql:"updateIssue(input: $input)"`
 	}
 
+	bodyValue := graphql.String(body)
 	input := UpdateIssueInput{
 		ID:   graphql.ID(issueID),
-		Body: graphql.String(body),
+		Body: &bodyValue,
 	}
 
 	variables := map[string]interface{}{
@@ -1446,9 +1453,10 @@ func (c *Client) UpdateIssueTitle(issueID, title string) error {
 		} `graphql:"updateIssue(input: $input)"`
 	}
 
+	titleValue := graphql.String(title)
 	input := UpdateIssueInput{
 		ID:    graphql.ID(issueID),
-		Title: graphql.String(title),
+		Title: &titleValue,
 	}
 
 	variables := map[string]interface{}{
