@@ -1021,7 +1021,7 @@ func reconcileInitStatus(client statusOptionsUpdater, projectFields []api.Projec
 // also calls and reports from (#958); this wrapper keeps init's warn-only
 // output.
 func reconcileInitPriority(client statusOptionsUpdater, projectFields []api.ProjectField, createIfMissing []defaults.FieldDef, errOut io.Writer) {
-	res := reconcilePriorityOptions(client, projectFields, createIfMissing)
+	res := reconcilePriorityOptions(client, projectFields, "Priority", createIfMissing)
 	switch {
 	case res.Skip != nil:
 		fmt.Fprintf(errOut, "Warning: skipping Priority reconcile: %s%s\n", res.Skip.Detail, res.Skip.retryHint("gh pmu init"))
@@ -1074,14 +1074,20 @@ type priorityReconcileResult struct {
 // reconcilePriorityOptions is the add-only Priority reconcile behind
 // reconcileInitPriority and `config verify --fix`. It never prints: init warns
 // from the result, --fix reports it and fails on Err.
-func reconcilePriorityOptions(client statusOptionsUpdater, projectFields []api.ProjectField, createIfMissing []defaults.FieldDef) priorityReconcileResult {
+//
+// fieldName is the board field that holds the Priority values: init passes
+// "Priority", the field it creates; --fix passes fields.priority.field, the
+// name missingDefaultOptions reports the gap against, so detection and repair
+// address the same field. The default options are always those of the
+// template's Priority field.
+func reconcilePriorityOptions(client statusOptionsUpdater, projectFields []api.ProjectField, fieldName string, createIfMissing []defaults.FieldDef) priorityReconcileResult {
 	var canonical []defaults.OptionDef
 	for _, def := range createIfMissing {
 		if def.Name == "Priority" {
 			canonical = def.OptionDefs
 		}
 	}
-	field := findFieldByName(projectFields, "Priority")
+	field := findFieldByName(projectFields, fieldName)
 	res := priorityReconcileResult{Field: field}
 	if len(canonical) == 0 || field == nil {
 		return res
@@ -1089,7 +1095,7 @@ func reconcilePriorityOptions(client statusOptionsUpdater, projectFields []api.P
 
 	switch {
 	case field.IssueField != nil:
-		res.Skip = &priorityReconcileSkip{prioritySkipOrgIssueField, "Priority is an organization issue field; manage its options in the organization's settings"}
+		res.Skip = &priorityReconcileSkip{prioritySkipOrgIssueField, fmt.Sprintf("%s is an organization issue field; manage its options in the organization's settings", fieldName)}
 	case field.FromCache:
 		res.Skip = &priorityReconcileSkip{prioritySkipCachedMetadata, "live field data is unavailable (cached metadata in use)"}
 	case field.Unclassified:

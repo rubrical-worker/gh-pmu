@@ -1183,6 +1183,50 @@ func TestConfigVerifyFix_RefetchAfterAddFailsLoud(t *testing.T) {
 	}
 }
 
+// When fields.priority maps to a board field with another name, the advisory
+// names that field and recommends --fix, and --fix repairs that same field:
+// detection and repair resolve the field from fields.priority.field alike.
+func TestConfigVerifyFix_RenamedPriorityFieldIsRepaired(t *testing.T) {
+	urgency := priorityP0ToP2()
+	urgency.ID, urgency.Name = "PVTSSF_urg", "Urgency"
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{urgency, {ID: "PVTSSF_size", Name: "Size", DataType: "SINGLE_SELECT"}}}
+	useFakeFixClient(t, fake)
+	content := strings.Replace(priorityConfig(p0ToP2Values, strings.ReplaceAll(fixTestMetadata, `"Priority"`, `"Urgency"`), ""),
+		`"field":"Priority"`, `"field":"Urgency"`, 1)
+
+	// Detection: the advisory names Urgency and is repairable by --fix.
+	advisories := missingDefaultOptions([]byte(content))
+	if len(advisories) != 1 || advisories[0].Field != "Urgency" || !advisories[0].Repairable || advisories[0].Remedy != remedyConfigVerifyFix {
+		t.Fatalf("expected a repairable Urgency advisory recommending --fix, got %+v", advisories)
+	}
+
+	// Repair: --fix adds P3 to the Urgency field and writes the alias.
+	dir := commitConfig(t, content)
+	stdout, stderr, err := runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("--fix: %v\n%s\n%s", err, stdout, stderr)
+	}
+	if fake.updatedFieldID != "PVTSSF_urg" || len(fake.updates) != 1 {
+		t.Fatalf("expected one update of the Urgency field, got %d on %q\n%s", len(fake.updates), fake.updatedFieldID, stdout)
+	}
+	if !strings.Contains(stdout, `Urgency: added "P3"`) {
+		t.Errorf("expected the addition reported against Urgency, got: %s", stdout)
+	}
+	cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Fields["priority"]; got.Field != "Urgency" || got.Values["p3"] != "P3" {
+		t.Errorf("expected fields.priority kept on Urgency with p3: P3 added, got %+v", got)
+	}
+
+	// The advisory reads the repaired file and is gone.
+	repaired, _ := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+	if got := missingDefaultOptions(repaired); len(got) != 0 {
+		t.Errorf("the advisory must clear after --fix, got %+v", got)
+	}
+}
+
 // A board with no Priority field has nothing for --fix to repair: init creates
 // the field. The run says so and succeeds without sending or writing anything.
 func TestConfigVerifyFix_NoPriorityFieldIsNothingToFix(t *testing.T) {

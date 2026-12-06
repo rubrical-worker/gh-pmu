@@ -376,9 +376,9 @@ const (
 	fixActionRefreshedMetadata = "refreshed-metadata"
 )
 
-// runConfigFix adds missing default Priority options to the project board and
-// brings .gh-pmu.json's Priority aliases and cached metadata in line with the
-// board (#958). Every API failure is returned: --fix was asked for explicitly,
+// runConfigFix adds missing default Priority options to the board field
+// fields.priority maps to (priorityFieldName) and brings .gh-pmu.json's
+// Priority aliases and cached metadata in line with the board (#958). Every API failure is returned: --fix was asked for explicitly,
 // so a repair that did not happen must not look like one that did. A field
 // --fix cannot repair (an org issue field, cached or unclassified field data)
 // is reported in Skipped and is not an error; the config is then left as is.
@@ -401,18 +401,21 @@ func runConfigFix(cfg *config.Config, configPath string, client configFixClient,
 		return nil, fmt.Errorf("config verify --fix: could not fetch project fields: %w", err)
 	}
 
-	res := reconcilePriorityOptions(client, fields, defs.Fields.CreateIfMissing)
+	// The board field is the one fields.priority maps to, as in
+	// missingDefaultOptions, so --fix repairs the field the advisory names.
+	fieldName := priorityFieldName(cfg)
+	res := reconcilePriorityOptions(client, fields, fieldName, defs.Fields.CreateIfMissing)
 	if res.Err != nil {
-		return nil, fmt.Errorf("config verify --fix: failed to add default Priority values: %w", res.Err)
+		return nil, fmt.Errorf("config verify --fix: failed to add default %s values: %w", fieldName, res.Err)
 	}
 	if res.Skip != nil {
-		report.Skipped = append(report.Skipped, configFixSkip{Field: "Priority", Reason: res.Skip.Code, Detail: res.Skip.Detail})
-		fmt.Fprintf(w, "Priority: skipped — %s%s\n", res.Skip.Detail, res.Skip.retryHint("gh pmu config verify --fix"))
+		report.Skipped = append(report.Skipped, configFixSkip{Field: fieldName, Reason: res.Skip.Code, Detail: res.Skip.Detail})
+		fmt.Fprintf(w, "%s: skipped — %s%s\n", fieldName, res.Skip.Detail, res.Skip.retryHint("gh pmu config verify --fix"))
 		return report, nil
 	}
 	if res.Field == nil {
 		// No Priority field on the board: init creates it with every default.
-		fmt.Fprintf(w, "Nothing to fix: project has no Priority field (run 'gh pmu init' to create it).\n")
+		fmt.Fprintf(w, "Nothing to fix: project has no %s field (run 'gh pmu init' to create it).\n", fieldName)
 		return report, nil
 	}
 
@@ -428,8 +431,8 @@ func runConfigFix(cfg *config.Config, configPath string, client configFixClient,
 		if err != nil {
 			return nil, fmt.Errorf("config verify --fix: options were added to the board but its fields could not be re-fetched, so .gh-pmu.json was not updated (re-run 'gh pmu config verify --fix'): %w", err)
 		}
-		if field = findFieldByName(refetched, "Priority"); field == nil {
-			return nil, fmt.Errorf("config verify --fix: options were added to the board but the re-fetched project has no Priority field, so .gh-pmu.json was not updated")
+		if field = findFieldByName(refetched, fieldName); field == nil {
+			return nil, fmt.Errorf("config verify --fix: options were added to the board but the re-fetched project has no %s field, so .gh-pmu.json was not updated", fieldName)
 		}
 	}
 
@@ -457,6 +460,15 @@ func runConfigFix(cfg *config.Config, configPath string, client configFixClient,
 		fmt.Fprintf(w, "Nothing to fix: default field options are on the board and in .gh-pmu.json.\n")
 	}
 	return report, nil
+}
+
+// priorityFieldName is the board field fields.priority maps to, "Priority"
+// when the config names none. missingDefaultOptions resolves it the same way.
+func priorityFieldName(cfg *config.Config) string {
+	if name := cfg.Fields["priority"].Field; name != "" {
+		return name
+	}
+	return "Priority"
 }
 
 // refreshFieldConfig brings the alias map fields[key] and the cached metadata
