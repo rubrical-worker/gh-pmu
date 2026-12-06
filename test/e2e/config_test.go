@@ -218,7 +218,7 @@ func TestConfigVerify_ResolvedViewDoesNotReportDrift(t *testing.T) {
 // with gh project copy, since init would add P3 itself.
 func TestConfigVerifyFix_AddsMissingDefaultPriorityOption(t *testing.T) {
 	f := requireFixture(t, userFixture)
-	projectNumber := copyTemplateProject(t, f)
+	projectNumber, projectTitle := copyTemplateProject(t, f)
 
 	// Precondition: the copy kept the template's options, P3 not among them.
 	before, err := boardPriorityOptions(f, projectNumber)
@@ -236,7 +236,7 @@ func TestConfigVerifyFix_AddsMissingDefaultPriorityOption(t *testing.T) {
 	}
 
 	// The fixture config has no p3 alias and no cached metadata.
-	cfg := writeTestConfig(t, projectConfig(f, f.RepoName(), projectNumber))
+	cfg := writeTestConfig(t, projectConfig(f, projectTitle, projectNumber))
 
 	// ACT
 	result := runPMU(t, cfg.Dir, "config", "verify", "--fix")

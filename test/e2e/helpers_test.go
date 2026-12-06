@@ -393,29 +393,88 @@ func parseCopiedProjectNumber(stdout []byte) (int, error) {
 }
 
 // copyTemplateProject copies f's template project with gh project copy and
-// returns the copy's number. Unlike gh pmu init --source-project it changes
-// nothing in the copy, so the copy's fields are the template's. The copy is
-// deleted when the test ends, also when the test fails. It is titled after the
-// repository, like the projects init creates, so orphan cleanup collects it if
-// the test process dies before its cleanup runs.
-func copyTemplateProject(t *testing.T, f Fixture) int {
+// returns the copy's number and title. Unlike gh pmu init --source-project it
+// changes nothing in the copy, so the copy's fields are the template's.
+//
+// The copy is deleted when the test ends, also when the test fails. Its
+// cleanup is registered before the copy is made and finds the copy by its
+// title when its number never became known (gh failed after creating it, or
+// printed output parseCopiedProjectNumber cannot read). The title is therefore
+// unique to this call, never the repository's name: a project init created,
+// in this run or a concurrent one, must not match it. Orphan cleanup, which
+// matches the repository's name, does not collect a copy left behind by a
+// test process that died before its cleanup ran.
+func copyTemplateProject(t *testing.T, f Fixture) (number int, title string) {
 	t.Helper()
+
+	title = fmt.Sprintf("%s-copy-%d", f.RepoName(), time.Now().UnixNano())
+	t.Cleanup(func() { deleteProjectCopy(t, f, title, number) })
 
 	stdout, stderr, err := runGH("project", "copy", strconv.Itoa(f.TemplateProject),
 		"--source-owner", f.Owner,
 		"--target-owner", f.Owner,
-		"--title", f.RepoName(),
+		"--title", title,
 		"--format", "json",
 	)
 	if err != nil {
 		t.Fatalf("Failed to copy template project #%d: %v\nOutput: %s%s", f.TemplateProject, err, stdout, stderr)
 	}
-	number, err := parseCopiedProjectNumber(stdout)
-	if err != nil {
-		t.Fatalf("Copied template project #%d but cannot tell the copy's number, so it is not deleted here (orphan cleanup collects it): %v", f.TemplateProject, err)
+	t.Logf("gh project copy: %s", bytes.TrimSpace(stdout))
+	if number, err = parseCopiedProjectNumber(stdout); err != nil {
+		t.Fatalf("Copied template project #%d as %q but cannot tell the copy's number: %v", f.TemplateProject, title, err)
 	}
-	t.Cleanup(func() { deleteFixtureProject(t, f, number) })
-	return number
+	return number, title
+}
+
+// deleteProjectCopy deletes the project copyTemplateProject made under f's
+// owner: by number when it is known, otherwise every project carrying the
+// copy's unique title. A copy that cannot be looked up fails the test, naming
+// the title to delete by hand.
+func deleteProjectCopy(t *testing.T, f Fixture, title string, number int) {
+	t.Helper()
+
+	if number > 0 {
+		deleteFixtureProject(t, f, number)
+		return
+	}
+	stdout, stderr, err := runGH("project", "list",
+		"--owner", f.Owner,
+		"--format", "json",
+		"--limit", "1000",
+	)
+	if err != nil {
+		t.Errorf("Could not list %s's projects to delete the copy titled %q, delete it by hand: %v\nOutput: %s%s", f.Owner, title, err, stdout, stderr)
+		return
+	}
+	numbers, err := projectNumbersTitled(stdout, title)
+	if err != nil {
+		t.Errorf("Could not read %s's projects to delete the copy titled %q, delete it by hand: %v", f.Owner, title, err)
+		return
+	}
+	if len(numbers) == 0 {
+		t.Logf("No project titled %q under %s: the copy was not created", title, f.Owner)
+	}
+	for _, n := range numbers {
+		deleteFixtureProject(t, f, n)
+	}
+}
+
+// projectNumbersTitled returns the numbers of the projects in the stdout of
+// gh project list --format json whose title is exactly title.
+func projectNumbersTitled(stdout []byte, title string) ([]int, error) {
+	var resp struct {
+		Projects []e2eProject `json:"projects"`
+	}
+	if err := json.Unmarshal(stdout, &resp); err != nil {
+		return nil, fmt.Errorf("parse gh project list output: %w\n%s", err, stdout)
+	}
+	var numbers []int
+	for _, p := range resp.Projects {
+		if p.Title == title {
+			numbers = append(numbers, p.Number)
+		}
+	}
+	return numbers, nil
 }
 
 // boardOption is one option of a single-select project field, as the board
@@ -865,6 +924,53 @@ func TestParsePriorityOptions_MissingProjectOrFieldIsAnError(t *testing.T) {
 		if options, err := parsePriorityOptions([]byte(stdout)); err == nil {
 			t.Errorf("%s: want an error, got options %v", name, options)
 		}
+	}
+}
+
+func TestProjectNumbersTitled_MatchesWholeTitleOnly(t *testing.T) {
+	// The first entry is recorded from `gh project list --owner rubrical-worker
+	// --format json --limit 1000`, gh version 2.82.0 (2025-10-15): the user
+	// fixture's template project. The owner's other projects are left out, and
+	// the second entry is written by hand to share the first one's title prefix.
+	stdout := `{"projects":[` +
+		`{"closed":false,"fields":{"totalCount":20},"id":"PVT_kwHOAATLPs4BM2I6","items":{"totalCount":18},"number":41,"owner":{"login":"rubrical-worker","type":"User"},"public":false,"readme":"","shortDescription":"","title":"IDPF-gh-pmu-testing","url":"https://github.com/users/rubrical-worker/projects/41"},` +
+		`{"number":300,"title":"IDPF-gh-pmu-testing-copy-1"}` +
+		`],"totalCount":2}`
+
+	numbers, err := projectNumbersTitled([]byte(stdout), "IDPF-gh-pmu-testing")
+	if err != nil || len(numbers) != 1 || numbers[0] != 41 {
+		t.Errorf("want [41], got %v (error %v)", numbers, err)
+	}
+
+	numbers, err = projectNumbersTitled([]byte(stdout), "IDPF-gh-pmu")
+	if err != nil || len(numbers) != 0 {
+		t.Errorf("want no match for a title prefix, got %v (error %v)", numbers, err)
+	}
+}
+
+func TestProjectNumbersTitled_UnreadableListIsAnError(t *testing.T) {
+	if numbers, err := projectNumbersTitled([]byte("HTTP 502"), "any"); err == nil {
+		t.Errorf("want an error, got numbers %v", numbers)
+	}
+}
+
+// TestDeleteProjectCopy_FindsCopyByTitleWhenNumberUnknown runs the cleanup
+// path copyTemplateProject takes when the copy exists but its number was never
+// read, against a live copy: the unit tests cannot show that a title lookup
+// finds a project gh has just created. The cleanup copyTemplateProject
+// registered then finds the copy already gone and logs a warning.
+func TestDeleteProjectCopy_FindsCopyByTitleWhenNumberUnknown(t *testing.T) {
+	f := requireFixture(t, userFixture)
+	number, title := copyTemplateProject(t, f)
+
+	deleteProjectCopy(t, f, title, 0)
+
+	exists, err := projectExists(f, number)
+	if err != nil {
+		t.Fatalf("Failed to check whether copy #%d still exists: %v", number, err)
+	}
+	if exists {
+		t.Errorf("Expected the copy titled %q (#%d) to be deleted by its title, it still exists", title, number)
 	}
 }
 
