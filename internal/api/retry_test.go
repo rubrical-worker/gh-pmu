@@ -251,6 +251,55 @@ func TestRetryAfterExceededError_MessageCarriesResetTime(t *testing.T) {
 	}
 }
 
+func TestWithRetryDelays_NegativeMaxRetriesRunsFnOnce(t *testing.T) {
+	slept := recordRetrySleeps(t)
+	callCount := 0
+	err := WithRetryDelays(func() error {
+		callCount++
+		return ErrRateLimited
+	}, -1, []time.Duration{1 * time.Millisecond})
+
+	if callCount != 1 {
+		t.Errorf("Expected fn to run once with a negative maxRetries, got %d calls", callCount)
+	}
+	if !errors.Is(err, ErrRateLimited) {
+		t.Errorf("Expected fn's error with a negative maxRetries, got: %v", err)
+	}
+	if len(*slept) != 0 {
+		t.Errorf("Expected no retry sleep with a negative maxRetries, slept %v", *slept)
+	}
+}
+
+func TestWithRetryDelays_EmptyDelaysFallBackToDefaultRetryDelays(t *testing.T) {
+	for name, delays := range map[string][]time.Duration{"nil": nil, "empty": {}} {
+		t.Run(name, func(t *testing.T) {
+			slept := recordRetrySleeps(t)
+			callCount := 0
+			err := WithRetryDelays(func() error {
+				callCount++
+				return ErrRateLimited
+			}, 2, delays)
+
+			if !errors.Is(err, ErrRateLimited) {
+				t.Errorf("Expected ErrRateLimited after retries, got: %v", err)
+			}
+			if callCount != 3 {
+				t.Errorf("Expected 3 calls (1 initial + 2 retries), got %d", callCount)
+			}
+			if len(*slept) != 2 {
+				t.Fatalf("Expected 2 sleeps, slept %v", *slept)
+			}
+			// Each sleep is the default delay for its attempt, plus jitter of at most 25%.
+			for i, got := range *slept {
+				base := DefaultRetryDelays[i]
+				if got < base || got > base+base/4 {
+					t.Errorf("sleep %d = %v, want within [%v, %v]", i, got, base, base+base/4)
+				}
+			}
+		})
+	}
+}
+
 func TestWithRetryDelays_NonRateLimitedPermissionDeniedNoRetry(t *testing.T) {
 	callCount := 0
 	permErr := &httpStatusError{code: 403, msg: "Resource not accessible by integration"}

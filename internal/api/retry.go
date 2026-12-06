@@ -51,6 +51,14 @@ func WithRetryDelays(fn func() error, maxRetries int, delays []time.Duration) er
 // operations can narrow retries (e.g. rate-limit only) without duplicating the
 // backoff/jitter/Retry-After logic (#858).
 func withRetryPredicate(fn func() error, maxRetries int, delays []time.Duration, shouldRetry func(error) bool) error {
+	// A negative budget still runs fn once, and an empty delay list has no entry
+	// to index: fall back to the defaults rather than return nil or panic (#1041).
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	if len(delays) == 0 {
+		delays = DefaultRetryDelays
+	}
 	var err error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		err = fn()
