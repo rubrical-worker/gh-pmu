@@ -188,7 +188,7 @@
   },
   "nonstopFixes": {
     "attempts": 3,
-    "reviewCycles": 2
+    "reviewCycles": 3
   },
   "reviewAgents": 3,
   "tmpCleanup": true,
