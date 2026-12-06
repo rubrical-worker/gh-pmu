@@ -312,6 +312,91 @@ func TestWithRetryDelays_NestedRetryLayersWrapAnOverCapErrorOnce(t *testing.T) {
 	}
 }
 
+func TestWithRetryDelays_RetryAfterTooLargeToRepresentIsOverTheCap(t *testing.T) {
+	tests := []struct {
+		name       string
+		retryAfter string
+	}{
+		// One second past the largest whole-second Duration: the multiplication goes negative.
+		{name: "duration overflow to negative", retryAfter: "9223372037"},
+		// 2^64 nanoseconds and a little: the multiplication wraps back to a small positive.
+		{name: "duration overflow wrapping to positive", retryAfter: "18446744074"},
+		{name: "past the int64 range", retryAfter: "99999999999999999999"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			slept := recordRetrySleeps(t)
+			fixRetryClock(t, time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC))
+			cause := &httpStatusRetryAfterError{code: 429, msg: "Too Many Requests", retryAfter: tt.retryAfter}
+			callCount := 0
+
+			err := WithRetryDelays(func() error {
+				callCount++
+				return cause
+			}, 3, []time.Duration{1 * time.Millisecond})
+
+			if callCount != 1 {
+				t.Errorf("Expected 1 call (no retry past the cap), got %d", callCount)
+			}
+			if len(*slept) != 0 {
+				t.Errorf("Expected no sleep, slept %v", *slept)
+			}
+			if !errors.Is(err, cause) || !IsRateLimited(err) {
+				t.Fatalf("Expected a rate-limit error wrapping the server's error, got: %v", err)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "too long to represent") {
+				t.Errorf("Expected the error to say the wait is too long to represent, got: %s", msg)
+			}
+			// No exact wait or reset time is known, so none is printed.
+			if strings.Contains(msg, "retry after") {
+				t.Errorf("Expected no reset time for an unrepresentable wait, got: %s", msg)
+			}
+		})
+	}
+}
+
+func TestWithRetryDelays_LargestRepresentableRetryAfterKeepsExactWaitAndResetTime(t *testing.T) {
+	recordRetrySleeps(t)
+	fixRetryClock(t, time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC))
+	// 9223372036 seconds is the largest whole-second wait a Duration holds.
+	cause := &httpStatusRetryAfterError{code: 429, msg: "Too Many Requests", retryAfter: "9223372036"}
+
+	err := WithRetryDelays(func() error { return cause }, 3, []time.Duration{1 * time.Millisecond})
+
+	if err == nil {
+		t.Fatal("Expected the rate-limit error, got nil")
+	}
+	wantWait := (9223372036 * time.Second).String()
+	wantReset := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC).Add(9223372036 * time.Second).Format("2006-01-02 15:04:05 MST")
+	for _, want := range []string{"asked to wait " + wantWait, "retry after " + wantReset} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Expected the error to contain %q, got: %v", want, err)
+		}
+	}
+}
+
+func TestWithRetryDelays_NegativeRetryAfterPastIntRangeIsNoRetryAfter(t *testing.T) {
+	slept := recordRetrySleeps(t)
+	cause := &httpStatusRetryAfterError{code: 429, msg: "Too Many Requests", retryAfter: "-99999999999999999999"}
+	callCount := 0
+
+	err := WithRetryDelays(func() error {
+		callCount++
+		if callCount < 2 {
+			return cause
+		}
+		return nil
+	}, 3, []time.Duration{4 * time.Millisecond})
+
+	if err != nil {
+		t.Errorf("Expected nil after a retry on the default delay, got: %v", err)
+	}
+	if len(*slept) != 1 || (*slept)[0] < 4*time.Millisecond || (*slept)[0] > 5*time.Millisecond {
+		t.Errorf("Expected one sleep on the configured delay (4ms plus jitter), slept %v", *slept)
+	}
+}
+
 func TestWithRetryDelays_RetryAfterAboveCapReturnsRateLimitErrorWithoutSleeping(t *testing.T) {
 	slept := recordRetrySleeps(t)
 	callCount := 0

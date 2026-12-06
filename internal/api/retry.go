@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"time"
@@ -20,6 +21,12 @@ var DefaultRetryDelays = []time.Duration{
 // longer one is not waited out: the call returns the server's error with the
 // reset time, so a command never blocks for as long as a server asks (#1041).
 const MaxRetryAfter = 60 * time.Second
+
+// retryAfterSaturated is what GetRetryAfter returns for a Retry-After too large
+// for a time.Duration: the largest Duration, standing for "longer than this".
+// The wait behind it is not known, so no exact wait or reset time is derived
+// from it.
+const retryAfterSaturated = time.Duration(math.MaxInt64)
 
 // retrySleep is the sleep between attempts; tests replace it to observe a delay
 // without waiting for it.
@@ -124,6 +131,12 @@ type retryAfterExceeded struct {
 }
 
 func (e *retryAfterExceeded) Error() string {
+	// A saturated wait is a bound, not the server's number: say so, and give
+	// neither a wait nor a reset time that would be made up.
+	if e.retryAfter == retryAfterSaturated {
+		return fmt.Sprintf("%v: the server asked for a wait too long to represent (longer than %v), well past the %v this command waits",
+			e.err, retryAfterSaturated, MaxRetryAfter)
+	}
 	return fmt.Sprintf("%v: the server asked to wait %v, longer than the %v this command waits; retry after %s",
 		e.err, e.retryAfter, MaxRetryAfter, e.resetAt.Format("2006-01-02 15:04:05 MST"))
 }

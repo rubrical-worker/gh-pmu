@@ -377,12 +377,25 @@ func IsRetryable(err error) bool {
 }
 
 // GetRetryAfter extracts a Retry-After duration from an error, if available.
-// Returns 0 if no Retry-After information is present.
+// Returns 0 if no Retry-After information is present. A positive number of
+// seconds too large for a time.Duration — or for an int64 — saturates at
+// retryAfterSaturated rather than overflowing or reading as absent (#1041).
 func GetRetryAfter(err error) time.Duration {
 	var rap retryAfterProvider
 	if errors.As(err, &rap) {
 		if s := rap.RetryAfterSeconds(); s != "" {
-			if seconds, parseErr := strconv.Atoi(s); parseErr == nil && seconds > 0 {
+			seconds, parseErr := strconv.ParseInt(s, 10, 64)
+			switch {
+			case errors.Is(parseErr, strconv.ErrRange):
+				// ParseInt clamps an out-of-range value to the nearest bound, so
+				// the sign survives: only a positive one is a wait.
+				if seconds > 0 {
+					return retryAfterSaturated
+				}
+			case parseErr != nil || seconds <= 0:
+			case seconds > int64(retryAfterSaturated/time.Second):
+				return retryAfterSaturated
+			default:
 				return time.Duration(seconds) * time.Second
 			}
 		}
