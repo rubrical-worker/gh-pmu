@@ -78,13 +78,6 @@ type viewOptions struct {
 	priorityField string
 }
 
-// setFieldNames records the board field names the config maps the status and
-// priority keys to.
-func (o *viewOptions) setFieldNames(cfg *config.Config) {
-	o.statusField = cfg.GetFieldNameOr("status", "Status")
-	o.priorityField = cfg.GetFieldNameOr("priority", "Priority")
-}
-
 // viewAvailableFields lists all available JSON fields for the view command
 var viewAvailableFields = []string{
 	"assignees",
@@ -188,6 +181,27 @@ func runView(cmd *cobra.Command, args []string, opts *viewOptions) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
+	return runViewWithConfig(cmd, args, opts, cfg, func() (viewProjectClient, error) {
+		client, err := api.NewClient()
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+	})
+}
+
+// viewProjectClient is viewClient plus the project lookup runViewWithConfig
+// makes before it fetches any issue.
+type viewProjectClient interface {
+	viewClient
+	GetProject(owner string, number int) (*api.Project, error)
+}
+
+// runViewWithConfig is runView from the loaded configuration on: it resolves
+// the issue references and everything view takes from the config, then creates
+// the client and shows the issues. newClient is called only once the arguments
+// have been accepted.
+func runViewWithConfig(cmd *cobra.Command, args []string, opts *viewOptions, cfg *config.Config, newClient func() (viewProjectClient, error)) error {
 	// Determine default repository (--repo flag takes precedence over config).
 	// view tolerates empty defaults because issue args may be fully qualified;
 	// an explicit --repo is validated with uniform empty-component rejection.
@@ -224,10 +238,13 @@ func runView(cmd *cobra.Command, args []string, opts *viewOptions) error {
 		refs = append(refs, viewIssueRef{owner, repo, number})
 	}
 
-	opts.setFieldNames(cfg)
+	// The board fields --json status and --json priority read, as the config
+	// maps them (#1027).
+	opts.statusField = cfg.GetFieldNameOr("status", "Status")
+	opts.priorityField = cfg.GetFieldNameOr("priority", "Priority")
 
 	// Create API client
-	client, err := api.NewClient()
+	client, err := newClient()
 	if err != nil {
 		return err
 	}
@@ -701,6 +718,28 @@ func buildViewJSONOutput(issue *api.Issue, fieldValues []api.FieldValue, subIssu
 	return output
 }
 
+// viewFieldValue returns the value of the board field named name: the exact
+// name first, then the first non-empty value, in name order, of a field whose
+// name differs only in case, as list and board match a configured name.
+func viewFieldValue(values map[string]string, name string) string {
+	if val, ok := values[name]; ok {
+		return val
+	}
+	var folded []string
+	for key := range values {
+		if strings.EqualFold(key, name) {
+			folded = append(folded, key)
+		}
+	}
+	sort.Strings(folded)
+	for _, key := range folded {
+		if values[key] != "" {
+			return values[key]
+		}
+	}
+	return ""
+}
+
 // filterViewJSONFields returns a map with only the requested fields. The
 // "status" and "priority" keys read the board fields named statusField and
 // priorityField; an empty name means the default, Status or Priority.
@@ -739,14 +778,14 @@ func filterViewJSONFields(output ViewJSONOutput, fields []string, statusField, p
 			result["fieldValues"] = output.FieldValues
 		case "status":
 			// Extract status from fieldValues (project field)
-			if val, ok := output.FieldValues[statusField]; ok && val != "" {
+			if val := viewFieldValue(output.FieldValues, statusField); val != "" {
 				result["status"] = val
 			} else {
 				result["status"] = nil
 			}
 		case "priority":
 			// Extract priority from fieldValues (project field)
-			if val, ok := output.FieldValues[priorityField]; ok && val != "" {
+			if val := viewFieldValue(output.FieldValues, priorityField); val != "" {
 				result["priority"] = val
 			} else {
 				result["priority"] = nil

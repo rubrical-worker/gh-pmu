@@ -63,6 +63,10 @@ func newMockViewClient() *mockViewClient {
 	}
 }
 
+func (m *mockViewClient) GetProject(owner string, number int) (*api.Project, error) {
+	return &api.Project{ID: "PVT_view", Number: number}, nil
+}
+
 func (m *mockViewClient) GetIssue(owner, repo string, number int) (*api.Issue, error) {
 	if m.getIssueErr != nil {
 		return nil, m.getIssueErr
@@ -1101,39 +1105,94 @@ func TestOutputViewJSON_BasicIssue(t *testing.T) {
 	}
 }
 
-// --json status,priority reads the board fields the config maps the two keys
-// to, not the default names (#1027).
-func TestOutputViewJSON_StatusAndPriorityReadConfiguredFields(t *testing.T) {
-	buf := new(bytes.Buffer)
-	cmd := createViewTestCmd(buf)
-
-	cfg := &config.Config{
+// mappedFieldsViewConfig maps status and priority to board fields named
+// Workflow and Urgency (#1027).
+func mappedFieldsViewConfig() *config.Config {
+	return &config.Config{
+		Project:      config.Project{Owner: "o", Number: 1},
+		Repositories: []string{"o/r"},
 		Fields: map[string]config.Field{
 			"status":   {Field: "Workflow"},
 			"priority": {Field: "Urgency"},
 		},
 	}
-	fieldValues := []api.FieldValue{
+}
+
+// runMappedView runs view from the loaded config on, as `gh pmu view <args>
+// --json status,priority` does, and returns what it printed.
+func runMappedView(t *testing.T, mock *mockViewClient, args ...string) []byte {
+	t.Helper()
+	buf := new(bytes.Buffer)
+	cmd := createViewTestCmd(buf)
+	opts := &viewOptions{jsonFields: "status,priority"}
+	err := runViewWithConfig(cmd, args, opts, mappedFieldsViewConfig(), func() (viewProjectClient, error) {
+		return mock, nil
+	})
+	if err != nil {
+		t.Fatalf("runViewWithConfig() error = %v", err)
+	}
+	return buf.Bytes()
+}
+
+// --json status,priority reads the board fields the config maps the two keys
+// to, not the default names (#1027).
+func TestRunViewWithConfig_JSONStatusAndPriorityReadConfiguredFields(t *testing.T) {
+	mock := newMockViewClient()
+	mock.fieldValues = []api.FieldValue{
 		{Field: "Status", Value: "Stale"},
 		{Field: "Workflow", Value: "In Progress"},
 		{Field: "Urgency", Value: "High"},
 	}
 
-	opts := &viewOptions{jsonFields: "status,priority"}
-	opts.setFieldNames(cfg)
-	if err := outputViewJSON(cmd, opts, &api.Issue{Number: 42, Title: "Mapped"}, fieldValues, nil, nil, nil); err != nil {
-		t.Fatalf("outputViewJSON() error = %v", err)
-	}
-
 	var decoded map[string]interface{}
-	if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {
-		t.Fatalf("expected valid JSON, got error: %v\noutput: %s", err, buf.String())
+	out := runMappedView(t, mock, "42")
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		t.Fatalf("expected valid JSON, got error: %v\noutput: %s", err, out)
 	}
 	if decoded["status"] != "In Progress" {
 		t.Errorf("status = %v, want the Workflow field's value In Progress", decoded["status"])
 	}
 	if decoded["priority"] != "High" {
 		t.Errorf("priority = %v, want the Urgency field's value High", decoded["priority"])
+	}
+}
+
+// The multi-issue path reads the same configured fields.
+func TestRunViewWithConfig_MultiJSONStatusAndPriorityReadConfiguredFields(t *testing.T) {
+	mock := newMultiMockViewClient()
+	mock.fieldValuesMap = map[int][]api.FieldValue{
+		42: {{Field: "Status", Value: "Stale"}, {Field: "Workflow", Value: "In progress"}, {Field: "Urgency", Value: "P1"}},
+		43: {{Field: "Priority", Value: "Old"}, {Field: "Workflow", Value: "Done"}, {Field: "Urgency", Value: "P2"}},
+	}
+
+	var decoded []map[string]interface{}
+	out := runMappedView(t, mock, "42", "43")
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		t.Fatalf("expected a JSON array, got error: %v\noutput: %s", err, out)
+	}
+	if len(decoded) != 2 {
+		t.Fatalf("expected 2 issues, got %d: %s", len(decoded), out)
+	}
+	if decoded[0]["status"] != "In progress" || decoded[0]["priority"] != "P1" {
+		t.Errorf("#42 status/priority = %v/%v, want the Workflow and Urgency values In progress/P1", decoded[0]["status"], decoded[0]["priority"])
+	}
+	if decoded[1]["status"] != "Done" || decoded[1]["priority"] != "P2" {
+		t.Errorf("#43 status/priority = %v/%v, want the Workflow and Urgency values Done/P2", decoded[1]["status"], decoded[1]["priority"])
+	}
+}
+
+// A configured name that differs from the board's field name only in case
+// still finds the field, as list and board do.
+func TestFilterViewJSONFields_ConfiguredFieldNameMatchesIgnoringCase(t *testing.T) {
+	output := ViewJSONOutput{FieldValues: map[string]string{"Workflow": "Ready", "Urgency": "P0"}}
+
+	result := filterViewJSONFields(output, []string{"status", "priority"}, "workflow", "URGENCY")
+
+	if result["status"] != "Ready" {
+		t.Errorf("status = %v, want Ready from the Workflow field", result["status"])
+	}
+	if result["priority"] != "P0" {
+		t.Errorf("priority = %v, want P0 from the Urgency field", result["priority"])
 	}
 }
 
