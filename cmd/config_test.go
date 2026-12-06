@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/integrity"
 )
@@ -864,5 +865,288 @@ func TestConfigVerify_DefaultOptionsPresent_NoAdvisory(t *testing.T) {
 	}
 	if strings.Contains(stderr, "DEFAULT FIELD OPTIONS MISSING") {
 		t.Errorf("no advisory expected when every default option is present; got: %s", stderr)
+	}
+}
+
+// ============================================================================
+// config verify --fix (#958)
+// ============================================================================
+
+// fakeConfigFixClient stands in for the API client under --fix. An options
+// update replaces the field's options on the fake board, assigning IDs to the
+// new ones, so a later GetProjectFields sees the repaired field.
+type fakeConfigFixClient struct {
+	fields         []api.ProjectField
+	projectErr     error
+	fieldsErr      error
+	updateErr      error
+	updates        [][]api.FieldOptionUpdate
+	updatedFieldID string
+	getFieldsCalls int
+}
+
+func (f *fakeConfigFixClient) GetProject(owner string, number int) (*api.Project, error) {
+	if f.projectErr != nil {
+		return nil, f.projectErr
+	}
+	return &api.Project{ID: "PVT_1", Number: number, Title: "Test"}, nil
+}
+
+func (f *fakeConfigFixClient) GetProjectFields(projectID string) ([]api.ProjectField, error) {
+	f.getFieldsCalls++
+	if f.fieldsErr != nil {
+		return nil, f.fieldsErr
+	}
+	out := make([]api.ProjectField, len(f.fields))
+	copy(out, f.fields)
+	return out, nil
+}
+
+func (f *fakeConfigFixClient) UpdateProjectFieldOptions(fieldID string, options []api.FieldOptionUpdate) ([]api.FieldOption, error) {
+	f.updates = append(f.updates, options)
+	f.updatedFieldID = fieldID
+	if f.updateErr != nil {
+		return nil, f.updateErr
+	}
+	var result []api.FieldOption
+	for i, o := range options {
+		id := o.ID
+		if id == "" {
+			id = fmt.Sprintf("new%d", i)
+		}
+		result = append(result, api.FieldOption{ID: id, Name: o.Name, Color: o.Color, Description: o.Description})
+	}
+	for i := range f.fields {
+		if f.fields[i].ID == fieldID {
+			f.fields[i].Options = result
+		}
+	}
+	return result, nil
+}
+
+// useFakeFixClient installs fake as the --fix client for the test.
+func useFakeFixClient(t *testing.T, fake *fakeConfigFixClient) {
+	t.Helper()
+	prev := newConfigFixClient
+	newConfigFixClient = func() (configFixClient, error) { return fake, nil }
+	t.Cleanup(func() { newConfigFixClient = prev })
+}
+
+// fixTestMetadata caches the Priority field with P0–P2, as init wrote it before v1.8.0.
+const fixTestMetadata = `{"project":{"id":"PVT_1"},"fields":[{"name":"Priority","id":"PVTSSF_prio","data_type":"SINGLE_SELECT","kind":"PROJECT_FIELD","options":[{"name":"P0","id":"op0"},{"name":"P1","id":"op1"},{"name":"P2","id":"op2"}]}]}`
+
+// commitConfig commits content as .gh-pmu.json in a fresh repo and returns the dir.
+func commitConfig(t *testing.T, content string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init")
+	runGit(t, dir, "add", ".gh-pmu.json")
+	runGit(t, dir, "commit", "-m", "init")
+	return dir
+}
+
+// runVerifyIn runs `config verify` in dir with extra args.
+func runVerifyIn(t *testing.T, dir string, args ...string) (string, string, error) {
+	t.Helper()
+	cmd := NewRootCommand()
+	stdout, stderr := new(bytes.Buffer), new(bytes.Buffer)
+	cmd.SetOut(stdout)
+	cmd.SetErr(stderr)
+	cmd.SetArgs(append([]string{"config", "verify", "--dir", dir}, args...))
+	err := cmd.Execute()
+	return stdout.String(), stderr.String(), err
+}
+
+func TestConfigVerifyFix_AddsP3KeepingIDsAndWritesAliasBeforeComparison(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+
+	stdout, stderr, err := runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("--fix: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+	}
+
+	// The options sent: P0–P2 unchanged with their IDs, P3 appended.
+	if len(fake.updates) != 1 || fake.updatedFieldID != "PVTSSF_prio" {
+		t.Fatalf("expected one update of the Priority field, got %d on %q", len(fake.updates), fake.updatedFieldID)
+	}
+	sent := fake.updates[0]
+	for i, opt := range priorityP0ToP2().Options {
+		if sent[i] != api.FieldOptionUpdate(opt) {
+			t.Errorf("option %d sent as %+v, want unchanged %+v", i, sent[i], opt)
+		}
+	}
+	if len(sent) != 4 || sent[3].ID != "" || sent[3].Name != "P3" {
+		t.Errorf("expected P3 appended as a new option, got %+v", sent)
+	}
+
+	// The alias and refreshed metadata written to .gh-pmu.json.
+	cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := cfg.Fields["priority"].Values
+	if values["p3"] != "P3" || values["p0"] != "P0" || values["p2"] != "P2" {
+		t.Errorf("expected p3: P3 added and p0–p2 kept, got %v", values)
+	}
+	var meta *config.FieldMetadata
+	for i := range cfg.Metadata.Fields {
+		if cfg.Metadata.Fields[i].Name == "Priority" {
+			meta = &cfg.Metadata.Fields[i]
+		}
+	}
+	if meta == nil || len(meta.Options) != 4 || meta.Options[0].ID != "op0" || meta.Options[3].Name != "P3" || meta.Options[3].ID == "" {
+		t.Errorf("expected the cached Priority metadata refreshed with P3 and existing IDs kept, got %+v", meta)
+	}
+
+	// The checksum follows the write.
+	want, _ := integrity.ComputeChecksum(filepath.Join(dir, ".gh-pmu.json"))
+	if got, _ := integrity.LoadChecksum(dir); got != want {
+		t.Errorf("stored checksum %q does not match the written config %q", got, want)
+	}
+
+	// The write happened before the comparison: this run reports its own write
+	// as drift, and the change line precedes the verification report.
+	if !strings.Contains(stdout, `Priority: added "P3"`) {
+		t.Errorf("expected the addition reported, got: %s", stdout)
+	}
+	if !strings.Contains(stdout, "Drift detected") {
+		t.Errorf("the repaired file must be compared, so drift is reported; got: %s", stdout)
+	}
+	if strings.Index(stdout, `Priority: added "P3"`) > strings.Index(stdout, "Config:") {
+		t.Errorf("the fix must run before the comparison; got: %s", stdout)
+	}
+	if strings.Contains(stderr, "DEFAULT FIELD OPTIONS MISSING") {
+		t.Errorf("the advisory reads the repaired file and must be gone; got: %s", stderr)
+	}
+}
+
+func TestConfigVerifyFix_SecondRunIsNoOp(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+	if _, _, err := runVerifyIn(t, dir, "--fix"); err != nil {
+		t.Fatalf("first --fix: %v", err)
+	}
+	before, _ := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+
+	stdout, _, err := runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("second --fix: %v", err)
+	}
+	if len(fake.updates) != 1 {
+		t.Errorf("the second run must send no update; got %d updates in total", len(fake.updates))
+	}
+	after, _ := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+	if !bytes.Equal(before, after) {
+		t.Error("the second run must not rewrite .gh-pmu.json")
+	}
+	if !strings.Contains(stdout, "Nothing to fix") {
+		t.Errorf("expected the run to say there is nothing to fix, got: %s", stdout)
+	}
+	if strings.Contains(stdout, "must be committed") {
+		t.Errorf("no commit reminder when nothing changed; got: %s", stdout)
+	}
+}
+
+func TestConfigVerifyFix_UnrepairableFieldsSkipWithReason(t *testing.T) {
+	orgField := priorityP0ToP2()
+	orgField.IssueField = &api.IssueFieldInfo{ID: "IFSS_prio", DataType: "SINGLE_SELECT"}
+	cached := priorityP0ToP2()
+	cached.FromCache = true
+	unclassified := priorityP0ToP2()
+	unclassified.Unclassified = true
+	cases := []struct {
+		name, wantReason string
+		field            api.ProjectField
+	}{
+		{"org issue field", "organization issue field", orgField},
+		{"cached metadata", "cached metadata", cached},
+		{"unclassified", "classification", unclassified},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeConfigFixClient{fields: []api.ProjectField{tc.field}}
+			useFakeFixClient(t, fake)
+			content := priorityConfig(p0ToP2Values, fixTestMetadata, "")
+			dir := commitConfig(t, content)
+
+			stdout, stderr, err := runVerifyIn(t, dir, "--fix")
+			if err != nil {
+				t.Fatalf("a skip is not an error; got: %v", err)
+			}
+			if len(fake.updates) != 0 {
+				t.Errorf("nothing may be sent for a skipped field; got %+v", fake.updates)
+			}
+			after, _ := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+			if string(after) != content {
+				t.Error("a skipped field must leave .gh-pmu.json unchanged")
+			}
+			if !strings.Contains(stdout, "Priority: skipped") || !strings.Contains(stdout, tc.wantReason) {
+				t.Errorf("expected the skip and its reason (%q) reported, got: %s\n%s", tc.wantReason, stdout, stderr)
+			}
+		})
+	}
+}
+
+func TestConfigVerifyFix_APIFailureExitsNonZero(t *testing.T) {
+	cases := map[string]*fakeConfigFixClient{
+		"project lookup": {fields: []api.ProjectField{priorityP0ToP2()}, projectErr: errors.New("project boom")},
+		"field fetch":    {fields: []api.ProjectField{priorityP0ToP2()}, fieldsErr: errors.New("fields boom")},
+		"options update": {fields: []api.ProjectField{priorityP0ToP2()}, updateErr: errors.New("update boom")},
+	}
+	for name, fake := range cases {
+		t.Run(name, func(t *testing.T) {
+			useFakeFixClient(t, fake)
+			dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+			_, _, err := runVerifyIn(t, dir, "--fix")
+			if err == nil || !strings.Contains(err.Error(), "boom") {
+				t.Errorf("an API failure under --fix must fail loud with the error; got: %v", err)
+			}
+		})
+	}
+}
+
+func TestConfigVerifyFix_ClientUnavailableExitsNonZero(t *testing.T) {
+	prev := newConfigFixClient
+	newConfigFixClient = func() (configFixClient, error) { return nil, errors.New("no auth token") }
+	t.Cleanup(func() { newConfigFixClient = prev })
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+	if _, _, err := runVerifyIn(t, dir, "--fix"); err == nil || !strings.Contains(err.Error(), "no auth token") {
+		t.Errorf("--fix without a client must fail loud; got: %v", err)
+	}
+}
+
+func TestConfigVerifyFix_ChangedConfigMustBeCommitted(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+	stdout, _, err := runVerifyIn(t, dir, "--fix")
+	if err != nil {
+		t.Fatalf("--fix: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
+	last := lines[len(lines)-1]
+	if !strings.Contains(last, ".gh-pmu.json changed") || !strings.Contains(last, "must be committed") {
+		t.Errorf("the final line must say .gh-pmu.json changed and must be committed; got %q", last)
+	}
+}
+
+// In strict mode the repaired file is drift until committed, so the run fails
+// — after saying so.
+func TestConfigVerifyFix_StrictModeFailsUntilCommitted(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, `,"configIntegrity":"strict"`))
+	stdout, _, err := runVerifyIn(t, dir, "--fix")
+	if err == nil {
+		t.Error("strict mode reports the uncommitted repair as drift")
+	}
+	if !strings.Contains(stdout, "must be committed") {
+		t.Errorf("expected the commit reminder before the strict failure; got: %s", stdout)
 	}
 }

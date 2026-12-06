@@ -20,6 +20,7 @@ type configVerifyOptions struct {
 	dir         string
 	remote      bool
 	resolveView bool
+	fix         bool
 }
 
 func newConfigCommand() *cobra.Command {
@@ -47,9 +48,20 @@ and reports any differences. Optionally compares against origin/main.
 In strict mode (configIntegrity: "strict" in .gh-pmu.json), returns
 a non-zero exit code when drift is detected.
 
-Verification is read-only. Pass --resolve-view to additionally resolve
-the Backlog board view number from the API and write it to project.view;
-that is the one mode in which this command modifies the config.`,
+Verification is read-only and offline unless asked otherwise. It reports
+default field options (such as Priority P3) missing from .gh-pmu.json as an
+advisory that never changes the exit code.
+
+Two flags write, and only when given:
+
+  --resolve-view  resolves the Backlog board view number from the API and
+                  writes it to project.view.
+  --fix           adds missing default field options to the project board
+                  (add-only: existing options keep their IDs, so items keep
+                  their values), then writes the new aliases and refreshed
+                  field metadata to .gh-pmu.json. An API failure exits
+                  non-zero. Both run before the comparison, so the rewritten
+                  file shows as drift until it is committed.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runConfigVerify(cmd, opts)
 		},
@@ -58,6 +70,7 @@ that is the one mode in which this command modifies the config.`,
 	cmd.Flags().StringVar(&opts.dir, "dir", "", "Directory to search for config (default: current directory)")
 	cmd.Flags().BoolVar(&opts.remote, "remote", false, "Also compare against origin/main")
 	cmd.Flags().BoolVar(&opts.resolveView, "resolve-view", false, "Re-resolve project.view even when it is already set")
+	cmd.Flags().BoolVar(&opts.fix, "fix", false, "Add missing default field options to the board and refresh .gh-pmu.json")
 
 	return cmd
 }
@@ -102,6 +115,26 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 		} else if err := resolveAndPersistView(cfg, configPath, client, out, true); err != nil {
 			return err
 		}
+	}
+
+	// --fix follows the same write model (#958): explicit, network, and before
+	// the local file is read, so the comparison below sees the repaired file.
+	// Unlike --resolve-view it fails loud: a repair the user asked for that
+	// did not happen must not exit 0.
+	var fixReport *configFixReport
+	if opts.fix {
+		cfg, cfgErr := config.Load(configPath)
+		if cfgErr != nil {
+			return fmt.Errorf("config verify --fix: %w", cfgErr)
+		}
+		client, clientErr := newConfigFixClient()
+		if clientErr != nil {
+			return fmt.Errorf("config verify --fix: %w", clientErr)
+		}
+		if fixReport, err = runConfigFix(cfg, configPath, client, out); err != nil {
+			return err
+		}
+		fmt.Fprintln(out)
 	}
 
 	// Read local config
@@ -220,6 +253,12 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 		writeMissingDefaultOptionsAlert(cmd.ErrOrStderr(), advisories)
 	}
 
+	// Last line, so it is not lost above the report: the repair is drift
+	// until it is committed.
+	if fixReport != nil && fixReport.ConfigChanged {
+		fmt.Fprintf(out, "\n.gh-pmu.json changed: the repair must be committed (until then config verify reports it as drift).\n")
+	}
+
 	// Strict mode check — decided from HEAD-or-local so removing the strict key
 	// locally cannot disable enforcement while HEAD still declares it.
 	if (result.Drifted || hasCriticalDrift) && isStrictModeEither(localContent, committedContent) {
@@ -244,6 +283,189 @@ var newConfigFixClient = func() (configFixClient, error) {
 		return nil, err
 	}
 	return client, nil
+}
+
+// configFixChange is one change `config verify --fix` made; also the shape of
+// a fixed[] entry in `config verify --json`.
+type configFixChange struct {
+	Field  string `json:"field"`
+	Action string `json:"action"` // added-option, added-alias or refreshed-metadata
+	Value  string `json:"value,omitempty"`
+}
+
+// configFixSkip is a repair --fix could not make, with its reason; also the
+// shape of a skipped[] entry in `config verify --json`.
+type configFixSkip struct {
+	Field  string `json:"field"`
+	Reason string `json:"reason"`
+	Detail string `json:"detail"`
+}
+
+// configFixReport is what one --fix run did. ConfigChanged is true when
+// .gh-pmu.json was rewritten.
+type configFixReport struct {
+	Fixed         []configFixChange
+	Skipped       []configFixSkip
+	ConfigChanged bool
+}
+
+// Actions reported in fixed[].
+const (
+	fixActionAddedOption       = "added-option"
+	fixActionAddedAlias        = "added-alias"
+	fixActionRefreshedMetadata = "refreshed-metadata"
+)
+
+// runConfigFix adds missing default Priority options to the project board and
+// brings .gh-pmu.json's Priority aliases and cached metadata in line with the
+// board (#958). Every API failure is returned: --fix was asked for explicitly,
+// so a repair that did not happen must not look like one that did. A field
+// --fix cannot repair (an org issue field, cached or unclassified field data)
+// is reported in Skipped and is not an error; the config is then left as is.
+//
+// The config is rewritten only when an alias or the cached metadata actually
+// differs, so a second run on a repaired project sends nothing and writes
+// nothing.
+func runConfigFix(cfg *config.Config, configPath string, client configFixClient, w io.Writer) (*configFixReport, error) {
+	report := &configFixReport{}
+	defs, err := defaults.Load()
+	if err != nil {
+		return nil, fmt.Errorf("config verify --fix: failed to load embedded defaults: %w", err)
+	}
+	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
+	if err != nil {
+		return nil, fmt.Errorf("config verify --fix: could not fetch project %s/%d: %w", cfg.Project.Owner, cfg.Project.Number, err)
+	}
+	fields, err := client.GetProjectFields(project.ID)
+	if err != nil {
+		return nil, fmt.Errorf("config verify --fix: could not fetch project fields: %w", err)
+	}
+
+	res := reconcilePriorityOptions(client, fields, defs.Fields.CreateIfMissing)
+	if res.Err != nil {
+		return nil, fmt.Errorf("config verify --fix: failed to add default Priority values: %w", res.Err)
+	}
+	if res.Skip != nil {
+		report.Skipped = append(report.Skipped, configFixSkip{Field: "Priority", Reason: res.Skip.Code, Detail: res.Skip.Detail})
+		fmt.Fprintf(w, "Priority: skipped — %s%s\n", res.Skip.Detail, res.Skip.retryHint("gh pmu config verify --fix"))
+		return report, nil
+	}
+	if res.Field == nil {
+		// No Priority field on the board: init creates it with every default.
+		fmt.Fprintf(w, "Nothing to fix: project has no Priority field (run 'gh pmu init' to create it).\n")
+		return report, nil
+	}
+
+	field := res.Field
+	for _, name := range res.Added {
+		report.Fixed = append(report.Fixed, configFixChange{Field: field.Name, Action: fixActionAddedOption, Value: name})
+		fmt.Fprintf(w, "%s: added %q\n", field.Name, name)
+	}
+	if len(res.Added) > 0 {
+		// Re-read the board, as init's refetch does, so the cached metadata
+		// carries the IDs GitHub assigned to the new options.
+		refetched, err := client.GetProjectFields(project.ID)
+		if err != nil {
+			return nil, fmt.Errorf("config verify --fix: options were added to the board but its fields could not be re-fetched, so .gh-pmu.json was not updated (re-run 'gh pmu config verify --fix'): %w", err)
+		}
+		if field = findFieldByName(refetched, "Priority"); field == nil {
+			return nil, fmt.Errorf("config verify --fix: options were added to the board but the re-fetched project has no Priority field, so .gh-pmu.json was not updated")
+		}
+	}
+
+	changes := refreshFieldConfig(cfg, "priority", field)
+	for _, c := range changes {
+		if c.Action == fixActionAddedAlias {
+			fmt.Fprintf(w, "%s: added alias %s\n", c.Field, c.Value)
+		} else {
+			fmt.Fprintf(w, "%s: refreshed cached field metadata\n", c.Field)
+		}
+	}
+	report.Fixed = append(report.Fixed, changes...)
+
+	if len(changes) > 0 {
+		written, err := persistLoadedConfig(cfg, configPath)
+		if !written {
+			return nil, fmt.Errorf("config verify --fix: failed to write .gh-pmu.json: %w", err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("config verify --fix: .gh-pmu.json was written but its checksum could not be updated: %w", err)
+		}
+		report.ConfigChanged = true
+	}
+	if len(report.Fixed) == 0 {
+		fmt.Fprintf(w, "Nothing to fix: default field options are on the board and in .gh-pmu.json.\n")
+	}
+	return report, nil
+}
+
+// refreshFieldConfig brings the alias map fields[key] and the cached metadata
+// for field in line with the field's options on the board, and returns what it
+// changed. Aliases are added, never removed or repointed: an existing alias
+// may be deliberate. Aliases are derived with optionNameToAlias, as init's
+// buildFieldMappingsFromMetadata derives them, and the metadata entry with
+// configFieldMetadata, which carries init's field classification.
+func refreshFieldConfig(cfg *config.Config, key string, field *api.ProjectField) []configFixChange {
+	var changes []configFixChange
+	if cfg.Fields == nil {
+		cfg.Fields = map[string]config.Field{}
+	}
+	mapping := cfg.Fields[key]
+	if mapping.Field == "" {
+		mapping.Field = field.Name
+	}
+	if mapping.Values == nil {
+		mapping.Values = map[string]string{}
+	}
+	present := map[string]bool{}
+	for _, value := range mapping.Values {
+		present[strings.ToLower(value)] = true
+	}
+	for _, opt := range field.Options {
+		alias := optionNameToAlias(opt.Name)
+		if present[strings.ToLower(opt.Name)] || alias == "" {
+			continue
+		}
+		if _, taken := mapping.Values[alias]; taken {
+			continue
+		}
+		mapping.Values[alias] = opt.Name
+		present[strings.ToLower(opt.Name)] = true
+		changes = append(changes, configFixChange{Field: field.Name, Action: fixActionAddedAlias, Value: fmt.Sprintf("%s: %s", alias, opt.Name)})
+	}
+	cfg.Fields[key] = mapping
+
+	fresh := configFieldMetadata(*field, field.Options)
+	if !cachedFieldMetadataEqual(cfg, fresh) {
+		cfg.AddFieldMetadata(fresh)
+		changes = append(changes, configFixChange{Field: field.Name, Action: fixActionRefreshedMetadata})
+	}
+	return changes
+}
+
+// cachedFieldMetadataEqual reports whether cfg already caches fresh exactly,
+// comparing the modeled keys only.
+func cachedFieldMetadataEqual(cfg *config.Config, fresh config.FieldMetadata) bool {
+	if cfg.Metadata == nil {
+		return false
+	}
+	for _, f := range cfg.Metadata.Fields {
+		if f.Name != fresh.Name {
+			continue
+		}
+		if f.ID != fresh.ID || f.DataType != fresh.DataType || f.Kind != fresh.Kind ||
+			f.IssueFieldID != fresh.IssueFieldID || f.IssueFieldDataType != fresh.IssueFieldDataType ||
+			len(f.Options) != len(fresh.Options) {
+			return false
+		}
+		for i := range f.Options {
+			if f.Options[i] != fresh.Options[i] {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // backlogViewResolver is the slice of the API client that view resolution
@@ -291,19 +513,30 @@ func resolveAndPersistView(cfg *config.Config, configPath string, resolver backl
 	}
 
 	cfg.Project.View = number
-	if err := cfg.Save(filepath.Dir(configPath)); err != nil {
-		// Fail loud. The checksum is deliberately not touched: recording a
-		// checksum for a file that was not written would describe a state that
-		// does not exist on disk.
-		return fmt.Errorf("failed to persist project.view: %w", err)
-	}
-
-	if err := integrity.UpdateChecksumForConfig(configPath); err != nil {
+	if written, err := persistLoadedConfig(cfg, configPath); err != nil {
+		if !written {
+			return fmt.Errorf("failed to persist project.view: %w", err)
+		}
 		return fmt.Errorf("project.view was written but its checksum could not be updated: %w", err)
 	}
 
 	fmt.Fprintf(w, "Resolved project.view = %d (Backlog board view).\n", number)
 	return nil
+}
+
+// persistLoadedConfig writes cfg to configPath and refreshes the stored
+// checksum: the one write path of `config verify`, shared by --resolve-view
+// and --fix. cfg must be the Config loaded from configPath, so Save writes back
+// the keys it does not model (#910). written reports whether the file was
+// saved; a non-nil err with written false is the save failing, with written
+// true the checksum update. A failed save leaves the checksum untouched:
+// recording a checksum for a file that was not written would describe a state
+// that does not exist on disk.
+func persistLoadedConfig(cfg *config.Config, configPath string) (written bool, err error) {
+	if err := cfg.Save(filepath.Dir(configPath)); err != nil {
+		return false, err
+	}
+	return true, integrity.UpdateChecksumForConfig(configPath)
 }
 
 // criticalFieldChange represents a change to a critical config field.

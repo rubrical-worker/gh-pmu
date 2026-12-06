@@ -1016,8 +1016,65 @@ func reconcileInitStatus(client statusOptionsUpdater, projectFields []api.Projec
 // Skipped with a warning when Priority is an organization issue field (its
 // options are managed in organization settings), when the field is served from
 // cached metadata, or when it was fetched without issue-field classification.
-// Priority is optional, so every failure warns rather than failing init.
+// Priority is optional, so every failure warns rather than failing init. The
+// decision is made by reconcilePriorityOptions, which `config verify --fix`
+// also calls and reports from (#958); this wrapper keeps init's warn-only
+// output.
 func reconcileInitPriority(client statusOptionsUpdater, projectFields []api.ProjectField, createIfMissing []defaults.FieldDef, errOut io.Writer) {
+	res := reconcilePriorityOptions(client, projectFields, createIfMissing)
+	switch {
+	case res.Skip != nil:
+		fmt.Fprintf(errOut, "Warning: skipping Priority reconcile: %s%s\n", res.Skip.Detail, res.Skip.retryHint("gh pmu init"))
+	case res.Err != nil:
+		fmt.Fprintf(errOut, "Warning: failed to add default Priority values: %v\n", res.Err)
+	default:
+		for _, name := range res.Added {
+			fmt.Fprintf(errOut, "Priority: added %q\n", name)
+		}
+	}
+}
+
+// Reasons a Priority reconcile is skipped (#958). They are also the reason
+// codes `config verify --fix --json` reports in skipped[].
+const (
+	prioritySkipOrgIssueField   = "org-issue-field"
+	prioritySkipCachedMetadata  = "cached-metadata"
+	prioritySkipUnclassified    = "unclassified"
+	prioritySkipNotSingleSelect = "not-single-select"
+	prioritySkipInvalidOptions  = "invalid-options"
+)
+
+// priorityReconcileSkip says why a Priority reconcile changed nothing.
+type priorityReconcileSkip struct {
+	Code   string
+	Detail string
+}
+
+// retryHint returns the advice appended to a skip that clears once GitHub
+// serves live, classified field data again; command names the command to
+// re-run. Other skips need no retry and get none.
+func (s *priorityReconcileSkip) retryHint(command string) string {
+	if s.Code == prioritySkipCachedMetadata || s.Code == prioritySkipUnclassified {
+		return fmt.Sprintf("; re-run '%s' once GitHub recovers", command)
+	}
+	return ""
+}
+
+// priorityReconcileResult is what reconcilePriorityOptions did. At most one of
+// Skip and Err is set; Added lists the options added, in template order.
+// Field is the live Priority field the reconcile read, nil when the project
+// has none.
+type priorityReconcileResult struct {
+	Field *api.ProjectField
+	Added []string
+	Skip  *priorityReconcileSkip
+	Err   error
+}
+
+// reconcilePriorityOptions is the add-only Priority reconcile behind
+// reconcileInitPriority and `config verify --fix`. It never prints: init warns
+// from the result, --fix reports it and fails on Err.
+func reconcilePriorityOptions(client statusOptionsUpdater, projectFields []api.ProjectField, createIfMissing []defaults.FieldDef) priorityReconcileResult {
 	var canonical []defaults.OptionDef
 	for _, def := range createIfMissing {
 		if def.Name == "Priority" {
@@ -1025,42 +1082,43 @@ func reconcileInitPriority(client statusOptionsUpdater, projectFields []api.Proj
 		}
 	}
 	field := findFieldByName(projectFields, "Priority")
+	res := priorityReconcileResult{Field: field}
 	if len(canonical) == 0 || field == nil {
-		return
+		return res
 	}
 
 	switch {
 	case field.IssueField != nil:
-		fmt.Fprintf(errOut, "Warning: skipping Priority reconcile: Priority is an organization issue field; manage its options in the organization's settings\n")
-		return
+		res.Skip = &priorityReconcileSkip{prioritySkipOrgIssueField, "Priority is an organization issue field; manage its options in the organization's settings"}
 	case field.FromCache:
-		fmt.Fprintf(errOut, "Warning: skipping Priority reconcile: live field data is unavailable (cached metadata in use); re-run 'gh pmu init' once GitHub recovers\n")
-		return
+		res.Skip = &priorityReconcileSkip{prioritySkipCachedMetadata, "live field data is unavailable (cached metadata in use)"}
 	case field.Unclassified:
-		fmt.Fprintf(errOut, "Warning: skipping Priority reconcile: the field was fetched without organization issue field classification; re-run 'gh pmu init' once GitHub recovers\n")
-		return
+		res.Skip = &priorityReconcileSkip{prioritySkipUnclassified, "the field was fetched without organization issue field classification"}
 	case field.DataType != "SINGLE_SELECT":
-		fmt.Fprintf(errOut, "Warning: skipping Priority reconcile: field has type %s, expected SINGLE_SELECT\n", field.DataType)
-		return
+		res.Skip = &priorityReconcileSkip{prioritySkipNotSingleSelect, fmt.Sprintf("field has type %s, expected SINGLE_SELECT", field.DataType)}
+	}
+	if res.Skip != nil {
+		return res
 	}
 
 	plan, err := planStatusReconcile(field.Options, canonical, statusReconcileAddOnly)
 	if err != nil {
-		fmt.Fprintf(errOut, "Warning: skipping Priority reconcile: %v\n", err)
-		return
+		res.Skip = &priorityReconcileSkip{prioritySkipInvalidOptions, err.Error()}
+		return res
 	}
 	if !plan.Changed {
-		return
+		return res
 	}
 	if _, err := client.UpdateProjectFieldOptions(field.ID, plan.Options); err != nil {
-		fmt.Fprintf(errOut, "Warning: failed to add default Priority values: %v\n", err)
-		return
+		res.Err = err
+		return res
 	}
 	for _, entry := range plan.Entries {
 		if entry.has(statusActionAdded) {
-			fmt.Fprintf(errOut, "Priority: added %q\n", entry.Name)
+			res.Added = append(res.Added, entry.Name)
 		}
 	}
+	return res
 }
 
 // findFieldByName searches for a field by name in a slice of ProjectFields.
