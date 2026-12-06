@@ -418,7 +418,7 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string) []IssueRef
 				Owner:  defaultOwner,
 				Repo:   defaultRepo,
 				Type:   refType,
-				URL:    fmt.Sprintf("https://github.com/%s/%s/issues/%d", defaultOwner, defaultRepo, num),
+				URL:    issueReferenceURL(defaultOwner, defaultRepo, num),
 			})
 		}
 	}
@@ -435,7 +435,7 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string) []IssueRef
 				Owner:  match[1],
 				Repo:   match[2],
 				Type:   "related",
-				URL:    fmt.Sprintf("https://github.com/%s/%s/issues/%d", match[1], match[2], num),
+				URL:    issueReferenceURL(match[1], match[2], num),
 			})
 		}
 	}
@@ -452,12 +452,20 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string) []IssueRef
 				Owner:  defaultOwner,
 				Repo:   defaultRepo,
 				Type:   "related",
-				URL:    fmt.Sprintf("https://github.com/%s/%s/issues/%d", defaultOwner, defaultRepo, num),
+				URL:    issueReferenceURL(defaultOwner, defaultRepo, num),
 			})
 		}
 	}
 
 	return refs
+}
+
+// issueReferenceURL builds the GitHub issue URL for a reference. Owner and
+// repo come from the project config or a commit subject, so each is
+// path-escaped, as the commit URL in generateHistoryHTML is.
+func issueReferenceURL(owner, repo string, number int) string {
+	return fmt.Sprintf("https://github.com/%s/%s/issues/%d",
+		url.PathEscape(owner), url.PathEscape(repo), number)
 }
 
 // parseRepoFromConfig extracts owner and repo from config
@@ -1237,7 +1245,7 @@ func generateHistoryHTML(commits []CommitInfo, targetPath, repoOwner, repoName s
 		// Issue references
 		for _, ref := range commit.References {
 			sb.WriteString(fmt.Sprintf("        <div class=\"detail-row\">Issue: <a href=\"%s\" class=\"issue-link\" target=\"_blank\">#%d</a></div>\n",
-				ref.URL, ref.Number))
+				html.EscapeString(ref.URL), ref.Number))
 		}
 
 		// Stats
