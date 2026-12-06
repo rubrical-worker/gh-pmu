@@ -134,7 +134,8 @@ type retryAfterProvider interface {
 //   - Sentinel ErrRateLimited
 //   - HTTP 429 status code (any 429 is a rate limit)
 //   - HTTP 403 with rate-limit messaging (GitHub secondary rate limits)
-//   - Error message containing "rate limit" or "RATE_LIMITED"
+//   - Error message containing "rate limit", "RATE_LIMITED" or
+//     "non-200 OK status code: 429", matched case-insensitively
 //
 // Non-rate-limit 403 errors (e.g., permission denied) are NOT retried.
 func IsRateLimited(err error) bool {
@@ -427,7 +428,8 @@ func IsFieldResolverUnavailable(err error) bool {
 // Detects auth errors via:
 //   - Sentinel ErrNotAuthenticated
 //   - HTTP 401 status code (via httpStatusCoder interface)
-//   - Error message containing "authentication" or "not authenticated" (fallback)
+//   - Error message containing "non-200 OK status code: 401", "authentication"
+//     or "not authenticated" (fallback)
 func IsAuthError(err error) bool {
 	if errors.Is(err, ErrNotAuthenticated) {
 		return true
