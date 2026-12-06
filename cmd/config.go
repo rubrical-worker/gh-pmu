@@ -376,6 +376,11 @@ const (
 	fixActionRefreshedMetadata = "refreshed-metadata"
 )
 
+// fixSkipAliasTaken is the skipped[] reason for a board option --fix could not
+// alias because the alias optionNameToAlias derives for it already maps to
+// another value. Aliases are never repointed, so the user adds one by hand.
+const fixSkipAliasTaken = "alias-taken"
+
 // runConfigFix adds missing default Priority options to the board field
 // fields.priority maps to (priorityFieldName) and brings .gh-pmu.json's
 // Priority aliases and cached metadata in line with the board (#958). Every API failure is returned: --fix was asked for explicitly,
@@ -436,7 +441,7 @@ func runConfigFix(cfg *config.Config, configPath string, client configFixClient,
 		}
 	}
 
-	changes := refreshFieldConfig(cfg, "priority", field)
+	changes, aliasSkips := refreshFieldConfig(cfg, "priority", field)
 	for _, c := range changes {
 		if c.Action == fixActionAddedAlias {
 			fmt.Fprintf(w, "%s: added alias %s\n", c.Field, c.Value)
@@ -445,6 +450,10 @@ func runConfigFix(cfg *config.Config, configPath string, client configFixClient,
 		}
 	}
 	report.Fixed = append(report.Fixed, changes...)
+	for _, s := range aliasSkips {
+		report.Skipped = append(report.Skipped, s.skip)
+		fmt.Fprintf(w, "%s: skipped — %s; add an alias for %s to fields.priority.values by hand\n", s.skip.Field, s.skip.Detail, s.option)
+	}
 
 	if len(changes) > 0 {
 		written, err := persistLoadedConfig(cfg, configPath)
@@ -456,7 +465,7 @@ func runConfigFix(cfg *config.Config, configPath string, client configFixClient,
 		}
 		report.ConfigChanged = true
 	}
-	if len(report.Fixed) == 0 {
+	if len(report.Fixed) == 0 && len(report.Skipped) == 0 {
 		fmt.Fprintf(w, "Nothing to fix: default field options are on the board and in .gh-pmu.json.\n")
 	}
 	return report, nil
@@ -477,8 +486,13 @@ func priorityFieldName(cfg *config.Config) string {
 // may be deliberate. Aliases are derived with optionNameToAlias, as init's
 // buildFieldMappingsFromMetadata derives them, and the metadata entry with
 // configFieldMetadata, which carries init's field classification.
-func refreshFieldConfig(cfg *config.Config, key string, field *api.ProjectField) []configFixChange {
+//
+// An option whose derived alias already maps to another value is not aliased;
+// it is returned as an alias-taken skip, so --fix reports it rather than
+// claiming there is nothing to fix while the advisory still names the option.
+func refreshFieldConfig(cfg *config.Config, key string, field *api.ProjectField) ([]configFixChange, []aliasTakenSkip) {
 	var changes []configFixChange
+	var skips []aliasTakenSkip
 	if cfg.Fields == nil {
 		cfg.Fields = map[string]config.Field{}
 	}
@@ -498,7 +512,12 @@ func refreshFieldConfig(cfg *config.Config, key string, field *api.ProjectField)
 		if present[strings.ToLower(opt.Name)] || alias == "" {
 			continue
 		}
-		if _, taken := mapping.Values[alias]; taken {
+		if current, taken := mapping.Values[alias]; taken {
+			skips = append(skips, aliasTakenSkip{option: opt.Name, skip: configFixSkip{
+				Field:  field.Name,
+				Reason: fixSkipAliasTaken,
+				Detail: fmt.Sprintf("alias %q already maps to %q, so %s was not aliased", alias, current, opt.Name),
+			}})
 			continue
 		}
 		mapping.Values[alias] = opt.Name
@@ -512,7 +531,14 @@ func refreshFieldConfig(cfg *config.Config, key string, field *api.ProjectField)
 		cfg.AddFieldMetadata(fresh)
 		changes = append(changes, configFixChange{Field: field.Name, Action: fixActionRefreshedMetadata})
 	}
-	return changes
+	return changes, skips
+}
+
+// aliasTakenSkip is an option refreshFieldConfig could not alias, with the
+// skipped[] entry that reports it.
+type aliasTakenSkip struct {
+	option string
+	skip   configFixSkip
 }
 
 // cachedFieldMetadataEqual reports whether cfg already caches fresh exactly,
@@ -773,35 +799,65 @@ func missingDefaultOptions(content []byte) []defaultOptionAdvisory {
 		present[strings.ToLower(value)] = true
 	}
 
-	var missing []string
+	// An option whose derived alias already maps to another value is one
+	// --fix cannot alias (refreshFieldConfig never repoints an alias), so it
+	// is reported apart, with the manual edit as its remedy.
+	var missing, aliasTaken []string
 	for _, def := range defs.Fields.CreateIfMissing {
 		if def.Name != "Priority" {
 			continue
 		}
 		for _, name := range def.Options {
-			if !present[strings.ToLower(name)] {
+			if present[strings.ToLower(name)] {
+				continue
+			}
+			if _, taken := mapping.Values[optionNameToAlias(name)]; taken {
+				aliasTaken = append(aliasTaken, name)
+			} else {
 				missing = append(missing, name)
 			}
 		}
 	}
-	if len(missing) == 0 {
+	if len(missing) == 0 && len(aliasTaken) == 0 {
 		return nil
 	}
 
-	advisory := defaultOptionAdvisory{
-		ID:         advisoryMissingDefaultOption,
-		Field:      fieldName,
-		Missing:    missing,
-		Repairable: true,
-		Remedy:     remedyConfigVerifyFix,
-	}
 	for _, f := range cfg.Metadata.Fields {
 		if strings.EqualFold(f.Name, fieldName) && f.Kind == api.FieldKindIssueField {
-			advisory.Repairable = false
-			advisory.Remedy = remedyOrgSettings
+			return []defaultOptionAdvisory{{
+				ID:      advisoryMissingDefaultOption,
+				Field:   fieldName,
+				Missing: append(missing, aliasTaken...),
+				Remedy:  remedyOrgSettings,
+			}}
 		}
 	}
-	return []defaultOptionAdvisory{advisory}
+
+	var advisories []defaultOptionAdvisory
+	if len(missing) > 0 {
+		advisories = append(advisories, defaultOptionAdvisory{
+			ID:         advisoryMissingDefaultOption,
+			Field:      fieldName,
+			Missing:    missing,
+			Repairable: true,
+			Remedy:     remedyConfigVerifyFix,
+		})
+	}
+	if len(aliasTaken) > 0 {
+		advisories = append(advisories, defaultOptionAdvisory{
+			ID:      advisoryMissingDefaultOption,
+			Field:   fieldName,
+			Missing: aliasTaken,
+			Remedy:  remedyManualAlias(aliasTaken),
+		})
+	}
+	return advisories
+}
+
+// remedyManualAlias is the remedy for default options whose derived alias is
+// taken: --fix cannot alias them, so the user adds an alias by hand.
+func remedyManualAlias(options []string) string {
+	return fmt.Sprintf("add an alias for %s to fields.priority.values by hand (the derived alias is taken)", strings.Join(options, ", "))
 }
 
 // writeMissingDefaultOptionsAlert writes a boxed advisory naming each missing
@@ -831,6 +887,10 @@ func writeMissingDefaultOptionsAlert(w io.Writer, advisories []defaultOptionAdvi
 		if a.Repairable {
 			row("  Add them to the project board and refresh the aliases with:")
 			row("    " + remedyConfigVerifyFix)
+		} else if a.Remedy != remedyOrgSettings {
+			row(fmt.Sprintf("  The alias derived for %s is taken, so --fix", strings.Join(a.Missing, ", ")))
+			row("  cannot add one; add an alias for it to")
+			row("  fields.priority.values by hand.")
 		} else {
 			row(fmt.Sprintf("  %s is an organization issue field: its options are", a.Field))
 			row("  managed in organization settings, not by gh pmu.")

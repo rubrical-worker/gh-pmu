@@ -1458,3 +1458,126 @@ func TestConfigVerifyJSON_StrictDriftStillFails(t *testing.T) {
 		t.Errorf("expected drifted=true, got %s", stdout)
 	}
 }
+
+// takenP3Values maps the alias p3 to another option, so --fix cannot derive
+// an alias for the board's P3 (#958).
+const takenP3Values = `{"p0":"P0","p1":"P1","p2":"P2","p3":"Low"}`
+
+// priorityP0ToP3 is the board's Priority field with every default option.
+func priorityP0ToP3() api.ProjectField {
+	f := priorityP0ToP2()
+	f.Options = append(f.Options, api.FieldOption{ID: "op3", Name: "P3", Color: "GRAY"})
+	return f
+}
+
+// When the alias P3 derives (p3) already maps to another value, --fix cannot
+// alias P3: it reports the conflict as a skip, never "Nothing to fix", exits 0
+// and leaves the alias as it is — even once the board and metadata match.
+func TestConfigVerifyFix_TakenAliasIsSkippedNotNothingToFix(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP3()}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(takenP3Values, fixTestMetadata, ""))
+
+	// The first run refreshes the cached metadata; the second finds the board
+	// and metadata in line, so only the alias conflict is left.
+	for run := 1; run <= 2; run++ {
+		stdout, stderr, err := runVerifyIn(t, dir, "--fix", "--json")
+		if err != nil {
+			t.Fatalf("run %d: a skip is not an error; got %v\n%s", run, err, stderr)
+		}
+		if len(fake.updates) != 0 {
+			t.Errorf("run %d: P3 is on the board; nothing may be sent, got %+v", run, fake.updates)
+		}
+		if strings.Contains(stderr, "Nothing to fix") {
+			t.Errorf("run %d: an alias --fix could not add is not 'Nothing to fix'; got: %s", run, stderr)
+		}
+		obj := decodeVerifyJSON(t, stdout)
+		var skipped []configFixSkip
+		if err := json.Unmarshal(obj["skipped"], &skipped); err != nil || len(skipped) != 1 {
+			t.Fatalf("run %d: expected one skipped[] entry, got %s (%v)", run, obj["skipped"], err)
+		}
+		s := skipped[0]
+		if s.Field != "Priority" || s.Reason != "alias-taken" {
+			t.Errorf("run %d: unexpected skip %+v", run, s)
+		}
+		for _, want := range []string{`"p3"`, `"Low"`, "P3"} {
+			if !strings.Contains(s.Detail, want) {
+				t.Errorf("run %d: skip detail should name %s, got %q", run, want, s.Detail)
+			}
+		}
+		if !strings.Contains(stderr, "Priority: skipped") || !strings.Contains(stderr, "fields.priority.values by hand") {
+			t.Errorf("run %d: expected a skip line telling the user to add the alias by hand; got: %s", run, stderr)
+		}
+		if run == 2 && string(obj["fixed"]) != "[]" {
+			t.Errorf("run 2: nothing is left to fix, got fixed=%s", obj["fixed"])
+		}
+		cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Fields["priority"].Values["p3"]; got != "Low" {
+			t.Errorf("run %d: the taken alias must not be rewritten; p3 = %q", run, got)
+		}
+	}
+}
+
+// The advisory for an option whose derived alias is taken does not recommend
+// --fix, which cannot alias it: it names the manual alias edit instead (#958).
+func TestMissingDefaultOptions_TakenAliasIsNotRepairable(t *testing.T) {
+	got := missingDefaultOptions([]byte(priorityConfig(takenP3Values, "", "")))
+	if len(got) != 1 {
+		t.Fatalf("expected one advisory, got %+v", got)
+	}
+	a := got[0]
+	if a.ID != "missing-default-option" || a.Field != "Priority" || strings.Join(a.Missing, ",") != "P3" {
+		t.Errorf("unexpected advisory %+v", a)
+	}
+	if a.Repairable || strings.Contains(a.Remedy, "--fix") {
+		t.Errorf("--fix cannot alias P3 while p3 is taken; got repairable=%v remedy=%q", a.Repairable, a.Remedy)
+	}
+	if !strings.Contains(a.Remedy, "P3") || !strings.Contains(a.Remedy, "fields.priority.values") {
+		t.Errorf("the remedy should name the manual alias edit for P3, got %q", a.Remedy)
+	}
+}
+
+// An option --fix can alias and one it cannot are reported apart, each with
+// its own remedy.
+func TestMissingDefaultOptions_TakenAliasSplitsFromRepairable(t *testing.T) {
+	got := missingDefaultOptions([]byte(priorityConfig(`{"p0":"P0","p1":"P1","p3":"Low"}`, "", "")))
+	if len(got) != 2 {
+		t.Fatalf("expected a repairable and a manual advisory, got %+v", got)
+	}
+	if !got[0].Repairable || strings.Join(got[0].Missing, ",") != "P2" || got[0].Remedy != remedyConfigVerifyFix {
+		t.Errorf("unexpected repairable advisory %+v", got[0])
+	}
+	if got[1].Repairable || strings.Join(got[1].Missing, ",") != "P3" || strings.Contains(got[1].Remedy, "--fix") {
+		t.Errorf("unexpected manual advisory %+v", got[1])
+	}
+}
+
+func TestConfigVerify_TakenAlias_AdvisoryNamesManualEdit(t *testing.T) {
+	failOnFixClient(t)
+	dir := commitConfig(t, priorityConfig(takenP3Values, "", ""))
+	_, stderr, err := runVerifyIn(t, dir)
+	if err != nil {
+		t.Fatalf("the advisory never changes the exit code; got: %v", err)
+	}
+	if !strings.Contains(stderr, "DEFAULT FIELD OPTIONS MISSING") || !strings.Contains(stderr, "fields.priority.values") {
+		t.Errorf("expected the advisory to name the manual alias edit, got: %s", stderr)
+	}
+	if strings.Contains(stderr, "config verify --fix") {
+		t.Errorf("--fix cannot alias P3 while p3 is taken and must not be suggested; got: %s", stderr)
+	}
+
+	stdout, _, err := runVerifyIn(t, dir, "--json")
+	if err != nil {
+		t.Fatalf("--json: %v", err)
+	}
+	var advisories []defaultOptionAdvisory
+	if err := json.Unmarshal(decodeVerifyJSON(t, stdout)["advisories"], &advisories); err != nil || len(advisories) != 1 {
+		t.Fatalf("expected one advisory, got %s (%v)", stdout, err)
+	}
+	if a := advisories[0]; a.Repairable || strings.Contains(a.Remedy, "--fix") {
+		t.Errorf("--json must not mark the taken-alias advisory --fix-repairable; got %+v", a)
+	}
+}

@@ -230,7 +230,8 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 	// options (P3, #955) this config lacks; say how to add them, once. The check
 	// reads the file's contents, so `config verify` keeps reporting the gap
 	// after this one-time stamp is gone (#958). An unrepairable gap (an org
-	// issue field) is left to that advisory: --fix cannot help with it.
+	// issue field, or an option whose derived alias is already taken) is left
+	// to that advisory: --fix cannot help with it.
 	if content, err := readConfigForHint(filepath.Join(dir, config.ConfigFileName)); err != nil {
 		fmt.Fprintf(w, "Warning: could not check the config for missing default field options: %v\n", err)
 	} else {

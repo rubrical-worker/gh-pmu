@@ -639,3 +639,19 @@ func TestRefreshConfigVersion_HintLeavesExitCodeUnchanged(t *testing.T) {
 		})
 	}
 }
+
+// An option whose derived alias is taken cannot be aliased by --fix, so the
+// upgrade hint does not recommend it (#958).
+func TestRefreshConfigVersionInDir_TakenAlias_NoFixHint(t *testing.T) {
+	dir := t.TempDir()
+	cfg := priorityWithoutP3("1.7.0")
+	cfg.Fields["priority"].Values["p3"] = "Low"
+	writeTestConfig(t, dir, cfg)
+
+	var buf bytes.Buffer
+	refreshConfigVersionInDir(dir, "1.8.0", &buf)
+
+	if strings.Contains(buf.String(), "config verify --fix") {
+		t.Errorf("--fix cannot alias P3 while p3 is taken; no hint expected, got: %q", buf.String())
+	}
+}
