@@ -2067,6 +2067,8 @@ func (c *Client) BatchUpdateProjectItemFields(projectID string, updates []FieldU
 
 // buildBatchMutationRequest constructs the GraphQL mutation and JSON request body
 // for batch field updates. Returns the mutation query string and marshaled JSON body.
+// An empty DATE value is sent as a clearProjectV2ItemFieldValue alias rather than
+// an update carrying an empty date (#967).
 // This function is extracted for testability.
 func buildBatchMutationRequest(projectID string, updates []FieldUpdate) (mutation string, requestBody string, err error) {
 	if len(updates) == 0 {
@@ -2075,11 +2077,27 @@ func buildBatchMutationRequest(projectID string, updates []FieldUpdate) (mutatio
 
 	// Build mutation with aliases
 	var mutationParts []string
+	var varDecls []string
 	variablesMap := make(map[string]interface{})
 
 	for i, update := range updates {
 		alias := fmt.Sprintf("u%d", i)
 		varName := fmt.Sprintf("input%d", i)
+
+		// An empty DATE value clears the field: updateProjectV2ItemFieldValue
+		// cannot take an empty date, so it rides a clear alias instead (#967).
+		if update.dataType == "DATE" && update.Value == "" {
+			mutationParts = append(mutationParts, fmt.Sprintf(
+				`%s: clearProjectV2ItemFieldValue(input: $%s) { projectV2Item { id } }`,
+				alias, varName))
+			varDecls = append(varDecls, fmt.Sprintf("$%s: ClearProjectV2ItemFieldValueInput!", varName))
+			variablesMap[varName] = map[string]interface{}{
+				"projectId": projectID,
+				"itemId":    update.ItemID,
+				"fieldId":   update.fieldID,
+			}
+			continue
+		}
 
 		// Build the value object based on field type
 		var valueObj map[string]interface{}
@@ -2102,6 +2120,7 @@ func buildBatchMutationRequest(projectID string, updates []FieldUpdate) (mutatio
 		mutationParts = append(mutationParts, fmt.Sprintf(
 			`%s: updateProjectV2ItemFieldValue(input: $%s) { projectV2Item { id } }`,
 			alias, varName))
+		varDecls = append(varDecls, fmt.Sprintf("$%s: UpdateProjectV2ItemFieldValueInput!", varName))
 
 		// Build input variable using proper Go map (json.Marshal will escape properly)
 		variablesMap[varName] = map[string]interface{}{
@@ -2110,12 +2129,6 @@ func buildBatchMutationRequest(projectID string, updates []FieldUpdate) (mutatio
 			"fieldId":   update.fieldID,
 			"value":     valueObj,
 		}
-	}
-
-	// Build variable declarations for the mutation signature
-	var varDecls []string
-	for i := range updates {
-		varDecls = append(varDecls, fmt.Sprintf("$input%d: UpdateProjectV2ItemFieldValueInput!", i))
 	}
 
 	mutation = fmt.Sprintf(`mutation BatchUpdate(%s) { %s }`,

@@ -416,6 +416,15 @@ func rawDocumentInvocations() []struct {
 		{"BatchUpdateProjectItemFields", func(c *Client) {
 			_, _ = c.BatchUpdateProjectItemFields("PVT_kw1", updates, fields)
 		}},
+		// An empty DATE value rides a clearProjectV2ItemFieldValue alias beside
+		// an update alias in the same document (#967).
+		{"BatchUpdateProjectItemFields_EmptyDateClears", func(c *Client) {
+			dateFields := []ProjectField{{ID: "PVTF_due", Name: "Due", DataType: "DATE"}}
+			_, _ = c.BatchUpdateProjectItemFields("PVT_kw1", []FieldUpdate{
+				{ItemID: "PVTI_1", FieldName: "Due", Value: "2026-01-02"},
+				{ItemID: "PVTI_2", FieldName: "Due", Value: ""},
+			}, dateFields)
+		}},
 		{"BatchAddIssuesToProject", func(c *Client) {
 			_, _ = c.BatchAddIssuesToProject("PVT_kw1", []string{"I_kw1", "I_kw2"})
 		}},
