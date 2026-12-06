@@ -1929,6 +1929,43 @@ func (c *Client) getRepositoryIssuesPage(owner, repo string, states []IssueState
 	}, nil
 }
 
+// SearchTruncatedError reports a search whose connection ended (no next page)
+// before every match was returned (#1040). The Search API stops paginating at
+// 1000 results and reports no next page there, so without this check a larger
+// result set reads as complete. Match it with errors.As.
+type SearchTruncatedError struct {
+	// IssueCount is the number of matches the search connection reported.
+	IssueCount int
+	// Collected is the number of nodes the connection returned over all pages.
+	Collected int
+}
+
+func (e *SearchTruncatedError) Error() string {
+	return fmt.Sprintf("search results truncated: the search matched %d issues but returned only %d; narrow the query to get them all",
+		e.IssueCount, e.Collected)
+}
+
+// searchPageInfo is the pageInfo of a search connection together with the
+// counts searchTruncation needs.
+type searchPageInfo struct {
+	pageInfo
+	// IssueCount is the connection's issueCount: every match, not only this page's.
+	IssueCount int
+	// NodeCount is the number of nodes on this page, before any are filtered out.
+	NodeCount int
+}
+
+// searchTruncation returns a *SearchTruncatedError when a search connection
+// that reported no next page matched more issues than the collected nodes it
+// returned, and nil otherwise. collected counts every node, including those
+// the caller filtered out, since issueCount counts them too.
+func searchTruncation(last searchPageInfo, collected int) error {
+	if last.HasNextPage || last.IssueCount <= collected {
+		return nil
+	}
+	return &SearchTruncatedError{IssueCount: last.IssueCount, Collected: collected}
+}
+
 // SearchRepositoryIssues searches for issues in a repository using GitHub Search API.
 // This is more efficient than fetching all issues when filtering by state, labels, or text.
 // The limit parameter controls maximum results (0 = no limit, uses pagination).
@@ -1984,6 +2021,7 @@ func (c *Client) SearchRepositoryIssues(owner, repo string, filters SearchFilter
 
 	var allIssues []Issue
 	var cursor *string
+	collected := 0
 	pageSize := 100
 	if limit > 0 && limit < pageSize {
 		pageSize = limit
@@ -1994,6 +2032,7 @@ func (c *Client) SearchRepositoryIssues(owner, repo string, filters SearchFilter
 		if err != nil {
 			return nil, err
 		}
+		collected += pageInfo.NodeCount
 
 		for _, issue := range issues {
 			// Set repository info since search doesn't always include it
@@ -2002,13 +2041,17 @@ func (c *Client) SearchRepositoryIssues(owner, repo string, filters SearchFilter
 			}
 			allIssues = append(allIssues, issue)
 
-			// Check if we've reached the limit
+			// Check if we've reached the limit. A result cut short here is
+			// what the caller asked for, so it is never a truncation.
 			if limit > 0 && len(allIssues) >= limit {
 				return allIssues[:limit], nil
 			}
 		}
 
 		if !pageInfo.HasNextPage {
+			if err := searchTruncation(pageInfo, collected); err != nil {
+				return nil, err
+			}
 			break
 		}
 		next, err := nextCursor(cursor, pageInfo.EndCursor)
@@ -2143,10 +2186,11 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 }
 
 // searchIssuesPage fetches a single page of search results
-func (c *Client) searchIssuesPage(query string, pageSize int, cursor *string) ([]Issue, pageInfo, error) {
+func (c *Client) searchIssuesPage(query string, pageSize int, cursor *string) ([]Issue, searchPageInfo, error) {
 	var gqlQuery struct {
 		Search struct {
-			Nodes []struct {
+			IssueCount int
+			Nodes      []struct {
 				TypeName string `graphql:"__typename"`
 				Issue    struct {
 					ID         string
@@ -2186,7 +2230,7 @@ func (c *Client) searchIssuesPage(query string, pageSize int, cursor *string) ([
 
 	gqlPageSize, err := safeGraphQLInt(pageSize)
 	if err != nil {
-		return nil, pageInfo{}, err
+		return nil, searchPageInfo{}, err
 	}
 
 	variables := map[string]interface{}{
@@ -2200,7 +2244,7 @@ func (c *Client) searchIssuesPage(query string, pageSize int, cursor *string) ([
 
 	err = c.gql.Query("SearchIssues", &gqlQuery, variables)
 	if err != nil {
-		return nil, pageInfo{}, fmt.Errorf("failed to search issues: %w", err)
+		return nil, searchPageInfo{}, fmt.Errorf("failed to search issues: %w", err)
 	}
 
 	var issues []Issue
@@ -2248,9 +2292,13 @@ func (c *Client) searchIssuesPage(query string, pageSize int, cursor *string) ([
 		issues = append(issues, issue)
 	}
 
-	return issues, pageInfo{
-		HasNextPage: gqlQuery.Search.PageInfo.HasNextPage,
-		EndCursor:   gqlQuery.Search.PageInfo.EndCursor,
+	return issues, searchPageInfo{
+		pageInfo: pageInfo{
+			HasNextPage: gqlQuery.Search.PageInfo.HasNextPage,
+			EndCursor:   gqlQuery.Search.PageInfo.EndCursor,
+		},
+		IssueCount: gqlQuery.Search.IssueCount,
+		NodeCount:  len(gqlQuery.Search.Nodes),
 	}, nil
 }
 
@@ -2335,11 +2383,13 @@ func (c *Client) SearchIntakeCandidates(owner, repo string, labels []string, pro
 
 	var candidates []IntakeCandidate
 	var cursor *string
+	collected := 0
 	for {
 		nodes, page, err := c.searchIntakeCandidatesPage(searchQuery, cursor)
 		if err != nil {
 			return nil, err
 		}
+		collected += page.NodeCount
 		for _, node := range nodes {
 			if node.TypeName != "Issue" {
 				continue
@@ -2347,6 +2397,9 @@ func (c *Client) SearchIntakeCandidates(owner, repo string, labels []string, pro
 			candidates = append(candidates, intakeCandidateFromNode(node, projectID, owner, repo))
 		}
 		if !page.HasNextPage {
+			if err := searchTruncation(page, collected); err != nil {
+				return nil, err
+			}
 			break
 		}
 		next, err := nextCursor(cursor, page.EndCursor)
@@ -2360,11 +2413,12 @@ func (c *Client) SearchIntakeCandidates(owner, repo string, labels []string, pro
 }
 
 // searchIntakeCandidatesPage fetches one page of intake search results.
-func (c *Client) searchIntakeCandidatesPage(searchQuery string, cursor *string) ([]intakeSearchNode, pageInfo, error) {
+func (c *Client) searchIntakeCandidatesPage(searchQuery string, cursor *string) ([]intakeSearchNode, searchPageInfo, error) {
 	var gqlQuery struct {
 		Search struct {
-			Nodes    []intakeSearchNode
-			PageInfo struct {
+			IssueCount int
+			Nodes      []intakeSearchNode
+			PageInfo   struct {
 				HasNextPage bool
 				EndCursor   string
 			}
@@ -2380,12 +2434,16 @@ func (c *Client) searchIntakeCandidatesPage(searchQuery string, cursor *string) 
 	}
 
 	if err := c.gql.Query("SearchIntakeCandidates", &gqlQuery, variables); err != nil {
-		return nil, pageInfo{}, fmt.Errorf("failed to search intake candidates: %w", err)
+		return nil, searchPageInfo{}, fmt.Errorf("failed to search intake candidates: %w", err)
 	}
 
-	return gqlQuery.Search.Nodes, pageInfo{
-		HasNextPage: gqlQuery.Search.PageInfo.HasNextPage,
-		EndCursor:   gqlQuery.Search.PageInfo.EndCursor,
+	return gqlQuery.Search.Nodes, searchPageInfo{
+		pageInfo: pageInfo{
+			HasNextPage: gqlQuery.Search.PageInfo.HasNextPage,
+			EndCursor:   gqlQuery.Search.PageInfo.EndCursor,
+		},
+		IssueCount: gqlQuery.Search.IssueCount,
+		NodeCount:  len(gqlQuery.Search.Nodes),
 	}, nil
 }
 
