@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 )
@@ -34,13 +35,35 @@ var (
 	labelBadRune = regexp.MustCompile(`["\\]`)
 )
 
+// ErrInvalidInput is matched (errors.Is) by every error a validator in this
+// file returns, through any %w wrapping a caller adds. It marks input rejected
+// before a request was made: the same call fails the same way every time, so
+// a caller must not treat it as an outage to retry or route around (#1029).
+var ErrInvalidInput = errors.New("invalid input")
+
+// invalidInputError carries a validator's message unchanged and matches
+// ErrInvalidInput, whose own text therefore never appears in the message.
+type invalidInputError struct {
+	message string
+}
+
+func (e *invalidInputError) Error() string { return e.message }
+
+func (e *invalidInputError) Is(target error) bool { return target == ErrInvalidInput }
+
+// invalidInputf builds a validator's error: fmt.Errorf's message, matching
+// ErrInvalidInput.
+func invalidInputf(format string, args ...interface{}) error {
+	return &invalidInputError{message: fmt.Sprintf(format, args...)}
+}
+
 // validateOwner validates a GitHub owner (user or organization) name.
 func validateOwner(owner string) error {
 	if owner == "" {
-		return fmt.Errorf("owner cannot be empty")
+		return invalidInputf("owner cannot be empty")
 	}
 	if !validOwner.MatchString(owner) {
-		return fmt.Errorf("owner contains invalid characters: %q", owner)
+		return invalidInputf("owner contains invalid characters: %q", owner)
 	}
 	return nil
 }
@@ -55,13 +78,13 @@ const maxLoginLength = 39
 // reaches an unquoted search qualifier.
 func validateLogin(login string) error {
 	if login == "" {
-		return fmt.Errorf("assignee cannot be empty")
+		return invalidInputf("assignee cannot be empty")
 	}
 	if !validLogin.MatchString(login) {
-		return fmt.Errorf("assignee contains invalid characters: %q", login)
+		return invalidInputf("assignee contains invalid characters: %q", login)
 	}
 	if len(login) > maxLoginLength {
-		return fmt.Errorf("assignee exceeds %d characters: %q", maxLoginLength, login)
+		return invalidInputf("assignee exceeds %d characters: %q", maxLoginLength, login)
 	}
 	return nil
 }
@@ -69,10 +92,10 @@ func validateLogin(login string) error {
 // validateRepo validates a GitHub repository name.
 func validateRepo(repo string) error {
 	if repo == "" {
-		return fmt.Errorf("repo cannot be empty")
+		return invalidInputf("repo cannot be empty")
 	}
 	if !validRepo.MatchString(repo) {
-		return fmt.Errorf("repo contains invalid characters: %q", repo)
+		return invalidInputf("repo contains invalid characters: %q", repo)
 	}
 	return nil
 }
@@ -81,18 +104,18 @@ func validateRepo(repo string) error {
 // a quoted GraphQL string literal.
 func validateLabelName(name string) error {
 	if name == "" {
-		return fmt.Errorf("label name cannot be empty")
+		return invalidInputf("label name cannot be empty")
 	}
 	if len(name) > 50 {
-		return fmt.Errorf("label name exceeds 50 characters: %q", name)
+		return invalidInputf("label name exceeds 50 characters: %q", name)
 	}
 	for _, r := range name {
 		if r < 0x20 || r == 0x7f {
-			return fmt.Errorf("label name contains control character: %q", name)
+			return invalidInputf("label name contains control character: %q", name)
 		}
 	}
 	if labelBadRune.MatchString(name) {
-		return fmt.Errorf("label name contains unsafe character (\" or \\): %q", name)
+		return invalidInputf("label name contains unsafe character (\" or \\): %q", name)
 	}
 	return nil
 }
@@ -100,10 +123,10 @@ func validateLabelName(name string) error {
 // validateNodeID validates an opaque GraphQL node ID.
 func validateNodeID(id string) error {
 	if id == "" {
-		return fmt.Errorf("node ID cannot be empty")
+		return invalidInputf("node ID cannot be empty")
 	}
 	if !validNodeID.MatchString(id) {
-		return fmt.Errorf("node ID contains invalid characters: %q", id)
+		return invalidInputf("node ID contains invalid characters: %q", id)
 	}
 	return nil
 }
