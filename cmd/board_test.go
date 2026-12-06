@@ -1091,6 +1091,44 @@ func TestRunBoardWithDeps_SearchPathReadsConfiguredFields(t *testing.T) {
 	}
 }
 
+// --state all takes the dual-call branch, which must read the configured
+// fields too.
+func TestRunBoardWithDeps_StateAllReadsConfiguredFields(t *testing.T) {
+	mock := newMockBoardClient()
+	mock.issuesByState = map[string][]api.Issue{
+		"open":   {{ID: "issue-1", Number: 1, Title: "Mapped Open", State: "OPEN"}},
+		"closed": {{ID: "issue-2", Number: 2, Title: "Decoy Closed", State: "CLOSED"}},
+	}
+	mock.fieldsByID = map[string][]api.FieldValue{
+		"issue-1": {
+			{Field: "Status", Value: "Done"}, {Field: "Priority", Value: "P3"},
+			{Field: "Workflow", Value: "Backlog"}, {Field: "Urgency", Value: "P1"},
+		},
+		"issue-2": {
+			{Field: "Status", Value: "Backlog"}, {Field: "Priority", Value: "P1"},
+			{Field: "Workflow", Value: "Done"}, {Field: "Urgency", Value: "P3"},
+		},
+	}
+	cfg := mappedFieldsBoardConfig()
+	cfg.Repositories = []string{"test-org/test-repo"}
+
+	cmd := newBoardCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	opts := &boardOptions{state: "all", status: "backlog", priority: "p1"}
+	if err := runBoardWithDeps(cmd, opts, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	output := buf.String()
+	if !strings.Contains(output, "Mapped Open") {
+		t.Errorf("the issue whose Workflow is Backlog and Urgency is P1 should be shown, got: %s", output)
+	}
+	if strings.Contains(output, "Decoy Closed") {
+		t.Errorf("the issue matching only through its default-named fields should not be shown, got: %s", output)
+	}
+}
+
 func TestEnrichIssuesToBoardItems_ReadsNamedFields(t *testing.T) {
 	mock := newMockBoardClient()
 	mock.fieldsByID = map[string][]api.FieldValue{
