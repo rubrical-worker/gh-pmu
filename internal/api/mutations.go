@@ -117,8 +117,14 @@ type ReopenIssueInput struct {
 // Body and Title are pointers (#1030), as in ProjectV2FieldValue (#857): nil
 // means "not supplied" and is omitted, so a title update leaves the body alone;
 // a non-nil pointer always serializes, so an intentionally empty body is sent
-// as "" and clears it. As value types with omitempty, an empty body was dropped
-// and the mutation changed nothing while reporting success.
+// as "". As value types with omitempty, an empty body was dropped and the
+// mutation changed nothing while reporting success.
+//
+// Checked: the vendored schema (testdata/graphql/schema.docs.graphql, input
+// UpdateIssueInput) declares `body: String` and `title: String`, both nullable,
+// so "" is a valid value distinct from an omitted member. Not verified in this
+// change: that the server clears the body on "" was not observed (no live
+// mutation was made); that is left to an e2e check.
 type UpdateIssueInput struct {
 	ID    graphql.ID      `json:"id"`
 	Body  *graphql.String `json:"body,omitempty"`
@@ -1413,7 +1419,8 @@ func (c *Client) ReopenIssue(issueID string) error {
 	return nil
 }
 
-// UpdateIssueBody updates the body of an issue. An empty body clears it.
+// UpdateIssueBody updates the body of an issue. An empty body is sent as ""
+// (a request to clear it; see UpdateIssueInput for what was checked).
 func (c *Client) UpdateIssueBody(issueID, body string) error {
 
 	var mutation struct {
@@ -1861,8 +1868,9 @@ type DeleteLabelInput struct {
 }
 
 // UpdateLabel updates a label's properties in a repository. newDescription is
-// the description the label ends up with: an empty string clears it. An empty
-// newName or newColor leaves that property unchanged.
+// the description the label should end up with: an empty string is sent as ""
+// (a request to clear it; see UpdateLabelInput for what was checked). An empty
+// newName or newColor is omitted from the input.
 func (c *Client) UpdateLabel(owner, repo, labelName, newName, newColor, newDescription string) error {
 	if newName != "" {
 		if err := validateLabelName(newName); err != nil {
@@ -1909,8 +1917,14 @@ func (c *Client) UpdateLabel(owner, repo, labelName, newName, newColor, newDescr
 // Description deliberately has no omitempty (#1030): UpdateLabel's callers
 // always pass the description the label should end up with, so an empty one is
 // a request to clear it and must reach the wire as "". With omitempty it was
-// dropped and the old description stayed. Name and Color keep omitempty: an
-// empty value for either is never a valid label, so it means "not supplied".
+// dropped from the input. Name and Color keep omitempty: an empty value for
+// either is never a valid label, so it means "not supplied".
+//
+// Checked: the vendored schema (testdata/graphql/schema.docs.graphql, input
+// UpdateLabelInput) declares `description: String`, nullable, so "" is a valid
+// value distinct from an omitted member. Not verified in this change: that the
+// server clears the description on "" was not observed (no live mutation was
+// made); that is left to an e2e check.
 type UpdateLabelInput struct {
 	ID          graphql.ID     `json:"id"`
 	Name        graphql.String `json:"name,omitempty"`

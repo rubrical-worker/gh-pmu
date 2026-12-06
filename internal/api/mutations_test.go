@@ -3673,8 +3673,9 @@ func marshalCapturedInput(t *testing.T, labelID string, fn func(c *Client) error
 	return string(data)
 }
 
-// An explicitly empty label description is a request to clear it (#1030):
-// `omitempty` on a value-typed Description dropped it, leaving the old text.
+// An explicitly empty label description must reach the wire as "" (#1030):
+// `omitempty` on a value-typed Description dropped it from the input. This
+// asserts the serialized input only, not what the server does with it.
 func TestUpdateLabel_EmptyDescriptionSerializes(t *testing.T) {
 	got := marshalCapturedInput(t, "label-123", func(c *Client) error {
 		return c.UpdateLabel("owner", "repo", "bug", "bug", "ff0000", "")
@@ -3684,8 +3685,9 @@ func TestUpdateLabel_EmptyDescriptionSerializes(t *testing.T) {
 	}
 }
 
-// An empty issue body is a request to clear it (#1030), so it must reach the
-// wire rather than be dropped by `omitempty`.
+// An empty issue body must reach the wire as "" (#1030) rather than be dropped
+// by `omitempty`. This asserts the serialized input only, not what the server
+// does with it.
 func TestUpdateIssueBody_EmptyBodySerializes(t *testing.T) {
 	got := marshalCapturedInput(t, "", func(c *Client) error {
 		return c.UpdateIssueBody("issue-789", "")
