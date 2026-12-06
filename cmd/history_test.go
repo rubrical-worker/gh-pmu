@@ -578,6 +578,76 @@ func TestGenerateHistoryHTML_EscapesHTML(t *testing.T) {
 	}
 }
 
+func TestParseCommitReferences_PathEscapesOwnerAndRepoInURL(t *testing.T) {
+	refs := parseCommitReferences("fixes #12", `ev"il<x>`, `re"po<y>&z`)
+	if len(refs) != 1 {
+		t.Fatalf("expected 1 reference, got %d", len(refs))
+	}
+
+	want := "https://github.com/" + url.PathEscape(`ev"il<x>`) + "/" + url.PathEscape(`re"po<y>&z`) + "/issues/12"
+	if refs[0].URL != want {
+		t.Errorf("issue URL = %q, want path-escaped %q", refs[0].URL, want)
+	}
+}
+
+func TestGenerateHistoryHTML_RepositoryMarkupFromConfigIsNotRendered(t *testing.T) {
+	cfg := &config.Config{
+		// One slash only: parseRepoFromConfig splits owner from repo on it.
+		Repositories: []string{`ev"il<img src=x onerror=alert(1)>/re"po onmouseover="x`},
+	}
+	owner, repo := parseRepoFromConfig(cfg)
+	if owner == "" || repo == "" {
+		t.Fatalf("fixture repository did not parse into owner and repo: %q, %q", owner, repo)
+	}
+
+	subject := "fix: something, fixes #12"
+	commits := []CommitInfo{
+		{
+			Hash:       "abc1234",
+			Author:     "Test Author",
+			Date:       time.Now(),
+			Subject:    subject,
+			ChangeType: "Fix",
+			References: parseCommitReferences(subject, owner, repo),
+		},
+	}
+
+	out := generateHistoryHTML(commits, "test.go", owner, repo)
+
+	if !strings.Contains(out, `class="issue-link"`) {
+		t.Fatal("expected the report to render an issue link")
+	}
+	for _, markup := range []string{"<img src=x", `ev"il`, `re"po`, `onmouseover="x`} {
+		if strings.Contains(out, markup) {
+			t.Errorf("unescaped repository markup %q reached the HTML report", markup)
+		}
+	}
+}
+
+func TestGenerateHistoryHTML_EscapesIssueReferenceURLInHref(t *testing.T) {
+	commits := []CommitInfo{
+		{
+			Hash:       "abc1234",
+			Author:     "Test Author",
+			Date:       time.Now(),
+			Subject:    "fix: something",
+			ChangeType: "Fix",
+			References: []IssueReference{
+				{Number: 12, Type: "fixes", URL: `https://github.com/o/r/issues/12"><script>alert(1)</script>`},
+			},
+		},
+	}
+
+	out := generateHistoryHTML(commits, "test.go", "o", "r")
+
+	if strings.Contains(out, `issues/12"><script>`) {
+		t.Error("issue reference URL was written into href without HTML escaping")
+	}
+	if !strings.Contains(out, `href="https://github.com/o/r/issues/12&#34;&gt;&lt;script&gt;`) {
+		t.Error("expected the issue reference URL HTML-escaped inside the href")
+	}
+}
+
 // ============================================================================
 // validateHistorySafety Tests
 // ============================================================================
