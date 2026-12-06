@@ -589,22 +589,53 @@ func TestRefreshConfigVersionInDir_CurrentVersionWithMissingDefaults_NoHint(t *t
 	}
 }
 
-// The hint is printed by the pre-run hook, which never fails the command: the
-// exit code is unchanged.
+// The hint is printed by the root command's pre-run hook, which goes on to run
+// the command: the stamp and hint neither abort it nor change its result. The
+// command runs through NewRootCommand, so PersistentPreRunE (version stamp,
+// acceptance gate, integrity check) decides the outcome exactly as it does for
+// a user.
 func TestRefreshConfigVersion_HintLeavesExitCodeUnchanged(t *testing.T) {
 	dir := t.TempDir()
-	writeTestConfig(t, dir, priorityWithoutP3("0.0.1"))
+	cfg := priorityWithoutP3("1.7.0")
+	cfg.Acceptance = &config.Acceptance{Accepted: true, Version: "1.8.0"}
+	path := writeTestConfig(t, dir, cfg)
 	chdirTemp(t, dir)
+	setTestVersion(t, "1.8.0")
 
-	cmd := &cobra.Command{Use: "list", RunE: func(*cobra.Command, []string) error { return nil }}
-	var stderr bytes.Buffer
-	cmd.SetErr(&stderr)
-	cmd.SetOut(io.Discard)
-	refreshConfigVersion(cmd)
-	if err := cmd.Execute(); err != nil {
-		t.Errorf("the hint must not change the exit code; got %v", err)
-	}
-	if !strings.Contains(stderr.String(), "gh pmu config verify --fix") {
-		t.Errorf("expected the hint on stderr, got: %q", stderr.String())
+	for _, tc := range []struct {
+		name    string
+		runErr  error
+		wantErr bool
+	}{
+		{"succeeding command exits zero", nil, false},
+		{"failing command keeps its error", errors.New("probe failed"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeTestConfig(t, dir, cfg) // re-stale the version for each run
+			root := NewRootCommand()
+			ran := false
+			root.AddCommand(&cobra.Command{Use: "probe", RunE: func(*cobra.Command, []string) error {
+				ran = true
+				return tc.runErr
+			}})
+			var stderr bytes.Buffer
+			root.SetErr(&stderr)
+			root.SetOut(io.Discard)
+			root.SetArgs([]string{"probe"})
+
+			err := root.Execute()
+			if tc.wantErr != (err != nil) || (err != nil && !errors.Is(err, tc.runErr)) {
+				t.Errorf("the hint must leave the command's result unchanged: want error %v, got %v", tc.runErr, err)
+			}
+			if !ran {
+				t.Error("the pre-run hook must go on to run the command after the hint")
+			}
+			if !strings.Contains(stderr.String(), "gh pmu config verify --fix") {
+				t.Errorf("expected the hint on stderr, got: %q", stderr.String())
+			}
+			if reloaded, err := config.Load(path); err != nil || reloaded.Version != "1.8.0" {
+				t.Errorf("expected the version stamped by the pre-run hook; got %v (%v)", reloaded, err)
+			}
+		})
 	}
 }
