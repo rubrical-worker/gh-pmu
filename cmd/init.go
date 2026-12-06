@@ -404,26 +404,9 @@ func sourceProjectGuard(existingProjectNumber, sourceProject int, force bool) er
 	)
 }
 
-// loadExistingFramework loads framework from existing config
-func loadExistingFramework(dir string) (string, error) {
-	raw, err := loadExistingRaw(dir)
-	if err != nil {
-		return "", err
-	}
-	return raw.Framework, nil
-}
-
-// loadExistingRaw reads the existing .gh-pmu.json (if present) and returns
-// the fields needed for re-init guards: framework and current project number.
-func loadExistingRaw(dir string) (*existingConfigRaw, error) {
-	configPath, err := config.FindConfigFile(dir)
-	if err != nil {
-		return nil, err
-	}
-	return readExistingRaw(configPath)
-}
-
-// readExistingRaw reads the re-init guard fields from the config at configPath.
+// readExistingRaw reads the fields needed for re-init guards, framework and
+// current project number, from the config at configPath. It reads that one
+// file and never searches parent directories.
 func readExistingRaw(configPath string) (*existingConfigRaw, error) {
 	data, err := os.ReadFile(configPath)
 	if err != nil {

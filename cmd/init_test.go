@@ -707,10 +707,10 @@ func TestWriteConfigWithMetadata_NilMetadataPanics(t *testing.T) {
 }
 
 // ============================================================================
-// loadExistingFramework Tests
+// readExistingRaw Tests
 // ============================================================================
 
-func TestLoadExistingFramework_ValidConfig(t *testing.T) {
+func TestReadExistingRaw_ValidConfig(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	// Write a config file
@@ -721,17 +721,20 @@ func TestLoadExistingFramework_ValidConfig(t *testing.T) {
 	}
 
 	// Load and verify
-	result, err := loadExistingFramework(tmpDir)
+	result, err := readExistingRaw(configPath)
 	if err != nil {
-		t.Fatalf("loadExistingFramework failed: %v", err)
+		t.Fatalf("readExistingRaw failed: %v", err)
 	}
 
-	if result != "IDPF" {
-		t.Errorf("Expected framework 'IDPF', got %q", result)
+	if result.Framework != "IDPF" {
+		t.Errorf("Expected framework 'IDPF', got %q", result.Framework)
+	}
+	if result.Project.Number != 1 {
+		t.Errorf("Expected project number 1, got %d", result.Project.Number)
 	}
 }
 
-func TestLoadExistingFramework_NoFramework(t *testing.T) {
+func TestReadExistingRaw_NoFramework(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	configContent := `{"project":{"owner":"test","number":1}}`
@@ -740,27 +743,27 @@ func TestLoadExistingFramework_NoFramework(t *testing.T) {
 		t.Fatalf("Failed to write config: %v", err)
 	}
 
-	result, err := loadExistingFramework(tmpDir)
+	result, err := readExistingRaw(configPath)
 	if err != nil {
-		t.Fatalf("loadExistingFramework failed: %v", err)
+		t.Fatalf("readExistingRaw failed: %v", err)
 	}
 
-	if result != "" {
-		t.Errorf("Expected empty framework, got %q", result)
+	if result.Framework != "" {
+		t.Errorf("Expected empty framework, got %q", result.Framework)
 	}
 }
 
-func TestLoadExistingFramework_FileNotFound(t *testing.T) {
+func TestReadExistingRaw_FileNotFound(t *testing.T) {
 	tmpDir := t.TempDir()
 	// Don't create any config file
 
-	_, err := loadExistingFramework(tmpDir)
+	_, err := readExistingRaw(filepath.Join(tmpDir, ".gh-pmu.json"))
 	if err == nil {
 		t.Error("Expected error for missing config file")
 	}
 }
 
-func TestLoadExistingFramework_InvalidJSON(t *testing.T) {
+func TestReadExistingRaw_InvalidJSON(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	configContent := `{not valid json`
@@ -769,7 +772,7 @@ func TestLoadExistingFramework_InvalidJSON(t *testing.T) {
 		t.Fatalf("Failed to write config: %v", err)
 	}
 
-	_, err := loadExistingFramework(tmpDir)
+	_, err := readExistingRaw(configPath)
 	if err == nil {
 		t.Error("Expected error for invalid JSON")
 	}
