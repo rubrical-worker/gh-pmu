@@ -21,6 +21,48 @@ type configVerifyOptions struct {
 	remote      bool
 	resolveView bool
 	fix         bool
+	json        bool
+}
+
+// configVerifyJSON is the object `config verify --json` writes to stdout, the
+// contract idpf-praxis-dev consumes (#958). Fixed and Skipped are present —
+// as arrays, possibly empty — only under --fix; Advisories is always an array.
+type configVerifyJSON struct {
+	Drifted       bool                    `json:"drifted"`
+	CriticalDrift bool                    `json:"criticalDrift"`
+	Strict        bool                    `json:"strict"`
+	Advisories    []defaultOptionAdvisory `json:"advisories"`
+	Fixed         *[]configFixChange      `json:"fixed,omitempty"`
+	Skipped       *[]configFixSkip        `json:"skipped,omitempty"`
+}
+
+// writeConfigVerifyJSON writes the --json report as one indented object.
+func writeConfigVerifyJSON(w io.Writer, drifted, criticalDrift, strict bool, advisories []defaultOptionAdvisory, fix *configFixReport) error {
+	report := configVerifyJSON{
+		Drifted:       drifted,
+		CriticalDrift: criticalDrift,
+		Strict:        strict,
+		Advisories:    advisories,
+	}
+	if report.Advisories == nil {
+		report.Advisories = []defaultOptionAdvisory{}
+	}
+	if fix != nil {
+		fixed, skipped := fix.Fixed, fix.Skipped
+		if fixed == nil {
+			fixed = []configFixChange{}
+		}
+		if skipped == nil {
+			skipped = []configFixSkip{}
+		}
+		report.Fixed, report.Skipped = &fixed, &skipped
+	}
+	data, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to encode the verify report: %w", err)
+	}
+	_, err = fmt.Fprintf(w, "%s\n", data)
+	return err
 }
 
 func newConfigCommand() *cobra.Command {
@@ -61,7 +103,11 @@ Two flags write, and only when given:
                   their values), then writes the new aliases and refreshed
                   field metadata to .gh-pmu.json. An API failure exits
                   non-zero. Both run before the comparison, so the rewritten
-                  file shows as drift until it is committed.`,
+                  file shows as drift until it is committed.
+
+--json writes one JSON object to stdout — drifted, criticalDrift, strict and
+advisories[], plus fixed[] and skipped[] under --fix — and moves the human
+report to stderr. Exit codes are the same as without it.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runConfigVerify(cmd, opts)
 		},
@@ -71,6 +117,7 @@ Two flags write, and only when given:
 	cmd.Flags().BoolVar(&opts.remote, "remote", false, "Also compare against origin/main")
 	cmd.Flags().BoolVar(&opts.resolveView, "resolve-view", false, "Re-resolve project.view even when it is already set")
 	cmd.Flags().BoolVar(&opts.fix, "fix", false, "Add missing default field options to the board and refresh .gh-pmu.json")
+	cmd.Flags().BoolVar(&opts.json, "json", false, "Write the result to stdout as one JSON object (the human report goes to stderr)")
 
 	return cmd
 }
@@ -92,7 +139,12 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 
 	configDir := filepath.Dir(configPath)
 	configName := filepath.Base(configPath)
+	// Under --json, stdout carries the one JSON object and nothing else, so the
+	// human report moves to stderr beside the boxed alerts.
 	out := cmd.OutOrStdout()
+	if opts.json {
+		out = cmd.ErrOrStderr()
+	}
 
 	// project.view resolution is opt-in. Plain `config verify` stays read-only,
 	// as its name and help text promise — a verification run that rewrites the
@@ -249,7 +301,8 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 
 	// Default field options (#958), the same kind of offline advisory: it
 	// names the remedy and never affects the exit code, strict mode included.
-	if advisories := missingDefaultOptions(localContent); len(advisories) > 0 {
+	advisories := missingDefaultOptions(localContent)
+	if len(advisories) > 0 {
 		writeMissingDefaultOptionsAlert(cmd.ErrOrStderr(), advisories)
 	}
 
@@ -259,9 +312,16 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 		fmt.Fprintf(out, "\n.gh-pmu.json changed: the repair must be committed (until then config verify reports it as drift).\n")
 	}
 
+	strict := isStrictModeEither(localContent, committedContent)
+	if opts.json {
+		if err := writeConfigVerifyJSON(cmd.OutOrStdout(), result.Drifted, hasCriticalDrift, strict, advisories, fixReport); err != nil {
+			return err
+		}
+	}
+
 	// Strict mode check — decided from HEAD-or-local so removing the strict key
 	// locally cannot disable enforcement while HEAD still declares it.
-	if (result.Drifted || hasCriticalDrift) && isStrictModeEither(localContent, committedContent) {
+	if (result.Drifted || hasCriticalDrift) && strict {
 		return fmt.Errorf("config integrity check failed (strict mode) — resolve drift before continuing")
 	}
 

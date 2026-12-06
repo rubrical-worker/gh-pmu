@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1148,5 +1149,152 @@ func TestConfigVerifyFix_StrictModeFailsUntilCommitted(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "must be committed") {
 		t.Errorf("expected the commit reminder before the strict failure; got: %s", stdout)
+	}
+}
+
+// ============================================================================
+// config verify --json (#958)
+// ============================================================================
+
+// decodeVerifyJSON asserts stdout is exactly one JSON object and returns it.
+func decodeVerifyJSON(t *testing.T, stdout string) map[string]json.RawMessage {
+	t.Helper()
+	dec := json.NewDecoder(strings.NewReader(stdout))
+	var obj map[string]json.RawMessage
+	if err := dec.Decode(&obj); err != nil {
+		t.Fatalf("stdout is not a JSON object: %v\n%s", err, stdout)
+	}
+	if dec.More() {
+		t.Fatalf("stdout must hold one JSON object only, got: %s", stdout)
+	}
+	return obj
+}
+
+func TestConfigVerifyJSON_PlainRunShape(t *testing.T) {
+	failOnFixClient(t)
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, "", `,"configIntegrity":"strict"`))
+	stdout, _, err := runVerifyIn(t, dir, "--json")
+	if err != nil {
+		t.Fatalf("--json: %v", err)
+	}
+	obj := decodeVerifyJSON(t, stdout)
+	for _, key := range []string{"drifted", "criticalDrift", "strict", "advisories"} {
+		if _, ok := obj[key]; !ok {
+			t.Errorf("missing key %q in %s", key, stdout)
+		}
+	}
+	for _, key := range []string{"fixed", "skipped"} {
+		if _, ok := obj[key]; ok {
+			t.Errorf("%q belongs to --fix runs only; got %s", key, stdout)
+		}
+	}
+	var report struct {
+		Drifted, CriticalDrift, Strict bool
+		Advisories                     []struct {
+			ID         string   `json:"id"`
+			Field      string   `json:"field"`
+			Missing    []string `json:"missing"`
+			Repairable bool     `json:"repairable"`
+			Remedy     string   `json:"remedy"`
+		}
+	}
+	if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Drifted || report.CriticalDrift || !report.Strict {
+		t.Errorf("drifted/criticalDrift/strict = %v/%v/%v, want false/false/true", report.Drifted, report.CriticalDrift, report.Strict)
+	}
+	if len(report.Advisories) != 1 {
+		t.Fatalf("expected one advisory, got %s", stdout)
+	}
+	a := report.Advisories[0]
+	if a.ID != "missing-default-option" || a.Field != "Priority" || strings.Join(a.Missing, ",") != "P3" ||
+		!a.Repairable || a.Remedy != "gh pmu config verify --fix" {
+		t.Errorf("unexpected advisory %+v", a)
+	}
+}
+
+func TestConfigVerifyJSON_NoAdvisoriesIsEmptyArray(t *testing.T) {
+	dir := commitConfig(t, priorityConfig(`{"p0":"P0","p1":"P1","p2":"P2","p3":"P3"}`, "", ""))
+	stdout, _, err := runVerifyIn(t, dir, "--json")
+	if err != nil {
+		t.Fatalf("--json: %v", err)
+	}
+	if got := string(decodeVerifyJSON(t, stdout)["advisories"]); got != "[]" {
+		t.Errorf("advisories must be an empty array, got %s", got)
+	}
+}
+
+func TestConfigVerifyJSON_FixRunShape(t *testing.T) {
+	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}}
+	useFakeFixClient(t, fake)
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+	stdout, stderr, err := runVerifyIn(t, dir, "--fix", "--json")
+	if err != nil {
+		t.Fatalf("--fix --json: %v\n%s", err, stderr)
+	}
+	obj := decodeVerifyJSON(t, stdout)
+	var fixed []configFixChange
+	if err := json.Unmarshal(obj["fixed"], &fixed); err != nil {
+		t.Fatalf("fixed[]: %v in %s", err, stdout)
+	}
+	if string(obj["skipped"]) != "[]" {
+		t.Errorf("skipped must be an empty array under --fix, got %s", obj["skipped"])
+	}
+	want := map[string]string{"added-option": "P3", "added-alias": "p3: P3"}
+	for _, f := range fixed {
+		if v, ok := want[f.Action]; ok && f.Field == "Priority" && f.Value == v {
+			delete(want, f.Action)
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("fixed[] lacks %v: %s", want, obj["fixed"])
+	}
+	if string(obj["drifted"]) != "true" {
+		t.Errorf("the repaired file is drift until committed; got drifted=%s", obj["drifted"])
+	}
+	if string(obj["advisories"]) != "[]" {
+		t.Errorf("advisories read the repaired file and must be empty, got %s", obj["advisories"])
+	}
+	if !strings.Contains(stderr, `Priority: added "P3"`) || !strings.Contains(stderr, "must be committed") {
+		t.Errorf("under --json the human report moves to stderr; got: %s", stderr)
+	}
+}
+
+func TestConfigVerifyJSON_FixSkipShape(t *testing.T) {
+	field := priorityP0ToP2()
+	field.IssueField = &api.IssueFieldInfo{ID: "IFSS_prio", DataType: "SINGLE_SELECT"}
+	useFakeFixClient(t, &fakeConfigFixClient{fields: []api.ProjectField{field}})
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+	stdout, _, err := runVerifyIn(t, dir, "--fix", "--json")
+	if err != nil {
+		t.Fatalf("a skip is not an error; got %v", err)
+	}
+	obj := decodeVerifyJSON(t, stdout)
+	var skipped []configFixSkip
+	if err := json.Unmarshal(obj["skipped"], &skipped); err != nil || len(skipped) != 1 {
+		t.Fatalf("expected one skipped[] entry, got %s (%v)", obj["skipped"], err)
+	}
+	if skipped[0].Field != "Priority" || skipped[0].Reason != "org-issue-field" || skipped[0].Detail == "" {
+		t.Errorf("unexpected skip %+v", skipped[0])
+	}
+	if string(obj["fixed"]) != "[]" {
+		t.Errorf("fixed must be an empty array, got %s", obj["fixed"])
+	}
+}
+
+// Plain-run exit codes are unchanged under --json: strict mode still fails on
+// drift, after writing the report.
+func TestConfigVerifyJSON_StrictDriftStillFails(t *testing.T) {
+	dir := commitConfig(t, priorityConfig(p0ToP2Values, "", `,"configIntegrity":"strict"`))
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(priorityConfig(p0ToP2Values, "", `,"configIntegrity":"strict","x":1`)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, _, err := runVerifyIn(t, dir, "--json")
+	if err == nil {
+		t.Error("strict mode with drift must still fail under --json")
+	}
+	if string(decodeVerifyJSON(t, stdout)["drifted"]) != "true" {
+		t.Errorf("expected drifted=true, got %s", stdout)
 	}
 }
