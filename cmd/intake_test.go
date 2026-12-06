@@ -1480,6 +1480,42 @@ func TestRunIntakeWithDeps_ApplyBuildsFieldUpdates(t *testing.T) {
 	}
 }
 
+// A config that maps status and priority to differently named board fields has
+// both written under the mapped names, from --apply and from the defaults (#1027).
+func TestRunIntakeWithDeps_ApplyWritesConfiguredStatusAndPriorityFields(t *testing.T) {
+	mock := newMockIntakeClient()
+	mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"owner/repo"},
+		Defaults:     config.Defaults{Status: "backlog", Priority: "p2"},
+		Fields: map[string]config.Field{
+			"status":   {Field: "Workflow", Values: map[string]string{"backlog": "Backlog", "ready": "Ready"}},
+			"priority": {Field: "Urgency", Values: map[string]string{"p1": "P1", "p2": "P2"}},
+		},
+	}
+
+	cmd := newIntakeCommand()
+	cmd.SetOut(new(bytes.Buffer))
+	_ = cmd.Flags().Set("apply", "status:ready")
+	opts := &intakeOptions{apply: "status:ready"}
+	if err := runIntakeWithDeps(cmd, opts, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(mock.batchUpdateCalls) != 1 {
+		t.Fatalf("expected 1 batched update, got %d", len(mock.batchUpdateCalls))
+	}
+	got := map[string]string{}
+	for _, u := range mock.batchUpdateCalls[0] {
+		got[u.FieldName] = u.Value
+	}
+	want := map[string]string{"Workflow": "Ready", "Urgency": "P2"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("field updates = %v, want the configured field names %v", got, want)
+	}
+}
+
 // TestRunIntakeWithDeps_ApplyPartialBatchFailure: one issue fails to add, one is
 // added but a field fails; each is reported on stderr and counted as failed.
 func TestRunIntakeWithDeps_ApplyPartialBatchFailure(t *testing.T) {

@@ -71,6 +71,18 @@ type viewOptions struct {
 	// boards surfaces only the configured project's field values (#856). Empty
 	// when the project could not be resolved, which disables the filter.
 	projectID string
+	// statusField and priorityField name the board fields --json status and
+	// --json priority read, as the config maps them (#1027). Empty means the
+	// default names, Status and Priority.
+	statusField   string
+	priorityField string
+}
+
+// setFieldNames records the board field names the config maps the status and
+// priority keys to.
+func (o *viewOptions) setFieldNames(cfg *config.Config) {
+	o.statusField = cfg.GetFieldNameOr("status", "Status")
+	o.priorityField = cfg.GetFieldNameOr("priority", "Priority")
 }
 
 // viewAvailableFields lists all available JSON fields for the view command
@@ -211,6 +223,8 @@ func runView(cmd *cobra.Command, args []string, opts *viewOptions) error {
 		}
 		refs = append(refs, viewIssueRef{owner, repo, number})
 	}
+
+	opts.setFieldNames(cfg)
 
 	// Create API client
 	client, err := api.NewClient()
@@ -409,7 +423,7 @@ func outputViewMultiJSON(cmd *cobra.Command, opts *viewOptions, results []viewRe
 	var jsonArray []map[string]interface{}
 	for _, r := range results {
 		fullOutput := buildViewJSONOutput(r.issue, r.fieldValues, r.subIssues, r.parentIssue, r.comments)
-		filteredOutput := filterViewJSONFields(fullOutput, requestedFields)
+		filteredOutput := filterViewJSONFields(fullOutput, requestedFields, opts.statusField, opts.priorityField)
 		jsonArray = append(jsonArray, filteredOutput)
 	}
 
@@ -589,7 +603,7 @@ func outputViewJSON(cmd *cobra.Command, opts *viewOptions, issue *api.Issue, fie
 	requestedFields := parseJSONFields(opts.jsonFields, viewAvailableFields)
 
 	// Filter output to only requested fields
-	filteredOutput := filterViewJSONFields(fullOutput, requestedFields)
+	filteredOutput := filterViewJSONFields(fullOutput, requestedFields, opts.statusField, opts.priorityField)
 
 	// Encode to JSON
 	jsonBytes, err := json.MarshalIndent(filteredOutput, "", "  ")
@@ -687,9 +701,17 @@ func buildViewJSONOutput(issue *api.Issue, fieldValues []api.FieldValue, subIssu
 	return output
 }
 
-// filterViewJSONFields returns a map with only the requested fields
-func filterViewJSONFields(output ViewJSONOutput, fields []string) map[string]interface{} {
+// filterViewJSONFields returns a map with only the requested fields. The
+// "status" and "priority" keys read the board fields named statusField and
+// priorityField; an empty name means the default, Status or Priority.
+func filterViewJSONFields(output ViewJSONOutput, fields []string, statusField, priorityField string) map[string]interface{} {
 	result := make(map[string]interface{})
+	if statusField == "" {
+		statusField = "Status"
+	}
+	if priorityField == "" {
+		priorityField = "Priority"
+	}
 
 	for _, field := range fields {
 		switch field {
@@ -717,14 +739,14 @@ func filterViewJSONFields(output ViewJSONOutput, fields []string) map[string]int
 			result["fieldValues"] = output.FieldValues
 		case "status":
 			// Extract status from fieldValues (project field)
-			if val, ok := output.FieldValues["Status"]; ok && val != "" {
+			if val, ok := output.FieldValues[statusField]; ok && val != "" {
 				result["status"] = val
 			} else {
 				result["status"] = nil
 			}
 		case "priority":
 			// Extract priority from fieldValues (project field)
-			if val, ok := output.FieldValues["Priority"]; ok && val != "" {
+			if val, ok := output.FieldValues[priorityField]; ok && val != "" {
 				result["priority"] = val
 			} else {
 				result["priority"] = nil

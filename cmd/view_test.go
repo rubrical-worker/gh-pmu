@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
+	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
 )
 
@@ -1100,6 +1101,42 @@ func TestOutputViewJSON_BasicIssue(t *testing.T) {
 	}
 }
 
+// --json status,priority reads the board fields the config maps the two keys
+// to, not the default names (#1027).
+func TestOutputViewJSON_StatusAndPriorityReadConfiguredFields(t *testing.T) {
+	buf := new(bytes.Buffer)
+	cmd := createViewTestCmd(buf)
+
+	cfg := &config.Config{
+		Fields: map[string]config.Field{
+			"status":   {Field: "Workflow"},
+			"priority": {Field: "Urgency"},
+		},
+	}
+	fieldValues := []api.FieldValue{
+		{Field: "Status", Value: "Stale"},
+		{Field: "Workflow", Value: "In Progress"},
+		{Field: "Urgency", Value: "High"},
+	}
+
+	opts := &viewOptions{jsonFields: "status,priority"}
+	opts.setFieldNames(cfg)
+	if err := outputViewJSON(cmd, opts, &api.Issue{Number: 42, Title: "Mapped"}, fieldValues, nil, nil, nil); err != nil {
+		t.Fatalf("outputViewJSON() error = %v", err)
+	}
+
+	var decoded map[string]interface{}
+	if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {
+		t.Fatalf("expected valid JSON, got error: %v\noutput: %s", err, buf.String())
+	}
+	if decoded["status"] != "In Progress" {
+		t.Errorf("status = %v, want the Workflow field's value In Progress", decoded["status"])
+	}
+	if decoded["priority"] != "High" {
+		t.Errorf("priority = %v, want the Urgency field's value High", decoded["priority"])
+	}
+}
+
 func TestOutputViewJSON_WithAllFields(t *testing.T) {
 	buf := new(bytes.Buffer)
 	cmd := createViewTestCmd(buf)
@@ -2021,7 +2058,7 @@ func TestFilterViewJSONFields_SelectsRequestedFields(t *testing.T) {
 		Author: "testuser",
 	}
 
-	result := filterViewJSONFields(output, []string{"number", "title"})
+	result := filterViewJSONFields(output, []string{"number", "title"}, "", "")
 
 	if result["number"] != 42 {
 		t.Errorf("expected number 42, got %v", result["number"])
@@ -2090,7 +2127,7 @@ func TestFilterViewJSONFields_StatusFromFieldValues(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"status"})
+	result := filterViewJSONFields(output, []string{"status"}, "", "")
 
 	if result["status"] != "In Progress" {
 		t.Errorf("expected status 'In Progress', got %v", result["status"])
@@ -2110,7 +2147,7 @@ func TestFilterViewJSONFields_PriorityFromFieldValues(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"priority"})
+	result := filterViewJSONFields(output, []string{"priority"}, "", "")
 
 	if result["priority"] != "P1" {
 		t.Errorf("expected priority 'P1', got %v", result["priority"])
@@ -2130,7 +2167,7 @@ func TestFilterViewJSONFields_BranchFromFieldValues(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"branch"})
+	result := filterViewJSONFields(output, []string{"branch"}, "", "")
 
 	if result["branch"] != "release/v1.0" {
 		t.Errorf("expected branch 'release/v1.0', got %v", result["branch"])
@@ -2147,7 +2184,7 @@ func TestFilterViewJSONFields_StatusNullWhenNotInProject(t *testing.T) {
 		FieldValues: map[string]string{}, // No project fields
 	}
 
-	result := filterViewJSONFields(output, []string{"status"})
+	result := filterViewJSONFields(output, []string{"status"}, "", "")
 
 	if result["status"] != nil {
 		t.Errorf("expected status nil when not in project, got %v", result["status"])
@@ -2167,7 +2204,7 @@ func TestFilterViewJSONFields_PriorityNullWhenNotSet(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"priority"})
+	result := filterViewJSONFields(output, []string{"priority"}, "", "")
 
 	if result["priority"] != nil {
 		t.Errorf("expected priority nil when not set, got %v", result["priority"])
@@ -2188,7 +2225,7 @@ func TestFilterViewJSONFields_MultipleProjectFields(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"status", "priority", "branch"})
+	result := filterViewJSONFields(output, []string{"status", "priority", "branch"}, "", "")
 
 	if result["status"] != "Done" {
 		t.Errorf("expected status 'Done', got %v", result["status"])
@@ -2216,7 +2253,7 @@ func TestFilterViewJSONFields_AllStatusValues(t *testing.T) {
 			},
 		}
 
-		result := filterViewJSONFields(output, []string{"status"})
+		result := filterViewJSONFields(output, []string{"status"}, "", "")
 
 		if result["status"] != status {
 			t.Errorf("expected status %q, got %v", status, result["status"])

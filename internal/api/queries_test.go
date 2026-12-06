@@ -5285,3 +5285,53 @@ func TestGetProjectItemIDForIssue_TruncationWarning(t *testing.T) {
 		t.Errorf("expected a truncation warning on stderr, got: %q", stderr)
 	}
 }
+
+// boardItemsWithMappedFields is one board item whose status and priority live
+// in fields named Workflow and Urgency, next to fields with the default names
+// holding other values (#1027).
+func boardItemsWithMappedFields(t *testing.T, filter *BoardItemsFilter) []BoardItem {
+	t.Helper()
+	nodes := strings.Join([]string{
+		`{"__typename":"ProjectV2ItemFieldSingleSelectValue","name":"Stale","field":{"name":"Status"}}`,
+		`{"__typename":"ProjectV2ItemFieldSingleSelectValue","name":"Old","field":{"name":"Priority"}}`,
+		`{"__typename":"ProjectV2ItemFieldSingleSelectValue","name":"In review","field":{"name":"Workflow"}}`,
+		`{"__typename":"ProjectV2ItemFieldSingleSelectValue","name":"P0","field":{"name":"Urgency"}}`,
+	}, ",")
+	c, _ := newScriptedClient(t, func(req scriptedRequest) string {
+		if req.Op != "GetProjectItemsForBoard" {
+			return ""
+		}
+		return `{"data":{"node":{"items":{"nodes":[{"content":{"__typename":"Issue","number":7,"title":"t","state":"OPEN","repository":{"nameWithOwner":"acme/app"}},"fieldValues":{"nodes":[` + nodes + `]}}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`
+	})
+
+	items, err := c.GetProjectItemsForBoard("PVT_org", filter)
+	if err != nil {
+		t.Fatalf("GetProjectItemsForBoard: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("items = %d, want 1", len(items))
+	}
+	return items
+}
+
+func TestGetProjectItemsForBoard_ReadsConfiguredStatusAndPriorityFields(t *testing.T) {
+	items := boardItemsWithMappedFields(t, &BoardItemsFilter{StatusField: "Workflow", PriorityField: "Urgency"})
+
+	if items[0].Status != "In review" {
+		t.Errorf("board Status = %q, want the Workflow field's value In review", items[0].Status)
+	}
+	if items[0].Priority != "P0" {
+		t.Errorf("board Priority = %q, want the Urgency field's value P0", items[0].Priority)
+	}
+}
+
+func TestGetProjectItemsForBoard_FieldNamesFallBackToStatusAndPriority(t *testing.T) {
+	for name, filter := range map[string]*BoardItemsFilter{"nil filter": nil, "empty names": {}} {
+		t.Run(name, func(t *testing.T) {
+			items := boardItemsWithMappedFields(t, filter)
+			if items[0].Status != "Stale" || items[0].Priority != "Old" {
+				t.Errorf("board Status/Priority = %q/%q, want the Status and Priority fields' values Stale/Old", items[0].Status, items[0].Priority)
+			}
+		})
+	}
+}

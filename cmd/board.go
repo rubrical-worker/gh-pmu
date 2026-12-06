@@ -212,7 +212,12 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 		}
 	} else {
 		// Fallback: Use GetProjectItemsForBoard when no repo filter available
-		items, err = client.GetProjectItemsForBoard(project.ID, nil)
+		// Status and priority are read from the board fields the config maps
+		// them to (#1027).
+		items, err = client.GetProjectItemsForBoard(project.ID, &api.BoardItemsFilter{
+			StatusField:   cfg.GetFieldNameOr("status", "Status"),
+			PriorityField: cfg.GetFieldNameOr("priority", "Priority"),
+		})
 		if err != nil {
 			return fmt.Errorf("failed to get project items: %w", err)
 		}

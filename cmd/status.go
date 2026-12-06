@@ -105,9 +105,11 @@ func runStatusUpdateWithDeps(cmd *cobra.Command, cfg *config.Config, configDir s
 	if err != nil {
 		return fmt.Errorf("failed to get project fields: %w", err)
 	}
-	field := findFieldByName(fields, "Status")
+	// The board field holding status, as the config maps it (#1027).
+	statusFieldName := cfg.GetFieldNameOr("status", "Status")
+	field := findFieldByName(fields, statusFieldName)
 	if field == nil {
-		return fmt.Errorf("project has no Status field")
+		return fmt.Errorf("project has no %s field", statusFieldName)
 	}
 	if field.FromCache {
 		return fmt.Errorf("live field data is unavailable (the ProjectV2 field resolver failed and only cached metadata could be read); Status options were not updated — retry once GitHub recovers")

@@ -276,16 +276,21 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 		}
 	}
 
+	// The board fields holding status and priority, as the config maps them
+	// (#1027); the filters and the table columns read the same two fields.
+	statusFieldName := cfg.GetFieldNameOr("status", "Status")
+	priorityFieldName := cfg.GetFieldNameOr("priority", "Priority")
+
 	// Apply status filter (always client-side since it's a project field)
 	if opts.status != "" {
 		targetStatus := cfg.ResolveFieldValue("status", opts.status)
-		items = filterByFieldValue(items, "Status", targetStatus)
+		items = filterByFieldValue(items, statusFieldName, targetStatus)
 	}
 
 	// Apply priority filter (always client-side since it's a project field)
 	if opts.priority != "" {
 		targetPriority := cfg.ResolveFieldValue("priority", opts.priority)
-		items = filterByFieldValue(items, "Priority", targetPriority)
+		items = filterByFieldValue(items, priorityFieldName, targetPriority)
 	}
 
 	// Apply assignee filter (skip if search API was used - already filtered server-side)
@@ -349,7 +354,7 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 	}
 
 	// Table output
-	outputErr := outputTable(cmd, items)
+	outputErr := outputTable(cmd, items, statusFieldName, priorityFieldName)
 
 	// Print note if sub-issue filter had failures
 	if hasSubIssuesFilterFailed && outputErr == nil {
@@ -535,8 +540,10 @@ func getFieldValue(item api.ProjectItem, fieldName string) string {
 	return ""
 }
 
-// outputTable outputs items in a table format
-func outputTable(cmd *cobra.Command, items []api.ProjectItem) error {
+// outputTable outputs items in a table format. The STATUS and PRIORITY columns
+// show the values of the board fields named statusFieldName and
+// priorityFieldName.
+func outputTable(cmd *cobra.Command, items []api.ProjectItem, statusFieldName, priorityFieldName string) error {
 	if len(items) == 0 {
 		cmd.Println("No issues found")
 		return nil
@@ -551,8 +558,8 @@ func outputTable(cmd *cobra.Command, items []api.ProjectItem) error {
 		}
 
 		// Get field values
-		status := getFieldValue(item, "Status")
-		priority := getFieldValue(item, "Priority")
+		status := getFieldValue(item, statusFieldName)
+		priority := getFieldValue(item, priorityFieldName)
 
 		// Format assignees
 		var assignees []string
