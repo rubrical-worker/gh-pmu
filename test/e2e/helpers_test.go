@@ -974,6 +974,21 @@ func TestDeleteProjectCopy_FindsCopyByTitleWhenNumberUnknown(t *testing.T) {
 	}
 }
 
+func TestParseCopiedProjectNumber_ReadsNumberFromRecordedCopyOutput(t *testing.T) {
+	// Recorded stdout of `gh project copy 41 --source-owner rubrical-worker
+	// --target-owner rubrical-worker --title gh-pmu-e2e-test-copy-1796580651997671400
+	// --format json`, gh version 2.82.0 (2025-10-15), as copyTemplateProject
+	// logged it (surrounding whitespace trimmed). The copy was deleted by the
+	// test run that made it.
+	recorded := `{"closed":false,"fields":{"totalCount":13},"id":"PVT_kwHOAATLPs4Bu2cz","items":{"totalCount":0},"number":269,"owner":{"login":"rubrical-worker","type":"User"},"public":false,"readme":"","shortDescription":"","title":"gh-pmu-e2e-test-copy-1796580651997671400","url":"https://github.com/users/rubrical-worker/projects/269"}`
+
+	number, err := parseCopiedProjectNumber([]byte(recorded))
+
+	if err != nil || number != 269 {
+		t.Errorf("want 269, got %d (error %v)", number, err)
+	}
+}
+
 func TestParseCopiedProjectNumber_OutputWithoutNumberIsAnError(t *testing.T) {
 	for name, stdout := range map[string]string{
 		"no number": `{"title":"gh-pmu-e2e-test"}`,
