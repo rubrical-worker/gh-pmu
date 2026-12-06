@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -264,6 +265,50 @@ func TestWithRetryDelays_RetryAfterAboveCapCarriesResetTimeWhenRetriesAreExhaust
 				t.Errorf("Expected %d sleeps, slept %v", tt.wantSleep, *slept)
 			}
 		})
+	}
+}
+
+func TestWithRetryDelays_NestedRetryLayersWrapAnOverCapErrorOnce(t *testing.T) {
+	slept := recordRetrySleeps(t)
+	// A clock that moves on every reading: a second wrap would show a second time.
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	orig := retryNow
+	retryNow = func() time.Time {
+		now = now.Add(time.Hour)
+		return now
+	}
+	t.Cleanup(func() { retryNow = orig })
+	overCap := &httpStatusRetryAfterError{code: 429, msg: "Too Many Requests", retryAfter: "61"}
+	callCount := 0
+	delays := []time.Duration{1 * time.Millisecond}
+
+	// The outer layer is a command's WithRetry around a client method that
+	// already retries and adds its own context with %w.
+	err := WithRetryDelays(func() error {
+		inner := WithRetryDelays(func() error {
+			callCount++
+			return overCap
+		}, 3, delays)
+		return fmt.Errorf("failed to update field: %w", inner)
+	}, 3, delays)
+
+	if err == nil {
+		t.Fatal("Expected the rate-limit error, got nil")
+	}
+	if got := strings.Count(err.Error(), "retry after"); got != 1 {
+		t.Errorf("Expected one reset-time clause, got %d in: %v", got, err)
+	}
+	if want := "2026-12-06 11:01:01 UTC"; !strings.Contains(err.Error(), want) {
+		t.Errorf("Expected the inner layer's reset time %q, got: %v", want, err)
+	}
+	if callCount != 1 {
+		t.Errorf("Expected 1 call to fn (the outer layer must not retry an over-cap error), got %d", callCount)
+	}
+	if len(*slept) != 0 {
+		t.Errorf("Expected no sleep, slept %v", *slept)
+	}
+	if !IsRateLimited(err) || !errors.Is(err, overCap) {
+		t.Errorf("Expected the error to stay a rate-limit error wrapping the server's error, got: %v", err)
 	}
 }
 

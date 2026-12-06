@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -69,6 +70,12 @@ func withRetryPredicate(fn func() error, maxRetries int, delays []time.Duration,
 		if err == nil || !shouldRetry(err) {
 			return err
 		}
+		// An inner retry loop already gave up on this error as over the cap:
+		// return it as it is, with no second wrap, retry or sleep.
+		var exceeded *retryAfterExceeded
+		if errors.As(err, &exceeded) {
+			return err
+		}
 		// A Retry-After above the cap ends the loop with the reset time on every
 		// attempt, the last one included: the same response reads the same
 		// whether or not a retry was left.
@@ -103,9 +110,25 @@ func withRetryPredicate(fn func() error, maxRetries int, delays []time.Duration,
 // is always given: a wait of a day or more must not read as today. Wrapping keeps
 // IsRateLimited and errors.Is / errors.As working on the result.
 func retryAfterExceededError(err error, retryAfter time.Duration, now time.Time) error {
-	return fmt.Errorf("%w: the server asked to wait %v, longer than the %v this command waits; retry after %s",
-		err, retryAfter, MaxRetryAfter, now.Add(retryAfter).Format("2006-01-02 15:04:05 MST"))
+	return &retryAfterExceeded{err: err, retryAfter: retryAfter, resetAt: now.Add(retryAfter)}
 }
+
+// retryAfterExceeded is the over-cap error. It is a type of its own so a retry
+// loop recognizes one an inner loop already produced: retry layers nest (a
+// command's WithRetry around a client call that retries), and the cause it
+// wraps still reads as retryable with the same Retry-After.
+type retryAfterExceeded struct {
+	err        error
+	retryAfter time.Duration
+	resetAt    time.Time
+}
+
+func (e *retryAfterExceeded) Error() string {
+	return fmt.Sprintf("%v: the server asked to wait %v, longer than the %v this command waits; retry after %s",
+		e.err, e.retryAfter, MaxRetryAfter, e.resetAt.Format("2006-01-02 15:04:05 MST"))
+}
+
+func (e *retryAfterExceeded) Unwrap() error { return e.err }
 
 // applyJitter returns a duration in [d, d*1.25]. The positive-only bias
 // preserves the configured base as a lower bound (callers never wait less
