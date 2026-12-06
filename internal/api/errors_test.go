@@ -181,6 +181,24 @@ func TestIsRateLimited_MixedCaseMessage(t *testing.T) {
 	}
 }
 
+// shurcooL-graphql surfaces a 401 on the typed client as a plain string; it
+// must still classify as an auth error (#961).
+func TestIsAuthError_Non200Status401String(t *testing.T) {
+	err := errors.New("non-200 OK status code: 401 Unauthorized body: \"Bad credentials\"")
+	if !IsAuthError(err) {
+		t.Error("Expected IsAuthError to return true for 'non-200 OK status code: 401'")
+	}
+}
+
+// An error that merely mentions 401 (an issue number) is not an auth error,
+// even with the non-200 fallback in place (#961).
+func TestIsAuthError_Issue401NotAuthError(t *testing.T) {
+	err := errors.New("failed to update issue #401: field not found")
+	if IsAuthError(err) {
+		t.Error("Expected IsAuthError to return false for an error naming issue #401")
+	}
+}
+
 func TestWrapError_WithNil(t *testing.T) {
 	err := WrapError("get", "project", nil)
 	if err != nil {

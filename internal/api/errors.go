@@ -442,9 +442,12 @@ func IsAuthError(err error) bool {
 		return sc.HTTPStatusCode() == 401
 	}
 
-	// Fallback: string-based detection for non-HTTP errors
+	// Fallback: string-based detection for non-HTTP errors. A bare "401" is
+	// never matched (an issue number or timestamp can contain it); only the
+	// shurcooL-graphql status prefix for a typed-client 401 counts (#961).
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "authentication") ||
+	return strings.Contains(msg, "non-200 ok status code: 401") ||
+		strings.Contains(msg, "authentication") ||
 		strings.Contains(msg, "not authenticated")
 }
 
