@@ -1856,27 +1856,13 @@ func (c *Client) GetRepositoryIssues(owner, repo, state string) ([]Issue, error)
 	}
 
 	// Use cursor-based pagination to fetch all issues
-	var allIssues []Issue
-	var cursor *string
-
-	for {
-		issues, pi, err := c.getRepositoryIssuesPage(owner, repo, states, cursor)
-		if err != nil {
-			return nil, err
-		}
-		allIssues = append(allIssues, issues...)
-
-		if !pi.HasNextPage {
-			break
-		}
-		next, err := nextCursor(cursor, pi.EndCursor)
-		if err != nil {
-			return nil, err
-		}
-		cursor = next
-	}
-
-	return allIssues, nil
+	return collectPages(
+		func(cursor *string) ([]Issue, pageInfo, error) {
+			return c.getRepositoryIssuesPage(owner, repo, states, cursor)
+		},
+		nil,
+		0,
+	)
 }
 
 // getRepositoryIssuesPage fetches a single page of repository issues
@@ -2463,25 +2449,13 @@ func (c *Client) GetOpenIssuesByLabels(owner, repo string, labels []string) ([]I
 		gqlLabels = append(gqlLabels, graphql.String(l))
 	}
 
-	var allIssues []Issue
-	var cursor *string
-	for {
-		issues, pi, err := c.getOpenIssuesByLabelsPage(owner, repo, labels, gqlLabels, cursor)
-		if err != nil {
-			return nil, err
-		}
-		allIssues = append(allIssues, issues...)
-		if !pi.HasNextPage {
-			break
-		}
-		next, err := nextCursor(cursor, pi.EndCursor)
-		if err != nil {
-			return nil, err
-		}
-		cursor = next
-	}
-
-	return allIssues, nil
+	return collectPages(
+		func(cursor *string) ([]Issue, pageInfo, error) {
+			return c.getOpenIssuesByLabelsPage(owner, repo, labels, gqlLabels, cursor)
+		},
+		nil,
+		0,
+	)
 }
 
 // getOpenIssuesByLabelsPage fetches a single page of open issues carrying all of
@@ -2560,28 +2534,13 @@ func (c *Client) getOpenIssuesByLabelsPage(owner, repo string, labels []string, 
 
 // getIssuesByLabelPaginated fetches all issues with a specific label using cursor-based pagination
 func (c *Client) getIssuesByLabelPaginated(owner, repo, label string, states []IssueState) ([]Issue, error) {
-
-	var allIssues []Issue
-	var cursor *string
-
-	for {
-		issues, pi, err := c.getIssuesByLabelPage(owner, repo, label, states, cursor)
-		if err != nil {
-			return nil, err
-		}
-		allIssues = append(allIssues, issues...)
-
-		if !pi.HasNextPage {
-			break
-		}
-		next, err := nextCursor(cursor, pi.EndCursor)
-		if err != nil {
-			return nil, err
-		}
-		cursor = next
-	}
-
-	return allIssues, nil
+	return collectPages(
+		func(cursor *string) ([]Issue, pageInfo, error) {
+			return c.getIssuesByLabelPage(owner, repo, label, states, cursor)
+		},
+		nil,
+		0,
+	)
 }
 
 // getIssuesByLabelPage fetches a single page of issues with a specific label
@@ -2743,24 +2702,13 @@ func (c *Client) ListProjects(owner string) ([]Project, error) {
 }
 
 func (c *Client) listUserProjects(owner string) ([]Project, error) {
-	var projects []Project
-	var cursor *string
-	for {
-		page, pi, err := c.listUserProjectsPage(owner, cursor)
-		if err != nil {
-			return nil, err
-		}
-		projects = append(projects, page...)
-		if !pi.HasNextPage {
-			break
-		}
-		next, err := nextCursor(cursor, pi.EndCursor)
-		if err != nil {
-			return nil, err
-		}
-		cursor = next
-	}
-	return projects, nil
+	return collectPages(
+		func(cursor *string) ([]Project, pageInfo, error) {
+			return c.listUserProjectsPage(owner, cursor)
+		},
+		nil,
+		0,
+	)
 }
 
 // listUserProjectsPage fetches a single page of a user's open projects, using
@@ -2841,22 +2789,15 @@ func (c *Client) GetIssueComments(owner, repo string, number int) ([]Comment, er
 		return nil, err
 	}
 
-	var comments []Comment
-	var cursor *string
-	for {
-		page, pi, err := c.getIssueCommentsPage(owner, repo, gqlNumber, cursor)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get comments for %s/%s#%d: %w", owner, repo, number, err)
-		}
-		comments = append(comments, page...)
-		if !pi.HasNextPage {
-			break
-		}
-		next, err := nextCursor(cursor, pi.EndCursor)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get comments for %s/%s#%d: %w", owner, repo, number, err)
-		}
-		cursor = next
+	comments, err := collectPages(
+		func(cursor *string) ([]Comment, pageInfo, error) {
+			return c.getIssueCommentsPage(owner, repo, gqlNumber, cursor)
+		},
+		nil,
+		0,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get comments for %s/%s#%d: %w", owner, repo, number, err)
 	}
 
 	return comments, nil
@@ -2920,24 +2861,13 @@ func (c *Client) getIssueCommentsPage(owner, repo string, gqlNumber graphql.Int,
 }
 
 func (c *Client) listOrgProjects(owner string) ([]Project, error) {
-	var projects []Project
-	var cursor *string
-	for {
-		page, pi, err := c.listOrgProjectsPage(owner, cursor)
-		if err != nil {
-			return nil, err
-		}
-		projects = append(projects, page...)
-		if !pi.HasNextPage {
-			break
-		}
-		next, err := nextCursor(cursor, pi.EndCursor)
-		if err != nil {
-			return nil, err
-		}
-		cursor = next
-	}
-	return projects, nil
+	return collectPages(
+		func(cursor *string) ([]Project, pageInfo, error) {
+			return c.listOrgProjectsPage(owner, cursor)
+		},
+		nil,
+		0,
+	)
 }
 
 // listOrgProjectsPage fetches a single page of an org's open projects, using
