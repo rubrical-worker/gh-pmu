@@ -2430,29 +2430,32 @@ func TestQueriesLoops_UnchangedCursorReturnsError(t *testing.T) {
 	tests := []struct {
 		name string
 		call func(c *Client) error
+		// wantMsg is the operation context the loop's fetch-error branch
+		// carries; #1022 requires the stall error to carry it too.
+		wantMsg string
 	}{
-		{"GetProjectFields", func(c *Client) error { _, err := c.GetProjectFields("PVT_1"); return err }},
-		{"GetRepositoryIssues", func(c *Client) error { _, err := c.GetRepositoryIssues("owner", "repo", "open"); return err }},
+		{"GetProjectFields", func(c *Client) error { _, err := c.GetProjectFields("PVT_1"); return err }, ""},
+		{"GetRepositoryIssues", func(c *Client) error { _, err := c.GetRepositoryIssues("owner", "repo", "open"); return err }, ""},
 		{"SearchRepositoryIssues", func(c *Client) error {
 			_, err := c.SearchRepositoryIssues("owner", "repo", SearchFilters{}, 0)
 			return err
-		}},
+		}, ""},
 		{"SearchIntakeCandidates", func(c *Client) error {
 			_, err := c.SearchIntakeCandidates("owner", "repo", []string{"bug"}, "PVT_1")
 			return err
-		}},
+		}, ""},
 		{"GetOpenIssuesByLabels", func(c *Client) error {
 			_, err := c.GetOpenIssuesByLabels("owner", "repo", []string{"bug"})
 			return err
-		}},
+		}, ""},
 		{"getIssuesByLabelPaginated", func(c *Client) error {
 			_, err := c.getIssuesByLabelPaginated("owner", "repo", "bug", []IssueState{IssueStateOpen})
 			return err
-		}},
-		{"listUserProjects", func(c *Client) error { _, err := c.listUserProjects("owner"); return err }},
-		{"GetIssueComments", func(c *Client) error { _, err := c.GetIssueComments("owner", "repo", 1); return err }},
-		{"listOrgProjects", func(c *Client) error { _, err := c.listOrgProjects("owner"); return err }},
-		{"ListLabels", func(c *Client) error { _, err := c.ListLabels("owner", "repo"); return err }},
+		}, ""},
+		{"listUserProjects", func(c *Client) error { _, err := c.listUserProjects("owner"); return err }, ""},
+		{"GetIssueComments", func(c *Client) error { _, err := c.GetIssueComments("owner", "repo", 1); return err }, "failed to get comments for owner/repo#1"},
+		{"listOrgProjects", func(c *Client) error { _, err := c.listOrgProjects("owner"); return err }, ""},
+		{"ListLabels", func(c *Client) error { _, err := c.ListLabels("owner", "repo"); return err }, "failed to list labels for owner/repo"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2470,6 +2473,9 @@ func TestQueriesLoops_UnchangedCursorReturnsError(t *testing.T) {
 			err := tt.call(NewClientWithGraphQL(mock))
 			if !errors.Is(err, errPaginationStalled) {
 				t.Fatalf("expected errPaginationStalled, got %v (after %d queries)", err, calls)
+			}
+			if tt.wantMsg != "" && !strings.Contains(err.Error(), tt.wantMsg) {
+				t.Errorf("stall error lacks the loop's context %q: %v", tt.wantMsg, err)
 			}
 		})
 	}
@@ -2499,6 +2505,10 @@ func TestGetSubIssues_UnchangedCursorReturnsError(t *testing.T) {
 	_, err := client.GetSubIssues("owner", "repo", 1)
 	if !errors.Is(err, errPaginationStalled) {
 		t.Fatalf("Expected errPaginationStalled, got %v", err)
+	}
+	// #1022: the stall error names the operation and issue, like a fetch error.
+	if want := "failed to get sub-issues for owner/repo#1"; !strings.Contains(err.Error(), want) {
+		t.Errorf("stall error lacks context %q: %v", want, err)
 	}
 	if callCount != 2 {
 		t.Errorf("Expected the loop to stop on the second page, got %d calls", callCount)

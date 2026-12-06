@@ -1579,7 +1579,7 @@ func (c *Client) GetSubIssues(owner, repo string, number int) ([]SubIssue, error
 
 		next, err := nextGraphQLCursor(cursor, query.Repository.Issue.SubIssues.PageInfo.EndCursor)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to get sub-issues for %s/%s#%d: %w", owner, repo, number, err)
 		}
 		cursor = next
 
@@ -2834,7 +2834,7 @@ func (c *Client) GetIssueComments(owner, repo string, number int) ([]Comment, er
 		}
 		next, err := nextCursor(cursor, pi.EndCursor)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to get comments for %s/%s#%d: %w", owner, repo, number, err)
 		}
 		cursor = next
 	}
@@ -3355,7 +3355,7 @@ func (c *Client) ListLabels(owner, repo string) ([]RepoLabel, error) {
 		}
 		next, err := nextCursor(cursor, query.Repository.Labels.PageInfo.EndCursor)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to list labels for %s/%s: %w", owner, repo, err)
 		}
 		cursor = next
 	}

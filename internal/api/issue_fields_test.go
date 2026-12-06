@@ -484,6 +484,10 @@ func TestFetchOrgIssueFields_UnchangedCursorReturnsError(t *testing.T) {
 	if !errors.Is(err, errPaginationStalled) {
 		t.Fatalf("expected errPaginationStalled, got %v", err)
 	}
+	// #1022: the stall error names the operation and organization.
+	if want := `organization.issueFields for "acme"`; !strings.Contains(err.Error(), want) {
+		t.Errorf("stall error lacks context %q: %v", want, err)
+	}
 	if got := len(transport.requestsFor("GetOrganizationIssueFields")); got != 2 {
 		t.Errorf("issueFields pages fetched = %d, want 2", got)
 	}
