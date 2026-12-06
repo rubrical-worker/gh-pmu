@@ -165,6 +165,11 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 
 	var items []api.BoardItem
 
+	// The board fields holding status and priority, as the config maps them
+	// (#1027); both query strategies below read the same two fields.
+	statusFieldName := cfg.GetFieldNameOr("status", "Status")
+	priorityFieldName := cfg.GetFieldNameOr("priority", "Priority")
+
 	// Determine query strategy based on repo availability
 	// When repo is available: always use SearchRepositoryIssues (optimized)
 	//   - "all" state: dual calls (open + closed) merged
@@ -190,7 +195,7 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 			}
 
 			allIssues := append(openIssues, closedIssues...)
-			items, err = enrichIssuesToBoardItems(client, project.ID, allIssues, repoFilter)
+			items, err = enrichIssuesToBoardItems(client, project.ID, allIssues, repoFilter, statusFieldName, priorityFieldName)
 			if err != nil {
 				return fmt.Errorf("failed to enrich issues: %w", err)
 			}
@@ -205,18 +210,16 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 				return fmt.Errorf("failed to search issues: %w", err)
 			}
 
-			items, err = enrichIssuesToBoardItems(client, project.ID, issues, repoFilter)
+			items, err = enrichIssuesToBoardItems(client, project.ID, issues, repoFilter, statusFieldName, priorityFieldName)
 			if err != nil {
 				return fmt.Errorf("failed to enrich issues: %w", err)
 			}
 		}
 	} else {
 		// Fallback: Use GetProjectItemsForBoard when no repo filter available
-		// Status and priority are read from the board fields the config maps
-		// them to (#1027).
 		items, err = client.GetProjectItemsForBoard(project.ID, &api.BoardItemsFilter{
-			StatusField:   cfg.GetFieldNameOr("status", "Status"),
-			PriorityField: cfg.GetFieldNameOr("priority", "Priority"),
+			StatusField:   statusFieldName,
+			PriorityField: priorityFieldName,
 		})
 		if err != nil {
 			return fmt.Errorf("failed to get project items: %w", err)
@@ -376,7 +379,9 @@ func warnTruncatedBoardItems(w io.Writer, items []api.BoardItem) {
 
 // enrichIssuesToBoardItems converts issues to BoardItems and enriches them with project field values.
 // This is used when fetching via SearchRepositoryIssues to add project-specific fields (Status, Priority, etc.).
-func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api.Issue, repository string) ([]api.BoardItem, error) {
+// Status and Priority come from the board fields named statusFieldName and
+// priorityFieldName, matched ignoring case as before (#1027).
+func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api.Issue, repository, statusFieldName, priorityFieldName string) ([]api.BoardItem, error) {
 	if len(issues) == 0 {
 		return nil, nil
 	}
@@ -408,10 +413,10 @@ func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api
 		// Add field values if available
 		if fieldValues, ok := fieldValuesByID[issue.ID]; ok {
 			for _, fv := range fieldValues {
-				switch strings.ToLower(fv.Field) {
-				case "status":
+				switch {
+				case strings.EqualFold(fv.Field, statusFieldName):
 					item.Status = fv.Value
-				case "priority":
+				case strings.EqualFold(fv.Field, priorityFieldName):
 					item.Priority = fv.Value
 				}
 			}
