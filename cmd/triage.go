@@ -157,25 +157,27 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 		return nil
 	}
 
-	// Process issues. Per-issue failures are reported as they happen and
-	// returned at the end, so the exit code reflects them (#980).
-	var processed, skipped, failed int
+	return processTriageIssues(cmd, opts, cfg, client, project, matchingIssues, configName, &triageCfg)
+}
+
+// processTriageIssues applies tc to each issue and writes the summary, for a
+// named triage config and for ad-hoc triage alike (configName "ad-hoc").
+// Per-issue failures are reported as they happen and returned at the end, so
+// the exit code reflects them (#980). An issue is either processed or failed:
+// there is no third outcome to count.
+func processTriageIssues(cmd *cobra.Command, opts *triageOptions, cfg *config.Config, client triageClient, project *api.Project, issues []api.Issue, configName string, tc *config.Triage) error {
 	var failures partialFailures
 	var processedIssues []api.Issue
 	var failedNumbers []int
 
-	for _, issue := range matchingIssues {
-		// Apply triage rules
-		err := applyTriageRules(client, cfg, project, &issue, &triageCfg)
-		if err != nil {
+	for _, issue := range issues {
+		if err := applyTriageRules(client, cfg, project, &issue, tc); err != nil {
 			cmd.PrintErrf("Failed to process #%d: %v\n", issue.Number, err)
 			failures.add(fmt.Sprintf("triage #%d", issue.Number), err)
-			failed++
 			failedNumbers = append(failedNumbers, issue.Number)
 			continue
 		}
 
-		processed++
 		processedIssues = append(processedIssues, issue)
 		// --json writes only the JSON document to stdout (#963).
 		if !opts.json {
@@ -183,22 +185,20 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 		}
 	}
 
+	processed, failed := len(processedIssues), len(failedNumbers)
+
 	// Summary
 	if opts.json {
 		if err := outputTriageCompletionJSON(cmd, processedIssues, failedNumbers, configName); err != nil {
 			return err
 		}
-		return failures.result(fmt.Sprintf("triaged %d issue(s)", processed), processed)
+	} else {
+		cmd.Printf("\nTriage complete: %d processed", processed)
+		if failed > 0 {
+			cmd.Printf(", %d failed", failed)
+		}
+		cmd.Println()
 	}
-
-	cmd.Printf("\nTriage complete: %d processed", processed)
-	if skipped > 0 {
-		cmd.Printf(", %d skipped", skipped)
-	}
-	if failed > 0 {
-		cmd.Printf(", %d failed", failed)
-	}
-	cmd.Println()
 
 	return failures.result(fmt.Sprintf("triaged %d issue(s)", processed), processed)
 }
@@ -731,8 +731,12 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 		return nil
 	}
 
-	// Parse apply fields
-	applyFields := parseTriageApplyFields(opts.apply)
+	// Ad-hoc triage is a triage config with only fields to apply: --apply
+	// carries no labels.
+	adHocCfg := config.Triage{
+		Query: opts.query,
+		Apply: config.TriageApply{Fields: parseTriageApplyFields(opts.apply)},
+	}
 
 	// Dry run - show what would be changed
 	if opts.dryRun {
@@ -742,82 +746,13 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 		cmd.Printf("Would process %d issue(s) with query %q:\n\n", len(matchingIssues), opts.query)
 		_ = outputTriageTable(cmd, matchingIssues)
 		cmd.Println()
-		if len(applyFields) > 0 {
-			cmd.Println("Actions to apply:")
-			for field, value := range applyFields {
-				resolved := cfg.ResolveFieldValue(field, value)
-				cmd.Printf("  • Set %s: %s\n", field, resolved)
-			}
+		if len(adHocCfg.Apply.Fields) > 0 {
+			describeTriageActions(cmd, cfg, &adHocCfg)
 		}
 		return nil
 	}
 
-	// Process issues, collecting per-issue failures for the exit code (#980).
-	var processed, skipped, failed int
-	var failures partialFailures
-	var processedIssues []api.Issue
-	var failedNumbers []int
-
-	for _, issue := range matchingIssues {
-		// Apply ad-hoc rules
-		err := applyAdHocTriageRules(client, cfg, project, &issue, applyFields)
-		if err != nil {
-			cmd.PrintErrf("Failed to process #%d: %v\n", issue.Number, err)
-			failures.add(fmt.Sprintf("triage #%d", issue.Number), err)
-			failed++
-			failedNumbers = append(failedNumbers, issue.Number)
-			continue
-		}
-
-		processed++
-		processedIssues = append(processedIssues, issue)
-		// --json writes only the JSON document to stdout (#963).
-		if !opts.json {
-			cmd.Printf("Processed #%d: %s\n", issue.Number, issue.Title)
-		}
-	}
-
-	// Summary
-	if opts.json {
-		if err := outputTriageCompletionJSON(cmd, processedIssues, failedNumbers, "ad-hoc"); err != nil {
-			return err
-		}
-		return failures.result(fmt.Sprintf("triaged %d issue(s)", processed), processed)
-	}
-
-	cmd.Printf("\nTriage complete: %d processed", processed)
-	if skipped > 0 {
-		cmd.Printf(", %d skipped", skipped)
-	}
-	if failed > 0 {
-		cmd.Printf(", %d failed", failed)
-	}
-	cmd.Println()
-
-	return failures.result(fmt.Sprintf("triaged %d issue(s)", processed), processed)
-}
-
-// applyAdHocTriageRules applies fields specified via --apply flag
-func applyAdHocTriageRules(client triageClient, cfg *config.Config, project *api.Project, issue *api.Issue, applyFields map[string]string) error {
-	// First, ensure issue is in the project
-	itemID, err := ensureIssueInProject(client, project.ID, issue.ID)
-	if err != nil {
-		return fmt.Errorf("failed to add issue to project: %w", err)
-	}
-
-	// Apply fields
-	for field, value := range applyFields {
-		fieldName := cfg.GetFieldName(field)
-		resolvedValue := cfg.ResolveFieldValue(field, value)
-
-		if err := api.WithRetry(func() error {
-			return client.SetProjectItemField(project.ID, itemID, fieldName, resolvedValue)
-		}, 3); err != nil {
-			return fmt.Errorf("failed to set %s: %w", field, err)
-		}
-	}
-
-	return nil
+	return processTriageIssues(cmd, opts, cfg, client, project, matchingIssues, "ad-hoc", &adHocCfg)
 }
 
 // parseTriageApplyFields parses a comma-separated list of key:value pairs
