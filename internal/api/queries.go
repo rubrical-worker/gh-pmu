@@ -1507,10 +1507,10 @@ func getBoardItemsPageAs[N typedFieldValue](c *Client, projectID string, cursor 
 		// caller gave (#1027). Priority may be an org issue field (#932), so go
 		// through the shared decoder.
 		for _, fv := range appendTypedFieldValues(nil, node.FieldValues.Nodes) {
-			switch fv.Field {
-			case statusField:
+			switch {
+			case strings.EqualFold(fv.Field, statusField):
 				item.Status = fv.Value
-			case priorityField:
+			case strings.EqualFold(fv.Field, priorityField):
 				item.Priority = fv.Value
 			}
 		}

@@ -4047,6 +4047,15 @@ func TestCheckClearConflicts_UsesConfiguredStatusAndPriorityFieldNames(t *testin
 	}
 }
 
+// The cleared names are the board's own spelling and the set names the
+// config's; one that differs only in case is still the same field.
+func TestCheckClearConflicts_ConfiguredFieldNameMatchesIgnoringCase(t *testing.T) {
+	err := checkClearConflicts(&moveOptions{status: "in_progress"}, []string{"Workflow"}, "Branch", "workflow", "urgency")
+	if err == nil || !strings.Contains(err.Error(), "--status") {
+		t.Errorf("clearing Workflow while --status sets the configured field workflow should be refused, got: %v", err)
+	}
+}
+
 func TestRunMoveWithDeps_ClearOfConfiguredStatusFieldConflictsWithStatusFlag(t *testing.T) {
 	mock := mappedFieldsMoveMock()
 	cmd := &cobra.Command{}

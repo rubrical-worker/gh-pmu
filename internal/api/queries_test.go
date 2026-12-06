@@ -5325,6 +5325,16 @@ func TestGetProjectItemsForBoard_ReadsConfiguredStatusAndPriorityFields(t *testi
 	}
 }
 
+// A configured name differing from the board's field name only in case still
+// finds the field, as the board's search path and list do.
+func TestGetProjectItemsForBoard_FieldNamesMatchIgnoringCase(t *testing.T) {
+	items := boardItemsWithMappedFields(t, &BoardItemsFilter{StatusField: "workflow", PriorityField: "URGENCY"})
+
+	if items[0].Status != "In review" || items[0].Priority != "P0" {
+		t.Errorf("board Status/Priority = %q/%q, want the Workflow and Urgency values In review/P0", items[0].Status, items[0].Priority)
+	}
+}
+
 func TestGetProjectItemsForBoard_FieldNamesFallBackToStatusAndPriority(t *testing.T) {
 	for name, filter := range map[string]*BoardItemsFilter{"nil filter": nil, "empty names": {}} {
 		t.Run(name, func(t *testing.T) {

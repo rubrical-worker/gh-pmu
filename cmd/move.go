@@ -885,27 +885,28 @@ func resolveClearFields(cfg *config.Config, names []string, fields []api.Project
 // the configured status field, --priority the configured priority field,
 // --branch the branch field, and --backlog clears the branch field and,
 // without --status, sets the status field. The caller passes the names the
-// update loop uses (#1027).
+// update loop uses (#1027). Names are compared ignoring case: clearFields
+// carries the board's spelling, the set names the config's.
 func checkClearConflicts(opts *moveOptions, clearFields []string, branchFieldName, statusFieldName, priorityFieldName string) error {
-	setBy := make(map[string]string) // field name -> flag that sets it
+	setBy := make(map[string]string) // lowercased field name -> flag that sets it
 	if opts.status != "" {
-		setBy[statusFieldName] = "--status"
+		setBy[strings.ToLower(statusFieldName)] = "--status"
 	}
 	if opts.priority != "" {
-		setBy[priorityFieldName] = "--priority"
+		setBy[strings.ToLower(priorityFieldName)] = "--priority"
 	}
 	if opts.branch != "" {
-		setBy[branchFieldName] = "--branch"
+		setBy[strings.ToLower(branchFieldName)] = "--branch"
 	}
 	if opts.backlog {
-		setBy[branchFieldName] = "--backlog"
+		setBy[strings.ToLower(branchFieldName)] = "--backlog"
 		if opts.status == "" {
-			setBy[statusFieldName] = "--backlog"
+			setBy[strings.ToLower(statusFieldName)] = "--backlog"
 		}
 	}
 
 	for _, name := range clearFields {
-		if flag, ok := setBy[name]; ok {
+		if flag, ok := setBy[strings.ToLower(name)]; ok {
 			return fmt.Errorf("--clear %s cannot be combined with %s: both change %s, and their order would be ambiguous; run --clear and %s as two calls", name, flag, name, flag)
 		}
 	}
