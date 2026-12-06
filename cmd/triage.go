@@ -175,7 +175,10 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 
 		processed++
 		processedIssues = append(processedIssues, issue)
-		cmd.Printf("Processed #%d: %s\n", issue.Number, issue.Title)
+		// --json writes only the JSON document to stdout (#963).
+		if !opts.json {
+			cmd.Printf("Processed #%d: %s\n", issue.Number, issue.Title)
+		}
 	}
 
 	// Summary
@@ -688,7 +691,10 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 
 		processed++
 		processedIssues = append(processedIssues, issue)
-		cmd.Printf("Processed #%d: %s\n", issue.Number, issue.Title)
+		// --json writes only the JSON document to stdout (#963).
+		if !opts.json {
+			cmd.Printf("Processed #%d: %s\n", issue.Number, issue.Title)
+		}
 	}
 
 	// Summary
