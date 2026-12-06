@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // Every API request carries a finite timeout, so a stalled connection fails
@@ -720,5 +721,65 @@ func TestDoRawBody_429WithRetryAfter_GetRetryAfterReturnsDelay(t *testing.T) {
 	}
 	if got := GetRetryAfter(err); got != 7*time.Second {
 		t.Errorf("GetRetryAfter = %v, want 7s", got)
+	}
+}
+
+// A large non-200 body must not be copied whole into the error string: the
+// message carries a bounded prefix marked as truncated, while the response
+// context still reports the body's full length (#1038).
+func TestDoRawBody_LargeNon200Body_ErrorCarriesBoundedTruncatedPrefix(t *testing.T) {
+	const tail = "END-OF-BODY-SENTINEL"
+	body := "<html>" + strings.Repeat("x", 64*1024) + tail
+	h := &httpRawGraphQL{
+		httpClient: &http.Client{Transport: &statusHeaderTransport{
+			status: http.StatusBadGateway,
+			header: http.Header{},
+			body:   body,
+		}},
+		host: "github.com",
+	}
+
+	_, err := h.DoRawBody([]byte(`{"query":"{viewer{login}}"}`), nil)
+	if err == nil {
+		t.Fatal("expected an error for a 502 response")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, body) || strings.Contains(msg, tail) {
+		t.Errorf("expected the %d-byte body not to appear in full, got a %d-byte message", len(body), len(msg))
+	}
+	if len(msg) > rawErrorBodyLimit+256 {
+		t.Errorf("expected the message bounded near %d bytes, got %d", rawErrorBodyLimit, len(msg))
+	}
+	if !strings.Contains(msg, "<html>xxx") {
+		t.Errorf("expected the message to keep the start of the body, got: %s", msg)
+	}
+	if !strings.Contains(msg, "truncated") {
+		t.Errorf("expected the message to mark the body as truncated, got: %s", msg)
+	}
+	if !strings.Contains(msg, fmt.Sprintf("%d bytes", len(body))) {
+		t.Errorf("expected the message to report the full body length %d, got: %s", len(body), msg)
+	}
+}
+
+// A body within the bound is reported whole and is not marked truncated (#1038).
+func TestRawHTTPError_SmallBody_ReportedWholeWithoutTruncationMark(t *testing.T) {
+	err := &rawHTTPError{statusCode: 500, body: `{"message":"boom"}`}
+	msg := err.Error()
+	if !strings.HasSuffix(msg, `: {"message":"boom"}`) {
+		t.Errorf("expected the whole small body at the end of the message, got: %s", msg)
+	}
+	if strings.Contains(msg, "truncated") {
+		t.Errorf("expected no truncation mark for a small body, got: %s", msg)
+	}
+}
+
+// Truncation must not split a multi-byte character: the prefix stays valid
+// UTF-8 whatever byte the bound lands on (#1038).
+func TestRawHTTPError_TruncationKeepsValidUTF8(t *testing.T) {
+	for pad := 0; pad < 4; pad++ {
+		err := &rawHTTPError{statusCode: 500, body: strings.Repeat("a", pad) + strings.Repeat("\u65e5", rawErrorBodyLimit)}
+		if msg := err.Error(); !utf8.ValidString(msg) {
+			t.Errorf("pad %d: expected a valid UTF-8 message, got invalid bytes", pad)
+		}
 	}
 }
