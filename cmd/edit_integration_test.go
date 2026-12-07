@@ -4,7 +4,6 @@ package cmd
 
 import (
 	"fmt"
-	"os/exec"
 	"strings"
 	"testing"
 
@@ -25,7 +24,9 @@ func TestRunEdit_Integration_BodyStdin(t *testing.T) {
 
 	// Update using --body-stdin with piped content
 	newBody := "Updated body via stdin"
-	cmd := exec.Command("sh", "-c", fmt.Sprintf("echo '%s' | gh pmu edit %d --body-stdin", newBody, issueNum))
+	// echo's trailing newline included, as the piped shell form sent it
+	cmd := testutil.GHCommand("pmu", "edit", fmt.Sprintf("%d", issueNum), "--body-stdin")
+	cmd.Stdin = strings.NewReader(newBody + "\n")
 	cmd.Dir = env.WorkDir
 
 	output, err := cmd.CombinedOutput()
@@ -122,7 +123,7 @@ func TestRunEdit_Integration_AddLabel(t *testing.T) {
 
 	// Verify label was added via gh issue view
 	env := testutil.RequireTestEnv(t)
-	verifyCmd := exec.Command("gh", "issue", "view",
+	verifyCmd := testutil.GHCommand("issue", "view",
 		"--repo", fmt.Sprintf("%s/%s", env.RepoOwner, env.RepoName),
 		fmt.Sprintf("%d", issueNum),
 		"--json", "labels",
@@ -149,7 +150,7 @@ func TestRunEdit_Integration_RemoveLabel(t *testing.T) {
 	defer testutil.DeleteTestIssue(t, issueNum)
 
 	// First add a label directly via gh CLI
-	addCmd := exec.Command("gh", "issue", "edit",
+	addCmd := testutil.GHCommand("issue", "edit",
 		"--repo", fmt.Sprintf("%s/%s", env.RepoOwner, env.RepoName),
 		fmt.Sprintf("%d", issueNum),
 		"--add-label", "enhancement",
@@ -165,7 +166,7 @@ func TestRunEdit_Integration_RemoveLabel(t *testing.T) {
 	testutil.AssertContains(t, editResult.Stdout, "label")
 
 	// Verify label was removed
-	verifyCmd := exec.Command("gh", "issue", "view",
+	verifyCmd := testutil.GHCommand("issue", "view",
 		"--repo", fmt.Sprintf("%s/%s", env.RepoOwner, env.RepoName),
 		fmt.Sprintf("%d", issueNum),
 		"--json", "labels",
@@ -198,7 +199,7 @@ func TestRunEdit_Integration_MultipleLabels(t *testing.T) {
 	testutil.AssertContains(t, editResult.Stdout, "2 label(s) added")
 
 	// Verify both labels present
-	verifyCmd := exec.Command("gh", "issue", "view",
+	verifyCmd := testutil.GHCommand("issue", "view",
 		"--repo", fmt.Sprintf("%s/%s", env.RepoOwner, env.RepoName),
 		fmt.Sprintf("%d", issueNum),
 		"--json", "labels",
