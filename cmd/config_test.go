@@ -153,6 +153,35 @@ func TestConfigVerify_UncommittedConfig_WarningCarriesGitReason(t *testing.T) {
 	}
 }
 
+// #1059: the --remote read goes through the same gitShowFile, so its failure
+// carries git's stderr reason too, not only "exit status 128".
+func TestConfigVerify_Remote_UnreadableOriginMain_CarriesGitReason(t *testing.T) {
+	dir := t.TempDir()
+	requireRealGit(t, dir)
+	configContent := []byte(`{"project":{"owner":"test","number":1},"repositories":["test/repo"]}`)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), configContent, 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init")
+	runGit(t, dir, "add", ".gh-pmu.json")
+	runGit(t, dir, "commit", "-m", "init")
+
+	cmd := NewRootCommand()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	cmd.SetArgs([]string{"config", "verify", "--remote", "--dir", dir})
+	_ = cmd.Execute()
+
+	output := buf.String()
+	if !containsStr(output, "Remote: could not read origin/main config:") {
+		t.Fatalf("expected the origin/main read warning, got: %s", output)
+	}
+	if !containsStr(output, "fatal:") {
+		t.Errorf("expected the remote warning to carry git's own reason from stderr, got: %s", output)
+	}
+}
+
 func TestConfigVerify_StrictMode_ErrorsOnDrift(t *testing.T) {
 	// ARRANGE: Config with strict integrity setting, drifted
 	dir := t.TempDir()

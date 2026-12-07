@@ -264,7 +264,7 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 	if opts.remote {
 		remoteContent, err := gitShowFile(configDir, configPathspec("origin/main", configName))
 		if err != nil {
-			fmt.Fprintf(out, "\nRemote: could not read origin/main config: %v\n", err)
+			fmt.Fprintf(out, "\nRemote: could not read origin/main config: %s\n", readFailureReason(err))
 		} else {
 			remoteResult, err := integrity.CompareContent(localContent, remoteContent)
 			if err == nil {
