@@ -3778,3 +3778,33 @@ func TestInit_ReinitWithNonCanonicalIDPFFramework_RunsIDPFBranchOnBothPaths(t *t
 		}
 	}
 }
+
+// On a re-init, an explicit --framework wins over the framework preserved from
+// the existing config on both init paths: a config carrying none, re-initialized
+// with --framework IDPF, runs the IDPF branch and is written as IDPF (#1066).
+func TestInit_ReinitWithExplicitFramework_FlagWinsOverPreservedFramework(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes", "--framework", "IDPF"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force", "--framework", "IDPF"},
+	}
+	body := `{"project":{"owner":"test","number":46},"repositories":["test/repo"],"framework":"none"}`
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+
+			run := runInitInDir(t, dir, body, args)
+			if run.err != nil {
+				t.Fatalf("init failed: %v\n%s", run.err, run.stderr)
+			}
+			assertIDPFReconcileRan(t, run.fake)
+
+			cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+			if err != nil {
+				t.Fatalf("Failed to load rewritten config: %v", err)
+			}
+			if cfg.Framework != "IDPF" {
+				t.Errorf("Expected the explicit --framework IDPF written over the preserved none, got %q", cfg.Framework)
+			}
+		})
+	}
+}

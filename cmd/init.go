@@ -168,8 +168,8 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 		return err
 	}
 
-	// Preserve existing framework on re-init
-	if existingFramework != "" {
+	// Preserve existing framework on re-init, unless --framework was given
+	if existingFramework != "" && !cmd.Flags().Changed("framework") {
 		framework = existingFramework
 	}
 
@@ -289,8 +289,8 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		return err
 	}
 
-	// Preserve existing framework on re-init
-	if target.Existing.Framework != "" {
+	// Preserve existing framework on re-init, unless --framework was given
+	if target.Existing.Framework != "" && !cmd.Flags().Changed("framework") {
 		framework = target.Existing.Framework
 	}
 
