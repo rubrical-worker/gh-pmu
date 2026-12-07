@@ -306,6 +306,18 @@ func TestRunFieldCreate_MatchingChecksum_FollowsTheWrite(t *testing.T) {
 	assertStoredChecksum(t, ".", currentConfigChecksum(t, "."), "field create over a matching checksum")
 }
 
+// With no stored checksum, field create does not create one: recording one
+// would vouch for content nobody verified, as the version stamp declines to (#1060).
+func TestRunFieldCreate_NoStoredChecksum_CreatesNone(t *testing.T) {
+	cmd, _, mock, cfg := newChecksumFieldCreate(t)
+
+	if err := runFieldCreateWithDeps(cmd, "PRD", &fieldCreateOptions{fieldType: "text", yes: true}, cfg, mock); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	assertNoChecksumFile(t, ".", "field create with no stored checksum")
+}
+
 func TestRunFieldCreate_FieldAlreadyExists(t *testing.T) {
 	cmd, _ := newTestFieldCmd()
 

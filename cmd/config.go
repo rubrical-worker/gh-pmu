@@ -660,7 +660,7 @@ func persistLoadedConfig(cfg *config.Config, configPath string, w io.Writer) (wr
 	if err := cfg.Save(configDir); err != nil {
 		return false, err
 	}
-	return true, syncChecksumAfterWrite(configDir, checksumState, true, "config verify's write", w)
+	return true, syncChecksumAfterWrite(configDir, checksumState, "config verify's write", w)
 }
 
 // criticalFieldChange represents a change to a critical config field.

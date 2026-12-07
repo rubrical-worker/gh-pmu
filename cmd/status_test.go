@@ -382,6 +382,22 @@ func TestRunStatusUpdate_MatchingChecksum_FollowsTheWrite(t *testing.T) {
 	assertStoredChecksum(t, dir, currentConfigChecksum(t, dir), "status --update over a matching checksum")
 }
 
+// With no stored checksum, status --update does not create one (#1060).
+func TestRunStatusUpdate_NoStoredChecksum_CreatesNone(t *testing.T) {
+	client := &mockStatusClient{fields: []api.ProjectField{{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: project7Status()}}}
+	cfg, dir := statusTestConfig(t)
+
+	cmd := newStatusCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := runStatusUpdateWithDeps(cmd, cfg, dir, client); err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out.String())
+	}
+
+	assertNoChecksumFile(t, dir, "status --update with no stored checksum")
+}
+
 func TestRunStatusUpdate_AddsMissingValues(t *testing.T) {
 	client := &mockStatusClient{fields: []api.ProjectField{{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: project11Status()}}}
 	cfg, dir := statusTestConfig(t)

@@ -146,7 +146,7 @@ func runStatusUpdateWithDeps(cmd *cobra.Command, cfg *config.Config, configDir s
 	if err := cfg.Save(configDir); err != nil {
 		return fmt.Errorf("status field updated but .gh-pmu.json could not be saved: %w", err)
 	}
-	if err := syncChecksumAfterWrite(configDir, checksumState, true, "status --update", cmd.ErrOrStderr()); err != nil {
+	if err := syncChecksumAfterWrite(configDir, checksumState, "status --update", cmd.ErrOrStderr()); err != nil {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
 	}
 	return nil

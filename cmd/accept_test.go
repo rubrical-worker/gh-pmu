@@ -83,7 +83,13 @@ func runAcceptInChecksummedDir(t *testing.T, stale bool) (string, string) {
 		t.Fatalf("Failed to write test config: %v", err)
 	}
 	stored := seedStoredChecksum(t, dir, stale)
+	runAcceptIn(t, dir)
+	return dir, stored
+}
 
+// runAcceptIn runs accept --yes on the config in dir.
+func runAcceptIn(t *testing.T, dir string) {
+	t.Helper()
 	cmd := NewRootCommand()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -92,7 +98,6 @@ func runAcceptInChecksummedDir(t *testing.T, stale bool) (string, string) {
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("Expected no error, got: %v\n%s", err, buf.String())
 	}
-	return dir, stored
 }
 
 // accept rewrites .gh-pmu.json; a stored checksum that already differed from
@@ -106,6 +111,23 @@ func TestAcceptCommand_PreExistingChecksumMismatch_LeavesStoredChecksum(t *testi
 func TestAcceptCommand_MatchingChecksum_FollowsTheWrite(t *testing.T) {
 	dir, _ := runAcceptInChecksummedDir(t, false)
 	assertStoredChecksum(t, dir, currentConfigChecksum(t, dir), "accept over a matching checksum")
+}
+
+// With no stored checksum, accept does not create one (#1060).
+func TestAcceptCommand_NoStoredChecksum_CreatesNone(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Config{
+		Project:      config.Project{Owner: "test-owner", Number: 1},
+		Repositories: []string{"test-owner/test-repo"},
+	}
+	data, _ := json.MarshalIndent(&cfg, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), data, 0644); err != nil {
+		t.Fatalf("Failed to write test config: %v", err)
+	}
+
+	runAcceptIn(t, dir)
+
+	assertNoChecksumFile(t, dir, "accept with no stored checksum")
 }
 
 func TestAcceptCommand_ShowsTermsText(t *testing.T) {

@@ -98,7 +98,7 @@ func runAccept(cmd *cobra.Command, opts *acceptOptions) error {
 	}
 
 	// Keep the stored checksum in step with the save, unless it already mismatched.
-	if err := syncChecksumAfterWrite(configDir, checksumState, true, "accept", cmd.ErrOrStderr()); err != nil {
+	if err := syncChecksumAfterWrite(configDir, checksumState, "accept", cmd.ErrOrStderr()); err != nil {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
 	}
 

@@ -137,6 +137,15 @@ func assertStoredChecksum(t *testing.T, dir, want, context string) {
 	}
 }
 
+// assertNoChecksumFile fails t if a checksum file exists in dir: a tool write
+// over a config with no stored checksum must not create one (#1060).
+func assertNoChecksumFile(t *testing.T, dir, context string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(dir, integrity.ChecksumFileName)); !os.IsNotExist(err) {
+		t.Errorf("%s: expected no %s to be created, stat err: %v", context, integrity.ChecksumFileName, err)
+	}
+}
+
 // The stored checksum follows the version stamp only when it matched the config
 // before the stamp. Recomputing it over content that already mismatched would
 // erase the mismatch (#1037).

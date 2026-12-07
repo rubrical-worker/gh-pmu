@@ -313,6 +313,9 @@ func TestResolveAndPersistView_UpdatesChecksumAfterWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A checksum that matched before the write follows it; with none stored,
+	// none is created (#1060).
+	seedStoredChecksum(t, dir, false)
 
 	// ACT
 	if err := resolveAndPersistView(cfg, path, &stubViewResolver{number: 2, found: true}, new(bytes.Buffer), false); err != nil {
@@ -350,6 +353,22 @@ func TestResolveAndPersistView_PreExistingChecksumMismatch_LeavesStoredChecksum(
 	}
 
 	assertStoredChecksum(t, dir, stored, "config verify write over a pre-existing mismatch")
+}
+
+// With no stored checksum, config verify's write path does not create one (#1060).
+func TestResolveAndPersistView_NoStoredChecksum_CreatesNone(t *testing.T) {
+	dir := t.TempDir()
+	path := writeViewTestConfig(t, dir, `{"project":{"owner":"o","number":11},"repositories":["o/r"]}`)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := resolveAndPersistView(cfg, path, &stubViewResolver{number: 2, found: true}, new(bytes.Buffer), false); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	assertNoChecksumFile(t, dir, "config verify write with no stored checksum")
 }
 
 func TestResolveAndPersistView_HandEditedValueIsAuthoritative(t *testing.T) {
@@ -996,6 +1015,8 @@ func TestConfigVerifyFix_AddsP3KeepingIDsAndWritesAliasBeforeComparison(t *testi
 	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}}
 	useFakeFixClient(t, fake)
 	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+	// A matching stored checksum, so the write keeps it in step (#1060).
+	seedStoredChecksum(t, dir, false)
 
 	stdout, stderr, err := runVerifyIn(t, dir, "--fix")
 	if err != nil {
@@ -1284,6 +1305,8 @@ func TestConfigVerifyFix_WriteFailuresFailLoud(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			useFakeFixClient(t, &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}})
 			dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+			// A matching stored checksum, so the write updates it (#1060).
+			seedStoredChecksum(t, dir, false)
 			prefix := "." + tc.failFile + ".tmp-"
 			restore := config.SetAtomicWriteFailpoint(func(tmpPath string) error {
 				if strings.HasPrefix(filepath.Base(tmpPath), prefix) {

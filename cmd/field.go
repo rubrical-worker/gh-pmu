@@ -200,7 +200,7 @@ func runFieldCreateWithDeps(cmd *cobra.Command, fieldName string, opts *fieldCre
 
 	// Keep the stored checksum in step with the save, unless it already
 	// mismatched (#1060).
-	if err := syncChecksumAfterWrite(configDir, checksumState, true, "field create", cmd.ErrOrStderr()); err != nil {
+	if err := syncChecksumAfterWrite(configDir, checksumState, "field create", cmd.ErrOrStderr()); err != nil {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
 	}
 
