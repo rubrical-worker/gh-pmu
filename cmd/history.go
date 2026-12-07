@@ -842,6 +842,16 @@ var newCommitCommentClient = func() (commitCommentFetcher, error) {
 // nobody commented on: a warning on warn and a step in failures. A client that
 // cannot be built is reported once, for every commit. Without a configured
 // repository there is nothing to ask.
+//
+// Every error is reported, with no exception for a commit the repository does
+// not have, which getCommitHistory returns for local work not yet pushed. The
+// endpoint (https://docs.github.com/en/rest/commits/comments#list-comments-for-a-commit)
+// answers such a SHA with HTTP 200 and the body [], not an error status:
+// observed against the live API on 2026-12-06 (#1065); that observation, not
+// the documentation page, is the source for it. So an unpushed commit reads as one
+// with no comments, and TestRunHistory_CommitTheRemoteDoesNotHaveReportsNoWarningOrFailure
+// pins that response. Were GitHub to start answering it with an error, that
+// error would become a warning and a partial failure here.
 func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer, failures *partialFailures) {
 	if owner == "" || repo == "" || len(commits) == 0 {
 		return

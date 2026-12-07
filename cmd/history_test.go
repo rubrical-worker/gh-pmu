@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -1711,6 +1712,48 @@ func TestRunHistory_SucceedsWhenCommentsLoad(t *testing.T) {
 	if *built != 1 || len(client.calls) != 2 {
 		t.Errorf("expected one REST client and, for one commit, its page of comments and the empty page that ends them; got %d clients and requests %v",
 			*built, client.calls)
+	}
+}
+
+// unknownCommitCommentClient answers every comments request the way GitHub
+// answers one for a commit the repository does not have: HTTP 200 with the
+// body `[]` (see loadCommitComments). It decodes that literal body, so the
+// test pins the response itself rather than a fake's empty slice.
+type unknownCommitCommentClient struct {
+	calls []string
+}
+
+func (c *unknownCommitCommentClient) Get(path string, response interface{}) error {
+	c.calls = append(c.calls, path)
+	return json.Unmarshal([]byte(`[]`), response)
+}
+
+func TestRunHistory_CommitTheRemoteDoesNotHaveReportsNoWarningOrFailure(t *testing.T) {
+	// The repository's only commit exists locally and was never pushed.
+	setupHistoryRepo(t)
+	client := &unknownCommitCommentClient{}
+	useCommentClient(t, client, nil)
+
+	oldErr := os.Stderr
+	r, w, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		t.Fatalf("failed to create stderr pipe: %v", pipeErr)
+	}
+	os.Stderr = w
+	err := runHistory(newHistoryCommand(), []string{"notes.txt"}, &historyOptions{limit: 50})
+	_ = w.Close()
+	os.Stderr = oldErr
+	var stderr bytes.Buffer
+	_, _ = io.Copy(&stderr, r)
+
+	if err != nil {
+		t.Errorf("expected no error, and no partial failure, for a commit the remote answers with 200 []; got %T: %v", err, err)
+	}
+	if strings.Contains(stderr.String(), "Warning:") {
+		t.Errorf("expected no warning for a commit the remote answers with 200 [], got: %q", stderr.String())
+	}
+	if len(client.calls) != 1 {
+		t.Errorf("expected one comments request for the unpushed commit, got %v", client.calls)
 	}
 }
 
