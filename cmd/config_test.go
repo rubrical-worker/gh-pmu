@@ -120,6 +120,39 @@ func TestConfigVerify_DriftedConfig_ReportsChanges(t *testing.T) {
 	}
 }
 
+// #1059: the startup integrity warning sends the user to `config verify` "for
+// full details" of a failed HEAD read, so config verify's own warning carries
+// at least that detail: git's reason from stderr, not only "exit status 128".
+func TestConfigVerify_UncommittedConfig_WarningCarriesGitReason(t *testing.T) {
+	dir := t.TempDir()
+	requireRealGit(t, dir)
+	runGit(t, dir, "init")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("x\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", "README.md")
+	runGit(t, dir, "commit", "-m", "init")
+	configContent := []byte(`{"project":{"owner":"test","number":1},"repositories":["test/repo"]}`)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), configContent, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := NewRootCommand()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	cmd.SetArgs([]string{"config", "verify", "--dir", dir})
+	_ = cmd.Execute()
+
+	output := buf.String()
+	if !containsStr(output, "Warning: could not read committed config:") {
+		t.Fatalf("expected the committed-config read warning, got: %s", output)
+	}
+	if !containsStr(output, "exists on disk, but not in 'HEAD'") {
+		t.Errorf("expected the warning to carry git's own reason from stderr, got: %s", output)
+	}
+}
+
 func TestConfigVerify_StrictMode_ErrorsOnDrift(t *testing.T) {
 	// ARRANGE: Config with strict integrity setting, drifted
 	dir := t.TempDir()

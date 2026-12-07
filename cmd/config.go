@@ -199,7 +199,9 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 	// monorepo subdirectory, not just at the repo root)
 	committedContent, err := gitShowFile(configDir, configPathspec("HEAD", configName))
 	if err != nil {
-		fmt.Fprintf(out, "Warning: could not read committed config: %v\n", err)
+		// git's reason is on stderr; the error alone says only "exit status 128"
+		// (#1059) — the same rendering the startup integrity warning uses.
+		fmt.Fprintf(out, "Warning: could not read committed config: %s\n", readFailureReason(err))
 		committedContent = nil
 	}
 
