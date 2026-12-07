@@ -187,15 +187,10 @@
     "expansionCap": 20,
     "resolveCap": 20
   },
-  "nonstopFixes": {
-    "attempts": 4,
-    "reviewCycles": 3
-  },
   "reviewAgents": 3,
   "tmpCleanup": true,
   "supplyChainRows": {
     "npmrc": true,
     "dependabot": true
-  },
-  "reviewCycles": 2
+  }
 }
