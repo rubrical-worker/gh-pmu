@@ -9,7 +9,6 @@ import (
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
-	"github.com/rubrical-works/gh-pmu/internal/integrity"
 	"github.com/spf13/cobra"
 )
 
@@ -142,10 +141,14 @@ func runStatusUpdateWithDeps(cmd *cobra.Command, cfg *config.Config, configDir s
 	}
 
 	refreshStatusConfig(cfg, field, current, plan)
+	// Read before the save, so a checksum that already mismatched is kept (#1060).
+	checksumState := preStampChecksumState(configDir)
 	if err := cfg.Save(configDir); err != nil {
 		return fmt.Errorf("status field updated but .gh-pmu.json could not be saved: %w", err)
 	}
-	_ = integrity.UpdateChecksumForConfig(filepath.Join(configDir, config.ConfigFileName))
+	if err := syncChecksumAfterWrite(configDir, checksumState, true, "status --update", cmd.ErrOrStderr()); err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
+	}
 	return nil
 }
 

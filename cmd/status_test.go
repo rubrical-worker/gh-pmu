@@ -347,6 +347,41 @@ func TestRunStatusUpdate_AppliesPlanAndReports(t *testing.T) {
 	}
 }
 
+// status --update rewrites .gh-pmu.json; a stored checksum that already
+// differed from the config before that write is left as it was (#1060).
+func TestRunStatusUpdate_PreExistingChecksumMismatch_LeavesStoredChecksum(t *testing.T) {
+	client := &mockStatusClient{fields: []api.ProjectField{{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: project7Status()}}}
+	cfg, dir := statusTestConfig(t)
+	stored := seedStoredChecksum(t, dir, true)
+
+	cmd := newStatusCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := runStatusUpdateWithDeps(cmd, cfg, dir, client); err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out.String())
+	}
+
+	assertStoredChecksum(t, dir, stored, "status --update over a pre-existing mismatch")
+}
+
+// A stored checksum that matched before status --update follows the rewrite.
+func TestRunStatusUpdate_MatchingChecksum_FollowsTheWrite(t *testing.T) {
+	client := &mockStatusClient{fields: []api.ProjectField{{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: project7Status()}}}
+	cfg, dir := statusTestConfig(t)
+	seedStoredChecksum(t, dir, false)
+
+	cmd := newStatusCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := runStatusUpdateWithDeps(cmd, cfg, dir, client); err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out.String())
+	}
+
+	assertStoredChecksum(t, dir, currentConfigChecksum(t, dir), "status --update over a matching checksum")
+}
+
 func TestRunStatusUpdate_AddsMissingValues(t *testing.T) {
 	client := &mockStatusClient{fields: []api.ProjectField{{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: project11Status()}}}
 	cfg, dir := statusTestConfig(t)
