@@ -289,7 +289,8 @@ func syncChecksumAfterWrite(dir string, before preStampChecksum, createIfAbsent 
 }
 
 // preStampChecksum is how the stored checksum stood against the config before
-// the version stamp rewrote it.
+// a tool write rewrote it: the version stamp, or any write that goes through
+// syncChecksumAfterWrite (#1060).
 type preStampChecksum int
 
 const (
