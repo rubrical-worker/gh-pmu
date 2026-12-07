@@ -456,7 +456,7 @@ func runConfigFix(cfg *config.Config, configPath string, client configFixClient,
 	}
 
 	if len(changes) > 0 {
-		written, err := persistLoadedConfig(cfg, configPath)
+		written, err := persistLoadedConfig(cfg, configPath, w)
 		if !written {
 			return nil, fmt.Errorf("config verify --fix: failed to write .gh-pmu.json: %w", err)
 		}
@@ -633,7 +633,7 @@ func resolveAndPersistView(cfg *config.Config, configPath string, resolver backl
 	}
 
 	cfg.Project.View = number
-	if written, err := persistLoadedConfig(cfg, configPath); err != nil {
+	if written, err := persistLoadedConfig(cfg, configPath, w); err != nil {
 		if !written {
 			return fmt.Errorf("failed to persist project.view: %w", err)
 		}
@@ -651,12 +651,16 @@ func resolveAndPersistView(cfg *config.Config, configPath string, resolver backl
 // saved; a non-nil err with written false is the save failing, with written
 // true the checksum update. A failed save leaves the checksum untouched:
 // recording a checksum for a file that was not written would describe a state
-// that does not exist on disk.
-func persistLoadedConfig(cfg *config.Config, configPath string) (written bool, err error) {
-	if err := cfg.Save(filepath.Dir(configPath)); err != nil {
+// that does not exist on disk. A checksum that already mismatched the config
+// before the save is left as it was, with a warning to w, so the write does
+// not hide the mismatch config verify reports (#1060).
+func persistLoadedConfig(cfg *config.Config, configPath string, w io.Writer) (written bool, err error) {
+	configDir := filepath.Dir(configPath)
+	checksumState := preStampChecksumState(configDir)
+	if err := cfg.Save(configDir); err != nil {
 		return false, err
 	}
-	return true, integrity.UpdateChecksumForConfig(configPath)
+	return true, syncChecksumAfterWrite(configDir, checksumState, true, "config verify's write", w)
 }
 
 // criticalFieldChange represents a change to a critical config field.

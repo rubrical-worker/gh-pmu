@@ -333,6 +333,25 @@ func TestResolveAndPersistView_UpdatesChecksumAfterWrite(t *testing.T) {
 	}
 }
 
+// config verify's write path (persistLoadedConfig, shared by --resolve-view and
+// --fix) keeps a stored checksum that already differed from the config before
+// the write, so the mismatch is still there for config verify to report (#1060).
+func TestResolveAndPersistView_PreExistingChecksumMismatch_LeavesStoredChecksum(t *testing.T) {
+	dir := t.TempDir()
+	path := writeViewTestConfig(t, dir, `{"project":{"owner":"o","number":11},"repositories":["o/r"]}`)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := seedStoredChecksum(t, dir, true)
+
+	if err := resolveAndPersistView(cfg, path, &stubViewResolver{number: 2, found: true}, new(bytes.Buffer), false); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	assertStoredChecksum(t, dir, stored, "config verify write over a pre-existing mismatch")
+}
+
 func TestResolveAndPersistView_HandEditedValueIsAuthoritative(t *testing.T) {
 	// A value already in the config is the user's, not ours. A plain run must
 	// neither call the API nor overwrite it.
