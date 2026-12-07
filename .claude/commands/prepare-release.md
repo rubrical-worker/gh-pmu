@@ -1,5 +1,5 @@
 ---
-version: "v0.127.0"
+version: "v0.128.0"
 description: Prepare a release by opening a PR, merging to main, and tagging, using the IDPF framework.
 argument-hint: "[version] [--skip-coverage] [--skip-review] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -354,21 +354,104 @@ gh pmu branch close "$BRANCH" --yes
 ### Step 4.4: Switch to Main
 
 ```bash
+under_link() {  # true when a parent directory of path $1 is a junction or symlink
+  d="$1"
+  while :; do
+    case "$d" in */*) d="${d%/*}" ;; *) return 1 ;; esac
+    [ -L "$d" ] && return 0
+  done
+}
+EARLIER=$(git stash list --format='%gd %gs' | while IFS= read -r l; do
+  case "$l" in *": prepare-release $VERSION") echo "${l%% *}"; break ;; esac
+done)
+[ -z "$EARLIER" ] \
+  || { echo "STOP: an earlier Step 4.4 run left $EARLIER (prepare-release $VERSION); restore it first (see Re-running after a STOP), then re-run this step" >&2; exit 1; }
+LINKED_CHANGED=0; STASH=()  # changed tracked paths not under a link; a linked one is never named
+git diff --quiet --no-renames HEAD; [ $? -le 1 ] \
+  || { echo "STOP: git diff HEAD failed; nothing stashed, main not moved" >&2; exit 1; }
+while IFS= read -r -d '' p; do
+  if under_link "$p"; then LINKED_CHANGED=1; else STASH+=(":(literal)$p"); fi
+done < <(git diff --name-only -z --no-renames HEAD)
+
 before=$(git stash list | wc -l)
-git stash push -m "prepare-release $VERSION"
+if [ "$LINKED_CHANGED" -eq 0 ]; then
+  git stash push -m "prepare-release $VERSION" \
+    || { echo "STOP: git stash push failed (exit $?); nothing moved" >&2; exit 1; }
+elif [ ${#STASH[@]} -gt 0 ]; then
+  git stash push -m "prepare-release $VERSION" -- "${STASH[@]}" \
+    || { echo "STOP: git stash push failed (exit $?); nothing moved" >&2; exit 1; }
+fi
 after=$(git stash list | wc -l)
 
-git checkout main
-git pull origin main
+git fetch origin main \
+  || { echo "STOP: git fetch origin main failed (exit $?); main not moved, stash left unpopped" >&2; exit 1; }
+MERGE_SHA=$(git rev-parse --verify -q 'FETCH_HEAD^{commit}') \
+  || { echo "STOP: cannot resolve the fetched origin/main; main not moved, stash left unpopped" >&2; exit 1; }
+git merge-base --is-ancestor main "$MERGE_SHA" \
+  || { echo "STOP: local main ($(git rev-parse --short main)) cannot fast-forward to origin/main ($MERGE_SHA); main not moved, stash left unpopped" >&2; exit 1; }
+git diff --quiet --no-renames HEAD "$MERGE_SHA"; [ $? -le 1 ] \
+  || { echo "STOP: git diff HEAD $MERGE_SHA failed; main not moved, stash left unpopped" >&2; exit 1; }
+LINKED=(); PLAIN=(); WRITES=()
+while IFS= read -r -d '' p; do
+  if under_link "$p"; then LINKED+=("$p"); else PLAIN+=("$p"); fi
+done < <(git diff --name-only -z --no-renames HEAD "$MERGE_SHA")
+for p in "${LINKED[@]}"; do git cat-file -e "$MERGE_SHA:$p" 2>/dev/null && WRITES+=("$p"); done
+if [ ${#WRITES[@]} -gt 0 ]; then
+  echo "STOP: moving to $MERGE_SHA would write through a junction or symlink: ${WRITES[*]}; main not moved, stash left unpopped" >&2; exit 1
+elif [ ${#LINKED[@]} -eq 0 ]; then
+  git checkout -q -B main "$MERGE_SHA" \
+    || { echo "STOP: git checkout to $MERGE_SHA failed; stash left unpopped" >&2; exit 1; }
+else
+  # The merge only deletes paths under a link: move main and the index, and
+  # update the working tree for every other changed path, never through the link.
+  # Like checkout -B, refuse to overwrite a local change or an untracked file first.
+  DIRTY=()
+  for p in "${PLAIN[@]}"; do
+    if git cat-file -e "HEAD:$p" 2>/dev/null; then
+      git --literal-pathspecs diff --quiet HEAD -- "$p" || DIRTY+=("$p")
+    elif [ -e "$p" ] || [ -L "$p" ]; then DIRTY+=("$p"); fi
+  done
+  if [ ${#DIRTY[@]} -gt 0 ]; then
+    echo "STOP: local changes or untracked files at paths the merge writes: ${DIRTY[*]}; move or commit them, main not moved, stash left unpopped" >&2; exit 1
+  fi
+  OLD_MAIN=$(git rev-parse main); OLD_REF=$(git symbolic-ref -q HEAD || git rev-parse HEAD)
+  if ! { git update-ref refs/heads/main "$MERGE_SHA" "$OLD_MAIN" && git symbolic-ref HEAD refs/heads/main && git reset -q "$MERGE_SHA"; }; then
+    # Undo whichever links of the chain ran; the working tree was never touched.
+    case "$OLD_REF" in refs/*) restore_head=(git symbolic-ref HEAD "$OLD_REF") ;; *) restore_head=(git update-ref --no-deref HEAD "$OLD_REF") ;; esac
+    if git update-ref refs/heads/main "$OLD_MAIN" && "${restore_head[@]}" && git reset -q; then
+      echo "STOP: moving main to $MERGE_SHA failed; rolled back main to $OLD_MAIN and HEAD to $OLD_REF, working tree untouched; stash left unpopped" >&2
+    else
+      echo "STOP: moving main to $MERGE_SHA failed and the rollback did not complete; run: git update-ref refs/heads/main $OLD_MAIN && ${restore_head[*]} && git reset -q — stash left unpopped" >&2
+    fi
+    exit 1
+  fi
+  for p in "${PLAIN[@]}"; do
+    if git cat-file -e "$MERGE_SHA:$p" 2>/dev/null; then git --literal-pathspecs checkout -q "$MERGE_SHA" -- "$p"; else rm -f -- "$p"; fi \
+      || { echo "STOP: main is at $MERGE_SHA but $p was not updated; see Re-running after a STOP; stash left unpopped" >&2; exit 1; }
+  done
+  echo "Left in place under a junction or symlink, now untracked: ${LINKED[*]}"
+fi
 
-if [ "$after" -gt "$before" ]; then git stash pop; fi
+[ "$(git rev-parse HEAD)" = "$MERGE_SHA" ] \
+  || { echo "STOP: HEAD is not the merge commit $MERGE_SHA after the move; stash left unpopped" >&2; exit 1; }
+if [ "$after" -gt "$before" ] && [ "$(git rev-parse HEAD)" = "$MERGE_SHA" ]; then git stash pop; fi
 ```
 
 **Note:** the stash holds uncommitted `settings.local.json` permission entries.
-**Pop only when something was stashed (#2602).** On a clean tree `git stash` saves nothing, then `git stash pop` exits **1** (`No stash entries found.`) immediately before an irreversible tag. The guard compares `git stash list` counts, not tree dirtiness: `git status --porcelain` can report changes `git stash push` declines to save. The stash count cannot disagree.
+**Pop only when something was stashed (#2602).** On a clean tree `git stash` saves nothing, then `git stash pop` exits **1** (`No stash entries found.`) before an irreversible tag. The guard compares `git stash list` counts, not tree dirtiness (`git status --porcelain` can show changes the stash declines to save).
+**`main` moves straight to the merge commit, or the step STOPs (#4302).** The fetched `origin/main` is `MERGE_SHA`; `main` moves only on a fast-forward to it, via `checkout -B` from the release branch (no `git pull`: an aborted pull left `main` stale and the pop ran onto it). Any failure prints `STOP` after git's error and exits, stash saved: follow **Re-running after a STOP**. The pop also requires HEAD = `MERGE_SHA`.
+**Re-running after a STOP (#4302).** A re-run would stash nothing and never pop the saved `prepare-release $VERSION` entry, so the step STOPs at start while it exists, naming it. Before re-running:
+1. `main is at $MERGE_SHA but <path> was not updated` → `git status`; `git restore` each modified or deleted path, delete each listed untracked file `MERGE_SHA` removed; never touch a path under a junction or symlink. `rolled back` → nothing to restore. `rollback did not complete` → first run the printed commands.
+2. `git stash pop <entry>` (the entry the STOP named).
+3. Fix the reported cause, re-run this step.
+**Nothing under a junction is deleted or rewritten (#4302).** In a hub project `.claude/scripts/shared` and siblings are junctions into the shared hub; git writing a tracked path under one writes the hub. `under_link` flags a path with any junction/symlink parent (`[ -L ]` sees both in Git Bash):
+- **Stash** never names a linked path, not even as an exclusion (git refuses a pathspec beyond a symlink, failing the stash on Linux/macOS): no linked path changed → stash everything; else stash only the changed non-linked paths (`:(literal)`), or nothing if none.
+- **No changed linked path** → `checkout -B`.
+- **Merge only deletes linked paths** → `main` and the index move via `update-ref`/`symbolic-ref`/`reset`; other changed paths are written, after a STOP on any local change or untracked file there (as `checkout -B` refuses). Linked paths stay, untracked, named.
+- **Merge would write a linked path** → STOP naming it before `main` moves; move it by hand (e.g. junction → plain directory), re-run.
 
 ### Step 4.4a: Merge-Commit CI Gate
-After Step 4.4's pull, `main` is at the commit Step 4.6 tags. First decide whether the PR runs already tested that commit's tree:
+After Step 4.4, `main` is at the commit Step 4.6 tags. First decide whether the PR runs already tested that commit's tree:
 ```bash
 MERGE_SHA=$(git rev-parse HEAD)
 PR_MERGE_SHA=$(gh pr view "$BRANCH" --json mergeCommit --jq '.mergeCommit.oid')

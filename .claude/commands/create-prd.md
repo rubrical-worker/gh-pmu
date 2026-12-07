@@ -1,5 +1,5 @@
 ---
-version: "v0.127.0"
+version: "v0.128.0"
 description: Transform a proposal into an Agile PRD using the IDPF framework.
 argument-hint: "<issue-number> | --extract [<directory>] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -77,7 +77,7 @@ Write proposal title, problem statement and proposed solution to `.tmp-charter-s
 | Proposed solution | "Solution:", "Approach:" | Ask if missing |
 | User stories | "As a...", "User can..." | Generate questions |
 | Acceptance criteria | "- [ ]", "Done when" | Generate questions |
-| Priority | "P0-P3", "High/Medium/Low" | Ask if missing |
+| Priority | A `p<N>` level on the board's priority scale (`node .claude/scripts/shared/lib/priority-scale.js` prints it), "High/Medium/Low" | Ask if missing |
 
 <!-- USER-EXTENSION-START: post-analysis -->
 <!-- USER-EXTENSION-END: post-analysis -->
@@ -169,9 +169,9 @@ node .claude/scripts/shared/lib/story-dependency-inference.js --prd $STORIES_FIL
 ### Phase 5: Priority Validation
 | Priority | Distribution |
 |----------|--------------|
-| P0 (Must) | <=40% |
-| P1 (Should) | 30-40% |
-| P2 (Could) | >=20% |
+| First level (Must) | <=40% |
+| Second level (Should) | 30-40% |
+| Every later level (Could) | >=20% |
 **Small PRD Exemption:** skip for <6 stories.
 
 <!-- USER-EXTENSION-START: pre-diagram -->
@@ -248,11 +248,11 @@ Create PRD at `PRD/{name}/PRD-{name}.md`. Load template `{frameworkPath}/Templat
 ### Phase 6.6: Create Test Plan Approval Issue
 **Assignee:** substitute `{assignee}` from the helper: `node .claude/scripts/shared/lib/gh-pmu-config.js --assignee <login>` when the user supplied a login, else `node .claude/scripts/shared/lib/gh-pmu-config.js --assignee` (bare flag, no value). NEVER run the helper with no arguments — it exits 1 with a usage message. Returns the login, or `@me` for the bare flag; reads no config file. NEVER hardcode a login or drop the flag (omitted `--assignee` silently creates an unassigned issue). Unresolvable login → `gh pmu` exits 1 and creates nothing; report the error, do NOT retry without the flag. Applies to both `gh pmu create` calls below.
 **Body via temp file, never inline `--body`.** Gate `no-aspirational-mechanism`'s text contains backticks; inside a double-quoted `--body` bash runs them as command substitution. `05-windows-shell.md` requires `-F` regardless.
-**Generate the approval body path first — once per invocation, before the body is composed.** A fixed path is shared by every session running this command here: a write landing between another's write and its `gh pmu create` files the second issue with the first one's body, unreported. The issue number cannot supply it — it does not exist until the body is written, which is why #1034's per-issue fix covers editing, not creation. Suffix from a shelled-out command, never invented — **`/bug`'s scheme (#2980)**:
+**Generate the approval body path first — once per invocation, before the body is composed.** A fixed path is shared by every session running this command in this working directory: one write landing between another's write and its `gh pmu create` files the second issue with the first one's body, and nothing reports it. The issue number cannot supply the uniqueness — it does not exist until after the body is written, which is why #1034's per-issue fix covers editing and not creation. Take the suffix from a shelled-out command, never invented — **the same scheme `/bug` uses (#2980)**:
 ```bash
 APPROVAL_FILE=".tmp-test-plan-approval-$(node -e "console.log(require('crypto').randomBytes(4).toString('hex'))").md"
 ```
-Use `$APPROVAL_FILE` at the Write tool target, `gh pmu create -F` and the `rm`. **Keep the `.tmp-` prefix** so the startup stale-scratch sweep still collects a file an interrupted run left.
+Use `$APPROVAL_FILE` at every site below — the Write tool target, `gh pmu create -F`, the `rm`. **Keep the `.tmp-` prefix**: it is what lets the startup stale-scratch sweep collect a file an interrupted run left behind.
 Write `$APPROVAL_FILE`:
 ```markdown
 ## Test Plan Review
@@ -340,29 +340,20 @@ node .claude/scripts/shared/assign-branch.js "{test_plan_issue} {prd_issue}"
 ```
 **No assignable branch → report and continue.** Detached HEAD, `main`, or no open branch tracker for the current branch: emit **no offer**, report why, proceed to Step 4. **Do NOT escalate into branch creation** — `assign-branch.js` answers `NO_BRANCH_FOUND` with suggestions and `/assign-branch` then offers `gh pmu branch start`, but `/create-prd` must not grow a branch-creation prompt as a side effect of creating a PRD. Delegation is conditional on a branch already existing.
 **Already assigned → suppress and report** the existing assignment in Step 5 output, making the step **idempotent**. Re-assignment to a different branch is `/assign-branch`'s.
-**Step 4: Commit generated artifacts** — atomic commit of PRD + proposal move after Steps 1-3 so a single commit captures durable state.
+**Step 4: Commit generated artifacts** — one atomic helper commit (#4311) after Steps 1-3. Name both sides of the Step 1 `git mv`: the old path carries the deletion.
 ```bash
-git add PRD/{name}/
-# Step 1 `git mv` staged the deletion; stage dest too in case source was untracked.
-[ -f Proposal/Implemented/{Name}.md ] && git add Proposal/Implemented/{Name}.md
-
-if git diff --cached --quiet; then
-  echo "Nothing to commit — PRD artifacts already tracked identically."
-  commit_sha=""
-else
-  git commit -m "Refs #$issue_num — generate PRD + Test Plan, move proposal to Implemented"
-  commit_sha="$(git rev-parse HEAD)"
-fi
+node .claude/scripts/shared/commit-artifacts.js --issue $issue_num --paths "PRD/{name}/" "Proposal/{Name}.md" "Proposal/Implemented/{Name}.md" --message "generate PRD + Test Plan, move proposal to Implemented"
 ```
+`commit_sha` = JSON `sha` (`null` when nothing committed).
 **Edge cases:**
 | Situation | Response |
 |-----------|----------|
-| No changes to commit | `git diff --cached --quiet` short-circuits; skip, continue — non-blocking |
-| Unrelated staged changes | Use explicit paths — never `git add .` |
-| Proposal already in `Implemented/` | Step 1 skipped `git mv`; commit covers only `PRD/{name}/` |
-| Diagrams (Mermaid) | Already under `PRD/{name}/Diagrams/` — the `.md` + `.html` pair — picked up by `git add PRD/{name}/` |
-| `git commit` fails | Surface error; on disk complete but uncommitted — do NOT roll back |
-**Message discipline:** `Refs #$issue_num` (not `Fixes`/`Closes`/`Resolves`) per `.claude/rules/02-github-workflow.md` — Step 2 already closed the proposal via `gh issue close`.
+| No changes to commit | Status `noop`; skip, continue — non-blocking |
+| Unrelated staged changes | Helper commits named paths only — they stay out, still staged |
+| Proposal already in `Implemented/` | `Proposal/{Name}.md` reported in `missing`; commit covers `PRD/{name}/` |
+| Diagrams (Mermaid) | `PRD/{name}/Diagrams/` (`.md` + `.html` pair) — covered by `PRD/{name}/` |
+| Status `failed` (hook rejection) or `refused` (closing keyword in the message) | Report its `error`; on disk, uncommitted — never roll back |
+**Message discipline:** helper writes `Refs #$issue_num — …`, refuses `Fixes`/`Closes`/`Resolves` (`.claude/rules/02-github-workflow.md`) — Step 2 already closed the proposal.
 
 **Step 5: Report completion**
 ```
@@ -399,19 +390,11 @@ Use skill output to generate PRD via Phase 6. Same diagram selection (5.5a) and 
 Augment Phase 6 output: confidence levels per story, extraction metadata section, evidence citations per feature.
 
 ### Step 6: Commit generated PRD
-Extract Mode has no proposal to move and no PRD tracker at commit time — commit scope is PRD directory only.
+No proposal to move, no PRD tracker yet — PRD directory only, `--no-issue`, message names the extraction source instead of `Refs #`:
 ```bash
-git add PRD/{name}/
-
-if git diff --cached --quiet; then
-  echo "Nothing to commit — PRD artifacts already tracked identically."
-  commit_sha=""
-else
-  # No tracker issue yet — reference extraction source path instead of `Refs #`.
-  git commit -m "Add extracted PRD: {name} (source: {extract_path})"
-  commit_sha="$(git rev-parse HEAD)"
-fi
+node .claude/scripts/shared/commit-artifacts.js --no-issue --paths "PRD/{name}/" --message "Add extracted PRD: {name} (source: {extract_path})"
 ```
+`commit_sha` = JSON `sha` (`null` on `noop`). `failed` or `refused` → report its `error`, continue — never roll back; PRD stays on disk uncommitted.
 **Why no `Refs #`:** Extract Mode runs without upstream proposal issue. PRD tracker (if manually created later) can be linked via follow-up commit. Commit unconditional (no flag to suppress) — `git reset HEAD~1` if user wants to regroup.
 
 ## Error Handling
@@ -427,7 +410,7 @@ fi
 
 ## Quality Checklist
 - [ ] All user stories have acceptance criteria
-- [ ] Requirements prioritized (P0-P2)
+- [ ] Requirements prioritized on the board's priority scale
 - [ ] Priority distribution valid (or <6 stories)
 - [ ] Every story has a confirmed `**Depends on:**` line; no cycle (Phase 4.7)
 - [ ] Technical Notes separated from stories

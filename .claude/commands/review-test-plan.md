@@ -1,5 +1,5 @@
 ---
-version: "v0.127.0"
+version: "v0.128.0"
 description: Review a test plan against its PRD, using the IDPF framework.
 argument-hint: "#issue [--mode ...] [--force] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -34,7 +34,7 @@ An active `USER-EXTENSION` block becomes a Phase 2 task. Track `in_progress` →
 node ./.claude/scripts/shared/review-preamble.js $ISSUE --no-redirect [--mode mode] [--force]
 ```
 Parse JSON. `ok: false` → `errors[0].message` → **STOP**. `earlyExit: true` → report review count → **STOP**.
-Extract: `context` (issue data, reviewNumber, `**Test Plan:**`/`**PRD:**` paths), `criteria`, `warnings`.
+Extract: `context` (issue data, reviewNumber, `**Test Plan:**`/`**PRD:**` paths), `criteria`, `warnings`. **`$N`** ← `context.issue.number`: build every `.tmp-` scratch name from `$N`, never `$ISSUE` — the argument may be `owner/repo#N` or an issue URL, whose `/`, `#` and `:` cannot go in a file name (#4309); the scripts still take `$ISSUE`. `$N` is the issue, not the review number `N`.
 Read both files. Either missing → **STOP**.
 
 <!-- USER-EXTENSION-START: pre-review -->
@@ -81,9 +81,9 @@ Load subjective from criteria file. Use `AskUserQuestion` with each `question`, 
 ### Step 3a: Branch Auto-Assignment (#2657)
 Trigger: issue carries a `test-plan` or `prd` label **and** has no branch assignment; `/create-prd` creates both unassigned, so until close the tracker does not know they exist and `/done --all` cannot discover an in-review test plan. **Reported, not prompted** (unlike `/create-prd` Step 3a): reviewing an issue is already working it on this branch, so no decision remains. Delegate, do not re-derive: `node .claude/scripts/shared/assign-branch.js "$ISSUE"`. **Ordering is load-bearing** — assign **here, before Step 4 finalize runs**, because `review-finalize.js` does its own read-modify-write to increment `**Reviews:** N`, so a write concurrent with or after it races that update, later write wins, loser vanishes with no error. **No open tracker for the current branch → report and continue** that the issue remains unassigned; **never create a branch from a review** — `/assign-branch` owns `gh pmu branch start`. **Already assigned → leave it**: an issue assigned to a different branch is **not moved**; report the existing assignment.
 ### Step 4: Finalize (Self-Contained)
-Write findings to `.tmp-$ISSUE-findings.json`, run:
+Write findings to `.tmp-$N-findings.json`, run:
 ```bash
-node ./.claude/scripts/shared/review-finalize.js $ISSUE -F .tmp-$ISSUE-findings.json
+node ./.claude/scripts/shared/review-finalize.js $ISSUE -F .tmp-$N-findings.json
 ```
 Finalize: body metadata (`**Reviews:** N` increment), structured comment, labels (`reviewed`/`pending`). Clean up temp file. **Read** `.claude/scripts/shared/lib/findings-schema.json` for contract structure, required fields, status values, recommendation values.
 **`type` MUST be `"test-plan"`** — not `"story"`, `"generic"`, omitted (#2594). Drives two behaviors:
@@ -92,7 +92,7 @@ Finalize: body metadata (`**Reviews:** N` increment), structured comment, labels
 ### Step 5: Approval Gate AC Check-Off (Conditional)
 **Only if "Ready for approval" or "Ready with minor gaps":**
 ```bash
-node .claude/scripts/shared/review-ac-checkoff.js --issue $ISSUE --findings .tmp-$ISSUE-findings.json --move-status in_review
+node .claude/scripts/shared/review-ac-checkoff.js --issue $ISSUE --findings .tmp-$N-findings.json --move-status in_review
 ```
 Script reads `type` from findings JSON. With `type: "test-plan"` it returns `skipped: true` and checks off **nothing** — the template's Approval Checklist is a fixed 6-item gate, not the review criteria (#2594). **The `--move-status in_review` transition still happens**; only check-off is suppressed.
 Report the skip, not a count: `"Approval gate: check-off skipped (#$ISSUE is a test plan; its Y approval gates are checked by the approver). Issue #$ISSUE moved to in_review. Run /done #$ISSUE to close the approval gate."` NEVER report `X/Y checked off` here — X is always 0.
@@ -110,15 +110,21 @@ Report the skip, not a count: `"Approval gate: check-off skipped (#$ISSUE is a t
 **Declining leaves both surfaces unwritten** and the issue otherwise unchanged, except `autoWritten` gates under `when-blocked`, which no prompt covered: no other checkbox written, no `## Approval Decisions` section, no label changes, no status move beyond Step 5's.
 **5 — Record the decisions.** On acceptance, or whenever `autoWritten` is non-empty, append `## Approval Decisions` to the **approval issue body** — every gate, its computed status, backing criteria verdicts, and the user's response **verbatim** — then `rm` the temp files. **In the body, not only a comment**: `/resolve-review` and `/done` parse the body, and a comment is not state they read. Verbatim because paraphrasing a risk acceptance is how an accepted risk becomes an approved gate. `AUTO_WRITTEN` (`autoWritten`, `[]` under `always`) is passed as `autoChecked`: each such gate records `auto-checked (testPlanGateConfirmation: when-blocked)` and that the setting, not a user, decided it — never a human answer.
 ```bash
-node -e "const g=require('./.claude/metadata/test-plan-approval-gates.json');const f=require('./.tmp-$ISSUE-findings.json');const {computeApprovalGates}=require('./.claude/scripts/shared/test-plan-approval-gates.js');console.log(JSON.stringify(computeApprovalGates(g,f),null,1))" > .tmp-$ISSUE-gates.json
-node -e "const c=require('./.claude/scripts/shared/lib/framework-config.js').resolveTestPlanGateConfirmation();const {autoWritableGateIds}=require('./.claude/scripts/shared/review-ac-checkoff.js');const r=require('./.tmp-$ISSUE-gates.json');console.log(JSON.stringify({...c,autoWritten:autoWritableGateIds(r,c.mode)}))"
-node -e "const {applyApprovalGateCheckOff}=require('./.claude/scripts/shared/review-ac-checkoff.js');const g=require('./.claude/metadata/test-plan-approval-gates.json');const r=require('./.tmp-$ISSUE-gates.json');console.log(JSON.stringify(applyApprovalGateCheckOff({issue:$ISSUE,planPath:'$PLAN_PATH',gateMap:g,rollup:r,only:DECIDED,riskAccepted:ACCEPTED})))"
-node -e "const {renderApprovalDecisions}=require('./.claude/scripts/shared/review-ac-checkoff.js');const g=require('./.claude/metadata/test-plan-approval-gates.json');const r=require('./.tmp-$ISSUE-gates.json');console.log(renderApprovalDecisions(g,r,RESPONSES,{autoChecked:AUTO_WRITTEN}))" >> .tmp-$ISSUE-decisions.md
+node -e "const g=require('./.claude/metadata/test-plan-approval-gates.json');const f=require('./.tmp-$N-findings.json');const {computeApprovalGates}=require('./.claude/scripts/shared/test-plan-approval-gates.js');console.log(JSON.stringify(computeApprovalGates(g,f),null,1))" > .tmp-$N-gates.json
+node -e "const c=require('./.claude/scripts/shared/lib/framework-config.js').resolveTestPlanGateConfirmation();const {autoWritableGateIds}=require('./.claude/scripts/shared/review-ac-checkoff.js');const r=require('./.tmp-$N-gates.json');console.log(JSON.stringify({...c,autoWritten:autoWritableGateIds(r,c.mode)}))"
+node -e "const {applyApprovalGateCheckOff}=require('./.claude/scripts/shared/review-ac-checkoff.js');const g=require('./.claude/metadata/test-plan-approval-gates.json');const r=require('./.tmp-$N-gates.json');console.log(JSON.stringify(applyApprovalGateCheckOff({issue:$ISSUE,planPath:'$PLAN_PATH',gateMap:g,rollup:r,only:DECIDED,riskAccepted:ACCEPTED})))"
+node -e "const {renderApprovalDecisions}=require('./.claude/scripts/shared/review-ac-checkoff.js');const g=require('./.claude/metadata/test-plan-approval-gates.json');const r=require('./.tmp-$N-gates.json');console.log(renderApprovalDecisions(g,r,RESPONSES,{autoChecked:AUTO_WRITTEN}))" >> .tmp-$N-decisions.md
 ```
 **The approval issue is NEVER auto-closed by this phase.** Closure remains with `/done`. Step 5's `--move-status in_review` transition is preserved exactly.
 <!-- USER-EXTENSION-START: post-review -->
 <!-- USER-EXTENSION-END: post-review -->
 
+### Step 5b: Commit the Test Plan Document (#4311)
+Commit what this review wrote to the test plan document: Step 3's `**Reviews:** N` and Review Log row, Step 5a's `## Approval Checklist` boxes when written, and any `post-review` extension edit. `$PLAN_PATH` = test plan file path from the Step 1 preamble context; `N` = review number:
+```bash
+node .claude/scripts/shared/commit-artifacts.js --issue $ISSUE --paths "$PLAN_PATH" --message "test plan review #N logged"
+```
+The helper stages the named path only and commits as `Refs #$ISSUE — …` (the test-plan approval issue); it never writes a closing keyword. JSON `status`: `committed` → report the `sha` in the closing report; `noop` → nothing changed, continue; `failed` or `refused` → report its `error` and continue — never roll back the document write; the review stands on disk uncommitted.
 ### Step 6: Closing Notification and Cleanup
 Two parts in order; the prune is **part of** this step, not a trailing step a reader can stop before. **(1)** Output `closingNotification` from finalize output. **(2) Prune the task list** (unconditional — every path, including redirect and early-exit paths where Phase 1 created a preamble task and Phase 2 never ran): `TaskList` to enumerate, then `TaskUpdate status=deleted` for every task owned by this `/review-test-plan` invocation (Phase 1 preamble, Phase 2 step tasks, `USER-EXTENSION` tasks). Do **not** delete tasks created outside this invocation (user TODOs).
 ---

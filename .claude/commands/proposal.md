@@ -1,5 +1,5 @@
 ---
-version: "v0.127.0"
+version: "v0.128.0"
 description: Create a proposal document and tracking issue, using the IDPF framework.
 argument-hint: "<title> [--prior-art] [--update [changes]] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -255,18 +255,15 @@ rm $PROPOSAL_BODY_FILE
 Set the document's field to `**Tracking Issue:** #[issue-number]`. With `--target` the number is the companion's: write it into `<target-path>/Proposal/[Name].md`, or into the printed document when no `--target-path`.
 ### Step 6a: Commit Proposal
 **Skipped with `--target`** — nothing was written here; the user commits the companion's copy (Step 4).
-Commit the created/updated document so proposals are version-controlled immediately.
-**Guard:** Only commit if changes exist:
+Commit the created/updated document through the shared helper (#4311) so proposals are version-controlled immediately. New proposal:
 ```bash
-git diff --name-only -- "Proposal/"
-git diff --cached --name-only -- "Proposal/"
+node .claude/scripts/shared/commit-artifacts.js --issue $ISSUE_NUM --paths "Proposal/[Name].md" --message "docs: add proposal — [Title]"
 ```
-If no changes, skip silently. **Changes exist:**
+Modification of an existing proposal:
 ```bash
-git add "Proposal/[Name].md"
+node .claude/scripts/shared/commit-artifacts.js --issue $ISSUE_NUM --paths "Proposal/[Name].md" --message "docs: update proposal — [Title]"
 ```
-Message: `docs: add proposal — [Title] (Refs #$ISSUE_NUM)`; for modifications `docs: update proposal — [Title] (Refs #$ISSUE_NUM)`.
-**Note:** `Refs #` (not `Fixes #`) per workflow rules — the proposal issue stays open.
+The helper stages the named path only and commits as `Refs #$ISSUE_NUM — …`; it refuses `Fixes`/`Closes`/`Resolves` — the proposal issue stays open. JSON `status`: `committed` → continue; `noop` → no changes to the proposal file, skip silently; `failed` or `refused` → report its `error` and continue — never roll back the document write, the proposal stays on disk uncommitted.
 ### Step 7: Cleanup, Report, and STOP
 Three parts, in order. The prune is **part of** this step, and this step is **numbered** — `One task per numbered step` covers it, so an unpruned list surfaces as an unfinished task. The halt is part (3) and nowhere earlier: in the title it stopped readers before the prune (#2641).
 **(1) Prune the task list** (unconditional — every path, including early exits where Phase 1 created tasks and later phases never ran):

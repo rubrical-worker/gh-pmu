@@ -1,5 +1,5 @@
 ---
-version: "v0.127.0"
+version: "v0.128.0"
 description: Review a proposal with tracked history, using the IDPF framework.
 argument-hint: "#issue [--with ...] [--mode ...] [--force] [--prior-art] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -40,7 +40,7 @@ Reviews a proposal document linked from a GitHub issue. Delegates setup to `revi
 ```bash
 node ./.claude/scripts/shared/review-preamble.js $ISSUE --no-redirect [--with extensions] [--mode mode] [--force]
 ```
-Parse JSON. `ok: false` → report `errors[0].message`, **STOP**. `earlyExit: true` → report review count, **STOP**. Extract `context` (issue, reviewNumber, `**File:**` path), `criteria`, `extensions`, `warnings`. Read proposal; not found → **STOP**.
+Parse JSON. `ok: false` → report `errors[0].message`, **STOP**. `earlyExit: true` → report review count, **STOP**. Extract `context` (issue, reviewNumber, `**File:**` path), `criteria`, `extensions`, `warnings`. **`$N`** ← `context.issue.number`: build every `.tmp-` scratch name from `$N`, never `$ISSUE` — the argument may be `owner/repo#N` or an issue URL, whose `/`, `#` and `:` cannot go in a file name (#4309); the scripts still take `$ISSUE`. `$N` is the issue, not the review number `N`. Read proposal; not found → **STOP**.
 **Extension Loading:** preamble loads from `.claude/metadata/review-extensions.json`. Unknown IDs → warnings. Missing/malformed → fall back to standard review only.
 
 <!-- USER-EXTENSION-START: pre-review -->
@@ -99,10 +99,10 @@ Extension findings can **escalate** but cannot downgrade.
 Append only. **Never edit or delete existing rows.**
 
 ### Step 4: Finalize (Self-Contained)
-Write structured findings to `.tmp-$ISSUE-findings.json`, then run finalize directly (not delegated to calling orchestrator — restores issue-side behavior lost in #1810). **Read** `.claude/scripts/shared/lib/findings-schema.json` for the contract.
+Write structured findings to `.tmp-$N-findings.json`, then run finalize directly (not delegated to calling orchestrator — restores issue-side behavior lost in #1810). **Read** `.claude/scripts/shared/lib/findings-schema.json` for the contract.
 **`type` MUST be `"proposal"`** — `review-finalize.js` derives the header verb from it. Any other value emits `## Issue Review #N`, which `/resolve-review` cannot reconcile with a proposal: it reports `NO_REVIEW` against a review that exists.
 ```bash
-node ./.claude/scripts/shared/review-finalize.js $ISSUE -F .tmp-$ISSUE-findings.json
+node ./.claude/scripts/shared/review-finalize.js $ISSUE -F .tmp-$N-findings.json
 ```
 Finalize handles body `**Reviews:** N` increment, review comment, and `reviewed`/`pending` per `determineLabel()` (anything not starting with `Ready` → `pending`). Clean up the temp file **after**, not before.
 This is also what makes `--force` operative: the preamble early-exits on `reviewed`, so until this step applied one, `hasReviewedLabel` was permanently false and repeat reviews succeeded silently.
@@ -112,6 +112,12 @@ For non-`--with` runs, append the preamble's `criteria.availableTip` **verbatim*
 <!-- USER-EXTENSION-START: post-review -->
 <!-- USER-EXTENSION-END: post-review -->
 
+### Step 4a: Commit the Proposal Document (#4311)
+Commit what this review wrote to the proposal: the Step 3 `**Reviews:** N` and Review Log row, the Step 2a `**Prior Art:**` section when written, plus any `post-review` extension edit. `N` = review number:
+```bash
+node .claude/scripts/shared/commit-artifacts.js --issue $ISSUE --paths "Proposal/[Name].md" --message "proposal review #N logged"
+```
+Helper stages the named path only, commits as `Refs #$ISSUE — …`, never a closing keyword. JSON `status`: `committed` → report `sha` in the closing report; `noop` → continue; `failed` or `refused` → report its `error`, continue — never roll back the document write; the review stands on disk uncommitted.
 ### Step 5: Closing Notification and Cleanup
 Two parts in order; the prune is **part of** this step, not a trailing step a reader can stop before. **(1)** Output `closingNotification` from the Step 4 finalize run — performed by this spec, not read from a caller. **(2) Prune the task list** (unconditional — every path, including redirect and early-exit paths where Phase 1 created a preamble task and Phase 2 never ran): `TaskList` to enumerate, then `TaskUpdate status=deleted` for every task owned by this `/review-proposal` invocation (Phase 1 preamble, Phase 2 step tasks, `USER-EXTENSION` tasks). Do **not** delete tasks created outside this invocation (user TODOs).
 

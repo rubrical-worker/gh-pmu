@@ -1,5 +1,5 @@
 ---
-version: "v0.127.0"
+version: "v0.128.0"
 description: Create an enhancement issue from the IDPF framework's standard template.
 argument-hint: "<title> [--prior-art] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -109,7 +109,7 @@ Write one entry to `$ENHANCEMENT_ENTRY_FILE`:
 {
   "type": "enhancement",
   "title": "{title}",
-  "priority": "p2",
+  "priority": "{priority}",
   "assignee": "{login — only when --assignee was given}",
   "gatesApplied": ["verificationGate", "phaseFeasibility"],
   "fields": {
@@ -122,7 +122,7 @@ Write one entry to `$ENHANCEMENT_ENTRY_FILE`:
 ```
 The script renders the standard enhancement template — Description, Motivation, Proposed Solution, Scope, Acceptance Criteria — filling omitted fields with "To be documented". Populate from the user's description; omit a field only without enough input.
 **Sweep ran (Step 2b):** set `fields.priorArt` to the `**Prior Art:**` line built from `bodyFormat` strings; the script places it after `**Description:**`. No sweep → omit it, so absence still reads as "no sweep ran".
-`priority` is `p2`, the enhancement default set by this command. The script refuses an entry without one rather than defaulting: priority is decided by the caller, never in the script.
+`{priority}` is the enhancement default: the rubric's `settings.enhancementDefault` (`.claude/metadata/priority-rubric.json`), printed as `enhancementDefault` by `node .claude/scripts/shared/lib/priority-scale.js` after checking it is on the board's priority scale. The script refuses an entry without one rather than defaulting: priority is decided by the caller, never in the script.
 `gatesApplied` names only gates Step 2a actually applied — leave out any it did not reach, so `gatesNotApplied` reports it instead of hiding it.
 Create:
 ```bash
@@ -156,7 +156,7 @@ rm $ENHANCEMENT_BODY_FILE $ENHANCEMENT_ENTRY_FILE
 ```
 **Why not `gh pmu create -R` (#2775).** gh-pmu takes the *repository* from `-R` but the *project* from the **local** `.gh-pmu.json`, with no override — so the issue lands on **this** repo's board (px-manager#1155, 2026-09-04).
 The helper uses the **bare `gh issue create`** form, then adds the issue to the *companion's* board — the one case the bare form is correct, since the **local** board must not be reached. Membership is redirected, not abandoned.
-`PRIORITY` is `p2`, resolved against the **companion board's own** options, not this repo's `.gh-pmu.json`: no matching option → reported under `fields.unset`, filed without a priority rather than on a guess. `assignee` from `node .claude/scripts/shared/lib/gh-pmu-config.js --assignee <login>` when given, else `node .claude/scripts/shared/lib/gh-pmu-config.js --assignee` (bare flag → `@me`); NEVER run the helper with no arguments.
+`PRIORITY` is the same enhancement default, resolved against the **companion board's own** options, not this repo's `.gh-pmu.json`: no matching option → reported under `fields.unset`, filed without a priority rather than on a guess. `assignee` from `node .claude/scripts/shared/lib/gh-pmu-config.js --assignee <login>` when given, else `node .claude/scripts/shared/lib/gh-pmu-config.js --assignee` (bare flag → `@me`); NEVER run the helper with no arguments.
 **Report the envelope; re-derive none of it.** `{ok, issue:{number,url}, board:{added, owner, number, fields:{set,unset}}, errors}`.
 | Envelope | Report |
 |---|---|
