@@ -122,9 +122,10 @@ type ReopenIssueInput struct {
 //
 // Checked: the vendored schema (testdata/graphql/schema.docs.graphql, input
 // UpdateIssueInput) declares `body: String` and `title: String`, both nullable,
-// so "" is a valid value distinct from an omitted member. Not verified in this
-// change: that the server clears the body on "" was not observed (no live
-// mutation was made); that is left to an e2e check.
+// so "" is a valid value distinct from an omitted member. That the server
+// clears the body on "" (rather than ignoring or rejecting it) is checked live
+// by TestUpdateIssueBody_Integration_EmptyBodyClearsIt in
+// cmd/clear_field_integration_test.go (#1058).
 type UpdateIssueInput struct {
 	ID    graphql.ID      `json:"id"`
 	Body  *graphql.String `json:"body,omitempty"`
@@ -1922,9 +1923,9 @@ func (c *Client) UpdateLabel(owner, repo, labelName, newName, newColor, newDescr
 //
 // Checked: the vendored schema (testdata/graphql/schema.docs.graphql, input
 // UpdateLabelInput) declares `description: String`, nullable, so "" is a valid
-// value distinct from an omitted member. Not verified in this change: that the
-// server clears the description on "" was not observed (no live mutation was
-// made); that is left to an e2e check.
+// value distinct from an omitted member. That the server clears the
+// description on "" (rather than ignoring or rejecting it) is checked live by
+// TestLabelUpdate_EmptyDescriptionClearsIt in test/e2e/label_test.go (#1058).
 type UpdateLabelInput struct {
 	ID          graphql.ID     `json:"id"`
 	Name        graphql.String `json:"name,omitempty"`
