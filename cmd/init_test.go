@@ -3808,3 +3808,36 @@ func TestInit_ReinitWithExplicitFramework_FlagWinsOverPreservedFramework(t *test
 		})
 	}
 }
+
+// On a re-init with no --framework, a framework preserved from the existing
+// config that is outside the accepted set and not IDPF-prefixed (a typo such as
+// ipdf) is rejected on both init paths before any API call. The refusal names
+// the value, and the config is left untouched (#1066).
+func TestInit_ReinitWithUnknownPreservedFramework_RejectedBeforeAnyAPICall(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force"},
+	}
+	for name, args := range paths {
+		for _, framework := range []string{"ipdf", "scrum"} {
+			t.Run(name+"/"+framework, func(t *testing.T) {
+				dir := t.TempDir()
+				body := `{"project":{"owner":"test","number":46},"repositories":["test/repo"],"framework":"` + framework + `"}`
+
+				run := runInitInDir(t, dir, body, args)
+				if run.err == nil {
+					t.Fatalf("Expected re-init over framework %q to be rejected", framework)
+				}
+				if !strings.Contains(run.stderr, fmt.Sprintf("%q", framework)) {
+					t.Errorf("Expected the refusal to name the value %q, got: %s", framework, run.stderr)
+				}
+				if run.clientCalls != 0 {
+					t.Errorf("Expected no client built before the refusal, got %d", run.clientCalls)
+				}
+				if after, err := os.ReadFile(filepath.Join(dir, ".gh-pmu.json")); err != nil || string(after) != body {
+					t.Errorf("Expected the existing config untouched, got %q (err %v)", after, err)
+				}
+			})
+		}
+	}
+}

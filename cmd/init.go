@@ -170,6 +170,9 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 
 	// Preserve existing framework on re-init, unless --framework was given
 	if existingFramework != "" && !cmd.Flags().Changed("framework") {
+		if err := checkPreservedInitFramework(existingFramework, target.ExistingPath); err != nil {
+			return err
+		}
 		framework = existingFramework
 	}
 
@@ -291,6 +294,9 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 
 	// Preserve existing framework on re-init, unless --framework was given
 	if target.Existing.Framework != "" && !cmd.Flags().Changed("framework") {
+		if err := checkPreservedInitFramework(target.Existing.Framework, target.ExistingPath); err != nil {
+			return err
+		}
 		framework = target.Existing.Framework
 	}
 
@@ -412,8 +418,8 @@ var initFrameworks = []string{"IDPF", "none"}
 // default, IDPF. Anything else is an error, an IDPF-prefixed value such as
 // IDPF-Agile included: config.IsIDPFFramework would read such a value as IDPF,
 // but init only ever writes the spellings it documents (#1033). A framework
-// preserved from an existing config on re-init does not pass through here and
-// is written back as found.
+// preserved from an existing config on re-init does not pass through here: it
+// is checked by checkPreservedInitFramework and written back as found.
 func normalizeInitFramework(value string) (string, error) {
 	if value == "" {
 		return initFrameworks[0], nil
@@ -424,6 +430,20 @@ func normalizeInitFramework(value string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("invalid --framework value %q: must be %s", value, strings.Join(initFrameworks, " or "))
+}
+
+// checkPreservedInitFramework vets the framework a re-init without --framework
+// carries over from the existing config at configPath. A value in the accepted
+// set (any case) or an IDPF-prefixed one, which config.IsIDPFFramework reads as
+// IDPF, is kept as found. Anything else, such as the typo ipdf, would skip the
+// IDPF branch on every re-init, so it is an error naming the value, raised
+// before any API call (#1066).
+func checkPreservedInitFramework(value, configPath string) error {
+	if _, err := normalizeInitFramework(value); err == nil || config.IsIDPFFramework(value) {
+		return nil
+	}
+	return fmt.Errorf("invalid framework %q in existing config %s: must be %s (or IDPF-prefixed); rerun with --framework to replace it",
+		value, configPath, strings.Join(initFrameworks, " or "))
 }
 
 // existingConfigRaw is used for JSON unmarshaling to get framework + project number
