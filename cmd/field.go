@@ -8,7 +8,6 @@ import (
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
-	"github.com/rubrical-works/gh-pmu/internal/integrity"
 	"github.com/spf13/cobra"
 )
 
@@ -188,14 +187,22 @@ func runFieldCreateWithDeps(cmd *cobra.Command, fieldName string, opts *fieldCre
 		return created(err)
 	}
 
+	// Read before the save: afterwards a mismatch that was already there cannot
+	// be told from the one the save causes (#1060).
+	configDir := filepath.Dir(configPath)
+	checksumState := preStampChecksumState(configDir)
+
 	cfg.AddFieldMetadata(configFieldMetadata(*createdField, createdField.Options))
-	if err := cfg.Save(filepath.Dir(configPath)); err != nil {
+	if err := cfg.Save(configDir); err != nil {
 		fmt.Fprintf(cmd.OutOrStdout(), "⚠ Created field but failed to update config: %v\n", err)
 		return created(err)
 	}
 
-	// Update checksum after saving config
-	_ = integrity.UpdateChecksumForConfig(configPath)
+	// Keep the stored checksum in step with the save, unless it already
+	// mismatched (#1060).
+	if err := syncChecksumAfterWrite(configDir, checksumState, true, "field create", cmd.ErrOrStderr()); err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
+	}
 
 	fmt.Fprintf(cmd.OutOrStdout(), "✓ Updated .gh-pmu.json metadata\n")
 

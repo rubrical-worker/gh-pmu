@@ -90,6 +90,53 @@ func seedMismatchedChecksum(t *testing.T, dir string) (string, string) {
 	return path, stored
 }
 
+// seedStoredChecksum stores the checksum of the .gh-pmu.json already in dir
+// and returns it. With stale set it then appends a newline to the config, so
+// the stored checksum no longer matches the file a tool write starts from.
+func seedStoredChecksum(t *testing.T, dir string, stale bool) string {
+	t.Helper()
+	path := filepath.Join(dir, config.ConfigFileName)
+	if err := integrity.UpdateChecksumForConfig(path); err != nil {
+		t.Fatalf("Failed to seed checksum: %v", err)
+	}
+	stored, err := integrity.LoadChecksum(dir)
+	if err != nil {
+		t.Fatalf("Failed to load seeded checksum: %v", err)
+	}
+	if stale {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("Failed to read config: %v", err)
+		}
+		if err := os.WriteFile(path, append(data, '\n'), 0600); err != nil {
+			t.Fatalf("Failed to edit config: %v", err)
+		}
+	}
+	return stored
+}
+
+// currentConfigChecksum is the checksum of the .gh-pmu.json in dir as it is now.
+func currentConfigChecksum(t *testing.T, dir string) string {
+	t.Helper()
+	sum, err := integrity.ComputeChecksum(filepath.Join(dir, config.ConfigFileName))
+	if err != nil {
+		t.Fatalf("Failed to compute config checksum: %v", err)
+	}
+	return sum
+}
+
+// assertStoredChecksum fails t unless the checksum stored in dir is want.
+func assertStoredChecksum(t *testing.T, dir, want, context string) {
+	t.Helper()
+	got, err := integrity.LoadChecksum(dir)
+	if err != nil {
+		t.Fatalf("Failed to load stored checksum: %v", err)
+	}
+	if got != want {
+		t.Errorf("%s: stored checksum is %q, want %q", context, got, want)
+	}
+}
+
 // The stored checksum follows the version stamp only when it matched the config
 // before the stamp. Recomputing it over content that already mismatched would
 // erase the mismatch (#1037).

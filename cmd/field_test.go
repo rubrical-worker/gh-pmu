@@ -265,6 +265,47 @@ func TestRunFieldCreate_ConfigUpdateFailureIsPartialSuccess(t *testing.T) {
 	}
 }
 
+// newChecksumFieldCreate returns a field create run's dependencies, with the
+// config written to a temp directory that is the working directory.
+func newChecksumFieldCreate(t *testing.T) (*cobra.Command, *bytes.Buffer, *mockFieldClient, *config.Config) {
+	t.Helper()
+	cmd, buf := newTestFieldCmd()
+	mock := &mockFieldClient{
+		project:      &api.Project{ID: "PVT_test", Title: "Test Project"},
+		createdField: &api.ProjectField{ID: "PVTF_new", Name: "PRD", DataType: "TEXT"},
+	}
+	cfg := &config.Config{Project: config.Project{Owner: "test-owner", Number: 1}, Repositories: []string{"test-owner/test-repo"}}
+	t.Cleanup(setupFieldTestDir(t, cfg))
+	return cmd, buf, mock, cfg
+}
+
+// field create rewrites .gh-pmu.json; a stored checksum that already differed
+// from the config before that write is left as it was, as the version stamp
+// leaves it (#1037), so config verify still reports the mismatch (#1060).
+func TestRunFieldCreate_PreExistingChecksumMismatch_LeavesStoredChecksum(t *testing.T) {
+	cmd, _, mock, cfg := newChecksumFieldCreate(t)
+	stored := seedStoredChecksum(t, ".", true)
+
+	if err := runFieldCreateWithDeps(cmd, "PRD", &fieldCreateOptions{fieldType: "text", yes: true}, cfg, mock); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	assertStoredChecksum(t, ".", stored, "field create over a pre-existing mismatch")
+}
+
+// A stored checksum that matched before field create follows the rewrite, so
+// the tool's own write does not open a mismatch.
+func TestRunFieldCreate_MatchingChecksum_FollowsTheWrite(t *testing.T) {
+	cmd, _, mock, cfg := newChecksumFieldCreate(t)
+	seedStoredChecksum(t, ".", false)
+
+	if err := runFieldCreateWithDeps(cmd, "PRD", &fieldCreateOptions{fieldType: "text", yes: true}, cfg, mock); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	assertStoredChecksum(t, ".", currentConfigChecksum(t, "."), "field create over a matching checksum")
+}
+
 func TestRunFieldCreate_FieldAlreadyExists(t *testing.T) {
 	cmd, _ := newTestFieldCmd()
 

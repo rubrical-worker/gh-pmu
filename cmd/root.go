@@ -254,16 +254,38 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 	// checksum that did not match the config before the stamp is left as it
 	// was: recomputing it would vouch for content nobody verified and hide the
 	// mismatch from config verify (#1037).
-	switch checksumState {
+	if err := syncChecksumAfterWrite(dir, checksumState, false, "the version refresh", w); err != nil {
+		fmt.Fprintf(w, "Warning: could not update checksum: %v\n", err)
+	}
+}
+
+// syncChecksumAfterWrite keeps the stored checksum in step with a config the
+// tool has just rewritten in dir, given how that checksum stood before the
+// write (preStampChecksumState, read before it). Every tool write goes through
+// it, so none erases a mismatch another one preserves (#1060):
+//
+//   - matched: recomputed over the new content;
+//   - mismatched or unknown: left as it was, with a warning naming action (the
+//     write, e.g. "field create"), because recomputing it would vouch for
+//     content nobody verified and hide the mismatch from config verify (#1037);
+//   - absent: recomputed only when createIfAbsent is set (the commands that
+//     have always recorded one), so the version stamp does not add one.
+//
+// The error is the checksum update failing; the caller reports it.
+func syncChecksumAfterWrite(dir string, before preStampChecksum, createIfAbsent bool, action string, w io.Writer) error {
+	switch before {
 	case checksumMatched:
-		if err := integrity.UpdateChecksumForConfig(filepath.Join(dir, config.ConfigFileName)); err != nil {
-			fmt.Fprintf(w, "Warning: could not update checksum: %v\n", err)
+		return integrity.UpdateChecksumForConfig(filepath.Join(dir, config.ConfigFileName))
+	case checksumAbsent:
+		if createIfAbsent {
+			return integrity.UpdateChecksumForConfig(filepath.Join(dir, config.ConfigFileName))
 		}
 	case checksumMismatched:
-		fmt.Fprintln(w, "Warning: stored checksum did not match the config before the version refresh; left unchanged — run 'gh pmu config verify' to review.")
+		fmt.Fprintf(w, "Warning: stored checksum did not match the config before %s; left unchanged — run 'gh pmu config verify' to review.\n", action)
 	case checksumUnknown:
-		fmt.Fprintln(w, "Warning: could not compare the config with its stored checksum before the version refresh; checksum left unchanged — run 'gh pmu config verify' to review.")
+		fmt.Fprintf(w, "Warning: could not compare the config with its stored checksum before %s; checksum left unchanged — run 'gh pmu config verify' to review.\n", action)
 	}
+	return nil
 }
 
 // preStampChecksum is how the stored checksum stood against the config before
