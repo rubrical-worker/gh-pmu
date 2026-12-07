@@ -10,7 +10,6 @@ import (
 
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
-	"github.com/rubrical-works/gh-pmu/internal/integrity"
 	"github.com/spf13/cobra"
 )
 
@@ -91,12 +90,15 @@ func runAccept(cmd *cobra.Command, opts *acceptOptions) error {
 		Version:  getVersion(),
 	}
 
-	if err := cfg.Save(filepath.Dir(configPath)); err != nil {
+	// Read before the save, so a checksum that already mismatched is kept (#1060).
+	configDir := filepath.Dir(configPath)
+	checksumState := preStampChecksumState(configDir)
+	if err := cfg.Save(configDir); err != nil {
 		return fmt.Errorf("failed to save acceptance: %w", err)
 	}
 
-	// Update checksum after saving config
-	if err := integrity.UpdateChecksumForConfig(configPath); err != nil {
+	// Keep the stored checksum in step with the save, unless it already mismatched.
+	if err := syncChecksumAfterWrite(configDir, checksumState, true, "accept", cmd.ErrOrStderr()); err != nil {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
 	}
 

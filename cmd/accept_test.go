@@ -68,6 +68,46 @@ func TestAcceptCommand_WritesAcceptanceToConfig(t *testing.T) {
 	}
 }
 
+// runAcceptInChecksummedDir writes a minimal config to a temp dir, seeds its
+// stored checksum (stale when asked), runs accept --yes on it and returns the
+// dir and the seeded checksum.
+func runAcceptInChecksummedDir(t *testing.T, stale bool) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := config.Config{
+		Project:      config.Project{Owner: "test-owner", Number: 1},
+		Repositories: []string{"test-owner/test-repo"},
+	}
+	data, _ := json.MarshalIndent(&cfg, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), data, 0644); err != nil {
+		t.Fatalf("Failed to write test config: %v", err)
+	}
+	stored := seedStoredChecksum(t, dir, stale)
+
+	cmd := NewRootCommand()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	cmd.SetArgs([]string{"accept", "--yes", "--dir", dir})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Expected no error, got: %v\n%s", err, buf.String())
+	}
+	return dir, stored
+}
+
+// accept rewrites .gh-pmu.json; a stored checksum that already differed from
+// the config before that write is left as it was (#1060).
+func TestAcceptCommand_PreExistingChecksumMismatch_LeavesStoredChecksum(t *testing.T) {
+	dir, stored := runAcceptInChecksummedDir(t, true)
+	assertStoredChecksum(t, dir, stored, "accept over a pre-existing mismatch")
+}
+
+// A stored checksum that matched before accept follows the rewrite.
+func TestAcceptCommand_MatchingChecksum_FollowsTheWrite(t *testing.T) {
+	dir, _ := runAcceptInChecksummedDir(t, false)
+	assertStoredChecksum(t, dir, currentConfigChecksum(t, dir), "accept over a matching checksum")
+}
+
 func TestAcceptCommand_ShowsTermsText(t *testing.T) {
 	// ARRANGE: Create temp dir with minimal config
 	tmpDir := t.TempDir()
