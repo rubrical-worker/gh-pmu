@@ -3841,3 +3841,80 @@ func TestInit_ReinitWithUnknownPreservedFramework_RejectedBeforeAnyAPICall(t *te
 		}
 	}
 }
+
+// On a re-init with no --framework, a preserved framework in the accepted set
+// (any case) or IDPF-prefixed is kept as found on both init paths, and the IDPF
+// branch runs exactly when config.IsIDPFFramework reads it as IDPF (#1066).
+func TestInit_ReinitWithAcceptedPreservedFramework_KeptAsFound(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force"},
+	}
+	cases := []struct {
+		framework string
+		idpf      bool
+	}{
+		{"IDPF", true},
+		{"idpf", true},
+		{"IDPF-Agile", true},
+		{"idpf-agile", true},
+		{"none", false},
+		{"None", false},
+	}
+	for name, args := range paths {
+		for _, tc := range cases {
+			t.Run(name+"/"+tc.framework, func(t *testing.T) {
+				dir := t.TempDir()
+				body := `{"project":{"owner":"test","number":46},"repositories":["test/repo"],"framework":"` + tc.framework + `"}`
+
+				run := runInitInDir(t, dir, body, args)
+				if run.err != nil {
+					t.Fatalf("init over framework %q failed: %v\n%s", tc.framework, run.err, run.stderr)
+				}
+				if tc.idpf {
+					assertIDPFReconcileRan(t, run.fake)
+				} else if len(run.fake.updateOptionsCalls) != 0 {
+					t.Errorf("Expected no IDPF reconcile for framework %q, got %d option updates", tc.framework, len(run.fake.updateOptionsCalls))
+				}
+
+				cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+				if err != nil {
+					t.Fatalf("Failed to load rewritten config: %v", err)
+				}
+				if cfg.Framework != tc.framework {
+					t.Errorf("Expected the preserved framework %q kept as found, got %q", tc.framework, cfg.Framework)
+				}
+			})
+		}
+	}
+}
+
+// checkPreservedInitFramework accepts the accepted set in any case and any
+// IDPF-prefixed value, and refuses anything else with an error naming the value
+// and the config path.
+func TestCheckPreservedInitFramework(t *testing.T) {
+	cases := []struct {
+		value string
+		ok    bool
+	}{
+		{"IDPF", true}, {"idpf", true}, {"IDPF-Agile", true}, {"none", true}, {"NONE", true},
+		{"ipdf", false}, {"scrum", false}, {"nonee", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.value, func(t *testing.T) {
+			err := checkPreservedInitFramework(tc.value, "/x/.gh-pmu.json")
+			if tc.ok {
+				if err != nil {
+					t.Errorf("Expected %q kept, got: %v", tc.value, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Expected %q rejected", tc.value)
+			}
+			if !strings.Contains(err.Error(), fmt.Sprintf("%q", tc.value)) || !strings.Contains(err.Error(), "/x/.gh-pmu.json") {
+				t.Errorf("Expected the error to name %q and the config path, got: %v", tc.value, err)
+			}
+		})
+	}
+}
