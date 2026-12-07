@@ -148,7 +148,9 @@ func TestConfigVerify_UncommittedConfig_WarningCarriesGitReason(t *testing.T) {
 	if !containsStr(output, "Warning: could not read committed config:") {
 		t.Fatalf("expected the committed-config read warning, got: %s", output)
 	}
-	if !containsStr(output, "exists on disk, but not in 'HEAD'") {
+	// git's wording varies by version; its "fatal:" prefix marks that the
+	// stderr reason reached the warning.
+	if !containsStr(output, "fatal:") {
 		t.Errorf("expected the warning to carry git's own reason from stderr, got: %s", output)
 	}
 }
