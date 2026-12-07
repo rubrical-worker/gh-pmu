@@ -1,5 +1,3 @@
-//go:build integration
-
 package cmd
 
 import (
@@ -78,7 +76,8 @@ func TestIntegrationTests_StartGHThroughTestutil(t *testing.T) {
 		})
 	}
 
-	// This file carries the tag, so a scan that found none scanned nothing.
+	// The package has integration-tagged tests, so a scan that found none
+	// scanned nothing. This file is untagged so the default go test gate runs it.
 	if scanned == 0 {
 		t.Fatal("found no integration-tagged test file to scan; the scan is not looking at this package")
 	}
