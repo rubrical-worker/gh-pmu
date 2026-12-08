@@ -1331,7 +1331,7 @@ func TestBuildValidationContext(t *testing.T) {
 	}
 	activeReleases := []string{"v1.0.0", "v2.0.0"}
 
-	ctx := buildValidationContext(42, "Issue body content", fieldValues, activeReleases)
+	ctx := buildValidationContext(42, "Issue body content", fieldValues, "Status", activeReleases)
 
 	if ctx.Number != 42 {
 		t.Errorf("Expected number 42, got %d", ctx.Number)

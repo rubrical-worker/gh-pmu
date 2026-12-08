@@ -593,7 +593,7 @@ func validateMove(w io.Writer, opts *moveOptions, cfg *config.Config, client mov
 			v.results[info.Number] = "skip"
 			continue // Skip issues not in project
 		}
-		ctx := buildValidationContext(info.Number, info.Body, info.FieldValues, activeReleases)
+		ctx := buildValidationContext(info.Number, info.Body, info.FieldValues, plan.statusFieldName, activeReleases)
 		if err := validateStatusTransition(cfg, ctx, plan.statusValue, plan.releaseValue, opts.force); err != nil {
 			v.errors.Add(*err)
 			v.results[info.Number] = err.Message

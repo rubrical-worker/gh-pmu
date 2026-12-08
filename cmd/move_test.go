@@ -2733,6 +2733,37 @@ func TestRunMoveWithDeps_ActiveBranchFetchFailureFailsTransition(t *testing.T) {
 	}
 }
 
+// The transition check read the current status from a field literally named
+// "Status" while the write went to the configured status field, so with status
+// mapped to "Workflow" an issue in Backlog was judged from an unrelated Status
+// field and moved to In Progress without a branch (#1055).
+func TestRunMoveWithDeps_TransitionCheckReadsConfiguredStatusField(t *testing.T) {
+	mock := setupMockWithIssueAndBody(42, "Test Issue", "Issue content", "item-42")
+	mock.projectItems[0].FieldValues = []api.FieldValue{
+		{Field: "Workflow", Value: "Backlog"},
+		{Field: "Status", Value: "In Progress"},
+	}
+	cfg := testIDPFMoveConfig()
+	statusField := cfg.Fields["status"]
+	statusField.Field = "Workflow"
+	cfg.Fields["status"] = statusField
+
+	cmd := &cobra.Command{}
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+
+	opts := &moveOptions{status: "in_progress", yes: true}
+	err := runMoveWithDeps(cmd, []string{"42"}, opts, cfg, mock)
+
+	if err == nil || !strings.Contains(buf.String()+err.Error(), "No branch assignment") {
+		t.Fatalf("expected the Backlog -> In Progress move read from Workflow to require a branch, got err=%v output=%s", err, buf.String())
+	}
+	if len(mock.fieldUpdates) != 0 {
+		t.Errorf("no field may be written when the transition fails, got %v", mock.fieldUpdates)
+	}
+}
+
 func testIDPFMoveConfig() *config.Config {
 	cfg := testMoveConfig()
 	cfg.Framework = "IDPF"

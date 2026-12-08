@@ -511,8 +511,10 @@ func getFieldValueFromSlice(fieldValues []api.FieldValue, fieldName string) stri
 	return ""
 }
 
-// buildValidationContext creates a validation context from project item data
-func buildValidationContext(number int, body string, fieldValues []api.FieldValue, activeReleases []string) *issueValidationContext {
+// buildValidationContext creates a validation context from project item data.
+// The current status is read from statusFieldName, the field the move writes
+// status to (cfg.GetFieldNameOr("status", "Status")), not a literal "Status" (#1055).
+func buildValidationContext(number int, body string, fieldValues []api.FieldValue, statusFieldName string, activeReleases []string) *issueValidationContext {
 	// Check both "Branch" (new) and "Release" (legacy) field names for backward compatibility
 	currentBranch := getFieldValueFromSlice(fieldValues, BranchFieldName)
 	if currentBranch == "" {
@@ -520,7 +522,7 @@ func buildValidationContext(number int, body string, fieldValues []api.FieldValu
 	}
 	return &issueValidationContext{
 		Number:         number,
-		CurrentStatus:  getFieldValueFromSlice(fieldValues, "Status"),
+		CurrentStatus:  getFieldValueFromSlice(fieldValues, statusFieldName),
 		CurrentRelease: currentBranch,
 		Body:           body,
 		ActiveReleases: activeReleases,
