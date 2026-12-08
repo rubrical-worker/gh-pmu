@@ -108,7 +108,15 @@ func findFixtureLiterals(name string, src []byte, set fixtureLiteralSet) ([]stri
 			containsText(comment.Pos(), "comment", comment.Text)
 		}
 	}
+	// stack holds the path from the file to the node being visited, so an
+	// integer literal can be judged by the statement it sits in.
+	var stack []ast.Node
 	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		stack = append(stack, n)
 		lit, ok := n.(*ast.BasicLit)
 		if !ok || imports[lit] {
 			return true
@@ -121,13 +129,56 @@ func findFixtureLiterals(name string, src []byte, set fixtureLiteralSet) ([]stri
 			}
 			containsText(lit.Pos(), "string literal", text)
 		case token.INT:
-			if set.numbers[lit.Value] {
-				report(lit.Pos(), "integer literal", lit.Value)
+			// Compare by value, so 0x29 and 41 are the same number.
+			value, err := strconv.ParseInt(strings.ReplaceAll(lit.Value, "_", ""), 0, 64)
+			if err != nil {
+				return true
+			}
+			number := strconv.FormatInt(value, 10)
+			if set.numbers[number] && namesProjectNumber(integerContext(stack)) {
+				report(lit.Pos(), "integer literal", number)
 			}
 		}
 		return true
 	})
 	return found, nil
+}
+
+// integerContext returns the part of the statement an integer literal (the
+// last node of stack) is judged by: the whole declaration or assignment it
+// initializes, or else the expression directly under its innermost
+// statement — an if condition, not the if body.
+func integerContext(stack []ast.Node) ast.Node {
+	for i := len(stack) - 2; i >= 0; i-- {
+		switch stack[i].(type) {
+		case *ast.ValueSpec, *ast.AssignStmt:
+			return stack[i]
+		case ast.Stmt:
+			return stack[i+1]
+		}
+	}
+	return stack[len(stack)-1]
+}
+
+// namesProjectNumber reports whether node names a project, number or
+// template identifier: a value equal to a template-project number is that
+// fixture literal only there, never as a buffer size or a loop bound.
+func namesProjectNumber(node ast.Node) bool {
+	named := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		ident, ok := n.(*ast.Ident)
+		if !ok {
+			return !named
+		}
+		lower := strings.ToLower(ident.Name)
+		for _, word := range []string{"project", "number", "template"} {
+			if strings.Contains(lower, word) {
+				named = true
+			}
+		}
+		return !named
+	})
+	return named
 }
 
 func TestFixtureLiterals_AppearOnlyInFixtureFile(t *testing.T) {
@@ -172,7 +223,10 @@ import "example.com/some-owner/module"
 var a = "https://github.com/users/some-owner/projects/1"
 var b = ` + "`" + `{"title":"Some-Template"}` + "`" + `
 var c = 57
-var d = 58
+var d = make([]byte, 57)
+var projectNumber = 57
+var numbers = []int{0x39}
+func f(numbers []int, buf []byte) bool { if numbers[0] != 57 { return len(buf) > 57 }; return false }
 var e = "unrelated"
 `)
 
@@ -180,11 +234,16 @@ var e = "unrelated"
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
+	// An integer equal to a template number is a fixture literal only where its
+	// statement names a project, number or template (#1049 review): c, d and
+	// len(buf) > 57 are unrelated uses of the same value. 0x39 is 57 written in hex.
 	want := []string{
 		`sample.go:5:1: comment carries fixture literal "some-owner"`,
 		`sample.go:6:9: string literal carries fixture literal "some-owner"`,
 		`sample.go:7:9: string literal carries fixture literal "Some-Template"`,
-		`sample.go:8:9: integer literal carries fixture literal "57"`,
+		`sample.go:10:21: integer literal carries fixture literal "57"`,
+		`sample.go:11:21: integer literal carries fixture literal "57"`,
+		`sample.go:12:59: integer literal carries fixture literal "57"`,
 	}
 	if strings.Join(found, "\n") != strings.Join(want, "\n") {
 		t.Errorf("want:\n%s\ngot:\n%s", strings.Join(want, "\n"), strings.Join(found, "\n"))
