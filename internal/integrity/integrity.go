@@ -133,10 +133,12 @@ func findGitDir(dir string) string {
 // first, then the common directory), or the id packed-refs records for it.
 func readRef(gitDir, commonDir, ref string) (string, bool) {
 	for _, base := range []string{gitDir, commonDir} {
+		// #nosec G703 -- HeadCommit admits only a ref under refs/ that filepath.IsLocal accepts, so the path stays inside base, the git or common directory
 		if data, err := os.ReadFile(filepath.Join(base, filepath.FromSlash(ref))); err == nil {
 			return strings.TrimSpace(string(data)), true
 		}
 	}
+	// #nosec G703 -- packed-refs is a fixed name under the common directory, which the git directory's own commondir file names
 	data, err := os.ReadFile(filepath.Join(commonDir, "packed-refs"))
 	if err != nil {
 		return "", false
