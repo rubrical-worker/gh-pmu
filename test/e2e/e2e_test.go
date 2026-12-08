@@ -62,12 +62,47 @@ func TestMain(m *testing.M) {
 	}
 	binaryPath = binPath
 
-	// Ensure binary is cleaned up after tests
-	defer os.Remove(binaryPath)
+	// Run tests, then remove the binary before exiting: os.Exit skips
+	// deferred calls, so the cleanup cannot live in a defer (#1077).
+	os.Exit(runSuite(m.Run, binaryPath))
+}
 
-	// Run tests
-	code := m.Run()
-	os.Exit(code)
+// runSuite runs the suite, then removes the built binary at binPath, and
+// returns the suite's exit code. A removal failure is reported on stderr
+// and does not change the exit code.
+func runSuite(run func() int, binPath string) int {
+	code := run()
+	if err := os.Remove(binPath); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "Failed to remove E2E test binary %s: %v\n", binPath, err)
+	}
+	return code
+}
+
+// TestRunSuite_RemovesBinaryAfterSuiteRuns covers the suite-exit cleanup
+// (#1077): the binary is still present while the suite runs, is gone once
+// runSuite returns, and the suite's exit code is passed through.
+func TestRunSuite_RemovesBinaryAfterSuiteRuns(t *testing.T) {
+	binPath := filepath.Join(t.TempDir(), "gh-pmu-e2e-test-fixture")
+	if err := os.WriteFile(binPath, []byte("binary"), 0o600); err != nil {
+		t.Fatalf("writing fixture binary: %v", err)
+	}
+
+	presentDuringRun := false
+	code := runSuite(func() int {
+		_, err := os.Stat(binPath)
+		presentDuringRun = err == nil
+		return 3
+	}, binPath)
+
+	if !presentDuringRun {
+		t.Errorf("binary %s was removed before the suite ran", binPath)
+	}
+	if code != 3 {
+		t.Errorf("runSuite returned %d, want the suite's exit code 3", code)
+	}
+	if _, err := os.Stat(binPath); !os.IsNotExist(err) {
+		t.Errorf("binary %s still exists after runSuite returned (stat err: %v)", binPath, err)
+	}
 }
 
 // findProjectRoot walks up from the current directory to find go.mod.
