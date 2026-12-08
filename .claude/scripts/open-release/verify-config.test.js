@@ -153,6 +153,8 @@ const stripProps = (s) => s.replace(/^(?:[&!]\S*\s*)+/, '').trim();
 const unsupported = (what, line) => assert.fail(
     `ci.yml: ${what} is not supported by this check (at "${line.trim()}"); write the permissions as a plain block`);
 const isAlias = (v) => v.startsWith('*');
+// A block scalar (`|`, `>`) carries its value on the lines below.
+const isBlockScalar = (v) => /^[|>]/.test(v);
 
 // The top-level { key: value } pairs of a one-line flow mapping `{ ... }`;
 // nested braces, brackets and quoted text are kept whole within a value.
@@ -184,6 +186,7 @@ function flowPairs(text, line) {
 function scopeValue(raw, line) {
     const v = stripProps(raw);
     if (isAlias(v)) unsupported('an alias', line);
+    if (isBlockScalar(v)) unsupported('a block scalar', line);
     return unquote(v);
 }
 
@@ -192,6 +195,7 @@ function scopeValue(raw, line) {
 function inlinePermissions(raw, line) {
     const v = stripProps(raw);
     if (isAlias(v)) unsupported('an alias', line);
+    if (isBlockScalar(v)) unsupported('a block scalar', line);
     if (!v.startsWith('{')) return { '*': unquote(v) };
     const block = {};
     for (const [scope, value] of Object.entries(flowPairs(v, line))) block[scope] = scopeValue(value, line);
@@ -211,11 +215,16 @@ function permissionsBlock(lines, at) {
     const first = nextContent(lines, at);
     if (first >= lines.length || indentOf(lines[first]) <= head.indent) return block;
     const indent = indentOf(lines[first]);
+    // The block ends at the first line indented less than its entries. Every
+    // line at or below the entries' indent must be one `scope: value` entry:
+    // a value continued or written on the next line fails the check (#1069).
     for (let i = first; i < lines.length; i++) {
         if (isCommentOrBlank(lines[i])) continue;
+        if (indentOf(lines[i]) < indent) break;
         const m = keyLine(lines[i]);
-        if (m && m.indent === indent && m.key === '<<') unsupported('a merge key', lines[i]);
-        if (!m || m.indent !== indent || !m.rest) break;
+        if (!m || m.indent !== indent) unsupported('a value continued on the next line', lines[i]);
+        if (m.key === '<<') unsupported('a merge key', lines[i]);
+        if (!stripProps(m.rest)) unsupported('a value written on the next line', lines[i]);
         block[m.key] = scopeValue(m.rest, lines[i]);
     }
     return block;
@@ -318,6 +327,10 @@ test('an alias, a merge key or a multi-line flow mapping fails the check rather 
         'alias as a job': ['jobs:', '  deploy: *d'],
         'merge key in a job body': ['jobs:', '  deploy:', '    <<: *defaults'],
         'multi-line flow mapping': ['jobs:', '  deploy: {', '    runs-on: x,', '    permissions: write-all', '  }'],
+        'folded scalar as a scope value': ['jobs:', '  deploy:', '    permissions:', '      contents: >-', '        write', '      pages: write'],
+        'scope value on the next line': ['jobs:', '  deploy:', '    permissions:', '      actions:', '        write', '      pages: write'],
+        'literal scalar as a permissions value': ['jobs:', '  deploy:', '    permissions: |', '      write-all'],
+        'permissions value on the next line': ['jobs:', '  deploy:', '    permissions:', '      write-all'],
     };
     for (const [name, lines] of Object.entries(cases)) {
         assert.throws(() => parsePermissions(lines.join('\n')), /not supported by this check/, name);
