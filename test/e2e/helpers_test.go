@@ -432,18 +432,28 @@ func copyTemplateProject(t *testing.T, f Fixture) (number int, title string) {
 	return number, title
 }
 
+// ghRunner runs a gh command: runGH in the suite, a fake in the unit tests of
+// the copy cleanup.
+type ghRunner func(args ...string) (stdout, stderr []byte, err error)
+
 // deleteProjectCopy deletes the project copyTemplateProject made under f's
 // owner: by number when it is known, otherwise every project carrying the
-// copy's unique title. A copy that cannot be looked up fails the test, naming
-// the title to delete by hand.
+// copy's unique title. A copy that cannot be looked up, or whose delete fails
+// while it still exists, fails the test, naming the copy to delete by hand.
 func deleteProjectCopy(t *testing.T, f Fixture, title string, number int) {
+	t.Helper()
+	removeProjectCopy(t, f, title, number, runGH)
+}
+
+// removeProjectCopy is deleteProjectCopy with the gh runner passed in.
+func removeProjectCopy(t testing.TB, f Fixture, title string, number int, gh ghRunner) {
 	t.Helper()
 
 	if number > 0 {
-		deleteFixtureProject(t, f, number)
+		deleteCopyNumbered(t, f, title, number, gh)
 		return
 	}
-	stdout, stderr, err := runGH("project", "list",
+	stdout, stderr, err := gh("project", "list",
 		"--owner", f.Owner,
 		"--format", "json",
 		"--limit", "1000",
@@ -461,8 +471,36 @@ func deleteProjectCopy(t *testing.T, f Fixture, title string, number int) {
 		t.Logf("No project titled %q under %s: the copy was not created", title, f.Owner)
 	}
 	for _, n := range numbers {
-		deleteFixtureProject(t, f, n)
+		deleteCopyNumbered(t, f, title, n, gh)
 	}
+}
+
+// deleteCopyNumbered deletes project number, the copy titled title, under f's
+// owner. It never deletes the fixture's template project. A failed delete
+// fails the test, naming the copy to delete by hand, unless gh project view
+// then reports the copy gone (a test that deleted it itself, as
+// TestDeleteProjectCopy_FindsCopyByTitleWhenNumberUnknown does): a copy left
+// on the owner's account is never only logged.
+func deleteCopyNumbered(t testing.TB, f Fixture, title string, number int, gh ghRunner) {
+	t.Helper()
+
+	if number <= 0 || number == f.TemplateProject {
+		return
+	}
+	stdout, stderr, err := gh("project", "delete", strconv.Itoa(number), "--owner", f.Owner)
+	if err == nil {
+		t.Logf("Deleted test project #%d", number)
+		return
+	}
+	viewOut, viewErrOut, viewErr := gh("project", "view", strconv.Itoa(number), "--owner", f.Owner, "--format", "json")
+	if viewErr != nil {
+		exists, classifyErr := classifyProjectView(viewOut, viewErrOut, viewErr)
+		if classifyErr == nil && !exists {
+			t.Logf("Copy #%d titled %q is already gone", number, title)
+			return
+		}
+	}
+	t.Errorf("Could not delete %s's copy #%d titled %q, delete it by hand: %v\nOutput: %s%s", f.Owner, number, title, err, stdout, stderr)
 }
 
 // projectNumbersTitled returns the numbers of the projects in the stdout of
@@ -968,7 +1006,7 @@ func TestProjectNumbersTitled_UnreadableListIsAnError(t *testing.T) {
 // path copyTemplateProject takes when the copy exists but its number was never
 // read, against a live copy: the unit tests cannot show that a title lookup
 // finds a project gh has just created. The cleanup copyTemplateProject
-// registered then finds the copy already gone and logs a warning.
+// registered then fails to delete the copy, sees it gone and only logs that.
 func TestDeleteProjectCopy_FindsCopyByTitleWhenNumberUnknown(t *testing.T) {
 	f := requireFixture(t, userFixture)
 	number, title := copyTemplateProject(t, f)
@@ -981,6 +1019,119 @@ func TestDeleteProjectCopy_FindsCopyByTitleWhenNumberUnknown(t *testing.T) {
 	}
 	if exists {
 		t.Errorf("Expected the copy titled %q (#%d) to be deleted by its title, it still exists", title, number)
+	}
+}
+
+// fakeCopyGH answers the gh commands the copy cleanup runs: project list with
+// listed, project delete with deleteErr, and project view with viewStderr and
+// viewErr. It records every command it was given.
+type fakeCopyGH struct {
+	listed     string
+	deleteErr  error
+	viewStderr string
+	viewErr    error
+	calls      [][]string
+}
+
+func (g *fakeCopyGH) run(args ...string) (stdout, stderr []byte, err error) {
+	g.calls = append(g.calls, args)
+	switch {
+	case len(args) > 1 && args[1] == "list":
+		return []byte(g.listed), nil, nil
+	case len(args) > 1 && args[1] == "delete":
+		if g.deleteErr != nil {
+			return nil, []byte("HTTP 502: Bad Gateway"), g.deleteErr
+		}
+		return nil, nil, nil
+	case len(args) > 1 && args[1] == "view":
+		return []byte("{}"), []byte(g.viewStderr), g.viewErr
+	}
+	return nil, nil, fmt.Errorf("unexpected gh command %v", args)
+}
+
+// copyCleanupCases are the two ways the copy cleanup reaches a delete: by the
+// number copyTemplateProject read, and by the title when that number is
+// unknown. A hand-written copy number 300 stands for the copy.
+func copyCleanupCases(title string) map[string]struct {
+	number int
+	listed string
+} {
+	return map[string]struct {
+		number int
+		listed string
+	}{
+		"number known":   {number: 300},
+		"found by title": {listed: fmt.Sprintf(`{"projects":[{"number":300,"title":%q}],"totalCount":1}`, title)},
+	}
+}
+
+func TestRemoveProjectCopy_FailedDeleteOfExistingCopyFailsTheTest(t *testing.T) {
+	f := userFixture
+	title := f.RepoName() + templateCopyInfix + "1"
+	for name, c := range copyCleanupCases(title) {
+		gh := &fakeCopyGH{listed: c.listed, deleteErr: errors.New("exit status 1")}
+		rec := &recordingTB{TB: t}
+
+		removeProjectCopy(rec, f, title, c.number, gh.run)
+
+		if len(rec.errors) != 1 {
+			t.Errorf("%s: want the failed delete of a copy that still exists to fail the test once, got %v", name, rec.errors)
+			continue
+		}
+		for _, want := range []string{"#300", strconv.Quote(title), "delete it by hand", "HTTP 502"} {
+			if !strings.Contains(rec.errors[0], want) {
+				t.Errorf("%s: failure message missing %q: %s", name, want, rec.errors[0])
+			}
+		}
+	}
+}
+
+func TestRemoveProjectCopy_FailedDeleteOfCopyAlreadyGonePasses(t *testing.T) {
+	f := userFixture
+	title := f.RepoName() + templateCopyInfix + "1"
+	for name, c := range copyCleanupCases(title) {
+		gh := &fakeCopyGH{
+			listed:     c.listed,
+			deleteErr:  errors.New("exit status 1"),
+			viewStderr: projectNotFoundMarker + " with the number 300. (user.projectV2)",
+			viewErr:    errors.New("exit status 1"),
+		}
+		rec := &recordingTB{TB: t}
+
+		removeProjectCopy(rec, f, title, c.number, gh.run)
+
+		if len(rec.errors) != 0 {
+			t.Errorf("%s: want no failure when the copy is already gone, got %v", name, rec.errors)
+		}
+	}
+}
+
+func TestRemoveProjectCopy_FailedDeleteWithUnreadableViewFailsTheTest(t *testing.T) {
+	f := userFixture
+	title := f.RepoName() + templateCopyInfix + "1"
+	gh := &fakeCopyGH{
+		deleteErr:  errors.New("exit status 1"),
+		viewStderr: "HTTP 502: Bad Gateway",
+		viewErr:    errors.New("exit status 1"),
+	}
+	rec := &recordingTB{TB: t}
+
+	removeProjectCopy(rec, f, title, 300, gh.run)
+
+	if len(rec.errors) != 1 {
+		t.Errorf("want a failed delete whose copy cannot be looked up to fail the test once, got %v", rec.errors)
+	}
+}
+
+func TestRemoveProjectCopy_NeverDeletesTheTemplate(t *testing.T) {
+	f := userFixture
+	gh := &fakeCopyGH{}
+	rec := &recordingTB{TB: t}
+
+	removeProjectCopy(rec, f, f.ProjectName, f.TemplateProject, gh.run)
+
+	if len(gh.calls) != 0 || len(rec.errors) != 0 {
+		t.Errorf("want no gh command and no failure for the template, got calls %v errors %v", gh.calls, rec.errors)
 	}
 }
 
