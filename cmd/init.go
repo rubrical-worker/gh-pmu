@@ -538,7 +538,10 @@ func resolveInitTarget(startDir string) (*initTarget, error) {
 // target directory, before any API call. A config that cannot be read or parsed
 // is refused unless --force is passed: its project number and framework are
 // unknown, so the re-init guards cannot be applied to it. A readable one needs
-// --yes to be overwritten.
+// --yes to be overwritten. With --force, an unusable config must still be one
+// the write can replace: a directory by the config's name, or a file that
+// cannot be opened for writing, is refused here, because the write at the end
+// of the run would otherwise fail only after the remote steps had run (#1050).
 func (t *initTarget) guardExisting(yes, force bool) error {
 	if t.ExistingErr != nil && !force {
 		return fmt.Errorf("%w\n  Fix or remove the file, or rerun with --force to replace it", t.ExistingErr)
@@ -546,7 +549,35 @@ func (t *initTarget) guardExisting(yes, force bool) error {
 	if t.ExistingPath != "" && !yes {
 		return fmt.Errorf("config already exists at %s (use --yes to overwrite)", t.ExistingPath)
 	}
+	if t.ExistingErr != nil {
+		if err := probeReplaceable(t.ExistingPath); err != nil {
+			return fmt.Errorf("%w\n  It cannot be replaced, even with --force: %v\n  Remove it, then rerun", t.ExistingErr, err)
+		}
+	}
 	return nil
+}
+
+// probeReplaceable reports whether config.WriteFileAtomic can replace the
+// existing path: it must not be a directory and must open for writing. The
+// open leaves the content untouched (no O_TRUNC), mirroring the write's own
+// probe. A path that no longer resolves (a dangling symlink) is replaceable,
+// as the write's own probe skips it too.
+func probeReplaceable(path string) error {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%s is a directory", path)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 // splitRepository splits "owner/repo" into owner and repo parts.

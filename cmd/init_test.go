@@ -3553,6 +3553,80 @@ func TestInit_YesWithUnreadableConfig_RefusesWithoutForce(t *testing.T) {
 	}
 }
 
+// init --yes --force on either path refuses an existing config it cannot
+// replace (here a directory by the config's name): --force only covers a file
+// init can write over, and a write that would fail must fail before any remote
+// step runs, not after the project was copied, reconciled or linked (#1050).
+// The run fails before a client is built and leaves the directory in place.
+func TestInit_YesForceWithUnwritableConfig_RefusesBeforeAnyClient(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--framework", "none", "--yes", "--force"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--framework", "none", "--yes", "--force"},
+	}
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, ".gh-pmu.json"), 0755); err != nil {
+				t.Fatalf("Failed to seed an unreadable config: %v", err)
+			}
+			oldWd, _ := os.Getwd()
+			if err := os.Chdir(dir); err != nil {
+				t.Fatalf("Failed to chdir: %v", err)
+			}
+			defer func() { _ = os.Chdir(oldWd) }()
+			clientCalls := stubInitClient(t)
+
+			cmd := NewRootCommand()
+			cmd.SetArgs(args)
+			errBuf := new(bytes.Buffer)
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(errBuf)
+
+			if err := cmd.Execute(); err == nil {
+				t.Fatal("Expected init --yes --force to refuse a config it cannot replace")
+			}
+			if *clientCalls != 0 {
+				t.Errorf("Expected no client built before the refusal, got %d", *clientCalls)
+			}
+			configPath := filepath.Join(dir, ".gh-pmu.json")
+			if !strings.Contains(errBuf.String(), "cannot be replaced") {
+				t.Errorf("Expected the refusal to say the config cannot be replaced, got: %s", errBuf.String())
+			}
+			if info, err := os.Stat(configPath); err != nil || !info.IsDir() {
+				t.Errorf("Expected the directory left in place (err %v)", err)
+			}
+		})
+	}
+}
+
+// guardExisting with --force refuses an unparsable config that cannot be opened
+// for writing, naming the file, rather than letting the run reach a write that
+// fails after its remote steps (#1050).
+func TestGuardExisting_ForceWithReadOnlyUnparsableConfig_Refuses(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, ".gh-pmu.json")
+	if err := os.WriteFile(configPath, []byte("not json"), 0444); err != nil {
+		t.Fatalf("Failed to seed a read-only config: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(configPath, 0644) })
+	if f, err := os.OpenFile(configPath, os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+		t.Skip("a read-only file is still writable here (running as root)")
+	}
+
+	target, err := resolveInitTarget(dir)
+	if err != nil {
+		t.Fatalf("resolveInitTarget failed: %v", err)
+	}
+	err = target.guardExisting(true, true)
+	if err == nil {
+		t.Fatal("Expected --force to refuse a config it cannot write over")
+	}
+	if !strings.Contains(err.Error(), configPath) || !strings.Contains(err.Error(), "cannot be replaced") {
+		t.Errorf("Expected the refusal to name %q and say it cannot be replaced, got: %v", configPath, err)
+	}
+}
+
 // idpfReconcileFields is a project whose required fields validate and whose
 // Priority field lacks P3: the IDPF branch of init sends exactly one options
 // update (P3 appended), and a non-IDPF run sends none. That update is how a
