@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -387,19 +388,44 @@ func TestHeadCommit_Unreadable_ReturnsEmpty(t *testing.T) {
 		}
 	})
 
-	t.Run("malformed HEAD", func(t *testing.T) {
-		unsetGitEnv(t)
-		dir := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: ../../outside\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if got := HeadCommit(dir); got != "" {
-			t.Errorf("HeadCommit = %q, want empty for a ref outside refs/", got)
-		}
-	})
+	// #1072: a symbolic HEAD naming a ref that is not a local path under the
+	// git directory reads as "". Where the ref's target stays inside the test
+	// dir, a commit id is planted there, so only the guard keeps it from being
+	// returned.
+	malformed := []struct {
+		name    string
+		ref     string
+		plant   bool // write a commit id at the file the ref reaches
+		windows bool // the ref is non-local only on Windows
+	}{
+		{name: "ref outside refs/", ref: "../../outside"},
+		{name: "traversal under refs/", ref: "refs/../../outside", plant: true},
+		{name: "Windows reserved name", ref: "refs/heads/NUL", windows: true},
+	}
+	for _, tc := range malformed {
+		t.Run("malformed HEAD/"+tc.name, func(t *testing.T) {
+			if tc.windows && runtime.GOOS != "windows" {
+				t.Skip("reserved device names are non-local only on Windows")
+			}
+			unsetGitEnv(t)
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, ".git"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: "+tc.ref+"\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.plant {
+				target := filepath.Join(dir, ".git", filepath.FromSlash(tc.ref))
+				if err := os.WriteFile(target, []byte(testHead+"\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := HeadCommit(dir); got != "" {
+				t.Errorf("HeadCommit = %q, want empty for non-local ref %q", got, tc.ref)
+			}
+		})
+	}
 }
 
 func TestRecordCheck_WritesTimestamp(t *testing.T) {
