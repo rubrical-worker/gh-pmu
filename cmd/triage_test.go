@@ -1423,6 +1423,19 @@ func TestSearchIssuesForTriage_InvalidTargetRepo(t *testing.T) {
 	}
 }
 
+// A --repo value with no slash is malformed input, like a configured entry
+// with no slash: both fail with api.ErrInvalidInput, so a caller using
+// errors.Is sees the two cases the same way (#1071).
+func TestSearchIssuesForTriage_InvalidTargetRepoWrapsErrInvalidInput(t *testing.T) {
+	client := &mockTriageClient{}
+	cfg := &config.Config{Repositories: []string{"owner/repo"}}
+
+	_, err := searchIssuesForTriage(client, cfg, "is:open", "no-slash")
+	if !errors.Is(err, api.ErrInvalidInput) {
+		t.Errorf("expected an error matching api.ErrInvalidInput for --repo %q, got %v", "no-slash", err)
+	}
+}
+
 func TestOutputTriageJSON(t *testing.T) {
 	t.Run("outputs valid JSON", func(t *testing.T) {
 		issues := []api.Issue{

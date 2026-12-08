@@ -452,7 +452,7 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 	if targetRepo != "" {
 		// Validate format
 		if !strings.Contains(targetRepo, "/") {
-			return nil, fmt.Errorf("invalid repository format %q: expected owner/repo", targetRepo)
+			return nil, fmt.Errorf("invalid repository format %q: expected owner/repo: %w", targetRepo, api.ErrInvalidInput)
 		}
 		repos = []string{targetRepo}
 	}
