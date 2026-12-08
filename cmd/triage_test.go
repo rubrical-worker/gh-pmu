@@ -2325,6 +2325,24 @@ func TestMatchesTriageQuery_MixedLabels_NegativePresent(t *testing.T) {
 	}
 }
 
+// GitHub's label: qualifier matches label names case-insensitively, so the
+// Search API returns an issue labelled 'bug' for 'label:Bug'; the cross-check
+// must not then discard it (#1052).
+func TestMatchesTriageQuery_PositiveLabelMatchesIgnoringCase(t *testing.T) {
+	issue := api.Issue{Labels: []api.Label{{Name: "bug"}}}
+	if !matchesTriageQuery(issue, "label:Bug") {
+		t.Error("Expected match: 'label:Bug' names the issue's 'bug' label, ignoring case as GitHub does")
+	}
+}
+
+// Likewise -label:Triaged excludes an issue labelled 'triaged' (#1052).
+func TestMatchesTriageQuery_NegativeLabelMatchesIgnoringCase(t *testing.T) {
+	issue := api.Issue{Labels: []api.Label{{Name: "triaged"}}}
+	if matchesTriageQuery(issue, "-label:Triaged") {
+		t.Error("Expected no match: '-label:Triaged' names the issue's 'triaged' label, ignoring case as GitHub does")
+	}
+}
+
 // Triage reported per-issue failures on stderr and returned nil, so a run that
 // failed some or all of its issues exited 0 (#980). Some failing is a partial
 // success; all failing is a failure.

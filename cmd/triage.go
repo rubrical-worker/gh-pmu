@@ -545,12 +545,14 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 func matchesTriageQuery(issue api.Issue, query string) bool {
 	// Checks the parts of the query this command evaluates itself: state and
 	// plain label:X / -label:X tokens. Everything else is the Search API's.
+	// Label names compare ignoring case, as GitHub's label: qualifier does,
+	// so the cross-check keeps what the search returned (#1052).
 	filters := parseTriageQuery(query)
 
 	// Negative label: issue must NOT have this label
 	for _, labelName := range filters.negatedLabels {
 		for _, label := range issue.Labels {
-			if label.Name == labelName {
+			if strings.EqualFold(label.Name, labelName) {
 				return false
 			}
 		}
@@ -560,7 +562,7 @@ func matchesTriageQuery(issue api.Issue, query string) bool {
 	for _, labelName := range filters.labels {
 		found := false
 		for _, label := range issue.Labels {
-			if label.Name == labelName {
+			if strings.EqualFold(label.Name, labelName) {
 				found = true
 				break
 			}
