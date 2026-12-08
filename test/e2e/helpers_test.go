@@ -394,7 +394,7 @@ func parseCopiedProjectNumber(stdout []byte) (int, error) {
 
 // templateCopyInfix separates the repository's name from the nanosecond
 // timestamp in the title copyTemplateProject gives each copy. Orphan cleanup
-// reads the same title shape (isTemplateCopyTitle).
+// reads the same title shape (templateCopyCreated).
 const templateCopyInfix = "-copy-"
 
 // copyTemplateProject copies f's template project with gh project copy and
@@ -408,7 +408,8 @@ const templateCopyInfix = "-copy-"
 // unique to this call, never the repository's name: a project init created,
 // in this run or a concurrent one, must not match it. Orphan cleanup
 // (isOrphanProject) collects a copy left behind by a failed delete or by a
-// test process that died before its cleanup ran, by this title's shape.
+// test process that died before its cleanup ran, by this title's shape, once
+// the timestamp in it is older than templateCopyOrphanAge.
 func copyTemplateProject(t *testing.T, f Fixture) (number int, title string) {
 	t.Helper()
 

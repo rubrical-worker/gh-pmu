@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestCleanupE2EIssues cleans up any leftover E2E test issues and orphaned projects.
@@ -120,31 +121,45 @@ type e2eProject struct {
 	Title  string `json:"title"`
 }
 
+// templateCopyOrphanAge is how old a template copy must be before orphan
+// cleanup collects it. It is twice the 30-minute -timeout README.md gives a
+// full run, so a copy a concurrent E2E run is still using is never deleted.
+const templateCopyOrphanAge = time.Hour
+
 // isOrphanProject reports whether p is a project a test created under f's
 // owner and failed to delete: init titles its projects after the repository,
 // and copyTemplateProject titles its copies "<repository>-copy-<nanos>"
-// (isTemplateCopyTitle). The fixture's template project is never an orphan.
-func isOrphanProject(f Fixture, p e2eProject) bool {
+// (isTemplateCopyTitle), collected only once older than templateCopyOrphanAge
+// at now. The fixture's template project is never an orphan.
+func isOrphanProject(f Fixture, p e2eProject, now time.Time) bool {
 	if p.Number == f.TemplateProject {
 		return false
 	}
-	return p.Title == f.RepoName() || isTemplateCopyTitle(f, p.Title)
+	if p.Title == f.RepoName() {
+		return true
+	}
+	created, ok := templateCopyCreated(f, p.Title)
+	return ok && now.Sub(created) > templateCopyOrphanAge
 }
 
-// isTemplateCopyTitle reports whether title is one copyTemplateProject gives a
-// copy of f's template: the repository's name, templateCopyInfix, then only
-// decimal digits.
-func isTemplateCopyTitle(f Fixture, title string) bool {
+// templateCopyCreated reports whether title is one copyTemplateProject gives a
+// copy of f's template — the repository's name, templateCopyInfix, then only
+// decimal digits — and the creation time those digits record.
+func templateCopyCreated(f Fixture, title string) (time.Time, bool) {
 	suffix, ok := strings.CutPrefix(title, f.RepoName()+templateCopyInfix)
 	if !ok || suffix == "" {
-		return false
+		return time.Time{}, false
 	}
 	for _, r := range suffix {
 		if r < '0' || r > '9' {
-			return false
+			return time.Time{}, false
 		}
 	}
-	return true
+	nanos, err := strconv.ParseInt(suffix, 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(0, nanos), true
 }
 
 // cleanupOrphanedProjects finds and deletes projects created by init E2E tests
@@ -178,8 +193,9 @@ func cleanupOrphanedProjects(t *testing.T, f Fixture) {
 	}
 
 	var orphans []e2eProject
+	now := time.Now()
 	for _, p := range resp.Projects {
-		if isOrphanProject(f, p) {
+		if isOrphanProject(f, p, now) {
 			orphans = append(orphans, p)
 		}
 	}
@@ -231,40 +247,63 @@ func runCleanupAfterTestIn(t *testing.T, repo string, issueNum int) {
 	closeAndDeleteIssue(t, repo, issueNum, title)
 }
 
+// copiedAt is the creation time a template copy's title records in these
+// tests: copyTemplateProject appends time.Now().UnixNano().
+var copiedAt = time.Unix(0, 1796580651997671400)
+
 func TestIsOrphanProject_CollectsTemplateCopies(t *testing.T) {
 	// copyTemplateProject titles its copies "<repo>-copy-<nanos>"; a copy a
-	// killed test process left behind must be collected like an init orphan.
+	// killed test process left behind must be collected like an init orphan
+	// once it is older than any live run could be.
+	now := copiedAt.Add(templateCopyOrphanAge + time.Minute)
 	for _, f := range allFixtures {
-		copied := e2eProject{Number: f.TemplateProject + 1000, Title: fmt.Sprintf("%s-copy-%d", f.RepoName(), int64(1796580651997671400))}
-		if !isOrphanProject(f, copied) {
+		copied := e2eProject{Number: f.TemplateProject + 1000, Title: fmt.Sprintf("%s-copy-%d", f.RepoName(), copiedAt.UnixNano())}
+		if !isOrphanProject(f, copied, now) {
 			t.Errorf("%s: want the template copy %q collected as an orphan", f.Name, copied.Title)
 		}
 	}
 }
 
+func TestIsOrphanProject_LeavesRecentTemplateCopyAlone(t *testing.T) {
+	// A copy younger than templateCopyOrphanAge may belong to an E2E run still
+	// in progress, which a concurrent E2E_CLEANUP=true run must not delete.
+	now := copiedAt.Add(templateCopyOrphanAge - time.Minute)
+	for _, f := range allFixtures {
+		copied := e2eProject{Number: f.TemplateProject + 1000, Title: fmt.Sprintf("%s-copy-%d", f.RepoName(), copiedAt.UnixNano())}
+		if isOrphanProject(f, copied, now) {
+			t.Errorf("%s: the template copy %q may be in use by a live run; want it left alone", f.Name, copied.Title)
+		}
+	}
+}
+
 func TestIsOrphanProject_LeavesOtherTitlesAndTemplateAlone(t *testing.T) {
+	now := copiedAt.Add(templateCopyOrphanAge + time.Minute)
 	for _, f := range allFixtures {
 		for _, title := range []string{
 			f.RepoName() + "-copy-",
 			f.RepoName() + "-copy-12x",
 			f.RepoName() + "-copy-+12",
+			f.RepoName() + "-copy-99999999999999999999999",
 			f.RepoName() + "-copy",
 			f.RepoName() + "-other",
 			"x" + f.RepoName() + "-copy-1",
 			f.ProjectName,
 		} {
+			// The org fixture's template is titled after its repository
+			// (fixture_test.go), so its ProjectName is an init-orphan title,
+			// checked below, not one to leave alone.
 			if title == f.RepoName() {
 				continue
 			}
 			p := e2eProject{Number: f.TemplateProject + 1000, Title: title}
-			if isOrphanProject(f, p) {
+			if isOrphanProject(f, p, now) {
 				t.Errorf("%s: want %q left alone, it was collected", f.Name, title)
 			}
 		}
-		if isOrphanProject(f, e2eProject{Number: f.TemplateProject, Title: f.RepoName() + "-copy-1"}) {
+		if isOrphanProject(f, e2eProject{Number: f.TemplateProject, Title: f.RepoName() + "-copy-1"}, now) {
 			t.Errorf("%s: the template project is never an orphan", f.Name)
 		}
-		if !isOrphanProject(f, e2eProject{Number: f.TemplateProject + 1000, Title: f.RepoName()}) {
+		if !isOrphanProject(f, e2eProject{Number: f.TemplateProject + 1000, Title: f.RepoName()}, now) {
 			t.Errorf("%s: an init project titled after the repository must still be collected", f.Name)
 		}
 	}
