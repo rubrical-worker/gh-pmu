@@ -297,9 +297,10 @@ type triageQueryFilters struct {
 	// searchOnly is true when the query has a token only the Search API can
 	// evaluate. See listingCanEvaluate for what stands in for a failed search.
 	searchOnly bool
-	// unappliedRepo holds the query's repo: tokens. They are neither forwarded
-	// nor evaluated: the repositories searched are the configured ones.
-	unappliedRepo []string
+	// unappliedScope holds the query's repo:, org:, user: and owner: tokens.
+	// They are neither forwarded nor evaluated: the repositories searched are
+	// the configured ones.
+	unappliedScope []string
 }
 
 // listingCanEvaluate reports whether GetRepositoryIssues can stand in for a
@@ -376,17 +377,28 @@ func triageStateToken(token string) (string, bool) {
 	return "", false
 }
 
-// isTriageRepoToken reports whether a token is a repo: qualifier, negated or
-// not, in any letter case.
-func isTriageRepoToken(token string) bool {
+// triageScopeQualifiers are the qualifiers that choose which repositories a
+// search covers. SearchRepositoryIssues adds repo:<owner>/<name> itself, and
+// GitHub reads any of these beside it as "either" (#1054).
+var triageScopeQualifiers = []string{"repo:", "org:", "user:", "owner:"}
+
+// isTriageScopeToken reports whether a token is a repository-scope qualifier
+// (repo:, org:, user: or owner:), negated or not, in any letter case.
+func isTriageScopeToken(token string) bool {
 	lower := strings.ToLower(strings.TrimPrefix(token, "-"))
-	return strings.HasPrefix(lower, "repo:")
+	for _, prefix := range triageScopeQualifiers {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // parseTriageQuery splits a triage query into the parts this command
-// evaluates itself (state, label:X, -label:X), the repo: qualifiers it does
-// not apply, and the parts it hands to the Search API. Each part is
-// recognized as a whole token, never as a substring of the query:
+// evaluates itself (state, label:X, -label:X), the scope qualifiers (repo:,
+// org:, user:, owner:) it does not apply, and the parts it hands to the Search
+// API. Each part is recognized as a whole token, never as a substring of the
+// query:
 // "is:closedish" and "author:is:all" are not states.
 func parseTriageQuery(query string) triageQueryFilters {
 	filters := triageQueryFilters{
@@ -400,12 +412,13 @@ func parseTriageQuery(query string) triageQueryFilters {
 		switch {
 		case isState:
 			filters.state, filters.stateSet = state, true
-		case isTriageRepoToken(token):
+		case isTriageScopeToken(token):
 			// Not forwarded: the search adds repo:<owner>/<name> for each
-			// repository it searches, and GitHub reads two repo: qualifiers
-			// as "either", which would select issues from a repository
-			// outside the configured ones. searchIssuesForTriage reports it.
-			filters.unappliedRepo = append(filters.unappliedRepo, token)
+			// repository it searches, and GitHub reads a second repo:, org:,
+			// user: or owner: qualifier beside it as "either", which would
+			// select issues from a repository outside the configured ones.
+			// searchIssuesForTriage reports it.
+			filters.unappliedScope = append(filters.unappliedScope, token)
 		case strings.HasPrefix(token, "-label:") && isPlainTriageLabel(strings.TrimPrefix(token, "-label:")):
 			filters.negatedLabels = append(filters.negatedLabels, strings.TrimPrefix(token, "-label:"))
 			filters.search = append(filters.search, token)
@@ -447,11 +460,11 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 	// Parse query to extract filters
 	queryFilters := parseTriageQuery(query)
 
-	// A repo: qualifier does not choose the repositories; say so once, rather
+	// A scope qualifier does not choose the repositories; say so once, rather
 	// than drop it silently.
-	if len(queryFilters.unappliedRepo) > 0 {
+	if len(queryFilters.unappliedScope) > 0 {
 		fmt.Fprintf(os.Stderr, "Warning: query qualifier %s is not applied; searching %s (use --repo to target one repository)\n",
-			strings.Join(queryFilters.unappliedRepo, " "), strings.Join(repos, ", "))
+			strings.Join(queryFilters.unappliedScope, " "), strings.Join(repos, ", "))
 	}
 
 	// A configured entry with no slash is rejected input, like a repository

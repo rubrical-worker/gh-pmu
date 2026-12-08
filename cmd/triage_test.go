@@ -2042,6 +2042,47 @@ func TestSearchIssuesForTriage_RepoQualifierIsNotForwardedAndIsReported(t *testi
 	}
 }
 
+// org:, user: and owner: scope a search the way repo: does, and GitHub reads
+// them beside the repo:<owner>/<name> SearchRepositoryIssues adds as "either"
+// too, so forwarding one would select issues from repositories outside the
+// configured ones (#1054). Like repo:, they are withheld and reported.
+func TestSearchIssuesForTriage_ScopeQualifierIsNotForwardedAndIsReported(t *testing.T) {
+	for _, token := range []string{"org:other", "-org:other", "ORG:other", "user:someone", "-user:someone", "owner:someone", "-OWNER:someone"} {
+		t.Run(token, func(t *testing.T) {
+			mock := &mockTriageClient{
+				issues: []api.Issue{{Number: 1, State: "OPEN", Labels: []api.Label{{Name: "bug"}}}},
+			}
+			cfg := &config.Config{Repositories: []string{"owner/one", "owner/two"}}
+
+			oldErr := os.Stderr
+			r, w, _ := os.Pipe()
+			os.Stderr = w
+			issues, err := searchIssuesForTriage(mock, cfg, "is:open "+token+" label:bug", "")
+			_ = w.Close()
+			os.Stderr = oldErr
+			var stderr bytes.Buffer
+			_, _ = io.Copy(&stderr, r)
+
+			if err != nil {
+				t.Fatalf("searchIssuesForTriage() error = %v", err)
+			}
+			if strings.Contains(strings.ToLower(mock.lastSearchFilters.Search), strings.ToLower(strings.TrimPrefix(token, "-"))) {
+				t.Errorf("SearchFilters.Search = %q: the scope token %q must not be forwarded", mock.lastSearchFilters.Search, token)
+			}
+			if len(issues) != 2 {
+				t.Errorf("expected one issue from each of the two configured repositories, got %d", len(issues))
+			}
+
+			out := stderr.String()
+			for _, want := range []string{token, "not applied", "owner/one", "owner/two"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("stderr should contain %q, got %q", want, out)
+				}
+			}
+		})
+	}
+}
+
 // The client-side check reads state from whole tokens too: "-is:closed" asks
 // for issues that are not closed, so an open issue matches.
 func TestMatchesTriageQuery_StateIsReadFromWholeTokens(t *testing.T) {
