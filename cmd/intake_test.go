@@ -1227,28 +1227,38 @@ func TestRunIntakeWithDeps_FilterByAssignee(t *testing.T) {
 	}
 }
 
-func TestRunIntakeWithDeps_InvalidRepoFormat(t *testing.T) {
-	mock := newMockIntakeClient()
-	cfg := &config.Config{
-		Project:      config.Project{Owner: "test-org", Number: 1},
-		Repositories: []string{"invalid-no-slash"},
+// A configured entry with no slash is rejected input, as triage treats it
+// (#1063): intake fails on it, naming the entry, before any repository is
+// searched, not even a valid one listed first (#1070).
+func TestRunIntakeWithDeps_MalformedRepoFailsBeforeAnySearch(t *testing.T) {
+	for _, repos := range [][]string{
+		{"invalid-no-slash"},
+		{"invalid-no-slash", "owner/repo"},
+		{"owner/repo", "invalid-no-slash"},
+	} {
+		mock := newMockIntakeClient()
+		mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
+		cfg := &config.Config{
+			Project:      config.Project{Owner: "test-org", Number: 1},
+			Repositories: repos,
+		}
+
+		cmd := newIntakeCommand()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+
+		err := runIntakeWithDeps(cmd, &intakeOptions{list: true}, cfg, mock)
+		if !errors.Is(err, api.ErrInvalidInput) {
+			t.Fatalf("repos %v: expected an error matching api.ErrInvalidInput, got %v", repos, err)
+		}
+		if !strings.Contains(err.Error(), `"invalid-no-slash"`) {
+			t.Errorf("repos %v: expected the error to name the entry, got %q", repos, err.Error())
+		}
+		if len(mock.intakeSearchCalls) != 0 {
+			t.Errorf("repos %v: expected no search call, got %d", repos, len(mock.intakeSearchCalls))
+		}
 	}
-
-	cmd := newIntakeCommand()
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	opts := &intakeOptions{}
-	err := runIntakeWithDeps(cmd, opts, cfg, mock)
-	// Should not error, just warn
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	output := buf.String()
-	// Either warning about invalid repo format or "all tracked" message is acceptable
-	_ = output
 }
 
 func TestRunIntakeWithDeps_AllTrackedJSON(t *testing.T) {
