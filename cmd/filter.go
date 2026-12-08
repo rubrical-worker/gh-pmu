@@ -181,6 +181,11 @@ func runFilterWithDeps(cmd *cobra.Command, opts *filterOptions, cfg *config.Conf
 		}
 	}
 
+	// The board fields holding status and priority, as the config maps them —
+	// the same fields list filters on (#1027, #1056).
+	statusFieldName := cfg.GetFieldNameOr("status", "Status")
+	priorityFieldName := cfg.GetFieldNameOr("priority", "Priority")
+
 	// Filter issues based on project field values
 	var filtered []FilterInput
 	for _, issue := range issues {
@@ -193,7 +198,7 @@ func runFilterWithDeps(cmd *cobra.Command, opts *filterOptions, cfg *config.Conf
 		// Apply status filter
 		if opts.status != "" {
 			targetStatus := cfg.ResolveFieldValue("status", opts.status)
-			if !hasFieldValue(item, "Status", targetStatus) {
+			if !hasFieldValue(item, statusFieldName, targetStatus) {
 				continue
 			}
 		}
@@ -201,7 +206,7 @@ func runFilterWithDeps(cmd *cobra.Command, opts *filterOptions, cfg *config.Conf
 		// Apply priority filter
 		if opts.priority != "" {
 			targetPriority := cfg.ResolveFieldValue("priority", opts.priority)
-			if !hasFieldValue(item, "Priority", targetPriority) {
+			if !hasFieldValue(item, priorityFieldName, targetPriority) {
 				continue
 			}
 		}

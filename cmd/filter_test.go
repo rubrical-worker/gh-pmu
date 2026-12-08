@@ -760,6 +760,104 @@ func TestRunFilterWithDeps_FilterByPriority(t *testing.T) {
 	}
 }
 
+// On a board whose status/priority fields carry other names, filter reads the
+// field the config maps, as list does (#1056), not the literal "Status"/"Priority".
+func TestRunFilterWithDeps_FilterByStatus_UsesMappedFieldName(t *testing.T) {
+	mock := newMockFilterClient()
+	mock.projectItems = []api.ProjectItem{
+		{
+			Issue: &api.Issue{Number: 1},
+			FieldValues: []api.FieldValue{
+				{Field: "Workflow Stage", Value: "Ready"},
+			},
+		},
+		{
+			Issue: &api.Issue{Number: 2},
+			FieldValues: []api.FieldValue{
+				{Field: "Workflow Stage", Value: "In Progress"},
+			},
+		},
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"test-org/repo"},
+		Fields: map[string]config.Field{
+			"status": {
+				Field:  "Workflow Stage",
+				Values: map[string]string{"ready": "Ready"},
+			},
+		},
+	}
+
+	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}, {"number": 2, "title": "Issue 2", "state": "open"}]`)
+	defer os.Remove(stdin.Name())
+	defer stdin.Close()
+
+	cmd := newFilterCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	opts := &filterOptions{status: "ready"}
+	if err := runFilterWithDeps(cmd, opts, cfg, mock, stdin); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	output := buf.String()
+	if !strings.Contains(output, "#1") {
+		t.Errorf("expected issue #1 (Workflow Stage=Ready) selected via the mapped status field, got: %s", output)
+	}
+	if strings.Contains(output, "#2") {
+		t.Errorf("expected issue #2 (Workflow Stage=In Progress) to be filtered out, got: %s", output)
+	}
+}
+
+func TestRunFilterWithDeps_FilterByPriority_UsesMappedFieldName(t *testing.T) {
+	mock := newMockFilterClient()
+	mock.projectItems = []api.ProjectItem{
+		{
+			Issue: &api.Issue{Number: 1},
+			FieldValues: []api.FieldValue{
+				{Field: "Urgency", Value: "P1"},
+			},
+		},
+		{
+			Issue: &api.Issue{Number: 2},
+			FieldValues: []api.FieldValue{
+				{Field: "Urgency", Value: "P2"},
+			},
+		},
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"test-org/repo"},
+		Fields: map[string]config.Field{
+			"priority": {
+				Field:  "Urgency",
+				Values: map[string]string{"p1": "P1", "p2": "P2"},
+			},
+		},
+	}
+
+	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}, {"number": 2, "title": "Issue 2", "state": "open"}]`)
+	defer os.Remove(stdin.Name())
+	defer stdin.Close()
+
+	cmd := newFilterCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	opts := &filterOptions{priority: "p1"}
+	if err := runFilterWithDeps(cmd, opts, cfg, mock, stdin); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	output := buf.String()
+	if !strings.Contains(output, "#1") {
+		t.Errorf("expected issue #1 (Urgency=P1) selected via the mapped priority field, got: %s", output)
+	}
+	if strings.Contains(output, "#2") {
+		t.Errorf("expected issue #2 (Urgency=P2) to be filtered out, got: %s", output)
+	}
+}
+
 func TestRunFilterWithDeps_FilterByAssignee(t *testing.T) {
 	mock := newMockFilterClient()
 	mock.projectItems = []api.ProjectItem{
