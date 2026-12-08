@@ -392,6 +392,11 @@ func parseCopiedProjectNumber(stdout []byte) (int, error) {
 	return copied.Number, nil
 }
 
+// templateCopyInfix separates the repository's name from the nanosecond
+// timestamp in the title copyTemplateProject gives each copy. Orphan cleanup
+// reads the same title shape (isTemplateCopyTitle).
+const templateCopyInfix = "-copy-"
+
 // copyTemplateProject copies f's template project with gh project copy and
 // returns the copy's number and title. Unlike gh pmu init --source-project it
 // changes nothing in the copy, so the copy's fields are the template's.
@@ -401,13 +406,13 @@ func parseCopiedProjectNumber(stdout []byte) (int, error) {
 // title when its number never became known (gh failed after creating it, or
 // printed output parseCopiedProjectNumber cannot read). The title is therefore
 // unique to this call, never the repository's name: a project init created,
-// in this run or a concurrent one, must not match it. Orphan cleanup, which
-// matches the repository's name, does not collect a copy left behind by a
-// test process that died before its cleanup ran.
+// in this run or a concurrent one, must not match it. Orphan cleanup
+// (isOrphanProject) collects a copy left behind by a failed delete or by a
+// test process that died before its cleanup ran, by this title's shape.
 func copyTemplateProject(t *testing.T, f Fixture) (number int, title string) {
 	t.Helper()
 
-	title = fmt.Sprintf("%s-copy-%d", f.RepoName(), time.Now().UnixNano())
+	title = fmt.Sprintf("%s%s%d", f.RepoName(), templateCopyInfix, time.Now().UnixNano())
 	t.Cleanup(func() { deleteProjectCopy(t, f, title, number) })
 
 	stdout, stderr, err := runGH("project", "copy", strconv.Itoa(f.TemplateProject),

@@ -120,15 +120,36 @@ type e2eProject struct {
 	Title  string `json:"title"`
 }
 
-// isOrphanProject reports whether p is a project an init test created under
-// f's owner and failed to delete: init titles its projects after the
-// repository, and the fixture's template project is never an orphan.
+// isOrphanProject reports whether p is a project a test created under f's
+// owner and failed to delete: init titles its projects after the repository,
+// and copyTemplateProject titles its copies "<repository>-copy-<nanos>"
+// (isTemplateCopyTitle). The fixture's template project is never an orphan.
 func isOrphanProject(f Fixture, p e2eProject) bool {
-	return p.Title == f.RepoName() && p.Number != f.TemplateProject
+	if p.Number == f.TemplateProject {
+		return false
+	}
+	return p.Title == f.RepoName() || isTemplateCopyTitle(f, p.Title)
+}
+
+// isTemplateCopyTitle reports whether title is one copyTemplateProject gives a
+// copy of f's template: the repository's name, templateCopyInfix, then only
+// decimal digits.
+func isTemplateCopyTitle(f Fixture, title string) bool {
+	suffix, ok := strings.CutPrefix(title, f.RepoName()+templateCopyInfix)
+	if !ok || suffix == "" {
+		return false
+	}
+	for _, r := range suffix {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // cleanupOrphanedProjects finds and deletes projects created by init E2E tests
-// under f's owner, matched by title (#940). An owner whose template project is
+// and template copies under f's owner, matched by title (#940,
+// isOrphanProject). An owner whose template project is
 // not recorded yet is left alone: without it there is nothing to exclude.
 func cleanupOrphanedProjects(t *testing.T, f Fixture) {
 	t.Helper()
@@ -208,4 +229,43 @@ func runCleanupAfterTestIn(t *testing.T, repo string, issueNum int) {
 	}
 
 	closeAndDeleteIssue(t, repo, issueNum, title)
+}
+
+func TestIsOrphanProject_CollectsTemplateCopies(t *testing.T) {
+	// copyTemplateProject titles its copies "<repo>-copy-<nanos>"; a copy a
+	// killed test process left behind must be collected like an init orphan.
+	for _, f := range allFixtures {
+		copied := e2eProject{Number: f.TemplateProject + 1000, Title: fmt.Sprintf("%s-copy-%d", f.RepoName(), int64(1796580651997671400))}
+		if !isOrphanProject(f, copied) {
+			t.Errorf("%s: want the template copy %q collected as an orphan", f.Name, copied.Title)
+		}
+	}
+}
+
+func TestIsOrphanProject_LeavesOtherTitlesAndTemplateAlone(t *testing.T) {
+	for _, f := range allFixtures {
+		for _, title := range []string{
+			f.RepoName() + "-copy-",
+			f.RepoName() + "-copy-12x",
+			f.RepoName() + "-copy-+12",
+			f.RepoName() + "-copy",
+			f.RepoName() + "-other",
+			"x" + f.RepoName() + "-copy-1",
+			f.ProjectName,
+		} {
+			if title == f.RepoName() {
+				continue
+			}
+			p := e2eProject{Number: f.TemplateProject + 1000, Title: title}
+			if isOrphanProject(f, p) {
+				t.Errorf("%s: want %q left alone, it was collected", f.Name, title)
+			}
+		}
+		if isOrphanProject(f, e2eProject{Number: f.TemplateProject, Title: f.RepoName() + "-copy-1"}) {
+			t.Errorf("%s: the template project is never an orphan", f.Name)
+		}
+		if !isOrphanProject(f, e2eProject{Number: f.TemplateProject + 1000, Title: f.RepoName()}) {
+			t.Errorf("%s: an init project titled after the repository must still be collected", f.Name)
+		}
+	}
 }

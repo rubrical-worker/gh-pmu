@@ -52,7 +52,7 @@ E2E_FIXTURE=org go test -tags e2e ./test/e2e/ -v -count=1 -timeout 30m
 
 The repository must be **org-owned**. `rubrical-works/gh-pmu-e2e-test` resolves only because GitHub redirects the old account name to the user repo `rubrical-worker/gh-pmu-e2e-test`; org issue fields don't apply to issues there. Check with `gh api repos/<owner>/<repo> --jq .owner.type`, which must print `Organization`.
 
-Orphan cleanup (`E2E_CLEANUP=true`) runs for every fixture owner, selected or not. It deletes projects titled after the fixture's repository and never deletes the template. An owner whose template isn't recorded yet is skipped.
+Orphan cleanup (`E2E_CLEANUP=true`) runs for every fixture owner, selected or not. It deletes projects titled after the fixture's repository, and the template copies some tests make, titled `<repository>-copy-<digits>`, that a failed delete or a killed test process left behind. It never deletes the template. An owner whose template isn't recorded yet is skipped.
 
 ### Token scopes
 
