@@ -313,12 +313,24 @@ func (f triageQueryFilters) listingCanEvaluate() bool {
 
 // splitTriageQuery splits a query on whitespace, keeping a double-quoted
 // phrase (`"login crash"`, `label:"good first issue"`) in one token with its
-// inner whitespace intact.
+// inner whitespace intact. A quote with no closing partner (#1051) is
+// dropped, and the query after it is split as usual: kept, it would join the
+// rest of the query into one token whose state and label tokens are never
+// evaluated, and reach the Search API as a phrase left open over the
+// qualifiers the search appends.
 func splitTriageQuery(query string) []string {
+	// With an odd number of quotes, the last one is the unterminated opener.
+	stray := -1
+	if strings.Count(query, `"`)%2 == 1 {
+		stray = strings.LastIndex(query, `"`)
+	}
 	var tokens []string
 	var current strings.Builder
 	inQuote := false
-	for _, r := range query {
+	for i, r := range query {
+		if i == stray {
+			continue
+		}
 		if r == '"' {
 			inQuote = !inQuote
 		}

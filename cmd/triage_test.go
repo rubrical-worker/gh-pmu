@@ -1919,6 +1919,42 @@ func TestParseTriageQuery_StateIsReadFromWholeTokens(t *testing.T) {
 	}
 }
 
+// #1051: a double quote with no closing partner swallowed the rest of the
+// query into one token, so the state and label tokens after it were never
+// evaluated and the fragment went to the Search API with its stray quote,
+// where it could open a phrase over the qualifiers the search appends. An
+// unterminated quote is dropped and the query after it is split as usual.
+func TestParseTriageQuery_UnterminatedQuoteDoesNotSwallowTheRest(t *testing.T) {
+	tests := []struct {
+		name       string
+		query      string
+		wantState  string
+		wantLabels string
+		wantSearch string
+	}{
+		{"stray quote at the start", `"crash is:closed label:bug`, "closed", "bug", "crash"},
+		{"stray quote inside a qualifier", `label:"good first is:closed`, "closed", "good", "first"},
+		{"stray quote after a closed phrase", `"login crash" is:all "oops label:bug`, "all", "bug", `"login crash" oops`},
+		{"lone stray quote", `is:closed "`, "closed", "", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := parseTriageQuery(tt.query)
+
+			if result.state != tt.wantState {
+				t.Errorf("parseTriageQuery(%q).state = %q, want %q", tt.query, result.state, tt.wantState)
+			}
+			if got := strings.Join(result.labels, " "); got != tt.wantLabels {
+				t.Errorf("parseTriageQuery(%q) labels = %q, want %q", tt.query, got, tt.wantLabels)
+			}
+			if got := strings.Join(result.search, " "); got != tt.wantSearch {
+				t.Errorf("parseTriageQuery(%q) search tokens = %q, want %q", tt.query, got, tt.wantSearch)
+			}
+		})
+	}
+}
+
 // SearchRepositoryIssues adds its own is:open / is:closed from
 // SearchFilters.State, so a state token that reached SearchFilters.Search as
 // well would contradict it ("is:open -is:open" matches nothing). Every
