@@ -142,9 +142,61 @@ const indentOf = (line) => line.match(/^ */)[0].length;
 const unquote = (s) => s.replace(/^(["'])(.*)\1$/, '$2');
 // `<indent><key>:<rest>` with the key bare or quoted; `key` is unquoted.
 const keyLine = (line) => {
-    const m = line.match(/^( *)("[^"]*"|'[^']*'|[A-Za-z0-9_-]+):(?:\s+(.*))?$/);
+    const m = line.match(/^( *)("[^"]*"|'[^']*'|<<|[A-Za-z0-9_-]+):(?:\s+(.*))?$/);
     return m && { indent: m[1].length, key: unquote(m[2]), rest: (m[3] || '').trim() };
 };
+// A node's anchor (`&a`) or tag (`!t`, `!!t`) names it without changing it,
+// so it is dropped before the value is read (#1069).
+const stripProps = (s) => s.replace(/^(?:[&!]\S*\s*)+/, '').trim();
+// What this reader cannot see through fails the check rather than hiding a
+// grant: an alias (`*a`), a merge key (`<<`), a flow mapping spanning lines.
+const unsupported = (what, line) => assert.fail(
+    `ci.yml: ${what} is not supported by this check (at "${line.trim()}"); write the permissions as a plain block`);
+const isAlias = (v) => v.startsWith('*');
+
+// The top-level { key: value } pairs of a one-line flow mapping `{ ... }`;
+// nested braces, brackets and quoted text are kept whole within a value.
+function flowPairs(text, line) {
+    let depth = 0, quote = null, start = 1, end = -1;
+    const parts = [];
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (quote) { if (c === quote) quote = null; continue; }
+        if (c === '"' || c === "'") quote = c;
+        else if (c === '{' || c === '[') depth++;
+        else if (c === '}' || c === ']') { if (--depth === 0) { end = i; break; } }
+        else if (c === ',' && depth === 1) { parts.push(text.slice(start, i)); start = i + 1; }
+    }
+    if (end === -1) unsupported('a flow mapping spanning several lines', line);
+    parts.push(text.slice(start, end));
+    const pairs = {};
+    for (const part of parts) {
+        const m = part.trim().match(/^("[^"]*"|'[^']*'|[^:\s]+)\s*:\s*(.*)$/);
+        if (!m) continue;
+        const key = unquote(m[1]);
+        if (key === '<<') unsupported('a merge key', line);
+        pairs[key] = m[2].trim();
+    }
+    return pairs;
+}
+
+// One scope's value: anchors and tags dropped, quotes removed; an alias fails.
+function scopeValue(raw, line) {
+    const v = stripProps(raw);
+    if (isAlias(v)) unsupported('an alias', line);
+    return unquote(v);
+}
+
+// A `permissions:` value written on its key's line: a flow mapping of scopes,
+// or a single value (`write-all`) returned as { '*': value }.
+function inlinePermissions(raw, line) {
+    const v = stripProps(raw);
+    if (isAlias(v)) unsupported('an alias', line);
+    if (!v.startsWith('{')) return { '*': unquote(v) };
+    const block = {};
+    for (const [scope, value] of Object.entries(flowPairs(v, line))) block[scope] = scopeValue(value, line);
+    return block;
+}
 // The index of the first line after `at` that is neither comment nor blank.
 const nextContent = (lines, at) => {
     let i = at + 1;
@@ -154,7 +206,7 @@ const nextContent = (lines, at) => {
 
 function permissionsBlock(lines, at) {
     const head = keyLine(lines[at]);
-    if (head.rest) return { '*': unquote(head.rest) };
+    if (stripProps(head.rest)) return inlinePermissions(head.rest, lines[at]);
     const block = {};
     const first = nextContent(lines, at);
     if (first >= lines.length || indentOf(lines[first]) <= head.indent) return block;
@@ -162,8 +214,9 @@ function permissionsBlock(lines, at) {
     for (let i = first; i < lines.length; i++) {
         if (isCommentOrBlank(lines[i])) continue;
         const m = keyLine(lines[i]);
+        if (m && m.indent === indent && m.key === '<<') unsupported('a merge key', lines[i]);
         if (!m || m.indent !== indent || !m.rest) break;
-        block[m.key] = unquote(m.rest);
+        block[m.key] = scopeValue(m.rest, lines[i]);
     }
     return block;
 }
@@ -199,16 +252,28 @@ function parsePermissions(text) {
         if (jobIndent === null) jobIndent = indent;
         const k = keyLine(lines[i]);
         if (indent === jobIndent) {
-            // A flow-mapping job (`deploy: { ... }`) keeps its permissions,
-            // if it names any, as one inline value the write check can read.
-            current = k && !k.rest ? k.key : null;
-            if (k) jobs[k.key] = /\bpermissions\b/.test(k.rest) ? { '*': k.rest } : null;
+            current = null;
             bodyIndent = null;
+            if (!k) continue;
+            const rest = stripProps(k.rest);
+            if (isAlias(rest)) unsupported('an alias', lines[i]);
+            if (rest.startsWith('{')) {
+                // A one-line flow-mapping job is judged by its permissions
+                // value alone, not by the text of its other values.
+                const pairs = flowPairs(rest, lines[i]);
+                jobs[k.key] = 'permissions' in pairs ? inlinePermissions(pairs.permissions, lines[i]) : null;
+                continue;
+            }
+            if (rest) unsupported('a job that is not a mapping', lines[i]);
+            jobs[k.key] = null;
+            current = k.key;
             continue;
         }
         if (!current || indent < jobIndent) continue;
         if (bodyIndent === null) bodyIndent = indent;
-        if (indent === bodyIndent && k && k.key === 'permissions') jobs[current] = permissionsBlock(lines, i);
+        if (indent !== bodyIndent || !k) continue;
+        if (k.key === '<<') unsupported('a merge key', lines[i]);
+        if (k.key === 'permissions') jobs[current] = permissionsBlock(lines, i);
     }
     return { workflow, jobs };
 }
@@ -223,6 +288,52 @@ test('only the release job grants write access, and it grants contents: write', 
         jobs[name] && Object.values(jobs[name]).some((v) => /write/.test(v)));
     assert.deepStrictEqual(writers, ['release']);
     assert.strictEqual(jobs.release.contents, 'write');
+});
+
+// #1069 review: an anchor or tag names a node without changing it, so a job or
+// permissions key carrying one must still have its write grant read.
+test('an anchor or tag on a job, permissions or scope key does not hide a write grant', () => {
+    const { workflow, jobs } = parsePermissions([
+        'permissions: &ro',
+        '  contents: read',
+        'jobs:',
+        '  deploy: &d',
+        '    permissions: !!map',
+        '      contents: !!str write',
+        '  pages:',
+        '    permissions: &w write-all',
+    ].join('\n'));
+    assert.deepStrictEqual({ workflow, jobs }, {
+        workflow: { contents: 'read' },
+        jobs: { deploy: { contents: 'write' }, pages: { '*': 'write-all' } },
+    });
+});
+
+// What the reader cannot see through fails the check, never passes it: an
+// alias, a merge key, or a flow mapping spanning lines could each carry a grant.
+test('an alias, a merge key or a multi-line flow mapping fails the check rather than hiding a grant', () => {
+    const cases = {
+        'alias as a permissions value': ['jobs:', '  deploy:', '    permissions: *w'],
+        'alias as a scope value': ['jobs:', '  deploy:', '    permissions:', '      contents: *w'],
+        'alias as a job': ['jobs:', '  deploy: *d'],
+        'merge key in a job body': ['jobs:', '  deploy:', '    <<: *defaults'],
+        'multi-line flow mapping': ['jobs:', '  deploy: {', '    runs-on: x,', '    permissions: write-all', '  }'],
+    };
+    for (const [name, lines] of Object.entries(cases)) {
+        assert.throws(() => parsePermissions(lines.join('\n')), /not supported by this check/, name);
+    }
+});
+
+test('a one-line flow-mapping job is judged by its permissions value alone', () => {
+    const { jobs } = parsePermissions([
+        'jobs:',
+        '  docs: { name: overwrite-docs, permissions: read-all }',
+        '  deploy: { runs-on: ubuntu-latest, permissions: { contents: write, pages: "read" } }',
+    ].join('\n'));
+    assert.deepStrictEqual(jobs, {
+        docs: { '*': 'read-all' },
+        deploy: { contents: 'write', pages: 'read' },
+    });
 });
 
 test('a comment or blank line inside a permissions block does not hide a later write grant', () => {
@@ -303,14 +414,14 @@ test('a quoted job key, permissions key or scope key does not hide a write grant
     });
 });
 
-test('a job written as a flow mapping keeps its permissions as one inline value', () => {
+test('a job written as a flow mapping keeps its inline permissions value', () => {
     const { jobs } = parsePermissions([
         'jobs:',
         '  deploy: { runs-on: ubuntu-latest, permissions: write-all }',
         '  lint: { runs-on: ubuntu-latest }',
     ].join('\n'));
     assert.deepStrictEqual(jobs, {
-        deploy: { '*': '{ runs-on: ubuntu-latest, permissions: write-all }' },
+        deploy: { '*': 'write-all' },
         lint: null,
     });
 });
