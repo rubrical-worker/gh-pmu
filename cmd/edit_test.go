@@ -221,6 +221,33 @@ func TestRunEditWithDeps_EmptyBodyFileErrors(t *testing.T) {
 	}
 }
 
+func TestRunEditWithDeps_EmptyBodyFileErrorNamesTheClear(t *testing.T) {
+	// #1057: since #1030, UpdateIssueBody sends an empty body as "" and clears
+	// the issue body, so an empty --body-file is no longer a no-op update. The
+	// refusal must say it refuses to clear the body, not call it a no-op.
+	mock := setupMockForEdit()
+	cfg := testEditConfig()
+	cmd, _ := newTestEditCmd()
+
+	emptyFile := filepath.Join(t.TempDir(), "empty.md")
+	if err := os.WriteFile(emptyFile, []byte(""), 0o600); err != nil {
+		t.Fatalf("failed to write empty temp file: %v", err)
+	}
+
+	opts := &editOptions{
+		issueNumber: 123,
+		bodyFile:    emptyFile,
+	}
+
+	err := runEditWithDeps(cmd, opts, cfg, mock, "testowner", "testrepo")
+	if err == nil {
+		t.Fatal("expected error for empty --body-file, got nil")
+	}
+	if contains(err.Error(), "no-op") || !contains(err.Error(), "clear the issue body") {
+		t.Errorf("expected the refusal to name clearing the issue body, not a no-op; got: %v", err)
+	}
+}
+
 func TestRunEditWithDeps_NonEmptyBodyFileUpdates(t *testing.T) {
 	// Companion to the empty-file case: a non-empty --body-file still updates.
 	mock := setupMockForEdit()

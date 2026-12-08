@@ -161,10 +161,11 @@ func runEditWithDeps(cmd *cobra.Command, opts *editOptions, cfg *config.Config, 
 
 	// Update body if provided.
 	// A body source (--body-file / --body-stdin, both represented by opts.bodyFile
-	// here) is an explicit request to change the body. If it resolves to empty
-	// content, fail loudly rather than silently skipping and still reporting
-	// success — an accidentally-empty file in the view→edit round-trip must not
-	// look like it worked.
+	// here) is an explicit request to change the body. UpdateIssueBody sends an
+	// empty body as "" and clears the issue body (#1030), so empty content from a
+	// source is refused rather than passed on: an accidentally-empty file in the
+	// view→edit round-trip must not wipe the issue body. The CLI does not expose
+	// clearing the body.
 	body := opts.body
 	if opts.bodyFile != "" {
 		content, err := readBodyFile(opts.bodyFile)
@@ -176,10 +177,12 @@ func runEditWithDeps(cmd *cobra.Command, opts *editOptions, cfg *config.Config, 
 			if opts.bodyStdin || opts.bodyFile == "-" {
 				source = "--body-stdin"
 			}
-			return fmt.Errorf("%s produced empty content; refusing to report success for a no-op body update", source)
+			return fmt.Errorf("%s produced empty content; refusing to clear the issue body", source)
 		}
 		body = content
 	}
+	// An empty body here means no body was requested (--body unset, and a body
+	// source's empty content was refused above), never a request to clear it.
 	if body != "" {
 		if err := client.UpdateIssueBody(issue.ID, body); err != nil {
 			return fmt.Errorf("failed to update body: %w", err)
