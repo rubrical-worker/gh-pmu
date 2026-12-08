@@ -131,22 +131,39 @@ test('the CI test job runs this file with node --test on every matrix OS', () =>
 
 // Token permissions (#1045): read-only at workflow level; only the release
 // job, which publishes the GitHub release through GoReleaser, may write.
-// A `permissions:` block as { scope: value }, read from the lines indented
-// `indent` spaces below the `permissions:` key at lines[at]. An inline value
+// A `permissions:` block as { scope: value }, read from the lines below the
+// `permissions:` key at lines[at], at the indent of the first of them (any
+// indent deeper than the key's, as YAML allows). An inline value
 // (`permissions: write-all`) is returned as { '*': value }. Comment and blank
-// lines are skipped, never read as the end of a block.
+// lines are skipped, never read as the end of a block. Keys and values may be
+// single- or double-quoted (#1069).
 const isCommentOrBlank = (line) => /^\s*(#|$)/.test(line);
+const indentOf = (line) => line.match(/^ */)[0].length;
+const unquote = (s) => s.replace(/^(["'])(.*)\1$/, '$2');
+// `<indent><key>:<rest>` with the key bare or quoted; `key` is unquoted.
+const keyLine = (line) => {
+    const m = line.match(/^( *)("[^"]*"|'[^']*'|[A-Za-z0-9_-]+):(?:\s+(.*))?$/);
+    return m && { indent: m[1].length, key: unquote(m[2]), rest: (m[3] || '').trim() };
+};
+// The index of the first line after `at` that is neither comment nor blank.
+const nextContent = (lines, at) => {
+    let i = at + 1;
+    while (i < lines.length && isCommentOrBlank(lines[i])) i++;
+    return i;
+};
 
-function permissionsBlock(lines, at, indent) {
-    const inline = lines[at].split('permissions:')[1].trim();
-    if (inline) return { '*': inline };
+function permissionsBlock(lines, at) {
+    const head = keyLine(lines[at]);
+    if (head.rest) return { '*': unquote(head.rest) };
     const block = {};
-    const entry = new RegExp(`^ {${indent}}([A-Za-z-]+):\\s*(\\S+)`);
-    for (let i = at + 1; i < lines.length; i++) {
+    const first = nextContent(lines, at);
+    if (first >= lines.length || indentOf(lines[first]) <= head.indent) return block;
+    const indent = indentOf(lines[first]);
+    for (let i = first; i < lines.length; i++) {
         if (isCommentOrBlank(lines[i])) continue;
-        const m = lines[i].match(entry);
-        if (!m) break;
-        block[m[1]] = m[2];
+        const m = keyLine(lines[i]);
+        if (!m || m.indent !== indent || !m.rest) break;
+        block[m.key] = unquote(m.rest);
     }
     return block;
 }
@@ -160,19 +177,35 @@ function ciPermissions() {
 function parsePermissions(text) {
     // Trailing comments (` # ...`) are dropped first, so a commented job key
     // or permissions key reads the same as a bare one.
+    // Job keys, and the keys of each job's body, are found at the indent of
+    // the first line below them rather than a fixed 2 / 4 spaces (#1069).
     const lines = text.split(/\r?\n/).map((l) => l.replace(/\s+#.*$/, ''));
-    const top = lines.findIndex((l) => /^permissions:/.test(l));
-    const workflow = top === -1 ? null : permissionsBlock(lines, top, 2);
-    const jobsAt = lines.findIndex((l) => l === 'jobs:');
+    const topLevel = (key) => lines.findIndex((l) => {
+        const k = keyLine(l);
+        return k && k.indent === 0 && k.key === key;
+    });
+    const top = topLevel('permissions');
+    const workflow = top === -1 ? null : permissionsBlock(lines, top);
+    const jobsAt = topLevel('jobs');
     assert.notStrictEqual(jobsAt, -1, 'ci.yml has no `jobs:` key');
     const jobs = {};
+    let jobIndent = null;
     let current = null;
+    let bodyIndent = null;
     for (let i = jobsAt + 1; i < lines.length; i++) {
         if (isCommentOrBlank(lines[i])) continue;
-        const job = lines[i].match(/^ {2}([A-Za-z0-9_-]+):\s*$/);
-        if (job) { current = job[1]; jobs[current] = null; continue; }
-        if (/^\S/.test(lines[i])) break;
-        if (current && /^ {4}permissions:/.test(lines[i])) jobs[current] = permissionsBlock(lines, i, 6);
+        const indent = indentOf(lines[i]);
+        if (indent === 0) break;
+        if (jobIndent === null) jobIndent = indent;
+        const k = keyLine(lines[i]);
+        if (indent === jobIndent) {
+            if (k && !k.rest) { current = k.key; jobs[current] = null; bodyIndent = null; }
+            else current = null;
+            continue;
+        }
+        if (!current || indent < jobIndent) continue;
+        if (bodyIndent === null) bodyIndent = indent;
+        if (indent === bodyIndent && k && k.key === 'permissions') jobs[current] = permissionsBlock(lines, i);
     }
     return { workflow, jobs };
 }
@@ -226,5 +259,43 @@ test('a trailing comment on a job key or permissions key does not misattribute a
     assert.deepStrictEqual(jobs, {
         release: { contents: 'write' },
         deploy: { contents: 'write' },
+    });
+});
+
+// #1069: GitHub Actions accepts any consistent indent and quoted keys, so a
+// job written that way must not have its write grant silently skipped.
+test('a write grant is read whatever the indent of the jobs, job body and permissions entries', () => {
+    const { workflow, jobs } = parsePermissions([
+        'permissions:',
+        '    contents: read',
+        'jobs:',
+        '    release:',
+        '        permissions:',
+        '            contents: write',
+        '    deploy:',
+        '      runs-on: ubuntu-latest',
+        '      permissions:',
+        '         pages: write',
+    ].join('\n'));
+    assert.deepStrictEqual({ workflow, jobs }, {
+        workflow: { contents: 'read' },
+        jobs: { release: { contents: 'write' }, deploy: { pages: 'write' } },
+    });
+});
+
+test('a quoted job key, permissions key or scope key does not hide a write grant', () => {
+    const { workflow, jobs } = parsePermissions([
+        '"permissions":',
+        '  \'contents\': read',
+        'jobs:',
+        '  "deploy":',
+        '    "permissions":',
+        '      "contents": "write"',
+        '  lint:',
+        '    \'permissions\': write-all',
+    ].join('\n'));
+    assert.deepStrictEqual({ workflow, jobs }, {
+        workflow: { contents: 'read' },
+        jobs: { deploy: { contents: 'write' }, lint: { '*': 'write-all' } },
     });
 });
