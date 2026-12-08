@@ -570,7 +570,7 @@ func parseInitFailureTrailer(stderr string) (fields map[string]string, ok bool) 
 // projectNotFoundMarker is the GraphQL error gh prints for a project number
 // the owner does not have. Recorded from gh version 2.82.0 (2025-10-15):
 //
-//	$ gh project view 99999 --owner rubrical-worker
+//	$ gh project view 99999 --owner <user fixture owner>
 //	GraphQL: Could not resolve to a ProjectV2 with the number 99999. (user.projectV2)
 //	(stderr, exit status 1)
 const projectNotFoundMarker = "Could not resolve to a ProjectV2"
@@ -928,21 +928,25 @@ func TestParsePriorityOptions_MissingProjectOrFieldIsAnError(t *testing.T) {
 }
 
 func TestProjectNumbersTitled_MatchesWholeTitleOnly(t *testing.T) {
-	// The first entry is recorded from `gh project list --owner rubrical-worker
-	// --format json --limit 1000`, gh version 2.82.0 (2025-10-15): the user
-	// fixture's template project. The owner's other projects are left out, and
-	// the second entry is written by hand to share the first one's title prefix.
+	// The first entry is recorded from `gh project list --owner <user fixture
+	// owner> --format json --limit 1000`, gh version 2.82.0 (2025-10-15): the
+	// user fixture's template project, with its owner, number and title read
+	// from userFixture (fixture_test.go holds those literals). The owner's other
+	// projects are left out, and the second entry is written by hand to share
+	// the first one's title prefix.
+	f := userFixture
 	stdout := `{"projects":[` +
-		`{"closed":false,"fields":{"totalCount":20},"id":"PVT_kwHOAATLPs4BM2I6","items":{"totalCount":18},"number":41,"owner":{"login":"rubrical-worker","type":"User"},"public":false,"readme":"","shortDescription":"","title":"IDPF-gh-pmu-testing","url":"https://github.com/users/rubrical-worker/projects/41"},` +
-		`{"number":300,"title":"IDPF-gh-pmu-testing-copy-1"}` +
+		fmt.Sprintf(`{"closed":false,"fields":{"totalCount":20},"id":"PVT_kwHOAATLPs4BM2I6","items":{"totalCount":18},"number":%d,"owner":{"login":%q,"type":"User"},"public":false,"readme":"","shortDescription":"","title":%q,"url":"https://github.com/users/%s/projects/%d"},`,
+			f.TemplateProject, f.Owner, f.ProjectName, f.Owner, f.TemplateProject) +
+		fmt.Sprintf(`{"number":300,"title":%q}`, f.ProjectName+"-copy-1") +
 		`],"totalCount":2}`
 
-	numbers, err := projectNumbersTitled([]byte(stdout), "IDPF-gh-pmu-testing")
-	if err != nil || len(numbers) != 1 || numbers[0] != 41 {
-		t.Errorf("want [41], got %v (error %v)", numbers, err)
+	numbers, err := projectNumbersTitled([]byte(stdout), f.ProjectName)
+	if err != nil || len(numbers) != 1 || numbers[0] != f.TemplateProject {
+		t.Errorf("want [%d], got %v (error %v)", f.TemplateProject, numbers, err)
 	}
 
-	numbers, err = projectNumbersTitled([]byte(stdout), "IDPF-gh-pmu")
+	numbers, err = projectNumbersTitled([]byte(stdout), f.ProjectName[:len(f.ProjectName)-1])
 	if err != nil || len(numbers) != 0 {
 		t.Errorf("want no match for a title prefix, got %v (error %v)", numbers, err)
 	}
@@ -975,12 +979,14 @@ func TestDeleteProjectCopy_FindsCopyByTitleWhenNumberUnknown(t *testing.T) {
 }
 
 func TestParseCopiedProjectNumber_ReadsNumberFromRecordedCopyOutput(t *testing.T) {
-	// Recorded stdout of `gh project copy 41 --source-owner rubrical-worker
-	// --target-owner rubrical-worker --title gh-pmu-e2e-test-copy-1796580651997671400
-	// --format json`, gh version 2.82.0 (2025-10-15), as copyTemplateProject
-	// logged it (surrounding whitespace trimmed). The copy was deleted by the
-	// test run that made it.
-	recorded := `{"closed":false,"fields":{"totalCount":13},"id":"PVT_kwHOAATLPs4Bu2cz","items":{"totalCount":0},"number":269,"owner":{"login":"rubrical-worker","type":"User"},"public":false,"readme":"","shortDescription":"","title":"gh-pmu-e2e-test-copy-1796580651997671400","url":"https://github.com/users/rubrical-worker/projects/269"}`
+	// Recorded stdout of `gh project copy <user fixture template> --source-owner
+	// <user fixture owner> --target-owner <user fixture owner> --title
+	// gh-pmu-e2e-test-copy-1796580651997671400 --format json`, gh version 2.82.0
+	// (2025-10-15), as copyTemplateProject logged it (surrounding whitespace
+	// trimmed), with the owner read from userFixture (fixture_test.go holds
+	// that literal). The copy was deleted by the test run that made it.
+	owner := userFixture.Owner
+	recorded := fmt.Sprintf(`{"closed":false,"fields":{"totalCount":13},"id":"PVT_kwHOAATLPs4Bu2cz","items":{"totalCount":0},"number":269,"owner":{"login":%q,"type":"User"},"public":false,"readme":"","shortDescription":"","title":"gh-pmu-e2e-test-copy-1796580651997671400","url":"https://github.com/users/%s/projects/269"}`, owner, owner)
 
 	number, err := parseCopiedProjectNumber([]byte(recorded))
 
@@ -1002,7 +1008,7 @@ func TestParseCopiedProjectNumber_OutputWithoutNumberIsAnError(t *testing.T) {
 }
 
 func TestClassifyProjectView_NotFoundIsAbsent(t *testing.T) {
-	// Recorded stderr of `gh project view 99999 --owner rubrical-worker`,
+	// Recorded stderr of `gh project view 99999 --owner <user fixture owner>`,
 	// gh version 2.82.0 (2025-10-15), which exited with status 1.
 	recordedStderr := "GraphQL: Could not resolve to a ProjectV2 with the number 99999. (user.projectV2)\n"
 	exists, err := classifyProjectView(nil, []byte(recordedStderr), errors.New("exit status 1"))

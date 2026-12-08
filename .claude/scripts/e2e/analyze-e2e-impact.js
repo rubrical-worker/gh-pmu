@@ -18,8 +18,8 @@ const { execSync } = require('child_process');
 // through a helper (createTestIssue, setupTestBranch, assignIssueToBranch,
 // waitForProjectSync); analyze-e2e-impact.test.js derives the same mapping
 // from test/e2e/ and fails when the two disagree. e2e_test.go,
-// helpers_test.go, fixture_test.go and cleanup_test.go are shared harness
-// files and test no command of their own. No E2E test runs `filter`.
+// helpers_test.go, fixture_test.go, fixture_literals_test.go and
+// cleanup_test.go are shared harness files and test no command of their own. No E2E test runs `filter`.
 const E2E_COVERAGE_MAP = {
     board: ['test/e2e/board_test.go'],
     branch: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/filter_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
