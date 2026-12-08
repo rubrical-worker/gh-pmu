@@ -1,5 +1,5 @@
 ---
-version: "v0.128.0"
+version: "v0.129.0"
 description: Prepare a release by opening a PR, merging to main, and tagging, using the IDPF framework.
 argument-hint: "[version] [--skip-coverage] [--skip-review] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -26,7 +26,7 @@ Validate, create PR to main, merge, and tag for deployment.
 3. **Track Progress:** Mark tasks `in_progress` → `completed`
 4. **Post-Compaction:** Re-read spec and call `TaskList` to resume from first incomplete task
 **Task Rules:** One task per numbered phase/step; one per active extension; skip commented-out extensions.
-**Prompt shape (#3233).** Every **ASK USER** below follows `{frameworkPath}/Reference/AskUserQuestion-Shape.md`: context printed first as markdown (a results table where there are results), then an options table whose first column is `{n}.{label}`, a one-line question, unprefixed option labels (the `{n}.` is the printed table's only: Claude Code numbers options itself, so a prefixed label renders doubled, `1. 1.Proceed`), and for a single-select prompt a `preview` per option stating what that choice does. Each prompt names its context, question, options and previews; `.claude/hooks/ask-question-shape-hook.js` acts only on the tool's hard limits (blocks more than 4 options, trims a header over 12 characters); the rest of the shape is convention.
+**Prompt shape (#3233).** Every **ASK USER** below follows `{frameworkPath}/Reference/AskUserQuestion-Shape.md`: context printed first as markdown (a results table where there are results), then an options table whose first column is `{n}.{label}`, a one-sentence question, unprefixed option labels (the `{n}.` is the printed table's only: Claude Code numbers options itself, so a prefixed label renders doubled, `1. 1.Proceed`), and a one-line `description` per option stating what that choice does; what the user must see while choosing goes in the `question` text above the question sentence, and no option carries `preview` (2.1.339 refuses it, #4353). Each prompt names its context, question, options and descriptions; `.claude/hooks/ask-question-shape-hook.js` acts only on the tool's hard limits (blocks more than 4 options, trims a header over 12 characters); the rest of the shape is convention.
 
 ## Pre-Checks
 ### Check for Uncommitted Changes
@@ -43,9 +43,9 @@ AskUserQuestion({
     question: "Uncommitted changes found: how should the release proceed?",
     header: "Dirty tree",
     options: [
-      { label: "Stage and commit all", description: "Run git add -A and commit with a message you provide", preview: "Runs git add -A, asks for a commit message, commits, then continues the release on a clean tree." },
-      { label: "Let me review first", description: "Stop here so you can review and handle changes manually", preview: "Stops here. Nothing is staged or committed; handle the changes, then re-run /prepare-release." },
-      { label: "Continue anyway", description: "Proceed with release preparation despite uncommitted changes", preview: "Proceeds with the changes uncommitted. They can be lost when the branch is closed." }
+      { label: "Stage and commit all", description: "Runs git add -A, asks for a commit message, commits, then continues on a clean tree" },
+      { label: "Let me review first", description: "Stops here, nothing staged or committed; handle the changes, then re-run /prepare-release" },
+      { label: "Continue anyway", description: "Proceeds with the changes uncommitted; they can be lost when the branch is closed" }
     ],
     multiSelect: false
   }]
@@ -68,7 +68,7 @@ Record as `$BRANCH`.
 **If `$BRANCH` is `main`:**
 1. Analyze commits: `git log $(git describe --tags --abbrev=0)..HEAD --oneline`
 2. Recommend version based on commit analysis
-3. **ASK USER:** Confirm version (e.g., `v0.26.0`) — print the commit analysis (commits by type, recommended bump) as a table, then the options table `1.Use <version>`, `2.Another version`, `3.Stop` (labels unprefixed: *Use <version>*, *Another version*, *Stop*); question `Create release/<version> from main?`; previews: *Use <version>* creates and checks out `release/<version>` locally and continues; *Another version* asks for the version, then creates that branch; *Stop* creates nothing.
+3. **ASK USER:** Confirm version (e.g., `v0.26.0`) — print the commit analysis (commits by type, recommended bump) as a table, then the options table `1.Use <version>`, `2.Another version`, `3.Stop` (labels unprefixed: *Use <version>*, *Another version*, *Stop*); question `Create release/<version> from main?`; descriptions: *Use <version>* creates and checks out `release/<version>` locally and continues; *Another version* asks for the version, then creates that branch; *Stop* creates nothing.
 4. **If `--dry-run`:** Report "Would create branch: release/v0.26.0" and stop.
 5. Create release branch:
    ```bash
@@ -90,7 +90,7 @@ gh pmu branch close "$BRANCH" --dry-run
 Name `$BRANCH` explicitly (required when more than one branch is active). **Show the output verbatim; do not parse it or add `--json`.** It prints `Would move N incomplete issue(s) to backlog:` then one `#N - title` line per issue, and changes nothing. The close moves every open tracker sub-issue except Parking Lot, keyed on open/closed and tracker membership — not board Status — so a `gh pmu list --status` filter answers a different question.
 
 - **No issues listed:** say so explicitly — "No incomplete issues: Step 4.3's close will move nothing." — and proceed. Never infer an empty result from silence.
-- **Issues listed:** **ASK USER** via `AskUserQuestion`, naming them: print them as a table (`#`, `Title`, `Status`), then the options table `1.Transfer`, `2.Continue anyway`, `3.Stop` (labels unprefixed: *Transfer*, *Continue anyway*, *Stop*); question `<N> incomplete issues move to Backlog at Step 4.3: how to proceed?`; each option's preview states its effect:
+- **Issues listed:** **ASK USER** via `AskUserQuestion`, naming them: print them as a table (`#`, `Title`, `Status`), then the options table `1.Transfer`, `2.Continue anyway`, `3.Stop` (labels unprefixed: *Transfer*, *Continue anyway*, *Stop*); question `<N> incomplete issues move to Backlog at Step 4.3: how to proceed?`; each option's one-line `description` states its effect:
   - **Transfer** — `/transfer-issue` to another branch, re-run the dry-run, ask again.
   - **Continue anyway** — first state: "Step 4.3 will move #N, #N… to Backlog and clear their Branch field." Then proceed.
   - **Stop** — halt now, before Phase 1; nothing has changed.
@@ -149,7 +149,7 @@ The script analyzes which E2E tests may be impacted by changes:
 
 <!-- USER-EXTENSION-END: post-analysis -->
 
-**ASK USER:** Confirm version before proceeding. Print the Phase 1 analysis (commits by type, recommended version) as a table, then the options table `1.Proceed`, `2.Stop` (labels unprefixed: *Proceed*, *Stop*); question `Proceed with <version>?`; previews: *Proceed* continues to Phase 2 validation; *Stop* ends here, nothing changed.
+**ASK USER:** Confirm version before proceeding. Print the Phase 1 analysis (commits by type, recommended version) as a table, then the options table `1.Proceed`, `2.Stop` (labels unprefixed: *Proceed*, *Stop*); question `Proceed with <version>?`; descriptions: *Proceed* continues to Phase 2 validation; *Stop* ends here, nothing changed.
 
 ## Phase 2: Validation
 
@@ -221,7 +221,7 @@ Refuses a release with an unreviewed change or an introduced high-severity findi
 - `--skip-review` → report `Review gate skipped (--skip-review).` and continue, even with `--dry-run`; the reference below is not read.
 - Otherwise read `{frameworkPath}/Reference/code-review-execution.md` and execute its § Release Review Gate with `<command>` = `prepare-release` — the whole gate (base, empty diff, `lastDiffReview` freshness, inline `/code-review --diff` on a missing/stale record, `--dry-run`, severity policy), shared with `/prepare-beta`.
 - The file cannot be read → **STOP** with `Review gate could not read {frameworkPath}/Reference/code-review-execution.md; /prepare-release stopped.` The gate never passes unread.
-**ASK USER:** Confirm validation passed. Print the Phase 2 results as a table (check, result: Step 2.0 helpers, the validation phases, coverage, the review gate), then the options table `1.Continue`, `2.Stop` (labels unprefixed: *Continue*, *Stop*); question `Validation for <version> passed: continue to Phase 3?`; previews: *Continue* lets Phase 3 edit the version files and CHANGELOG; *Stop* ends before any file is edited.
+**ASK USER:** Confirm validation passed. Print the Phase 2 results as a table (check, result: Step 2.0 helpers, the validation phases, coverage, the review gate), then the options table `1.Continue`, `2.Stop` (labels unprefixed: *Continue*, *Stop*); question `Validation for <version> passed: continue to Phase 3?`; descriptions: *Continue* lets Phase 3 edit the version files and CHANGELOG; *Stop* ends before any file is edited.
 
 ## Phase 3: Prepare
 
@@ -252,7 +252,7 @@ Before Step 3.2 (first push) and every CI wait; advisory, never blocking:
 ```bash
 node .claude/scripts/shared/lib/github-status.js --profile base-actions
 ```
-Print `report` verbatim (non-operational components, active incidents). `prompt: true` → options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*), **ASK USER** via `AskUserQuestion`, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; previews: *Proceed* continues; *Stop* → **STOP**, nothing pushed or tagged; edits and any commit made by earlier steps stay local. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
+Print `report` verbatim (non-operational components, active incidents). `prompt: true` → options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*), **ASK USER** via `AskUserQuestion`, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; descriptions: *Proceed* continues; *Stop* → **STOP**, nothing pushed or tagged; edits and any commit made by earlier steps stay local. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
 ### Step 3.2: Commit Preparation
 **CHANGELOG heading check (#3877).** Before the commit, confirm Step 4.8 will find the section Step 3.1 wrote — the same `extractChangelogSection` lookup, run now instead of after the tag push:
 ```bash
@@ -326,7 +326,7 @@ node .claude/scripts/shared/wait-for-ci.js
 <!-- USER-EXTENSION-END: post-pr-create -->
 
 ### Step 4.2: Merge PR
-**ASK USER:** Approve and merge. Print the PR (number, URL, checks) as a table, then the options table `1.Approve and merge`, `2.Stop` (labels unprefixed: *Approve and merge*, *Stop*); question `Merge PR #<N> into main?`; previews: *Approve and merge* announces the release, merges, then closes the tracker and tags; *Stop* leaves the PR open, nothing merged.
+**ASK USER:** Approve and merge. Print the PR (number, URL, checks) as a table, then the options table `1.Approve and merge`, `2.Stop` (labels unprefixed: *Approve and merge*, *Stop*); question `Merge PR #<N> into main?`; descriptions: *Approve and merge* announces the release, merges, then closes the tracker and tags; *Stop* leaves the PR open, nothing merged.
 **Once approved, announce the release to every peer before merging (#2960).** The merge to `main`, tracker close, tag push that starts the distribution deploy and branch deletion all follow, and none can be undone:
 ```bash
 node .claude/scripts/shared/announce.js --event release-starting --branch "$BRANCH" --tag "$VERSION"
@@ -497,7 +497,7 @@ node .claude/scripts/shared/lib/active-label.js remove [TRACKER_NUMBER]
 ```
 
 ### Step 4.6: Tag and Push
-**ASK USER:** Confirm ready to tag. Print the tag, commit and merge-commit CI result as a table, then the options table `1.Tag and push`, `2.Stop` (labels unprefixed: *Tag and push*, *Stop*); question `Tag and push <version>?`; previews: *Tag and push* creates the annotated tag and pushes it, starting the distribution deploy; *Stop* creates no tag.
+**ASK USER:** Confirm ready to tag. Print the tag, commit and merge-commit CI result as a table, then the options table `1.Tag and push`, `2.Stop` (labels unprefixed: *Tag and push*, *Stop*); question `Tag and push <version>?`; descriptions: *Tag and push* creates the annotated tag and pushes it, starting the distribution deploy; *Stop* creates no tag.
 
 ```bash
 git tag -a $VERSION -m "Release $VERSION"
@@ -595,7 +595,7 @@ Do NOT auto-close issues just because they shipped.
 <!-- USER-EXTENSION-END: pre-close -->
 
 ## Phase 5: Close & Cleanup
-**ASK USER:** Confirm deployment verified and ready to close release. Print the deploy and CI results as a table, then the options table `1.Close release`, `2.Stop` (labels unprefixed: *Close release*, *Stop*); question `<version> deployment verified: close the release?`; previews: *Close release* comments on the tracker, deletes the working branch and verifies the GitHub release; *Stop* leaves the branch and tracker as they are.
+**ASK USER:** Confirm deployment verified and ready to close release. Print the deploy and CI results as a table, then the options table `1.Close release`, `2.Stop` (labels unprefixed: *Close release*, *Stop*); question `<version> deployment verified: close the release?`; descriptions: *Close release* comments on the tracker, deletes the working branch and verifies the GitHub release; *Stop* leaves the branch and tracker as they are.
 
 ### Step 5.1: Add Deployment Comment
 

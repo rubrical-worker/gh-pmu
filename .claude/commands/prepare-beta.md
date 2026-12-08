@@ -1,5 +1,5 @@
 ---
-version: "v0.128.0"
+version: "v0.129.0"
 description: Tag a beta from a feature branch without merging to main, using the IDPF framework.
 argument-hint: "[--skip-coverage] [--skip-review] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -24,7 +24,7 @@ Tag a beta from a feature branch without merging to main.
 ## Execution Instructions
 **REQUIRED:** `TaskCreate` one task per numbered phase/step and one per non-empty `USER-EXTENSION` block; skip commented-out extensions. Mark `in_progress` -> `completed`. **Post-Compaction:** re-read spec, `TaskList`, resume from first incomplete task.
 ---
-**Prompt shape (#3233).** Every **ASK USER** below follows `{frameworkPath}/Reference/AskUserQuestion-Shape.md`: context first as markdown (results as a table), an options table keyed `{n}.{label}`, a one-line question, unprefixed labels (the `{n}.` is the printed table's only: Claude Code numbers options itself, so a prefixed label renders doubled, `1. 1.Proceed`), and for single-select a `preview` per option saying what it does; `ask-question-shape-hook.js` acts only on the tool's hard limits (blocks more than 4 options, trims a header over 12 chars); the rest is convention.
+**Prompt shape (#3233).** Every **ASK USER** below follows `{frameworkPath}/Reference/AskUserQuestion-Shape.md`: context first as markdown (results as a table), an options table keyed `{n}.{label}`, a one-sentence question, unprefixed labels (the `{n}.` is the printed table's only: Claude Code numbers options itself, so a prefixed label renders doubled, `1. 1.Proceed`), and a one-line `description` per option saying what it does; what the user must see while choosing goes in the `question` text above the question sentence, and no option carries `preview` (2.1.339 refuses it, #4353); `ask-question-shape-hook.js` acts only on the tool's hard limits (blocks more than 4 options, trims a header over 12 chars); the rest is convention.
 
 ## Pre-Checks
 ### Verify NOT on Main
@@ -91,7 +91,7 @@ The script analyzes which E2E tests may be impacted by changes:
 **If `newCommandsWithoutTests` is non-empty, warn user about missing coverage.**
 <!-- USER-EXTENSION-END: post-analysis -->
 
-**ASK USER:** Confirm beta version before proceeding. Phase 1 analysis table first; options table `1.Proceed`, `2.Stop` (labels unprefixed: *Proceed*, *Stop*); question `Proceed with beta <version>?`; previews: *Proceed* → Phase 2; *Stop* → ends, nothing changed.
+**ASK USER:** Confirm beta version before proceeding. Phase 1 analysis table first; options table `1.Proceed`, `2.Stop` (labels unprefixed: *Proceed*, *Stop*); question `Proceed with beta <version>?`; descriptions: *Proceed* → Phase 2; *Stop* → ends, nothing changed.
 ---
 ## Phase 2: Validation
 
@@ -143,7 +143,7 @@ Refuses a beta (a published tag users install) with an unreviewed change or an i
 - Otherwise read `{frameworkPath}/Reference/code-review-execution.md` and execute its § Release Review Gate with `<command>` = `prepare-beta` — the whole gate (base, empty diff, `lastDiffReview` freshness, inline `/code-review --diff` on a missing/stale record, `--dry-run`, severity policy), shared with `/prepare-release`.
 - The file cannot be read → **STOP** with `Review gate could not read {frameworkPath}/Reference/code-review-execution.md; /prepare-beta stopped.` The gate never passes unread.
 
-**ASK USER:** Confirm validation passed before proceeding. Validation and review-gate table first; options table `1.Continue`, `2.Stop` (labels unprefixed: *Continue*, *Stop*); question `Validation for beta <version> passed: continue to Phase 3?`; previews: *Continue* → CHANGELOG beta section; *Stop* → ends, no file edited.
+**ASK USER:** Confirm validation passed before proceeding. Validation and review-gate table first; options table `1.Continue`, `2.Stop` (labels unprefixed: *Continue*, *Stop*); question `Validation for beta <version> passed: continue to Phase 3?`; descriptions: *Continue* → CHANGELOG beta section; *Stop* → ends, no file edited.
 ---
 ## Phase 3: Prepare
 Update CHANGELOG.md with beta section.
@@ -171,7 +171,7 @@ Before Step 4.1 (branch push), so before the Step 4.2 tag push and Step 4.3 CI w
 ```bash
 node .claude/scripts/shared/lib/github-status.js --profile base-actions
 ```
-Print `report` verbatim (non-operational `base-actions` components; active incidents with latest update). `prompt: true` → options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*), **ASK USER** via `AskUserQuestion`, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; previews: *Proceed* continues; *Stop* → **STOP**, nothing pushed or tagged; edits and any commit made by earlier steps stay local. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
+Print `report` verbatim (non-operational `base-actions` components; active incidents with latest update). `prompt: true` → options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*), **ASK USER** via `AskUserQuestion`, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; descriptions: *Proceed* continues; *Stop* → **STOP**, nothing pushed or tagged; edits and any commit made by earlier steps stay local. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
 ### Step 4.1: Commit Changes
 ```bash
 git add -A
@@ -201,7 +201,7 @@ rm .release-authorized
 <!-- USER-EXTENSION-END: pre-tag -->
 
 ### Step 4.2: Create Beta Tag
-**ASK USER:** Confirm ready to tag beta. Tag, commit and branch table first; options table `1.Tag beta`, `2.Stop` (labels unprefixed: *Tag beta*, *Stop*); question `Tag and push beta <version>?`; previews: *Tag beta* → announce, create and push the tag (irreversible); *Stop* → no tag.
+**ASK USER:** Confirm ready to tag beta. Tag, commit and branch table first; options table `1.Tag beta`, `2.Stop` (labels unprefixed: *Tag beta*, *Stop*); question `Tag and push beta <version>?`; descriptions: *Tag beta* → announce, create and push the tag (irreversible); *Stop* → no tag.
 **Once confirmed, announce the tag to every peer before creating it (#2960)** — a pushed `v*` tag cannot be undone:
 ```bash
 node .claude/scripts/shared/announce.js --event beta-starting --branch "$(git branch --show-current)" --tag "$VERSION"

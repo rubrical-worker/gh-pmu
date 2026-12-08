@@ -1,5 +1,5 @@
 ---
-version: "v0.128.0"
+version: "v0.129.0"
 description: Merge a branch to main through the IDPF framework's gated checks.
 argument-hint: "[--skip-gates] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -93,7 +93,7 @@ At the start of Phase 2, before Step 2.1 (push), so no PR opens and no cleanup s
 ```bash
 node .claude/scripts/shared/lib/github-status.js --profile base-actions
 ```
-Print `report` verbatim (non-operational `base-actions` components; active incidents with latest update). `prompt: true` → options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*), **ASK USER** via `AskUserQuestion`, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; previews: *Proceed* continues; *Stop* → **STOP**, nothing pushed, no PR opened. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
+Print `report` verbatim (non-operational `base-actions` components; active incidents with latest update). `prompt: true` → options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*), **ASK USER** via `AskUserQuestion`, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; descriptions: *Proceed* continues; *Stop* → **STOP**, nothing pushed, no PR opened. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
 ### Step 2.1: Push
 ```bash
 git push origin $(git branch --show-current)

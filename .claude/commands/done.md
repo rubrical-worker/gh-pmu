@@ -1,5 +1,5 @@
 ---
-version: "v0.128.0"
+version: "v0.129.0"
 description: Complete issues with criteria verification and status transitions, using the IDPF framework.
 argument-hint: "[#issue... | --all] [--yes] (optional) [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -36,7 +36,7 @@ Before Step 0 (before any Done move or push); advisory, never blocking:
 ```bash
 node .claude/scripts/shared/lib/github-status.js --profile base
 ```
-Print `report` verbatim (non-operational `base` components; active incidents with latest update). `prompt: true` → options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*), **ASK USER** via `AskUserQuestion`, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; previews: *Proceed* continues; *Stop* → **STOP**, nothing moved or pushed. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
+Print `report` verbatim (non-operational `base` components; active incidents with latest update). `prompt: true` → options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*), **ASK USER** via `AskUserQuestion`, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; descriptions: *Proceed* continues; *Stop* → **STOP**, nothing moved or pushed. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
 ### Step 0: Ride-Along Check and Set Gate (#3640, #4295)
 **Before the first `done-preamble.js` call that moves an issue** — nothing in this step moves an issue, files an issue or writes a body, so *Stop* leaves every issue as it was. Step 2.4 is a bare `git push`: closing one issue publishes every unpushed commit on the branch, other In review issues and a peer's commits included. **The push is all or nothing, so the gate is too (#4295):** every issue the push publishes passes every gate before any issue moves; any gate failing for any of them → no issue moves, nothing is pushed.
 **Named issues:** the arguments; `--all`/no arguments → Step 1's discovery call first (moves nothing), then the selected set; an epic → the epic plus its `in_review` sub-issues (`gh pmu sub list`). Run **once**, before the first issue, against the whole set — never per issue:

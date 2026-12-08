@@ -1,5 +1,5 @@
 ---
-version: "v0.128.0"
+version: "v0.129.0"
 description: Create text-based or diagrammatic screen mockups, using the IDPF framework.
 argument-hint: "[#NN] [--from-image <path>] [--serve [{Name}]] [--port <N>] [--open] [--showcase] [--apply-decisions] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -42,14 +42,11 @@ Creates text-based or diagrammatic UI screen mockups. Fully interactive — asks
 ### Step 1: Discovery and Interactive Setup
 ### Step 1a: Load Context
 **If `#NN` provided:**
-1. Read the issue:
-```bash
-gh issue view #NN --json body,title,labels
-```
+1. Read the issue: `gh issue view #NN --json body,title,labels`
 2. Extract issue type (labels: bug, enhancement, proposal, prd), screen/feature names in title or body, existing mockup or spec references.
 **Always:** Read `.claude/metadata/screen-spec-schema.json` for spec creation.
 ### Step 1b: Discover Existing Content
-Before any question, scan `Mockups/`: list every `Mockups/{Name}/`, inventory its `Specs/`, `Screens/`, `AsciiScreens/` (names, types, counts). This informs which questions and options to present.
+Before any question, scan `Mockups/`: list every `Mockups/{Name}/`, inventory its `Specs/`, `Screens/`, `AsciiScreens/` (names, types, counts). This informs which options Step 1d pre-selects; it never removes a question or an option.
 ### Step 1b-ii: ASCII-Only Detection and Conversion Offer
 ASCII-only set = `Mockups/{Name}/AsciiScreens/` has files AND `Mockups/{Name}/Screens/` holds no `.html` mockups (empty, missing, or other files only).
 **If detected**, use `AskUserQuestion`:
@@ -66,7 +63,7 @@ ASCII-only set = `Mockups/{Name}/AsciiScreens/` has files AND `Mockups/{Name}/Sc
 **Screen specs:**
 1. Issue body or linked proposal has a `## Screen Specs` section with file references
 2. Scan `Mockups/*/Specs/` for specs matching screens named in issue title/body
-3. Found → pre-select "From existing screen specs" at Q4 and list the matches. Report: `"Screen specs found: {names} — available as starting point."`
+3. Found → at Q4 pre-select "From existing material" (level 1) and "From existing screen specs" (level 2), and list the matches. Report: `"Screen specs found: {names} — available as starting point."`
 **Path analysis:**
 1. Proposal with linked file: read it for a `## Path Analysis` section
 2. Enhancement or bug: check the issue body for `## Path Analysis`
@@ -77,17 +74,17 @@ ASCII-only set = `Mockups/{Name}/AsciiScreens/` has files AND `Mockups/{Name}/Sc
 5. "Use path analysis": one mockup per confirmed path implying a distinct screen state; group by scenario category in the README.
 **No `#NN` or no artifacts:** skip silently to Step 1d.
 ### Step 1d: Interactive Question Flow
-**Spec-literal option lists (#2383 design decision):** the lists below are the contract. Present each question with its options **verbatim**. Context may only **pre-select** a listed option — never substitute, omit (a question whose options are still valid), or invent options. Keep the full list visible so the user can override. Rationale: `Construction/Design-Decisions/2026-04-19-mockups-catalog-screens-spec-literal-questions.md`.
-**Q1: What would you like to do?** Use `AskUserQuestion`:
+**Spec-literal option lists (#2383 design decision):** the lists below are the contract. Present each question with its options **verbatim**. Context may only **pre-select** a listed option — never substitute, omit (a question whose options are still valid), or invent options. Keep the full list visible so the user can override. A list over the 4 options `AskUserQuestion` accepts is presented in the grouped (Q4) or paged (Q2) form written below, every option reachable. Rationale: `Construction/Design-Decisions/2026-04-19-mockups-catalog-screens-spec-literal-questions.md`.
+**Q1: What would you like to do?** **Always present all three options when existing mockups are found**; issue-type pre-selection never omits an option or skips Q1 (`#NN` on an enhancement/proposal still lists "Modify existing mockups" and "View/browse existing mockup sets"). Use `AskUserQuestion`:
 - "Create new mockups"
 - "Modify existing mockups"
 - "View/browse existing mockup sets"
-`#NN` → pre-select by type (enhancement/proposal → "Create new mockups"; bug referencing a screen → "Modify existing mockups"). No existing mockups → skip Q1, default "Create new mockups".
+`#NN` → pre-select by type (enhancement/proposal → "Create new mockups"; bug referencing a screen → "Modify existing mockups"; all three stay listed). No existing mockups → skip Q1, default "Create new mockups".
 **Q2: Which mockup set?** Use `AskUserQuestion`:
 - Each existing `Mockups/{Name}/` as an option — **directory name verbatim**. Do NOT annotate with type, count or metadata (not `"sandbox (HTML mockups)"` — that conflates Q2 with Q3).
-- "Create a new mockup set"
-`#NN` → derive a name from the issue title's first noun phrase/feature name and pre-suggest it.
-**Q2a** (if "Create a new mockup set"): ask the name via `AskUserQuestion` free text (`#NN` → suggest from title). Creates `Mockups/{Name}/`.
+- "Create a new mockup set" (Create-new flow only; the Modify existing flow lists existing sets alone). No existing set → Q2 is not asked (`AskUserQuestion` needs 2+ options); the Create-new flow continues at Q2a.
+**More than 4 options:** `AskUserQuestion` accepts at most 4 per question. Over 4 → page the sets alphabetically, **2** per page (Create-new) or **3** (Modify existing). Each page is one `AskUserQuestion`: its sets, "More sets…" (next page; the last returns to the first), then "Create a new mockup set" in Create-new. Every set is on exactly one page; pre-selecting a set opens on its page.
+**Q2a** (if "Create a new mockup set"): ask the name via `AskUserQuestion` free text (`#NN` → derive from the issue title's first noun phrase/feature name and pre-suggest it). Creates `Mockups/{Name}/`.
 **Q3: What type of mockups do you need?**
 **Always ask in the Create-new flow.** Never skip on inferred type; existing content may only **pre-select**. Skipping Q3 makes the ASCII and Both paths unreachable on sets already containing HTML.
 Use `AskUserQuestion`:
@@ -96,24 +93,35 @@ Use `AskUserQuestion`:
 - "Both ASCII + HTML" → `AsciiScreens/` and `Screens/` as `.html`
 `/mockups` produces planning artifacts only (HTML / ASCII). Framework-native component generation (AC15/AC16/AC17 removed per PRD #2333) is out of scope — components are produced during `/work`.
 **Q4: How should screen content be sourced?**
-**Present the full option set verbatim.** Do NOT substitute (e.g., "Regenerate Login and/or Dashboard" in place of "From existing screen specs") or drop options ("From screen catalog" always appears when `Mockups/screen-catalog.json` exists). Only permitted adaptations: spec-documented conditional visibility ("From issue #NN description" only with `#NN`), and **pre-selection** from context.
-Use `AskUserQuestion`:
-- "From existing screen specs" (replaces `--from-spec`)
-- "From source code discovery"
-- "Describe screens manually"
-- "From issue #NN description" (only shown when `#NN` provided)
-- "From screen catalog" (AC19 — `loadCatalog` from `.claude/scripts/shared/lib/screen-catalog.js` reads `Mockups/screen-catalog.json`; list entries for selection; bypass screens already seeded via `/catalog-screens`)
-- "From reference image" (AC20 — screenshot/external mockup path, validated via `validateScreenshotFile` from `.claude/scripts/shared/lib/screenshot-input.js`; multimodal Read extracts the target visual)
-If `Mockups/{Name}/Specs/` has specs, show them as sources.
-**Q4a** (if "From existing screen specs"): **Which specs should be used?** Use `AskUserQuestion` with `multiSelect: true` listing specs in `Mockups/{Name}/Specs/`. (Replaces `/mockups Login --from-spec`)
+**Present the full option set verbatim.** Do NOT substitute (e.g., "Regenerate Login and/or Dashboard" in place of "From existing screen specs") or drop options ("From screen catalog" always appears when `Mockups/screen-catalog.json` exists). Only permitted adaptations: spec-documented conditional visibility ("From issue #NN description" only with `#NN`), and **pre-selection** from context, made at both levels below (group at level 1, option at level 2).
+**Q4 level 1 — source group.** `AskUserQuestion` accepts at most 4 options, so the six sources are asked in two levels, never one flat list of six; each source is in exactly one group, reached in two picks. Use `AskUserQuestion`:
+- "From existing material"
+- "Generate fresh"
+**Q4 level 2 — source** (`AskUserQuestion` with the chosen group's options):
+- Group "From existing material":
+  - "From existing screen specs" (replaces `--from-spec`; Q4a lists the specs in `Mockups/{Name}/Specs/`)
+  - "From screen catalog" (AC19 — `loadCatalog` from `.claude/scripts/shared/lib/screen-catalog.js` reads `Mockups/screen-catalog.json`; list entries for selection; bypass screens already seeded via `/catalog-screens`)
+  - "From reference image" (AC20 — screenshot/external mockup path, validated via `validateScreenshotFile` from `.claude/scripts/shared/lib/screenshot-input.js`; multimodal Read extracts the target visual)
+- Group "Generate fresh":
+  - "From source code discovery"
+  - "Describe screens manually"
+  - "From issue #NN description" (only shown when `#NN` provided)
+**Q4a** (if "From existing screen specs"): **Which specs should be used?** Use `AskUserQuestion` with `multiSelect: true` listing specs in `Mockups/{Name}/Specs/` (replaces `/mockups Login --from-spec`), paged as Q6 states (specs for files, Q4a for Q6). No specs in `Mockups/{Name}/Specs/` → Q4a is not asked: report `"Mockups/{Name}/Specs/ has no screen specs."` and return to Q4.
 **Q4b** (if "From source code discovery"): **Which directory should be scanned?** Use `AskUserQuestion` free text. Default full project scan.
 **Q5** (per screen): **Review mockup for {Screen}?** Present the generated mockup (ASCII preview or diagram description). Use `AskUserQuestion`:
 - "Looks good, save it"
 - "Make adjustments" → follow-up conversation
 - "Skip this screen"
-**Q6** ("Modify existing" flow): **Which mockups should be modified?** Use `AskUserQuestion` with `multiSelect: true` listing mockup files in the set (e.g., `Screens/{name}-mockup.html`, `AsciiScreens/{name}-mockup.md`); then ask the changes conversationally.
+**Q6** ("Modify existing" flow): **Which mockups should be modified?** Use `AskUserQuestion` with `multiSelect: true` listing mockup files in the set (e.g., `Screens/{name}-mockup.html`, `AsciiScreens/{name}-mockup.md`). Over 4 files (`AskUserQuestion` accepts at most 4 options) → page them alphabetically, **3** per page plus "More files…" (the last page's returns to the first); selections are kept across pages: an answer with "More files…" records its picks and shows the next page, one without it ends Q6 with every file picked so far. Every file on exactly one page. Exactly one file → Q6 is not asked; that file is selected.
+**Modify existing flow** (Q1 = "Modify existing mockups"):
+1. **Q1** — chosen (or pre-selected for a bug referencing a screen, and confirmed).
+2. **Q2** — set selection, existing sets only: no "Create a new mockup set" (a new set holds nothing to modify), Q2a never runs. Exactly one existing set → Q2 is not asked (`AskUserQuestion` needs 2+ options): select it and report `"Using mockup set: {Name}"`.
+3. **Q6** — mockups to modify. Set holds no mockup files → report `"Mockups/{Name}/ has no mockups to modify."` and return to Q1.
+4. **Change gathering** — per mockup selected in Q6, ask the changes conversationally; with `#NN`, propose changes from the issue body for the user to confirm or edit.
+5. Q3 and Q4 are skipped: each mockup keeps its type (`Screens/*.html` → interactive HTML, `AsciiScreens/*.md` → ASCII) and its source is the existing file plus the changes. Not part of this flow, so skipping them is not an omission under the spec-literal rule.
+6. Continue at Step 1e, then per selected mockup Step 2 (regenerate with the changes) and Q5. Step 3 writes it, its collision prompt pre-selecting "Overwrite existing mockup" with the other options still listed. Steps 4–10 run as in Create-new.
 **Without `#NN`:** no pre-populated answers; start at Q1 (or skip it if no existing mockups).
-**Per-screen progress:** after Q4 resolves the screen list, create one task per screen. Post-compaction: re-read spec, check `Mockups/{Name}/` for partial files, resume from first unwritten screen.
+**Per-screen progress:** after Q4 resolves the screen list (Modify existing flow: after Q6, one per selected mockup), create one task per screen. Post-compaction: re-read spec, check `Mockups/{Name}/` for partial files, resume from first unwritten screen.
 ### Step 1e: Load Design Tokens
 ```javascript
 const { getMockupPalette } = require('.claude/scripts/shared/lib/dtcg-token-reader');
