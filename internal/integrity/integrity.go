@@ -77,7 +77,10 @@ func HeadCommit(dir string) string {
 			return ""
 		}
 		ref = strings.TrimSpace(ref)
-		if !strings.HasPrefix(ref, "refs/") || strings.Contains(ref, "..") {
+		// A ref must be a local path under refs/: no traversal out of the
+		// git directory, no absolute path and, on Windows, no reserved
+		// device name (#1072).
+		if !strings.HasPrefix(ref, "refs/") || !filepath.IsLocal(filepath.FromSlash(ref)) {
 			return ""
 		}
 		next, ok := readRef(gitDir, commonDir, ref)
