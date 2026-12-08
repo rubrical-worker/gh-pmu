@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/rubrical-works/gh-pmu/internal/testutil/ratelimit"
@@ -151,6 +152,36 @@ func TestNewBinaryPath_ConcurrentRunsDoNotShareBinary(t *testing.T) {
 	}
 }
 
+// TestBuildBinary_FailedBuildRemovesItsDirectory covers buildBinary's
+// failure path (#1079): when the build fails, the per-run directory it
+// created is removed and no directory or path is returned. The temp
+// directory is pointed at an empty test directory, and the build is run in
+// a directory with no Go module, so go build fails quickly.
+func TestBuildBinary_FailedBuildRemovesItsDirectory(t *testing.T) {
+	tmp := t.TempDir()
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(key, tmp)
+	}
+
+	dir, binPath, err := buildBinary(t.TempDir())
+	if err == nil {
+		t.Fatalf("expected buildBinary to fail outside a Go module, got dir %q", dir)
+	}
+	if dir != "" || binPath != "" {
+		t.Errorf("failed build returned dir %q and binary path %q, want both empty", dir, binPath)
+	}
+
+	entries, readErr := os.ReadDir(tmp)
+	if readErr != nil {
+		t.Fatalf("reading temp directory %s: %v", tmp, readErr)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "gh-pmu-e2e-") {
+			t.Errorf("failed build left its build directory %s behind", filepath.Join(tmp, e.Name()))
+		}
+	}
+}
+
 // findProjectRoot walks up from the current directory to find go.mod.
 func findProjectRoot() (string, error) {
 	dir, err := os.Getwd()
@@ -196,10 +227,12 @@ func buildBinary(projectRoot string) (dir, binPath string, err error) {
 	if err != nil {
 		return "", "", err
 	}
+	// Remove the directory through its own copy: each failure return below
+	// sets the named result dir to "" before this deferred call runs.
+	buildDir := dir
 	defer func() {
 		if err != nil {
-			_ = os.RemoveAll(dir)
-			dir, binPath = "", ""
+			_ = os.RemoveAll(buildDir)
 		}
 	}()
 
