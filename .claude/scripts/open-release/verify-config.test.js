@@ -199,8 +199,11 @@ function parsePermissions(text) {
         if (jobIndent === null) jobIndent = indent;
         const k = keyLine(lines[i]);
         if (indent === jobIndent) {
-            if (k && !k.rest) { current = k.key; jobs[current] = null; bodyIndent = null; }
-            else current = null;
+            // A flow-mapping job (`deploy: { ... }`) keeps its permissions,
+            // if it names any, as one inline value the write check can read.
+            current = k && !k.rest ? k.key : null;
+            if (k) jobs[k.key] = /\bpermissions\b/.test(k.rest) ? { '*': k.rest } : null;
+            bodyIndent = null;
             continue;
         }
         if (!current || indent < jobIndent) continue;
@@ -297,5 +300,17 @@ test('a quoted job key, permissions key or scope key does not hide a write grant
     assert.deepStrictEqual({ workflow, jobs }, {
         workflow: { contents: 'read' },
         jobs: { deploy: { contents: 'write' }, lint: { '*': 'write-all' } },
+    });
+});
+
+test('a job written as a flow mapping keeps its permissions as one inline value', () => {
+    const { jobs } = parsePermissions([
+        'jobs:',
+        '  deploy: { runs-on: ubuntu-latest, permissions: write-all }',
+        '  lint: { runs-on: ubuntu-latest }',
+    ].join('\n'));
+    assert.deepStrictEqual(jobs, {
+        deploy: { '*': '{ runs-on: ubuntu-latest, permissions: write-all }' },
+        lint: null,
     });
 });
