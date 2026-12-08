@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -258,14 +259,13 @@ func TestInitNonInteractiveOverwrite(t *testing.T) {
 // TestInitRollbackOnPostCreateFailure checks against real GitHub that init
 // deletes the project it created when a later step fails (#847, #1009).
 //
-// The failure is natural, with no product hook (approach (a) of #1009): the
-// pre-existing .gh-pmu.json is made read-only, so the write-config step — the
-// last one, after the project is created — fails when config.WriteFileAtomic
-// opens the file for writing. Read-only blocks that open on Windows (the
-// read-only attribute) and on Linux/macOS (mode 0444) alike; only a process
-// that bypasses permissions, such as root, can still open it, and the test
-// skips there. write-config sets configRewritten=true defensively
-// (cmd/init_atomic.go), although the refused open leaves the file unchanged.
+// The failure is natural, with no product hook (approach (a) of #1009), and
+// one init's up-front replaceability probe (guardExisting, #1050) cannot see:
+// the pre-existing .gh-pmu.json stays writable, so the probe's open succeeds,
+// and the write-config step — the last one, after the project is created —
+// fails later inside config.WriteFileAtomic (blockConfigReplace). write-config
+// sets configRewritten=true defensively (cmd/init_atomic.go), although the
+// failed write leaves the file unchanged.
 func TestInitRollbackOnPostCreateFailure(t *testing.T) {
 	f := requireFixture(t, userFixture)
 	tmpDir := t.TempDir()
@@ -278,16 +278,7 @@ func TestInitRollbackOnPostCreateFailure(t *testing.T) {
 	if err := os.WriteFile(configPath, existingConfig, 0644); err != nil {
 		t.Fatalf("Failed to write existing config: %v", err)
 	}
-	if err := os.Chmod(configPath, 0444); err != nil {
-		t.Fatalf("Failed to make config read-only: %v", err)
-	}
-	// Registered after t.TempDir, so it runs first: a read-only file can
-	// block the temp directory's removal on Windows.
-	t.Cleanup(func() { _ = os.Chmod(configPath, 0644) })
-	if probe, err := os.OpenFile(configPath, os.O_WRONLY, 0); err == nil {
-		_ = probe.Close()
-		t.Skip("read-only config is still writable by this process (running as root?); write-config cannot be made to fail")
-	}
+	blockConfigReplace(t, tmpDir, configPath)
 
 	result := runPMU(t, tmpDir, "init",
 		"--non-interactive",
@@ -343,8 +334,73 @@ func TestInitRollbackOnPostCreateFailure(t *testing.T) {
 		t.Fatalf("Failed to read config after the failed init: %v", err)
 	}
 	if !bytes.Equal(after, existingConfig) {
-		t.Errorf("Expected the refused write to leave the config unchanged, got: %s", after)
+		t.Errorf("Expected the failed write to leave the config unchanged, got: %s", after)
 	}
+}
+
+// blockConfigReplace makes config.WriteFileAtomic fail on configPath, in dir,
+// at a point after the write's (and init's) open-for-writing probe, which
+// keeps succeeding. On Windows the test holds the file open: Go opens files
+// without FILE_SHARE_DELETE, so the final rename over it is refused. Elsewhere
+// dir is made read-only, so the temporary file cannot be created beside it.
+// It fails the test if the probe's open would be refused, and skips when this
+// process can still replace the file (running as root).
+func blockConfigReplace(t *testing.T, dir, configPath string) {
+	t.Helper()
+
+	if runtime.GOOS == "windows" {
+		held, err := os.Open(configPath)
+		if err != nil {
+			t.Fatalf("Failed to hold the config open: %v", err)
+		}
+		// Registered after t.TempDir, so it runs first: an open file blocks
+		// the temp directory's removal on Windows.
+		t.Cleanup(func() { _ = held.Close() })
+	} else {
+		if err := os.Chmod(dir, 0555); err != nil {
+			t.Fatalf("Failed to make %s read-only: %v", dir, err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0755) })
+	}
+
+	probe, err := os.OpenFile(configPath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("Expected the config to stay open for writing, as init's replaceability probe needs: %v", err)
+	}
+	_ = probe.Close()
+
+	if replaceableBesideConfig(t, dir, configPath) {
+		t.Skip("this process can still replace the config (running as root?); write-config cannot be made to fail")
+	}
+}
+
+// replaceableBesideConfig reports whether a file created in dir can be
+// renamed over configPath, the two steps config.WriteFileAtomic takes after
+// its probe. The stand-in carries configPath's own content, so a rename that
+// succeeds leaves the config as it was.
+func replaceableBesideConfig(t *testing.T, dir, configPath string) bool {
+	t.Helper()
+
+	content, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("Failed to read config: %v", err)
+	}
+	standIn, err := os.CreateTemp(dir, ".gh-pmu.json.tmp-*")
+	if err != nil {
+		return false
+	}
+	standInPath := standIn.Name()
+	_, writeErr := standIn.Write(content)
+	closeErr := standIn.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = os.Remove(standInPath)
+		t.Fatalf("Failed to write the stand-in config: %v %v", writeErr, closeErr)
+	}
+	if err := os.Rename(standInPath, configPath); err != nil {
+		_ = os.Remove(standInPath)
+		return false
+	}
+	return true
 }
 
 // TestInitNonInteractiveConnectExisting checks against real GitHub that
