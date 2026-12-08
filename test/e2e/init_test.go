@@ -561,19 +561,18 @@ func TestInitNonInteractiveInvalidRepoFormat(t *testing.T) {
 	}
 }
 
-// TestInitNonInteractiveExistingConfigNoYes tests error when config exists without --yes.
+// TestInitNonInteractiveExistingConfigNoYes tests that init refuses to
+// overwrite a readable existing config without --yes. The config parses, so
+// the refusal is the --yes one; an unparsable config is refused earlier, as
+// "cannot be read or parsed" (#1026), which cmd/init_test.go covers.
 func TestInitNonInteractiveExistingConfigNoYes(t *testing.T) {
 	f := requireFixture(t, userFixture)
 	tmpDir := t.TempDir()
 
-	// Create existing config in both formats (init checks JSON first, YAML as fallback)
-	jsonPath := filepath.Join(tmpDir, ".gh-pmu.json")
-	if err := os.WriteFile(jsonPath, []byte(`{"project":{"owner":"test"}}`), 0644); err != nil {
-		t.Fatalf("Failed to write existing JSON config: %v", err)
-	}
-	yamlPath := filepath.Join(tmpDir, ".gh-pmu.json")
-	if err := os.WriteFile(yamlPath, []byte("project:\n  owner: test\n"), 0644); err != nil {
-		t.Fatalf("Failed to write existing YAML config: %v", err)
+	existingConfig := []byte(`{"project":{"owner":"test"}}`)
+	configPath := filepath.Join(tmpDir, ".gh-pmu.json")
+	if err := os.WriteFile(configPath, existingConfig, 0644); err != nil {
+		t.Fatalf("Failed to write existing config: %v", err)
 	}
 
 	result := runPMU(t, tmpDir, "init",
@@ -583,8 +582,13 @@ func TestInitNonInteractiveExistingConfigNoYes(t *testing.T) {
 	)
 
 	assertExitCode(t, result, 1)
-	// Should mention --yes in error
-	if !strings.Contains(result.Stderr, "--yes") && !strings.Contains(result.Stderr, "already exists") {
-		t.Errorf("Expected error about --yes or already exists, got: %s", result.Stderr)
+	assertResultStderrContains(t, result, "already exists")
+	assertResultStderrContains(t, result, "--yes")
+	after, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("Failed to read config: %v", err)
+	}
+	if !bytes.Equal(after, existingConfig) {
+		t.Errorf("Expected the refused init to leave the config unchanged, got: %s", after)
 	}
 }
