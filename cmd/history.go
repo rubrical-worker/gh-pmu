@@ -1302,7 +1302,7 @@ func generateHistoryHTML(commits []CommitInfo, targetPath, repoOwner, repoName s
 		commitURL := fmt.Sprintf("https://github.com/%s/%s/commit/%s",
 			url.PathEscape(repoOwner), url.PathEscape(repoName), url.PathEscape(commit.Hash))
 		sb.WriteString(fmt.Sprintf("      <a href=\"%s\" class=\"hash\" target=\"_blank\">%s</a>\n",
-			commitURL, html.EscapeString(commit.Hash)))
+			html.EscapeString(commitURL), html.EscapeString(commit.Hash)))
 
 		// Meta info
 		sb.WriteString(fmt.Sprintf("      <span class=\"meta\"> | %s | <span class=\"author\">%s</span> | %s</span>\n",

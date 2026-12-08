@@ -652,6 +652,34 @@ func TestGenerateHistoryHTML_EscapesIssueReferenceURLInHref(t *testing.T) {
 	}
 }
 
+func TestGenerateHistoryHTML_EscapesCommitURLInHrefLikeIssueURL(t *testing.T) {
+	// #1046: the commit href and the issue href in one report follow the same
+	// escaping rule. url.PathEscape leaves '&' raw, so an owner or repo holding
+	// '&' must still reach the commit href as '&amp;', as it does the issue href.
+	owner, repo := "o&wner", "re&po"
+	subject := "fix: something, fixes #12"
+	commits := []CommitInfo{
+		{
+			Hash:       "abc1234",
+			Author:     "Test Author",
+			Date:       time.Now(),
+			Subject:    subject,
+			ChangeType: "Fix",
+			References: parseCommitReferences(subject, owner, repo),
+		},
+	}
+
+	out := generateHistoryHTML(commits, "test.go", owner, repo)
+
+	wantCommitHref := `href="https://github.com/o&amp;wner/re&amp;po/commit/abc1234"`
+	if !strings.Contains(out, wantCommitHref) {
+		t.Errorf("commit href not HTML-escaped like the issue href; want %s in output", wantCommitHref)
+	}
+	if !strings.Contains(out, `href="https://github.com/o&amp;wner/re&amp;po/issues/12"`) {
+		t.Fatal("fixture precondition: expected the issue href HTML-escaped")
+	}
+}
+
 // ============================================================================
 // validateHistorySafety Tests
 // ============================================================================
