@@ -538,9 +538,9 @@ func resolveInitTarget(startDir string) (*initTarget, error) {
 // target directory, before any API call. A config that cannot be read or parsed
 // is refused unless --force is passed: its project number and framework are
 // unknown, so the re-init guards cannot be applied to it. A readable one needs
-// --yes to be overwritten. With --force, an unusable config must still be one
-// the write can replace: a directory by the config's name, or a file that
-// cannot be opened for writing, is refused here, because the write at the end
+// --yes to be overwritten. Either way the config must be one the write can
+// replace: a directory by the config's name, or a file that cannot be opened
+// for writing, is refused here, even with --force, because the write at the end
 // of the run would otherwise fail only after the remote steps had run (#1050).
 func (t *initTarget) guardExisting(yes, force bool) error {
 	if t.ExistingErr != nil && !force {
@@ -549,9 +549,9 @@ func (t *initTarget) guardExisting(yes, force bool) error {
 	if t.ExistingPath != "" && !yes {
 		return fmt.Errorf("config already exists at %s (use --yes to overwrite)", t.ExistingPath)
 	}
-	if t.ExistingErr != nil {
+	if t.ExistingPath != "" {
 		if err := probeReplaceable(t.ExistingPath); err != nil {
-			return fmt.Errorf("%w\n  It cannot be replaced, even with --force: %v\n  Remove it, then rerun", t.ExistingErr, err)
+			return fmt.Errorf("existing config %s cannot be replaced, even with --force: %w\n  Remove it or make it writable, then rerun", t.ExistingPath, err)
 		}
 	}
 	return nil

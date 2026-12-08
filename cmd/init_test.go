@@ -3627,6 +3627,34 @@ func TestGuardExisting_ForceWithReadOnlyUnparsableConfig_Refuses(t *testing.T) {
 	}
 }
 
+// guardExisting with --yes refuses a readable config that cannot be opened for
+// writing: the run would otherwise read it, run its remote steps and fail only
+// at the final write (#1050).
+func TestGuardExisting_YesWithReadOnlyReadableConfig_Refuses(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, ".gh-pmu.json")
+	if err := os.WriteFile(configPath, []byte(`{"project":{"owner":"test","number":46}}`), 0444); err != nil {
+		t.Fatalf("Failed to seed a read-only config: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(configPath, 0644) })
+	if f, err := os.OpenFile(configPath, os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+		t.Skip("a read-only file is still writable here (running as root)")
+	}
+
+	target, err := resolveInitTarget(dir)
+	if err != nil {
+		t.Fatalf("resolveInitTarget failed: %v", err)
+	}
+	err = target.guardExisting(true, false)
+	if err == nil {
+		t.Fatal("Expected --yes to refuse a config it cannot write over")
+	}
+	if !strings.Contains(err.Error(), configPath) || !strings.Contains(err.Error(), "cannot be replaced") {
+		t.Errorf("Expected the refusal to name %q and say it cannot be replaced, got: %v", configPath, err)
+	}
+}
+
 // idpfReconcileFields is a project whose required fields validate and whose
 // Priority field lacks P3: the IDPF branch of init sends exactly one options
 // update (P3 appended), and a non-IDPF run sends none. That update is how a
