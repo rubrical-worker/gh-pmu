@@ -68,6 +68,9 @@ jobs:
   # GitHub Actions workflows (#1081): the workflow files have no build, so
   # extraction runs with build-mode: none — no Go setup, build or GOOS matrix.
   # The category keeps these results apart from the per-GOOS Go analyses.
+  # Supported by codeql-action v3 (checked at v3.39.6): src/languages/builtin.json
+  # lists "actions", and src/util.ts defines BuildMode.None = "none". The
+  # release pull request's CodeQL run confirms it end to end.
   analyze-actions:
     name: Analyze (actions)
     runs-on: ubuntu-latest
