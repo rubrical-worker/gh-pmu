@@ -388,8 +388,8 @@ func TestHeadCommit_Unreadable_ReturnsEmpty(t *testing.T) {
 		}
 	})
 
-	// #1072: a symbolic HEAD naming a ref that is not a local path under the
-	// git directory reads as "". Where the ref's target stays inside the test
+	// #1072, #1080: a symbolic HEAD naming a ref that is not a local path
+	// under refs/ in the git directory reads as "". Where the ref's target stays inside the test
 	// dir, a commit id is planted there, so only the guard keeps it from being
 	// returned.
 	malformed := []struct {
@@ -401,6 +401,10 @@ func TestHeadCommit_Unreadable_ReturnsEmpty(t *testing.T) {
 		{name: "ref outside refs/", ref: "../../outside"},
 		{name: "traversal under refs/", ref: "refs/../../outside", plant: true},
 		{name: "Windows reserved name", ref: "refs/heads/NUL", windows: true},
+		// #1080: these clean to a local path inside the git directory but no
+		// longer under refs/.
+		{name: "traversal to packed-refs", ref: "refs/../packed-refs", plant: true},
+		{name: "traversal to config", ref: "refs/heads/../../config", plant: true},
 	}
 	for _, tc := range malformed {
 		t.Run("malformed HEAD/"+tc.name, func(t *testing.T) {
@@ -422,7 +426,7 @@ func TestHeadCommit_Unreadable_ReturnsEmpty(t *testing.T) {
 				}
 			}
 			if got := HeadCommit(dir); got != "" {
-				t.Errorf("HeadCommit = %q, want empty for non-local ref %q", got, tc.ref)
+				t.Errorf("HeadCommit = %q, want empty for ref %q outside refs/", got, tc.ref)
 			}
 		})
 	}

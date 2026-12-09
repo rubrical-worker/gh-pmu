@@ -79,8 +79,11 @@ func HeadCommit(dir string) string {
 		ref = strings.TrimSpace(ref)
 		// A ref must be a local path under refs/: no traversal out of the
 		// git directory, no absolute path and, on Windows, no reserved
-		// device name (#1072).
-		if !strings.HasPrefix(ref, "refs/") || !filepath.IsLocal(filepath.FromSlash(ref)) {
+		// device name (#1072). Its cleaned path must also stay under refs/,
+		// so refs/../packed-refs or refs/heads/../../config is refused
+		// (#1080).
+		clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(ref)))
+		if !strings.HasPrefix(clean, "refs/") || !filepath.IsLocal(filepath.FromSlash(ref)) {
 			return ""
 		}
 		next, ok := readRef(gitDir, commonDir, ref)
@@ -133,7 +136,7 @@ func findGitDir(dir string) string {
 // first, then the common directory), or the id packed-refs records for it.
 func readRef(gitDir, commonDir, ref string) (string, bool) {
 	for _, base := range []string{gitDir, commonDir} {
-		// #nosec G703 -- HeadCommit admits only a ref under refs/ that filepath.IsLocal accepts, so the path stays inside base, the git or common directory
+		// #nosec G703 -- HeadCommit admits only a ref that filepath.IsLocal accepts and whose cleaned path stays under refs/, so the path stays inside base, the git or common directory
 		if data, err := os.ReadFile(filepath.Join(base, filepath.FromSlash(ref))); err == nil {
 			return strings.TrimSpace(string(data)), true
 		}
