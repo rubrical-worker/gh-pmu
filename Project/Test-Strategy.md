@@ -69,7 +69,7 @@ Multi-layer testing with emphasis on table-driven unit tests against mocked API 
 | Gate | Criteria | Enforcement |
 |------|----------|-------------|
 | Pre-commit | `go test ./...`, `go vet`, `golangci-lint run` | Developer discipline, `/work` sweep |
-| PR / push | Tests (`-short -race`), vet incl. tag-gated code, build, coverage report, gosec, CodeQL | GitHub Actions |
+| PR / push | Tests (`-short -race`), vet incl. tag-gated code, build, coverage report, gosec, CodeQL (Go per GOOS; GitHub Actions workflows) | GitHub Actions |
 | Release | E2E suite passes locally | Manual verification |
 
 ---
@@ -92,7 +92,7 @@ Benchmarks for hot paths (e.g. `BenchmarkIntake_ClassifyCandidates`). `TestRunIn
 
 ### Security Testing
 
-gosec and CodeQL in CI. Authentication is delegated to `gh`; no credential storage to test.
+gosec and CodeQL in CI. CodeQL analyzes the Go code once per target GOOS (linux, darwin, windows), each under its own `/language:go/goos:<goos>` category, and the GitHub Actions workflows under `/language:actions`. Authentication is delegated to `gh`; no credential storage to test.
 
 ### Accessibility Testing
 
