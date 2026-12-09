@@ -64,3 +64,26 @@ jobs:
         uses: github/codeql-action/analyze@v3
         with:
           category: "/language:go/goos:${{ matrix.goos }}"
+
+  # GitHub Actions workflows (#1081): the workflow files have no build, so
+  # extraction runs with build-mode: none — no Go setup, build or GOOS matrix.
+  # The category keeps these results apart from the per-GOOS Go analyses.
+  analyze-actions:
+    name: Analyze (actions)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: actions
+          build-mode: none
+          queries: security-extended
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:actions"
