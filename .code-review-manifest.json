@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "lastRun": "2026-12-06T15:43:14.632Z",
+  "lastRun": "2026-12-09T14:47:35.399Z",
   "charter": {
     "contentHash": "sha256:3041adde48e7fa0025c2aabe56ec7986cca9f8ca15cd99ec8223e76528eb513b"
   },
@@ -18,9 +18,9 @@
       ]
     },
     "cmd/accept.go": {
-      "contentHash": "sha256:098b3018453bc6839efcc589677f6b6934e80666eef3f6ba8059a634b0f50c2c",
+      "contentHash": "sha256:a7d1536ef978956c564d3a571813ebc13897340f93d7ba3dbe24d13e349dd4a7",
       "status": "approved",
-      "reviewedAt": "2026-12-06",
+      "reviewedAt": "2026-12-09",
       "findingCount": 0,
       "findings": [],
       "issueRefs": [],
@@ -230,10 +230,10 @@
       ]
     },
     "cmd/config.go": {
-      "contentHash": "sha256:20977d6dac44dd1cc9138f3d31139e70968921cc91f9d75066c302c17ed50279",
+      "contentHash": "sha256:20684918622cc595e04d77fa2ffce7925577776e5d52a4f2a8e1770800c0bdc1",
       "status": "flagged",
-      "reviewedAt": "2026-12-06",
-      "findingCount": 4,
+      "reviewedAt": "2026-12-09",
+      "findingCount": 3,
       "findings": [
         {
           "file": "cmd/config.go",
@@ -357,9 +357,9 @@
       ]
     },
     "cmd/edit.go": {
-      "contentHash": "sha256:e43cc70447e3204aa957b0c64a5ee89faa8f94faaeda72c9de8c4c13d041fc8c",
+      "contentHash": "sha256:510f7c4931689e9028b29a990df85a988cd0e5cc263d5baa8782d3fc1589120b",
       "status": "flagged",
-      "reviewedAt": "2026-12-06",
+      "reviewedAt": "2026-12-09",
       "findingCount": 3,
       "findings": [
         {
@@ -399,9 +399,9 @@
       ]
     },
     "cmd/field.go": {
-      "contentHash": "sha256:de1793f142d75aa4e31ea444f2d34b7ab8b1ba87b621d48c57dbd25d570c35f6",
+      "contentHash": "sha256:df8a0d9bd6dd430530228e35d140a50e0408d7146d4047ae64db0fc81d89a4eb",
       "status": "approved",
-      "reviewedAt": "2026-10-22",
+      "reviewedAt": "2026-12-09",
       "findingCount": 0,
       "findings": [],
       "issueRefs": [
@@ -426,9 +426,9 @@
       ]
     },
     "cmd/filter.go": {
-      "contentHash": "sha256:82ab0989136a29cd3cd3f801519589a5174046ad116870b3145e44a54894f9a1",
+      "contentHash": "sha256:e2f663e9e7fbe1914a7a97aed4f207c8ea4b9e4935d6ab1a4500dd9e669c5352",
       "status": "approved",
-      "reviewedAt": "2026-07-13",
+      "reviewedAt": "2026-12-09",
       "findingCount": 0,
       "findings": [],
       "issueRefs": [],
@@ -438,9 +438,9 @@
       ]
     },
     "cmd/history.go": {
-      "contentHash": "sha256:ea3812bfa5dc1ee426ae1a4b7442569e600648d2416253bbfd1490df28f72557",
+      "contentHash": "sha256:cce3cd41e7e4abbacc732eb1ffe788103b94c32e5a69a5b958a8afcab4179ad1",
       "status": "flagged",
-      "reviewedAt": "2026-12-06",
+      "reviewedAt": "2026-12-09",
       "findingCount": 7,
       "findings": [
         {
@@ -520,9 +520,9 @@
       ]
     },
     "cmd/init.go": {
-      "contentHash": "sha256:a03b2b0cfa744f6ba60c67f26a70fd41ce51e8902eab3c11127026b939a314ea",
+      "contentHash": "sha256:d69666f4d4045204b860f26c15bda026bf28c9d82c7a006e6470cd79985060af",
       "status": "flagged",
-      "reviewedAt": "2026-12-06",
+      "reviewedAt": "2026-12-09",
       "findingCount": 12,
       "findings": [
         {
@@ -683,9 +683,9 @@
       "domains": []
     },
     "cmd/intake.go": {
-      "contentHash": "sha256:22a47862814707895dbd0d9402397f8e7c8c9543ee12017f62bf0cd75e1e884d",
+      "contentHash": "sha256:b287da26392e0076f16407f6f4c740f57c8fcf16a79e307a292166260a011bec",
       "status": "flagged",
-      "reviewedAt": "2026-12-06",
+      "reviewedAt": "2026-12-09",
       "findingCount": 9,
       "findings": [
         {
@@ -770,6 +770,18 @@
           "severity": "low",
           "description": "filterIntakeByLabel has no non-test caller; label filtering moved server-side into SearchIntakeCandidates (line 146). It is dead code, and uses goto for control flow.",
           "tag": "pre-existing"
+        },
+        {
+          "file": "cmd/intake.go",
+          "startLine": 126,
+          "endLine": 133,
+          "category": "maintainability",
+          "class": "refactoring-opportunity",
+          "severity": "info",
+          "tag": "introduced",
+          "reviewedAt": "2026-12-09",
+          "description": "Identical no-slash -> ErrInvalidInput loops (#1063/#1070) in intake and triage duplicate config.Validate (internal/config/config.go:425-430) with a weaker rule: owner/ or a/b/c pass, then strings.Cut yields an empty/wrong owner or repo. Only reachable if the config skipped validation; one shared helper reusing Validate's rule would remove the drift.",
+          "recommendation": "Share one helper that applies config.Validate's repository rule."
         }
       ],
       "issueRefs": [
@@ -934,9 +946,9 @@
       ]
     },
     "cmd/move.go": {
-      "contentHash": "sha256:a8006548041be3031f3a229e9dde32497b1e986f18057687301ff097bf56a0b5",
+      "contentHash": "sha256:14e0c4ffbccfbfe383e882aaebdd8cf15557aeee94d79a832a0524015e2fc0e9",
       "status": "flagged",
-      "reviewedAt": "2026-12-06",
+      "reviewedAt": "2026-12-09",
       "findingCount": 11,
       "findings": [
         {
@@ -1056,10 +1068,10 @@
       ]
     },
     "cmd/root.go": {
-      "contentHash": "sha256:082cea3f94afc4b2ea38756f8180354202447b62037bcebc51aaf4446c58c508",
+      "contentHash": "sha256:8ab08adeed7f83243e90f89db22c738f41626ee6d677fb716ab16400434f9dc0",
       "status": "flagged",
-      "reviewedAt": "2026-12-06",
-      "findingCount": 3,
+      "reviewedAt": "2026-12-09",
+      "findingCount": 2,
       "findings": [
         {
           "file": "cmd/root.go",
@@ -1228,9 +1240,9 @@
       ]
     },
     "cmd/triage.go": {
-      "contentHash": "sha256:1baa6a1484f4a78187a5b7a688ec72f1ff7d32a88b204bb45cc911927f047d48",
+      "contentHash": "sha256:d2e1b4e6dc09fd023982c798d816ade379d1bc8ba22e879812431bed429e3a5f",
       "status": "flagged",
-      "reviewedAt": "2026-12-06",
+      "reviewedAt": "2026-12-09",
       "findingCount": 10,
       "findings": [
         {
@@ -1325,6 +1337,18 @@
           "severity": "low",
           "description": "Titles (and the query at 243-246) are truncated by byte index. A title with multi-byte characters can be cut mid-rune and print invalid UTF-8, and the 45 limit is a byte count, not a display width. listTriageConfigs also iterates cfg.Tri...",
           "tag": "pre-existing"
+        },
+        {
+          "file": "cmd/triage.go",
+          "startLine": 470,
+          "endLine": 477,
+          "category": "maintainability",
+          "class": "refactoring-opportunity",
+          "severity": "info",
+          "tag": "introduced",
+          "reviewedAt": "2026-12-09",
+          "description": "Identical no-slash -> ErrInvalidInput loops (#1063/#1070) in intake and triage duplicate config.Validate (internal/config/config.go:425-430) with a weaker rule: owner/ or a/b/c pass, then strings.Cut yields an empty/wrong owner or repo. Only reachable if the config skipped validation; one shared helper reusing Validate's rule would remove the drift.",
+          "recommendation": "Share one helper that applies config.Validate's repository rule."
         }
       ],
       "issueRefs": [
@@ -1339,9 +1363,9 @@
       ]
     },
     "cmd/validation.go": {
-      "contentHash": "sha256:b6c655fa73cc054e9dc3ce98b98e9f088d08e3472f785f32395d40820ed80b05",
+      "contentHash": "sha256:8fbbfd0ddaf10e685140f5e3991f69c4da090e8a85332343b4c38cc5487e35c6",
       "status": "approved",
-      "reviewedAt": "2026-10-25",
+      "reviewedAt": "2026-12-09",
       "findingCount": 0,
       "findings": [],
       "issueRefs": [
@@ -1448,10 +1472,10 @@
       ]
     },
     "internal/api/errors.go": {
-      "contentHash": "sha256:f5a1273cda8f82a11e6b990594874c9cce294b6a7f9ae003cdae41098ac1ba93",
+      "contentHash": "sha256:a35092317cce3342eb1778783d032b3f8a6f61558e93546834b937a50762ea45",
       "status": "flagged",
-      "reviewedAt": "2026-12-06",
-      "findingCount": 3,
+      "reviewedAt": "2026-12-09",
+      "findingCount": 2,
       "findings": [
         {
           "file": "internal/api/errors.go",
@@ -1518,9 +1542,9 @@
       "domains": []
     },
     "internal/api/mutations.go": {
-      "contentHash": "sha256:c0d07a2101f6fa0b827e9f5e118a61f5e700dd998ce7ab9e5aa7a6a47a1888c2",
+      "contentHash": "sha256:7d12b368433e59a89aeac559e54263d0e380505ee9a3de92023fe8a27ea8f18e",
       "status": "flagged",
-      "reviewedAt": "2026-12-06",
+      "reviewedAt": "2026-12-09",
       "findingCount": 14,
       "findings": [
         {
@@ -2056,10 +2080,10 @@
       ]
     },
     "internal/integrity/integrity.go": {
-      "contentHash": "sha256:517c4b6e469fe9167c7357c696d9489adc33ee88da720fbf065c9b0d75e78d77",
+      "contentHash": "sha256:9ac764ad0f940e01e1e675c93391aa6e31285050924530e31d3d6d25533f2391",
       "status": "flagged",
-      "reviewedAt": "2026-12-06",
-      "findingCount": 2,
+      "reviewedAt": "2026-12-09",
+      "findingCount": 1,
       "findings": [
         {
           "file": "internal/integrity/integrity.go",
@@ -2078,6 +2102,18 @@
           "severity": "info",
           "description": "The SHA-256 hex digest is computed three ways: contentChecksum (34-36), inline in ComputeChecksum (180-181) and inline twice in CompareContent (287-288).",
           "tag": "pre-existing"
+        },
+        {
+          "file": "internal/integrity/integrity.go",
+          "startLine": 83,
+          "endLine": 136,
+          "category": "documentation",
+          "class": "docs-or-spec-accuracy",
+          "severity": "low",
+          "tag": "introduced",
+          "reviewedAt": "2026-12-09",
+          "description": "HeadCommit guard (#1072) uses filepath.IsLocal on the uncleaned ref, so refs/heads/../../config and refs/../packed-refs are admitted (verified with go run). Reads stay inside the git dir and non-commit-id content is discarded, so no exposure; but the #nosec G703 justification at :136 (\"admits only a ref under refs/\") is inaccurate and the guard is weaker than the .. check it replaced.",
+          "recommendation": "Require the cleaned path to start with refs/ (or keep rejecting .. elements alongside IsLocal); add a HeadCommit test for refs/../packed-refs."
         }
       ],
       "issueRefs": [],
@@ -2091,9 +2127,9 @@
       ]
     },
     "internal/testutil/testutil.go": {
-      "contentHash": "sha256:e3a1c7f998d962cdaf8ace173ceb56758c8827e4305e3594d625442fac96c789",
+      "contentHash": "sha256:027f907852e0ebb7e992650ec2ac53277d931fec046a059ce269adc2a042180b",
       "status": "flagged",
-      "reviewedAt": "2026-12-06",
+      "reviewedAt": "2026-12-09",
       "findingCount": 4,
       "findings": [
         {
@@ -2206,9 +2242,9 @@
       ]
     },
     "cmd/status.go": {
-      "contentHash": "sha256:e51766ea9dde7518f201f88b2bdce0bddaa36347fa58cac06ad8b04852af0e64",
+      "contentHash": "sha256:9f3946dc7fd3ef67308613f4b562dd5249c2bc201e4e6699754bfe0444aab29c",
       "status": "flagged",
-      "reviewedAt": "2026-12-06",
+      "reviewedAt": "2026-12-09",
       "findingCount": 4,
       "findings": [
         {
@@ -3439,49 +3475,29 @@
     }
   ],
   "lastDiffReview": {
-    "baseRef": "main",
-    "baseSha": "4a3535da0e095c4c08e129caf1c645d2d1b81803",
-    "headSha": "c7682f975c27d40cab3f8b4cbd63f5ea67320d5b",
-    "reviewedAt": "2026-12-06T15:43:14.632Z",
-    "workingTreeIncluded": true,
-    "filesReviewed": 38,
+    "baseRef": "origin/main",
+    "baseSha": "17ed16df1864174aef89fc6a479f583f56b24b17",
+    "headSha": "7f52a0a42138d723cce25aa3e101d9146d14e3b6",
+    "reviewedAt": "2026-12-09T14:47:35.455Z",
+    "workingTreeIncluded": false,
+    "filesReviewed": 17,
     "findings": {
       "introduced": {
-        "high": 1,
-        "medium": 14,
-        "low": 23,
-        "info": 7
+        "high": 0,
+        "medium": 0,
+        "low": 1,
+        "info": 1
       },
       "preExisting": {
-        "high": 5,
-        "medium": 45,
-        "low": 73,
-        "info": 7
+        "high": 0,
+        "medium": 0,
+        "low": 0,
+        "info": 0
       }
     },
-    "issues": [
-      1025,
-      1026,
-      1027,
-      1028,
-      1029,
-      1030,
-      1031,
-      1032,
-      1033,
-      1034,
-      1035,
-      1036,
-      1037,
-      1038,
-      1039,
-      1040,
-      1041,
-      1042,
-      1043
-    ],
+    "issues": [],
     "updatedIssues": [],
-    "reviewer": "subagent:idpf-code-reviewer",
+    "reviewer": "inline",
     "unreviewed": []
   }
 }
