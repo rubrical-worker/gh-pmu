@@ -22,7 +22,7 @@
     "test-scaffold",
     "test-writing-patterns"
   ],
-  "frameworkVersion": "0.129.0",
+  "frameworkVersion": "0.130.0",
   "frameworkPath": ".claude/framework",
   "$schema": "framework-config.schema.json",
   "reviewSweep": "full",

@@ -1,5 +1,5 @@
 ---
-version: "v0.129.0"
+version: "v0.130.0"
 description: Safely delete a branch after confirmation, using the IDPF framework.
 argument-hint: "[branch-name] [--force] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -38,7 +38,9 @@ git rev-parse --verify "$BRANCH" 2>/dev/null
 **FAIL if branch does not exist.**
 ### Workstream Detection (Pre-Destroy)
 Before confirming, check workstream plan:
-1. **Read from disk:** `loadWorkstreamsMetadata('.workstreams.json')`. Not found → skip.
+1. **Read from disk:** no `.workstreams.json` → skip (check first: the loader sets `error` for an absent file too). Else `loadWorkstreamsMetadata('.workstreams.json')`:
+   - If `error` is set (unsafe branch name, unparseable file): report `error` verbatim and STOP this step — proceed to Phase 1 without workstream context.
+   - If `found: false` with no `error`: skip.
 2. **Check:** `preDestroyWorkstreamCheck(metadata, branchName)`. `isWorkstream: false` → skip.
 3. **Show expanded confirmation:**
    - `orphanWarning`: epics losing workstream assignment
@@ -72,11 +74,11 @@ ls -la Releases/*/$BRANCH/ 2>/dev/null || echo "No release artifacts found"
 <!-- USER-EXTENSION-END: post-confirm -->
 
 ### Step 1.3: Announce the Destruction to Every Peer (#2960)
-Runs once destruction is confirmed — and on the `--force` path, where no confirmation is asked — before Phase 2. From Phase 2 on nothing can be undone, and a peer with `$BRANCH` checked out or committing to it needs to hear first:
+After confirmation (or on the `--force` path), before Phase 2 — nothing after can be undone, and a peer on `$BRANCH` must hear first:
 ```bash
 node .claude/scripts/shared/announce.js --event branch-destroy-starting --branch "$BRANCH"
 ```
-Append `--issue <N>` when a tracker exists. Script composes the text (never hand-compose); **forced broadcast** — every addressable peer, live `/overwatch` included, whatever `broadcast` says — honoring only the master switch (`enabled: false`, `IDPF_X_SESSION=off`, `discovery: false`). `announcement.shouldSend` true → `SendMessage` to every `announcement.recipients` entry with `announcement.text`, then close out with the envelope's `dispatchReport` (`--dispatch-result sent|failed --ledger-id <id>`). A failed `SendMessage` is reported and recorded `failed`; destruction proceeds. `shouldSend` false → report `announcement.notice` once, continue. **Advisory, never a gate:** nothing awaits delivery, no follow-up is sent.
+Append `--issue <N>` when a tracker exists. Script composes the text (never hand-compose); **forced broadcast** to every addressable peer incl. live `/overwatch`, regardless of `broadcast`, honoring only the master switch (`enabled: false`, `IDPF_X_SESSION=off`, `discovery: false`). `announcement.shouldSend` true → `SendMessage` to every `announcement.recipients` entry with `announcement.text`, then close out with the envelope's `dispatchReport` (`--dispatch-result sent|failed --ledger-id <id>`). A failed `SendMessage` is reported and recorded `failed`; destruction proceeds. `shouldSend` false → report `announcement.notice` once, continue. **Advisory, never a gate:** nothing awaits delivery, no follow-up is sent.
 
 ---
 ## Phase 2: Close Tracker
@@ -137,9 +139,11 @@ git branch -D "$BRANCH"
 
 ### Workstream Metadata Update (Post-Destroy)
 After deletion, if applicable:
-1. **Read from disk:** `loadWorkstreamsMetadata('.workstreams.json')`. Not found → skip.
-2. **Report data:** `postDestroyWorkstreamUpdate(metadata, branchName)` returns `orphanedEpics` and `reassignmentOptions`. Despite the name it writes nothing; `plan-workstreams.js` never writes `.workstreams.json`.
-3. **Persist:** call `isWorkstreamBranch(branchName, metadata)` from `.claude/scripts/shared/lib/workstream-utils.js` first. `false` → skip to step 5, persisting and committing nothing (`updateStatus()` throws `Branch "X" not found`; destroying a non-workstream branch stays a no-op). `true` → `updateStatus(branchName, 'destroyed', '.')`. Do **NOT** write `.workstreams.json` with the Write tool — `updateStatus()` writes atomically (temp + rename) and enforces valid-transition rules, including the block on reviving a destroyed stream.
+1. **Read from disk:** no `.workstreams.json` → skip (check first: the loader sets `error` for an absent file too). Else `loadWorkstreamsMetadata('.workstreams.json')`:
+   - If `error` is set (unsafe branch name, unparseable file): report `error` verbatim and STOP this step — no persist, commit or epic reassignment; the branch is already destroyed.
+   - If `found: false` with no `error`: skip.
+2. **Report data:** `postDestroyWorkstreamUpdate(metadata, branchName)` returns `orphanedEpics` and `reassignmentOptions`. It writes nothing.
+3. **Persist:** call `isWorkstreamBranch(branchName, metadata)` from `.claude/scripts/shared/lib/workstream-utils.js` first. `false` → skip to step 5, persisting and committing nothing (`updateStatus()` throws `Branch "X" not found`; destroying a non-workstream branch stays a no-op). `true` → `updateStatus(branchName, 'destroyed', '.')`. Do **NOT** write `.workstreams.json` with the Write tool — `updateStatus()` writes atomically and enforces valid transitions (no reviving a destroyed stream).
 4. **Commit:** only if step 3 persisted. `git add .workstreams.json && git commit -m "Update workstream metadata: $BRANCH destroyed"`
 5. **Epic reassignment:** If `orphanedEpics` non-empty, present `reassignmentOptions`:
    - Each option shows a sibling branch and its epics; user selects a target or "leave unassigned"
@@ -148,12 +152,7 @@ After deletion, if applicable:
 
 ---
 ## Completion
-Branch destroyed:
-- ✅ User confirmed
-- ✅ Tracker closed (not planned)
-- ✅ Artifacts deleted
-- ✅ Remote deleted
-- ✅ Local deleted
+Branch destroyed: ✅ confirmed · tracker closed (not planned) · artifacts, remote and local deleted
 
 **Cannot be undone.** Unpushed commits are lost.
 ---

@@ -1,5 +1,5 @@
 ---
-version: "v0.129.0"
+version: "v0.130.0"
 description: Merge a branch to main through the IDPF framework's gated checks.
 argument-hint: "[--skip-gates] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -93,7 +93,7 @@ At the start of Phase 2, before Step 2.1 (push), so no PR opens and no cleanup s
 ```bash
 node .claude/scripts/shared/lib/github-status.js --profile base-actions
 ```
-Print `report` verbatim (non-operational `base-actions` components; active incidents with latest update). `prompt: true` → options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*), **ASK USER** via `AskUserQuestion`, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; descriptions: *Proceed* continues; *Stop* → **STOP**, nothing pushed, no PR opened. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
+Print `report` verbatim (non-operational `base-actions` components; active incidents with latest update). `prompt: true` → **ASK USER** via `AskUserQuestion`, options *Proceed*, *Stop*, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; descriptions: *Proceed* continues; *Stop* → **STOP**, nothing pushed, no PR opened. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
 ### Step 2.1: Push
 ```bash
 git push origin $(git branch --show-current)
@@ -117,14 +117,14 @@ Ask GitHub whether the PR *can* merge before asking a human to review it. A conf
 ```bash
 gh pr view --json mergeable,mergeStateStatus
 ```
-**Exempt from `--skip-gates`.** That flag waives **policy** gates (approval, tests); mergeability is a correctness precondition — an unmergeable PR cannot merge no matter who approves it. Run on every path. Solo repos reach a merge only via `--skip-gates` (Gate 2.4 cannot be self-approved), so the exemption protects the users with no second reviewer.
+**Exempt from `--skip-gates`.** It waives **policy** gates (approval, tests); mergeability is a correctness precondition. Run on every path — solo repos merge only via `--skip-gates`.
 | `mergeable` | Action |
 |---|---|
 | `MERGEABLE` | Report `✅ PR is mergeable — no conflicts with main`, continue to 2.3 |
 | `CONFLICTING` | Report affected files, **STOP** — no approval ask, no merge attempt |
 | `UNKNOWN` | Poll (below) |
 **On `CONFLICTING`:** run `gh pr diff --name-only`. GitHub exposes no per-file conflict list, so this is the PR's changed-file set, not a conflict set — report it as where to look. User resolves: rebase onto `main` or merge `main` in, push, re-run.
-**On `UNKNOWN`:** re-query at most **5** times, **2** seconds apart (~10s worst case). GitHub computes mergeability asynchronously, so a just-created PR very often returns `UNKNOWN`; treating that as failure makes the gate flaky on the fast path it protects. Still `UNKNOWN` after the final attempt → emit `⚠️ Mergeability unknown after 5 attempts — proceeding` and **continue**. Never block.
+**On `UNKNOWN`:** re-query at most **5** times, **2** seconds apart (~10s worst case). GitHub computes mergeability asynchronously. Still `UNKNOWN` after the final attempt → emit `⚠️ Mergeability unknown after 5 attempts — proceeding` and **continue**. Never block.
 Read-only: no local merge, no `git fetch`, no working-tree change. `mergeable` reflects the merge GitHub would perform. Local dry-run merge was rejected (#2141); #2524 measured it at 197/351 pairings (56% false positives).
 
 ### Step 2.3: Wait for Approval
@@ -135,7 +135,7 @@ gh pr view --json reviewDecision
 #### Gate 2.4: PR Approved
 **FAIL if not approved** (unless `--skip-gates`).
 ### Step 2.4a: Announce the Merge to Every Peer (#2960)
-Gates passed; the merge, tracker close and branch deletion that follow cannot be undone. Tell every other session here **before** any runs — a peer still committing to `$BRANCH` is stranded once it is merged and deleted.
+Gates passed; the merge, tracker close and branch deletion that follow cannot be undone. Tell every other session here **before** any runs — a peer on `$BRANCH` is stranded once it is deleted.
 ```bash
 node .claude/scripts/shared/announce.js --event branch-merge-starting --branch "$BRANCH"
 ```
@@ -157,9 +157,11 @@ git pull origin main
 
 ### Step 2.6: Workstream Detection (Post-Merge)
 After merge, check workstream plan:
-1. **Read from disk:** `loadWorkstreamsMetadata('.workstreams.json')`. Not found → skip.
+1. **Read from disk:** no `.workstreams.json` → skip (standard merge, no workstream context; check first: the loader sets `error` for an absent file too). Else `loadWorkstreamsMetadata('.workstreams.json')`:
+   - If `error` is set (unsafe branch name, unparseable file): report `error` verbatim and STOP this step — skip the rest of Step 2.6; the merge already completed.
+   - If `found: false` with no `error`: skip.
 2. **Check:** `postMergeWorkstreamCheck(metadata, mergedBranch)`. `isWorkstream: false` → skip. Returns report data only (`activeSiblings`, `allMerged`, `sharedModules`) — nothing in `plan-workstreams.js` writes `.workstreams.json`.
-3. **Persist:** `updateStatus(mergedBranch, 'merged', '.')` from `.claude/scripts/shared/lib/workstream-utils.js`. Do **NOT** write `.workstreams.json` with the Write tool — `updateStatus()` writes atomically (temp + rename) and enforces valid-transition rules; a direct write does neither and can tear the file, breaking `/merge-branch` and `/destroy-branch` for every stream. It re-reads from disk, so step 1's contract holds.
+3. **Persist:** `updateStatus(mergedBranch, 'merged', '.')` from `.claude/scripts/shared/lib/workstream-utils.js`. Do **NOT** write `.workstreams.json` with the Write tool — `updateStatus()` writes atomically and enforces valid transitions; a direct write can tear the file. It re-reads from disk, so step 1's contract holds.
 4. **Commit:** `git add .workstreams.json && git commit -m "Update workstream metadata: $BRANCH merged"`
 5. **Sibling warning:** `activeSiblings` non-empty → `formatSiblingWarning(activeSiblings, sharedModules)`, display
 6. **All merged:** `allMerged: true` → "All workstreams merged. Consider removing `.workstreams.json`."
@@ -215,7 +217,7 @@ git branch -d $BRANCH
 **Use `/merge-branch`:** Feature, fix, non-versioned work.
 **Use `/prepare-release`:** Versioned releases with CHANGELOG + tags.
 ### Step 4: Closing Cleanup
-The prune is **part of** this step, and this step is **numbered** — what makes the claim hold. `One task per numbered step` now covers it, so an unpruned list surfaces as an unfinished task like any other step. The same claim as prose alone was overridden by the rules beside it (#2641).
+The prune is **part of** this step, and this step is **numbered** — `One task per numbered step` covers it, so an unpruned list surfaces as an unfinished task.
 
 **Prune the task list** (unconditional — every path, including early-exit paths where Phase 1 created tasks and later phases never ran):
 1. `TaskList` — enumerate all tasks.

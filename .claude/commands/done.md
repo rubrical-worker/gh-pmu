@@ -1,5 +1,5 @@
 ---
-version: "v0.129.0"
+version: "v0.130.0"
 description: Complete issues with criteria verification and status transitions, using the IDPF framework.
 argument-hint: "[#issue... | --all] [--yes] (optional) [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -36,7 +36,7 @@ Before Step 0 (before any Done move or push); advisory, never blocking:
 ```bash
 node .claude/scripts/shared/lib/github-status.js --profile base
 ```
-Print `report` verbatim (non-operational `base` components; active incidents with latest update). `prompt: true` → options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*), **ASK USER** via `AskUserQuestion`, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; descriptions: *Proceed* continues; *Stop* → **STOP**, nothing moved or pushed. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
+Print `report` verbatim (non-operational `base` components; active incidents with latest update). `prompt: true` → **ASK USER** via `AskUserQuestion`, options *Proceed*, *Stop*, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; descriptions: *Proceed* continues; *Stop* → **STOP**, nothing moved or pushed. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
 ### Step 0: Ride-Along Check and Set Gate (#3640, #4295)
 **Before the first `done-preamble.js` call that moves an issue** — nothing in this step moves an issue, files an issue or writes a body, so *Stop* leaves every issue as it was. Step 2.4 is a bare `git push`: closing one issue publishes every unpushed commit on the branch, other In review issues and a peer's commits included. **The push is all or nothing, so the gate is too (#4295):** every issue the push publishes passes every gate before any issue moves; any gate failing for any of them → no issue moves, nothing is pushed.
 **Named issues:** the arguments; `--all`/no arguments → Step 1's discovery call first (moves nothing), then the selected set; an epic → the epic plus its `in_review` sub-issues (`gh pmu sub list`). Run **once**, before the first issue, against the whole set — never per issue:
@@ -53,7 +53,7 @@ Run with `run_in_background: true`, read the envelope on completion: it reads ea
 - **`setGate.pass: false`** (`ok: false`, `SET_GATE_FAILED`) → print `setGate.failures` grouped by issue: number and title, then every failing gate's `code` and `message`. **STOP**: no issue moves, nothing is pushed, `--yes` does not override it. Fix each failure, then re-run `/done`.
 - `setGate.settled` (closed or Done already: a fix commit can follow a close) and `setGate.excluded` are listed, never gated: the branch tracker (never completed by `/done`) and each `proposal`/`prd` issue (`reason` = the label) — its commits ride in the push; it closes through its own command, never `/done`, and keeps its status. A named `prd` issue is excluded too: report it with `/complete-prd #N`. Empty `setGate.moveSet` → no issue closes: say so; the decision still governs the push. `setGate.moveSet` is the set Step 1 moves.
 - `setGate.confirmations` are not failures: each member's diff-verification concerns (`diffVerification`) and post-release hand-off criteria (`releaseHandoff`), asked once, for the whole set, below.
-**The decision (#4295).** Print the set as a table — each member's number, title, board status, commit count, `setGate.settled`/`setGate.excluded` marked — then each unreferenced commit by short SHA and subject (it belongs to no member, so no gate covers it: shown here, pushed only on *Proceed*), then `setGate.confirmations` by issue. Then print the options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*) and **ASK USER** once via `AskUserQuestion`, header `Push set`:
+**The decision (#4295).** Print the set as a table — each member's number, title, board status, commit count, `setGate.settled`/`setGate.excluded` marked — then each unreferenced commit by short SHA and subject (it belongs to no member, so no gate covers it: shown here, pushed only on *Proceed*), then `setGate.confirmations` by issue. Then **ASK USER** once via `AskUserQuestion`, options *Proceed*, *Stop*, header `Push set`:
 - **Proceed** → complete and push the whole set: every confirmation answered yes (each diff concern accepted, each post-release gate handed off). Run the pre-push test and the sync below, then Step 1 moves `setGate.moveSet` in one call, then Step 2 pushes.
 - **Stop** → close nothing, push nothing; every status unchanged. **STOP.**
 No subset is offered: an issue left In review would still have its commits pushed. To keep one out of the push, *Stop*. To record a post-release gate as already verified instead of handing it off, *Stop*, check its box via the `.tmp-$ISSUE.md` body flow, re-run `/done`.
