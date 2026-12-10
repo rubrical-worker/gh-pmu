@@ -26,6 +26,10 @@ type codeqlJob struct {
 	} `yaml:"strategy"`
 	Env   map[string]string `yaml:"env"`
 	Steps []codeqlStep      `yaml:"steps"`
+	// Permissions and Concurrency are nil unless the job sets its own; either
+	// can be a scalar (permissions: read-all) or a mapping, so neither is typed.
+	Permissions interface{} `yaml:"permissions"`
+	Concurrency interface{} `yaml:"concurrency"`
 }
 
 type codeqlWorkflow struct {
@@ -145,5 +149,21 @@ func TestCodeQLWorkflow_WorkflowLevelSettings(t *testing.T) {
 	}
 	if wf.Concurrency["cancel-in-progress"] == "" {
 		t.Error("concurrency: cancel-in-progress missing")
+	}
+}
+
+// A job-level permissions or concurrency block replaces the workflow-level one
+// for that job (#1084), so the actions job must set neither.
+func TestCodeQLWorkflow_ActionsJobInheritsWorkflowLevelSettings(t *testing.T) {
+	wf := loadCodeQLWorkflow(t)
+	name, job, ok := codeqlJobFor(wf, "actions")
+	if !ok {
+		t.Fatal("no job initializes CodeQL with languages: actions")
+	}
+	if job.Permissions != nil {
+		t.Errorf("%s: sets job-level permissions %v, want none so the workflow-level permissions apply", name, job.Permissions)
+	}
+	if job.Concurrency != nil {
+		t.Errorf("%s: sets job-level concurrency %v, want none so the workflow-level concurrency applies", name, job.Concurrency)
 	}
 }
