@@ -2148,3 +2148,112 @@ func TestSubRemoveCommand_HelpShowsCrossRepoExample(t *testing.T) {
 		t.Error("Expected help to show owner/repo#number format")
 	}
 }
+
+// ============================================================================
+// Terminal control character stripping (#1101)
+// ============================================================================
+
+// hostileSubListResult holds hostileText in every title sub list can print, each
+// behind its own marker. One sub-issue of each list is in another repository, so
+// both line formats are printed.
+func hostileSubListResult() SubListResult {
+	here := api.Repository{Owner: "owner", Name: "repo"}
+	there := api.Repository{Owner: "owner", Name: "other"}
+	return SubListResult{
+		Issue:  &api.Issue{Number: 10, Title: "issue-" + hostileText, State: "OPEN", Repository: here},
+		Parent: &api.Issue{Number: 5, Title: "parent-" + hostileText, State: "OPEN", Repository: here},
+		Children: []api.SubIssue{
+			{Number: 20, Title: "child-" + hostileText, State: "OPEN"},
+			{Number: 21, Title: "crosschild-" + hostileText, State: "CLOSED", Repository: there},
+		},
+		Siblings: []api.SubIssue{
+			{Number: 11, Title: "sibling-" + hostileText, State: "OPEN"},
+			{Number: 12, Title: "crosssibling-" + hostileText, State: "CLOSED", Repository: there},
+		},
+	}
+}
+
+func TestOutputSubListTableExtended_StripsControlCharactersFromTitles(t *testing.T) {
+	children := []string{"child-", "crosschild-"}
+	siblings := []string{"sibling-", "crosssibling-"}
+	tests := []struct {
+		relation string // "children" is what sub list shows without --relation
+		markers  []string
+	}{
+		{"children", append([]string{"issue-"}, children...)},
+		{"parent", []string{"issue-", "parent-"}},
+		{"siblings", append([]string{"issue-"}, siblings...)},
+		{"all", append(append([]string{"issue-", "parent-"}, children...), siblings...)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.relation, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := outputSubListTableExtended(&buf, hostileSubListResult(), tt.relation); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			output := buf.String()
+
+			assertNoControlChars(t, output)
+			for _, marker := range tt.markers {
+				if !strings.Contains(output, marker+strippedHostileText) {
+					t.Errorf("%s title is missing from the output: %q", marker, output)
+				}
+			}
+		})
+	}
+}
+
+func TestOutputSubListTable_StripsControlCharactersFromTitles(t *testing.T) {
+	result := hostileSubListResult()
+
+	var buf bytes.Buffer
+	if err := outputSubListTable(&buf, result.Children, result.Parent); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	output := buf.String()
+
+	assertNoControlChars(t, output)
+	for _, marker := range []string{"parent-", "child-", "crosschild-"} {
+		if !strings.Contains(output, marker+strippedHostileText) {
+			t.Errorf("%s title is missing from the output: %q", marker, output)
+		}
+	}
+}
+
+// jsonHostileText holds ESC, OSC, C1, DEL and carriage return characters. It
+// leaves out the bare C1 byte of hostileText, which JSON cannot carry.
+const jsonHostileText = "a\x1b[31m\x1b]0;t\x07\u009b2J\x7f\rb"
+
+func TestOutputSubListJSONExtended_LeavesControlCharactersInTitles(t *testing.T) {
+	result := SubListResult{
+		Issue:    &api.Issue{Number: 10, Title: "issue-" + jsonHostileText},
+		Parent:   &api.Issue{Number: 5, Title: "parent-" + jsonHostileText},
+		Children: []api.SubIssue{{Number: 20, Title: "child-" + jsonHostileText}},
+		Siblings: []api.SubIssue{{Number: 11, Title: "sibling-" + jsonHostileText}},
+	}
+
+	var buf bytes.Buffer
+	if err := outputSubListJSONExtended(&buf, result, "all"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got SubListJSONExtended
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if got.Parent == nil || len(got.Children) != 1 || len(got.Siblings) != 1 {
+		t.Fatalf("expected a parent, a child and a sibling: %s", buf.String())
+	}
+	titles := map[string]string{
+		"issue-":   got.Issue.Title,
+		"parent-":  got.Parent.Title,
+		"child-":   got.Children[0].Title,
+		"sibling-": got.Siblings[0].Title,
+	}
+	for marker, title := range titles {
+		if want := marker + jsonHostileText; title != want {
+			t.Errorf("--json should keep the title as is, got %q, want %q", title, want)
+		}
+	}
+}

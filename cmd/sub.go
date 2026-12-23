@@ -973,6 +973,10 @@ func outputSubListJSON(w io.Writer, subIssues []api.SubIssue, parent *api.Issue)
 }
 
 func outputSubListTable(w io.Writer, subIssues []api.SubIssue, parent *api.Issue) error {
+	// Titles are text other users can write, and the table adds no control
+	// sequences itself.
+	w = controlStripper{w}
+
 	_, _ = fmt.Fprintf(w, "Sub-issues of #%d: %s\n\n", parent.Number, parent.Title)
 
 	if len(subIssues) == 0 {
@@ -1108,6 +1112,10 @@ func outputSubListJSONExtended(w io.Writer, result SubListResult, relation strin
 }
 
 func outputSubListTableExtended(w io.Writer, result SubListResult, relation string) error {
+	// Titles are text other users can write, and the table adds no control
+	// sequences itself.
+	w = controlStripper{w}
+
 	// Header
 	_, _ = fmt.Fprintf(w, "Issue #%d: %s\n", result.Issue.Number, result.Issue.Title)
 	_, _ = fmt.Fprintln(w)

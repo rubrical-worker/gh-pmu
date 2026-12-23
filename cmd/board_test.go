@@ -2,13 +2,16 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"math"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
+	"github.com/spf13/cobra"
 )
 
 // mockBoardClient implements boardClient for testing
@@ -1446,5 +1449,87 @@ func TestRunBoardWithDeps_UnknownMembershipBeyondTheLimitIsNotNamed(t *testing.T
 	}
 	if errOut.Len() != 0 {
 		t.Errorf("expected no warning for an issue cut by --limit, got: %q", errOut.String())
+	}
+}
+
+// ============================================================================
+// Terminal control character stripping (#1101)
+// ============================================================================
+
+// printBoard returns what layout prints for a single column holding items.
+func printBoard(t *testing.T, layout func(*cobra.Command, map[string][]api.BoardItem, []statusColumn) error, items ...api.BoardItem) string {
+	t.Helper()
+	cmd := newBoardCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	columns := []statusColumn{{alias: "backlog", value: "Backlog"}}
+	if err := layout(cmd, map[string][]api.BoardItem{"Backlog": items}, columns); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return buf.String()
+}
+
+func boxLayout(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn) error {
+	return outputBoardBox(cmd, grouped, columns, 10)
+}
+
+func TestOutputBoardSimple_StripsControlCharactersFromTitles(t *testing.T) {
+	output := printBoard(t, outputBoardSimple, api.BoardItem{Number: 1, Title: hostileText})
+
+	assertNoControlChars(t, output)
+	if want := "  #1 " + strippedHostileText + "\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+func TestOutputBoardBox_StripsControlCharactersFromTitles(t *testing.T) {
+	output := printBoard(t, boxLayout, api.BoardItem{Number: 1, Title: hostileText})
+
+	assertNoControlChars(t, output)
+	if want := "#1 " + strippedHostileText[:10]; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+// Control characters take no column, so the box truncates and pads what is left
+// once they are gone: a title that fits without them is shown whole, and every
+// line stays as wide as the border.
+func TestOutputBoardBox_TruncatesAndPadsTheStrippedTitle(t *testing.T) {
+	output := printBoard(t, boxLayout,
+		api.BoardItem{Number: 1, Title: strings.Repeat("\x1b", 40) + "real title"},
+		api.BoardItem{Number: 2, Title: "\x1b\u009b\x7fshort"},
+	)
+
+	lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+	width := utf8.RuneCountInString(lines[0])
+	for _, line := range lines {
+		if got := utf8.RuneCountInString(line); got != width {
+			t.Errorf("line is %d runes wide, the border is %d: %q", got, width, line)
+		}
+	}
+	for _, want := range []string{"│ #1 real title ", "│ #2 short "} {
+		if !strings.Contains(output, want) {
+			t.Errorf("expected %q in the output: %q", want, output)
+		}
+	}
+}
+
+func TestOutputBoardJSON_LeavesControlCharactersInTitles(t *testing.T) {
+	output := printBoard(t, outputBoardJSON, api.BoardItem{Number: 1, Title: jsonHostileText})
+
+	var got []struct {
+		Issues []struct {
+			Title string `json:"title"`
+		} `json:"issues"`
+	}
+	if err := json.Unmarshal([]byte(output), &got); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if len(got) != 1 || len(got[0].Issues) != 1 {
+		t.Fatalf("expected one column holding one issue: %s", output)
+	}
+	if title := got[0].Issues[0].Title; title != jsonHostileText {
+		t.Errorf("--json should keep the title as is, got %q, want %q", title, jsonHostileText)
 	}
 }
