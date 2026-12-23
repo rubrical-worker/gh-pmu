@@ -33,7 +33,7 @@ var semverRegex = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)$`)
 // Accepts X.Y.Z or vX.Y.Z format
 func validateVersion(version string) error {
 	if !semverRegex.MatchString(version) {
-		return fmt.Errorf("Invalid version format. Use semver: X.Y.Z")
+		return fmt.Errorf("invalid version format. Use semver: X.Y.Z")
 	}
 	return nil
 }
@@ -527,33 +527,36 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 	body := generateBranchTrackerTemplate(opts.branchName)
 
 	// Create tracker issue with branch label. From here on the git branch already
-	// exists, so failures leave partial state — surface recovery guidance naming
-	// the branch rather than a bare error.
+	// exists, so failures leave partial state — print recovery guidance naming
+	// the branch to stderr, then return the cause.
 	labels := []string{"branch"}
 	issue, err := client.CreateIssue(owner, repo, title, body, labels)
 	if err != nil {
-		return fmt.Errorf("failed to create tracker issue: %w\n"+
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
 			"Partial state: git branch %q was created but has no tracker. "+
-			"Delete it with 'git branch -D %s' and retry, or create the tracker manually.",
-			err, opts.branchName, opts.branchName)
+				"Delete it with 'git branch -D %s' and retry, or create the tracker manually.\n",
+			opts.branchName, opts.branchName)
+		return fmt.Errorf("failed to create tracker issue: %w", err)
 	}
 
 	// Get project
 	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
 	if err != nil {
-		return fmt.Errorf("failed to get project: %w\n"+
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
 			"Partial state: git branch %q and tracker issue #%d exist but project setup did not complete. "+
-			"Fix the problem and re-run, or use 'gh pmu branch reopen %s'.",
-			err, opts.branchName, issue.Number, opts.branchName)
+				"Fix the problem and re-run, or use 'gh pmu branch reopen %s'.\n",
+			opts.branchName, issue.Number, opts.branchName)
+		return fmt.Errorf("failed to get project: %w", err)
 	}
 
 	// Add issue to project
 	itemID, err := client.AddIssueToProject(project.ID, issue.ID)
 	if err != nil {
-		return fmt.Errorf("failed to add issue to project: %w\n"+
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
 			"Partial state: git branch %q and tracker issue #%d exist but the tracker is not on the project board. "+
-			"Add it manually or delete #%d and retry.",
-			err, opts.branchName, issue.Number, issue.Number)
+				"Add it manually or delete #%d and retry.\n",
+			opts.branchName, issue.Number, issue.Number)
+		return fmt.Errorf("failed to add issue to project: %w", err)
 	}
 
 	// Set status to In Progress
@@ -565,10 +568,11 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 		}
 		err = client.SetProjectItemField(project.ID, itemID, statusField.Field, statusValue)
 		if err != nil {
-			return fmt.Errorf("failed to set status: %w\n"+
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
 				"Partial state: git branch %q and tracker issue #%d exist and are on the board but the status was not set. "+
-				"Set it manually with 'gh pmu move %d --status in_progress'.",
-				err, opts.branchName, issue.Number, issue.Number)
+					"Set it manually with 'gh pmu move %d --status in_progress'.\n",
+				opts.branchName, issue.Number, issue.Number)
+			return fmt.Errorf("failed to set status: %w", err)
 		}
 	}
 
