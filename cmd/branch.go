@@ -761,7 +761,7 @@ func extractBranchVersion(title string) string {
 	if idx := strings.Index(version, " ("); idx > 0 {
 		version = version[:idx]
 	}
-	return version
+	return strings.TrimSpace(version)
 }
 
 // runBranchRemoveWithDeps is the testable entry point for release remove

@@ -2306,33 +2306,38 @@ func TestRunCreate_BranchCurrentSeveralTrackers_RefusesAndCreatesNothing(t *test
 
 // #1088: create and branch add must stamp the same Branch value for one tracker.
 func TestRunCreate_BranchCurrentCodenameTracker_WritesWhatBranchAddWrites(t *testing.T) {
-	tracker := api.Issue{ID: "TRACKER", Number: 100, Title: "Branch: release/v1.0.0 (Phoenix)"}
+	// The second title has a stray space before the codename.
+	for _, title := range []string{"Branch: release/v1.0.0 (Phoenix)", "Branch: release/v1.0.0  (Phoenix)"} {
+		t.Run(title, func(t *testing.T) {
+			tracker := api.Issue{ID: "TRACKER", Number: 100, Title: title}
 
-	addMock := setupMockForBranch()
-	addMock.openIssues = []api.Issue{tracker}
-	addMock.issueByNumber = &api.Issue{ID: "ISSUE_42", Number: 42}
-	addMock.projectItemID = "ITEM_42"
-	addCfg := testBranchConfig()
-	addCfg.Fields["branch"] = config.Field{Field: "Branch"}
-	addCmd, _ := newTestBranchCmd()
-	if err := runBranchAddWithDeps(addCmd, &branchAddOptions{issueNumber: 42}, addCfg, addMock); err != nil {
-		t.Fatalf("branch add: %v", err)
-	}
-	if len(addMock.setFieldCalls) != 1 {
-		t.Fatalf("expected branch add to write one field, got %+v", addMock.setFieldCalls)
-	}
+			addMock := setupMockForBranch()
+			addMock.openIssues = []api.Issue{tracker}
+			addMock.issueByNumber = &api.Issue{ID: "ISSUE_42", Number: 42}
+			addMock.projectItemID = "ITEM_42"
+			addCfg := testBranchConfig()
+			addCfg.Fields["branch"] = config.Field{Field: "Branch"}
+			addCmd, _ := newTestBranchCmd()
+			if err := runBranchAddWithDeps(addCmd, &branchAddOptions{issueNumber: 42}, addCfg, addMock); err != nil {
+				t.Fatalf("branch add: %v", err)
+			}
+			if len(addMock.setFieldCalls) != 1 {
+				t.Fatalf("expected branch add to write one field, got %+v", addMock.setFieldCalls)
+			}
 
-	createMock := newMockCreateClient()
-	createMock.issuesByLabel = []api.Issue{tracker}
-	cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
-	opts := &createOptions{title: "Test Issue", release: "current"}
-	if err := runCreateWithDeps(newCreateCommand(), opts, cfg, createMock, "owner", "repo"); err != nil {
-		t.Fatalf("create: %v", err)
-	}
+			createMock := newMockCreateClient()
+			createMock.issuesByLabel = []api.Issue{tracker}
+			cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
+			opts := &createOptions{title: "Test Issue", release: "current"}
+			if err := runCreateWithDeps(newCreateCommand(), opts, cfg, createMock, "owner", "repo"); err != nil {
+				t.Fatalf("create: %v", err)
+			}
 
-	want := []createSetFieldCall{{fieldName: "Branch", value: addMock.setFieldCalls[0].value}}
-	if !reflect.DeepEqual(createMock.setFieldCalls, want) {
-		t.Errorf("create wrote %+v, want %+v", createMock.setFieldCalls, want)
+			want := []createSetFieldCall{{fieldName: "Branch", value: addMock.setFieldCalls[0].value}}
+			if !reflect.DeepEqual(createMock.setFieldCalls, want) {
+				t.Errorf("create wrote %+v, want %+v", createMock.setFieldCalls, want)
+			}
+		})
 	}
 }
 
