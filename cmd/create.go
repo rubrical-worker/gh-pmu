@@ -302,7 +302,8 @@ func runCreateWithDeps(cmd *cobra.Command, opts *createOptions, cfg *config.Conf
 	}
 
 	// IDPF validation for create
-	if err := checkIDPFCreate(cfg, opts.status, body, opts.release); err != nil {
+	gateWaivers, err := checkIDPFCreate(cfg, opts.status, body, opts.release)
+	if err != nil {
 		return err
 	}
 
@@ -321,10 +322,11 @@ func runCreateWithDeps(cmd *cobra.Command, opts *createOptions, cfg *config.Conf
 		printCreateDryRun(cmd, cfg, targets, createPreview{
 			repo: owner + "/" + repo, title: title, bodySource: createBodySource(opts),
 			labels: labels, assignees: opts.assignees, milestone: opts.milestone,
-			status: opts.status, priority: opts.priority,
+			status: opts.status, priority: opts.priority, gateWaivers: gateWaivers,
 		})
 		return nil
 	}
+	printGateWaivers(cmd.OutOrStdout(), gateWaivers)
 
 	// Create the issue with extended options
 	issue, err := client.CreateIssueWithOptions(owner, repo, title, body, labels, opts.assignees, opts.milestone)
@@ -360,7 +362,7 @@ func finishCreate(client createClient, cfg *config.Config, targets *createTarget
 // createPreview is what create would write, for --dry-run.
 type createPreview struct {
 	repo, title, bodySource, milestone, status, priority string
-	labels, assignees                                    []string
+	labels, assignees, gateWaivers                       []string
 }
 
 // printCreateDryRun reports the resolved repository, project, fields and body
@@ -403,6 +405,7 @@ func printCreateDryRun(cmd *cobra.Command, cfg *config.Config, targets *createTa
 	}
 
 	_, _ = fmt.Fprintln(w, "Dry run: no issue will be created.")
+	printGateWaivers(w, p.gateWaivers) // after the banner, as for move (#951)
 	_, _ = fmt.Fprintf(w, "  Repository: %s\n", p.repo)
 	_, _ = fmt.Fprintf(w, "  Project:    %s (%s #%d)\n", targets.project.Title, targets.projectOwner, targets.projectNumber)
 	_, _ = fmt.Fprintf(w, "  Title:      %s\n", p.title)
@@ -497,9 +500,10 @@ func runCreateFromFileWithDeps(cmd *cobra.Command, opts *createOptions, cfg *con
 	}
 
 	// IDPF validation on the merged values — same gate as the normal create path,
-	// so from-file cannot bypass the IDPF rules (done needs body + checked boxes,
-	// ready/in_progress/... need a branch).
-	if err := checkIDPFCreate(cfg, status, body, opts.release); err != nil {
+	// so from-file cannot bypass the IDPF rules (in_review/done need body +
+	// checked boxes, ready/in_progress/... need a branch).
+	gateWaivers, err := checkIDPFCreate(cfg, status, body, opts.release)
+	if err != nil {
 		return err
 	}
 
@@ -515,10 +519,11 @@ func runCreateFromFileWithDeps(cmd *cobra.Command, opts *createOptions, cfg *con
 		printCreateDryRun(cmd, cfg, targets, createPreview{
 			repo: owner + "/" + repo, title: title, bodySource: createBodySource(opts),
 			labels: labels, assignees: assignees, milestone: milestone,
-			status: status, priority: priority,
+			status: status, priority: priority, gateWaivers: gateWaivers,
 		})
 		return nil
 	}
+	printGateWaivers(cmd.OutOrStdout(), gateWaivers)
 
 	// Create the issue
 	issue, err := client.CreateIssueWithOptions(owner, repo, title, body, labels, assignees, milestone)
@@ -531,19 +536,29 @@ func runCreateFromFileWithDeps(cmd *cobra.Command, opts *createOptions, cfg *con
 
 // checkIDPFCreate applies the IDPF rules to the status the new item will get:
 // the flag or file value, else defaults.status, as setCreateFields writes it
-// (#1095). It is a no-op without IDPF or when there is no status at all.
-func checkIDPFCreate(cfg *config.Config, status, body, release string) error {
+// (#1095). It is a no-op without IDPF or when there is no status at all. It
+// returns the report of the gate marker lines it accepted, for the caller to
+// print as move and close do.
+func checkIDPFCreate(cfg *config.Config, status, body, release string) (gateWaivers []string, err error) {
 	if status == "" {
 		status = cfg.Defaults.Status
 	}
 	if !cfg.IsIDPF() || status == "" {
-		return nil
+		return nil, nil
 	}
-	return validateCreateOptions(cfg.ResolveFieldValue("status", status), body, release)
+	resolved := cfg.ResolveFieldValue("status", status)
+	if err := validateCreateOptions(resolved, body, release, cfg.CheckboxGateMarkers); err != nil {
+		return nil, err
+	}
+	if _, waived := partitionUncheckedItems(body, cfg.CheckboxGateMarkers); checksCheckboxes(resolved) && len(waived) > 0 {
+		gateWaivers = []string{fmt.Sprintf("%d unchecked AC line(s) accepted as gates:\n    %s",
+			len(waived), strings.Join(trimItemPrefixes(waived), "\n    "))}
+	}
+	return gateWaivers, nil
 }
 
 // validateCreateOptions validates IDPF rules for issue creation
-func validateCreateOptions(status, body, release string) error {
+func validateCreateOptions(status, body, release string, gateMarkers []string) error {
 	statusLower := strings.ToLower(status)
 
 	// Rule 1: Body required for in_review/done
@@ -553,11 +568,12 @@ func validateCreateOptions(status, body, release string) error {
 		}
 	}
 
-	// Rule 2: All checkboxes must be checked for done
-	if statusLower == "done" {
-		unchecked := countUncheckedBoxes(body)
-		if unchecked > 0 {
-			return fmt.Errorf("cannot create issue as 'done' with %d unchecked checkbox(es)", unchecked)
+	// Rule 2: All checkboxes must be checked for in_review/done. A line ending
+	// in a configured gate marker is unchecked by design, as for move.
+	if checksCheckboxes(status) {
+		blocking, _ := partitionUncheckedItems(body, gateMarkers)
+		if len(blocking) > 0 {
+			return fmt.Errorf("cannot create issue as '%s' with %d unchecked checkbox(es)", status, len(blocking))
 		}
 	}
 

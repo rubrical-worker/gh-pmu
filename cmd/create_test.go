@@ -1314,7 +1314,7 @@ func TestRunCreate_BodyFileReadsContent(t *testing.T) {
 // ============================================================================
 
 func TestValidateCreateOptions_ReadyWithoutRelease(t *testing.T) {
-	err := validateCreateOptions("Ready", "Issue body content", "")
+	err := validateCreateOptions("Ready", "Issue body content", "", nil)
 	if err == nil {
 		t.Fatal("Expected error for Ready status without release")
 	}
@@ -1325,21 +1325,21 @@ func TestValidateCreateOptions_ReadyWithoutRelease(t *testing.T) {
 }
 
 func TestValidateCreateOptions_InProgressWithoutRelease(t *testing.T) {
-	err := validateCreateOptions("In Progress", "Issue body content", "")
+	err := validateCreateOptions("In Progress", "Issue body content", "", nil)
 	if err == nil {
 		t.Fatal("Expected error for In Progress status without release")
 	}
 }
 
 func TestValidateCreateOptions_ReadyWithRelease(t *testing.T) {
-	err := validateCreateOptions("Ready", "Issue body content", "v1.0.0")
+	err := validateCreateOptions("Ready", "Issue body content", "v1.0.0", nil)
 	if err != nil {
 		t.Errorf("Expected no error for Ready with release, got: %v", err)
 	}
 }
 
 func TestValidateCreateOptions_InReviewWithoutBody(t *testing.T) {
-	err := validateCreateOptions("In Review", "", "")
+	err := validateCreateOptions("In Review", "", "", nil)
 	if err == nil {
 		t.Fatal("Expected error for In Review without body")
 	}
@@ -1350,14 +1350,14 @@ func TestValidateCreateOptions_InReviewWithoutBody(t *testing.T) {
 }
 
 func TestValidateCreateOptions_DoneWithoutBody(t *testing.T) {
-	err := validateCreateOptions("Done", "", "")
+	err := validateCreateOptions("Done", "", "", nil)
 	if err == nil {
 		t.Fatal("Expected error for Done without body")
 	}
 }
 
 func TestValidateCreateOptions_DoneWithBodyWithoutBranch(t *testing.T) {
-	err := validateCreateOptions("Done", "Issue completed", "")
+	err := validateCreateOptions("Done", "Issue completed", "", nil)
 	if err == nil {
 		t.Fatal("Expected error for Done without branch")
 	}
@@ -1368,7 +1368,7 @@ func TestValidateCreateOptions_DoneWithBodyWithoutBranch(t *testing.T) {
 }
 
 func TestValidateCreateOptions_DoneWithBodyWithBranch(t *testing.T) {
-	err := validateCreateOptions("Done", "Issue completed", "v1.0.0")
+	err := validateCreateOptions("Done", "Issue completed", "v1.0.0", nil)
 	if err != nil {
 		t.Errorf("Expected no error for Done with body and branch, got: %v", err)
 	}
@@ -1379,7 +1379,7 @@ func TestValidateCreateOptions_DoneWithUncheckedBoxes(t *testing.T) {
 - [x] First task
 - [ ] Unchecked task`
 
-	err := validateCreateOptions("Done", body, "")
+	err := validateCreateOptions("Done", body, "", nil)
 	if err == nil {
 		t.Fatal("Expected error for Done with unchecked boxes")
 	}
@@ -1394,14 +1394,14 @@ func TestValidateCreateOptions_DoneWithAllChecked(t *testing.T) {
 - [x] First task
 - [x] Second task`
 
-	err := validateCreateOptions("Done", body, "v1.0.0")
+	err := validateCreateOptions("Done", body, "v1.0.0", nil)
 	if err != nil {
 		t.Errorf("Expected no error for Done with all checked and branch, got: %v", err)
 	}
 }
 
 func TestValidateCreateOptions_InReviewWithoutBranch(t *testing.T) {
-	err := validateCreateOptions("In Review", "Issue body", "")
+	err := validateCreateOptions("In Review", "Issue body", "", nil)
 	if err == nil {
 		t.Fatal("Expected error for In Review without branch")
 	}
@@ -1412,7 +1412,7 @@ func TestValidateCreateOptions_InReviewWithoutBranch(t *testing.T) {
 }
 
 func TestValidateCreateOptions_InReviewWithBranch(t *testing.T) {
-	err := validateCreateOptions("In Review", "Issue body", "v1.0.0")
+	err := validateCreateOptions("In Review", "Issue body", "v1.0.0", nil)
 	if err != nil {
 		t.Errorf("Expected no error for In Review with body and branch, got: %v", err)
 	}
@@ -1420,7 +1420,7 @@ func TestValidateCreateOptions_InReviewWithBranch(t *testing.T) {
 
 func TestValidateCreateOptions_BacklogNoRequirements(t *testing.T) {
 	// Backlog has no validation requirements
-	err := validateCreateOptions("Backlog", "", "")
+	err := validateCreateOptions("Backlog", "", "", nil)
 	if err != nil {
 		t.Errorf("Expected no error for Backlog, got: %v", err)
 	}
@@ -1428,17 +1428,17 @@ func TestValidateCreateOptions_BacklogNoRequirements(t *testing.T) {
 
 func TestValidateCreateOptions_CaseInsensitive(t *testing.T) {
 	// Test various case combinations
-	err := validateCreateOptions("READY", "body", "")
+	err := validateCreateOptions("READY", "body", "", nil)
 	if err == nil {
 		t.Error("Expected error for READY without release")
 	}
 
-	err = validateCreateOptions("ready", "body", "v1.0")
+	err = validateCreateOptions("ready", "body", "v1.0", nil)
 	if err != nil {
 		t.Errorf("Expected no error for ready with release, got: %v", err)
 	}
 
-	err = validateCreateOptions("in_progress", "body", "")
+	err = validateCreateOptions("in_progress", "body", "", nil)
 	if err == nil {
 		t.Error("Expected error for in_progress without release")
 	}
@@ -2937,6 +2937,7 @@ var idpfDefaultStatusRefusals = []struct {
 	{"in_progress without branch", "in_progress", "b", "", "without --branch"},
 	{"in_review without body", "in_review", "", "release/v1.0.0", "without body content"},
 	{"done with unchecked box", "done", "- [ ] unchecked", "release/v1.0.0", "unchecked checkbox"},
+	{"in_review with unchecked box", "in_review", "- [ ] unchecked", "release/v1.0.0", "unchecked checkbox"},
 }
 
 func TestRunCreateWithDeps_IDPFValidatesDefaultStatus(t *testing.T) {
@@ -2997,5 +2998,122 @@ func TestRunCreateFromFileWithDeps_IDPFFileStatusOverridesDefault(t *testing.T) 
 
 	if err := runCreateFromFileWithDeps(newCreateCommand(), opts, idpfDefaultStatusCfg("done"), mock, "o", "r"); err != nil {
 		t.Fatalf("expected the file status to be validated instead of the default, got: %v", err)
+	}
+}
+
+// ============================================================================
+// #1097: create applies the checkbox rule move applies
+// ============================================================================
+
+func TestRunCreateWithDeps_IDPFRefusesExplicitInReviewWithUncheckedBox(t *testing.T) {
+	mock := newMockCreateClient()
+	opts := &createOptions{title: "T", status: "in_review", body: "- [ ] unchecked", release: "release/v1.0.0"}
+
+	err := runCreateWithDeps(newCreateCommand(), opts, idpfDefaultStatusCfg(""), mock, "o", "r")
+
+	want := "cannot create issue as 'In review' with 1 unchecked checkbox(es)"
+	if err == nil || err.Error() != want {
+		t.Errorf("expected error %q, got: %v", want, err)
+	}
+	if mock.createCalls != 0 {
+		t.Errorf("expected no issue to be created, got %d create call(s)", mock.createCalls)
+	}
+}
+
+func TestRunCreate_IDPFAcceptsAndReportsUncheckedGateMarkerLines(t *testing.T) {
+	const body = "- [x] built\n- [ ] manual check → QA: #12"
+	paths := map[string]func(status string) *createOptions{
+		"flag path": func(status string) *createOptions {
+			return &createOptions{title: "T", status: status, body: body, release: "release/v1.0.0"}
+		},
+		"from-file path": func(status string) *createOptions {
+			return &createOptions{
+				fromFile:   "unused.yaml",
+				parsedFile: &issueFromFile{Title: "T", Status: status, Body: body},
+				release:    "release/v1.0.0",
+			}
+		},
+	}
+
+	for pathName, newOpts := range paths {
+		for _, status := range []string{"in_review", "done"} {
+			t.Run(pathName+"/"+status, func(t *testing.T) {
+				mock := newMockCreateClient()
+				cfg := idpfDefaultStatusCfg("")
+				cfg.CheckboxGateMarkers = []string{"→ QA: #N"}
+
+				cmd := newCreateCommand()
+				out := new(bytes.Buffer)
+				cmd.SetOut(out)
+
+				if err := runCreateWithDeps(cmd, newOpts(status), cfg, mock, "o", "r"); err != nil {
+					t.Fatalf("expected the gate marker line to be waived, got: %v", err)
+				}
+				if mock.createCalls != 1 {
+					t.Errorf("expected one create call, got %d", mock.createCalls)
+				}
+				want := "1 unchecked AC line(s) accepted as gates:\n    manual check → QA: #12\n"
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("expected %q in output, got: %q", want, out.String())
+				}
+			})
+		}
+	}
+}
+
+func TestRunCreate_IDPFReportsNoGatesForUncheckedStatus(t *testing.T) {
+	cfg := idpfDefaultStatusCfg("")
+	cfg.CheckboxGateMarkers = []string{"→ QA: #N"}
+	cmd := newCreateCommand()
+	out := new(bytes.Buffer)
+	cmd.SetOut(out)
+	opts := &createOptions{title: "T", status: "backlog", body: "- [ ] manual check → QA: #12"}
+
+	if err := runCreateWithDeps(cmd, opts, cfg, newMockCreateClient(), "o", "r"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(out.String(), "accepted as gates") {
+		t.Errorf("backlog does not check boxes, so nothing is waived; got: %q", out.String())
+	}
+}
+
+// As for move (#951): a dry run lists accepted gates after its banner, once.
+func TestRunCreate_IDPFDryRunListsGateWaiversAfterBanner(t *testing.T) {
+	const body = "- [ ] manual check → QA: #12"
+	paths := map[string]*createOptions{
+		"flag path": {title: "T", status: "done", body: body, release: "release/v1.0.0", dryRun: true},
+		"from-file path": {
+			fromFile:   "unused.yaml",
+			parsedFile: &issueFromFile{Title: "T", Status: "done", Body: body},
+			release:    "release/v1.0.0",
+			dryRun:     true,
+		},
+	}
+
+	for name, opts := range paths {
+		t.Run(name, func(t *testing.T) {
+			cfg := idpfDefaultStatusCfg("")
+			cfg.CheckboxGateMarkers = []string{"→ QA: #N"}
+			cmd := newCreateCommand()
+			out := new(bytes.Buffer)
+			cmd.SetOut(out)
+
+			if err := runCreateWithDeps(cmd, opts, cfg, newMockCreateClient(), "o", "r"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			output := out.String()
+			banner := strings.Index(output, "Dry run: no issue will be created.")
+			waiver := strings.Index(output, "1 unchecked AC line(s) accepted as gates:")
+			if banner < 0 || waiver < 0 {
+				t.Fatalf("expected both the banner and the waiver report, got: %q", output)
+			}
+			if waiver < banner {
+				t.Errorf("expected the waiver report after the dry-run banner, got: %q", output)
+			}
+			if n := strings.Count(output, "accepted as gates"); n != 1 {
+				t.Errorf("expected the waiver report exactly once, got %d in: %q", n, output)
+			}
+		})
 	}
 }
