@@ -961,6 +961,82 @@ func TestOutputMarkdown_HandlesMultiplePaths(t *testing.T) {
 	}
 }
 
+// tableCellDelimiters counts the pipes in a markdown table row that split
+// cells: a backslash consumes the character after it, so `\|` does not split a
+// cell and `\\|` does.
+func tableCellDelimiters(row string) int {
+	count := 0
+	for i := 0; i < len(row); i++ {
+		switch row[i] {
+		case '\\':
+			i++
+		case '|':
+			count++
+		}
+	}
+	return count
+}
+
+func TestOutputMarkdown_EscapesBackslashAndHTMLInSubjectAuthorAndTargetPath(t *testing.T) {
+	tempDir := t.TempDir()
+	originalDir, _ := os.Getwd()
+	defer func() { _ = os.Chdir(originalDir) }()
+
+	if err := os.Chdir(tempDir); err != nil {
+		t.Fatalf("Failed to chdir: %v", err)
+	}
+
+	commits := []CommitInfo{
+		{
+			Hash:       "abc1234",
+			Author:     `Eve \| <img src=x onerror=alert(1)>`,
+			Date:       time.Date(2025, 12, 10, 10, 0, 0, 0, time.UTC),
+			Subject:    `fix: split a \| b <script>alert(1)</script>`,
+			ChangeType: "Fix",
+		},
+	}
+
+	if err := outputMarkdown(commits, "src/<b>dir", "owner", "repo"); err != nil {
+		t.Fatalf("outputMarkdown failed: %v", err)
+	}
+
+	content, err := os.ReadFile(filepath.Join("History", "src-b-dir.md"))
+	if err != nil {
+		t.Fatalf("Failed to read output: %v", err)
+	}
+	report := string(content)
+
+	// The table has six columns, so every row has seven cell delimiters.
+	rows := 0
+	for _, line := range strings.Split(report, "\n") {
+		if !strings.HasPrefix(line, "|") {
+			continue
+		}
+		rows++
+		if got := tableCellDelimiters(line); got != 7 {
+			t.Errorf("Table row has %d cell delimiters, want 7: %s", got, line)
+		}
+	}
+	if rows != 3 {
+		t.Errorf("Expected header, separator and one commit row, got %d rows", rows)
+	}
+
+	// The report writes no HTML of its own, so any angle bracket is from input.
+	if strings.ContainsAny(report, "<>") {
+		t.Errorf("Report contains unescaped HTML:\n%s", report)
+	}
+
+	for _, want := range []string{
+		"# History: src/&lt;b&gt;dir\n",
+		`Eve \\\| &lt;img src=x onerror=alert(1)&gt;`,
+		`fix: split a \\\| b &lt;script&gt;alert(1)&lt;/script&gt;`,
+	} {
+		if !strings.Contains(report, want) {
+			t.Errorf("Report is missing %q:\n%s", want, report)
+		}
+	}
+}
+
 // windowsReservedFilenameChars are the characters Windows forbids in a filename:
 // the printable reserved set plus the control characters 0x01-0x1F.
 const windowsReservedFilenameChars = `<>:"/\|?*` +

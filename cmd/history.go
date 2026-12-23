@@ -566,8 +566,14 @@ func outputHistoryJSON(commits []CommitInfo) error {
 	return encoder.Encode(commits)
 }
 
-// escapeMarkdown escapes markdown special characters for use in table cells.
+// mdReplacer backslash-escapes markdown special characters and writes < and >
+// as entities so that raw HTML stays text. It makes one pass over the input, so
+// the backslashes and entities it adds are not escaped again, while a backslash
+// already in the input cannot cancel the escape added after it.
 var mdReplacer = strings.NewReplacer(
+	`\`, `\\`,
+	`<`, `&lt;`,
+	`>`, `&gt;`,
 	`|`, `\|`,
 	`[`, `\[`,
 	`]`, `\]`,
@@ -576,6 +582,7 @@ var mdReplacer = strings.NewReplacer(
 	"`", "\\`",
 )
 
+// escapeMarkdown escapes text from commits and arguments for the markdown report.
 func escapeMarkdown(s string) string {
 	return mdReplacer.Replace(s)
 }
@@ -619,7 +626,7 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 
 	// Generate markdown content
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("# History: %s\n\n", targetPath))
+	fmt.Fprintf(&b, "# History: %s\n\n", escapeMarkdown(targetPath))
 	b.WriteString(fmt.Sprintf("Generated: %s\n\n", time.Now().Format("2006-01-02 15:04:05")))
 	b.WriteString("---\n\n")
 
