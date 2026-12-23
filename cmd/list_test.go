@@ -2117,8 +2117,9 @@ func TestFilterByLabel(t *testing.T) {
 // Full integration testing with actual GitHub API is done in integration tests.
 
 func TestFilterByHasSubIssues_FunctionSignatureCheck(t *testing.T) {
-	// Verify the function has the expected signature
-	var _ func(*cobra.Command, listClient, []api.ProjectItem) ([]api.ProjectItem, bool) = filterByHasSubIssues
+	// Verify the function has the expected signature: the conversion compiles
+	// only if it does.
+	var _ = (func(*cobra.Command, listClient, []api.ProjectItem) ([]api.ProjectItem, bool))(filterByHasSubIssues)
 }
 
 func TestFilterByHasSubIssues_EmptyItems(t *testing.T) {

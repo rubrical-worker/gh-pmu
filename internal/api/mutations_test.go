@@ -3346,7 +3346,8 @@ func TestGetProjectItemID_Pagination_FindsItemOnPage2(t *testing.T) {
 
 				nodeType := nodes.Type().Elem()
 
-				if callCount == 1 {
+				switch callCount {
+				case 1:
 					// Page 1: item with different issue ID, hasNextPage=true
 					newNodes := reflect.MakeSlice(nodes.Type(), 1, 1)
 					n1 := reflect.New(nodeType).Elem()
@@ -3359,7 +3360,7 @@ func TestGetProjectItemID_Pagination_FindsItemOnPage2(t *testing.T) {
 
 					pageInfoField.FieldByName("HasNextPage").SetBool(true)
 					pageInfoField.FieldByName("EndCursor").SetString("cursor-1")
-				} else if callCount == 2 {
+				case 2:
 					// Page 2: target item, hasNextPage=false
 					newNodes := reflect.MakeSlice(nodes.Type(), 1, 1)
 					n2 := reflect.New(nodeType).Elem()
