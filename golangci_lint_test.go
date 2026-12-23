@@ -1,4 +1,5 @@
 // @subject .github/workflows/ci.yml
+// @subject .golangci.yml
 //
 // Contract test for the golangci-lint setup CI and the local gate share (#1105):
 // the pinned version, the committed config, the command both run and the
@@ -7,6 +8,7 @@ package main
 
 import (
 	"os"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -68,5 +70,73 @@ func TestCILint_ActionSupportsThePinnedReleaseLine(t *testing.T) {
 	}
 	if version := step.With["version"]; !strings.HasPrefix(version, "v2.") || major < 7 {
 		t.Errorf("ci.yml uses %q with version %q, want a 2.x release installed by action v7 or later", step.Uses, version)
+	}
+}
+
+type golangciConfig struct {
+	Version string `yaml:"version"`
+	Linters struct {
+		Default  string   `yaml:"default"`
+		Enable   []string `yaml:"enable"`
+		Disable  []string `yaml:"disable"`
+		Settings struct {
+			Errcheck struct {
+				DisableDefaultExclusions *bool `yaml:"disable-default-exclusions"`
+			} `yaml:"errcheck"`
+			Staticcheck struct {
+				Checks []string `yaml:"checks"`
+			} `yaml:"staticcheck"`
+		} `yaml:"settings"`
+		Exclusions struct {
+			Generated string   `yaml:"generated"`
+			Presets   []string `yaml:"presets"`
+		} `yaml:"exclusions"`
+	} `yaml:"linters"`
+}
+
+// The linters golangci-lint 2.16.0 runs without a config, and the exclusions it
+// applies to them, written down so none of them is implicit.
+func TestGolangciConfig_ListsEnabledLintersAndExclusions(t *testing.T) {
+	data, err := os.ReadFile(".golangci.yml")
+	if err != nil {
+		t.Fatalf("read .golangci.yml: %v", err)
+	}
+	var cfg golangciConfig
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		t.Fatalf("parse .golangci.yml: %v", err)
+	}
+
+	if cfg.Version != "2" {
+		t.Errorf("version = %q, want the 2.x format %q", cfg.Version, "2")
+	}
+	if cfg.Linters.Default != "none" {
+		t.Errorf("linters.default = %q, want none so enable is the whole list", cfg.Linters.Default)
+	}
+	wantEnable := []string{"errcheck", "govet", "ineffassign", "staticcheck", "unused"}
+	if !reflect.DeepEqual(cfg.Linters.Enable, wantEnable) {
+		t.Errorf("linters.enable = %v, want %v", cfg.Linters.Enable, wantEnable)
+	}
+	if len(cfg.Linters.Disable) != 0 {
+		t.Errorf("linters.disable = %v, want none", cfg.Linters.Disable)
+	}
+	wantChecks := []string{"all", "-ST1000", "-ST1003", "-ST1016", "-ST1020", "-ST1021", "-ST1022"}
+	if got := cfg.Linters.Settings.Staticcheck.Checks; !reflect.DeepEqual(got, wantChecks) {
+		t.Errorf("staticcheck checks = %v, want %v", got, wantChecks)
+	}
+	if got := cfg.Linters.Settings.Errcheck.DisableDefaultExclusions; got == nil || *got {
+		t.Error("errcheck.disable-default-exclusions must be stated as false")
+	}
+	if got := cfg.Linters.Exclusions.Generated; got != "strict" {
+		t.Errorf("exclusions.generated = %q, want strict", got)
+	}
+	if got := cfg.Linters.Exclusions.Presets; got == nil || len(got) != 0 {
+		t.Errorf("exclusions.presets = %v, want an empty list", got)
+	}
+}
+
+// The action runs `golangci-lint config verify` before linting unless told not to.
+func TestCILint_VerifiesTheConfig(t *testing.T) {
+	if got, set := loadCILintStep(t).With["verify"]; set && got != "true" {
+		t.Errorf("ci.yml sets verify: %q, want the config verified", got)
 	}
 }

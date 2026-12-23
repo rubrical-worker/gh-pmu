@@ -1,0 +1,38 @@
+# golangci-lint config read by the CI lint job (.github/workflows/ci.yml) and
+# by the local gate (`golangci-lint run --timeout=5m ./...`). The pinned
+# version, and how to bump it, are in Project/Test-Strategy.md.
+#
+# It writes down what golangci-lint 2.16.0 applies with no config, so every
+# enabled linter and every exclusion is listed here.
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+
+  settings:
+    errcheck:
+      # Keep errcheck's built-in list of functions it does not check, such as
+      # fmt.Println and the strings.Builder writes.
+      disable-default-exclusions: false
+    staticcheck:
+      # Every check except these style checks, golangci-lint's default set.
+      checks:
+        - all
+        - -ST1000 # package comment
+        - -ST1003 # naming, including initialisms
+        - -ST1016 # consistent method receiver names
+        - -ST1020 # comment form on exported functions
+        - -ST1021 # comment form on exported types
+        - -ST1022 # comment form on exported variables and constants
+
+  exclusions:
+    # Skip files marked "// Code generated ... DO NOT EDIT."
+    generated: strict
+    # No exclusion presets.
+    presets: []
