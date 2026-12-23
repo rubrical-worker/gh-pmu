@@ -854,3 +854,25 @@ func TestRunCloseWithDeps_UpdateStatusRefusedLeavesIssueUntouched(t *testing.T) 
 		})
 	}
 }
+
+func TestRunCloseWithDeps_CloseFailureAfterStatusMoveSaysIssueWasMoved(t *testing.T) {
+	mock := newMockCloseClient()
+	mock.issue.Body = "- [x] one\n"
+	mock.closeIssueErr = errors.New("mutation failed")
+
+	_, err := runCloseUpdateStatus(t, idpfCloseConfig(), mock, "")
+
+	if err == nil {
+		t.Fatal("expected an error when the close fails, got nil")
+	}
+	want := "issue #42 was moved to done but not closed"
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("expected error containing %q, got: %v", want, err)
+	}
+	if !errors.Is(err, mock.closeIssueErr) {
+		t.Errorf("expected the close error to be wrapped, got: %v", err)
+	}
+	if api.IsPartialSuccess(err) {
+		t.Errorf("a failed close must not be a partial success: %v", err)
+	}
+}

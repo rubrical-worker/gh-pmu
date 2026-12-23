@@ -128,9 +128,11 @@ func runClose(cmd *cobra.Command, args []string, opts *closeOptions) error {
 // issue stays open and nothing is written. Any other failed status move warns
 // and the close goes ahead, but the command returns a partial-success error so
 // the exit code shows the issue was closed without reaching done (#980). A
-// failed close is a plain failure.
+// failed close is a plain failure, and says so when the move had already
+// succeeded, leaving the issue done but open.
 func runCloseWithDeps(cmd *cobra.Command, client closeClient, owner, repo string, issueNum int, normalizedReason, comment string, updateStatus func() error) error {
 	var failures partialFailures
+	moved := false
 	if updateStatus != nil {
 		if err := updateStatus(); err != nil {
 			var refusal *ValidationError
@@ -139,10 +141,15 @@ func runCloseWithDeps(cmd *cobra.Command, client closeClient, owner, repo string
 			}
 			fmt.Fprintf(os.Stderr, "Warning: failed to update status: %v\n", err)
 			failures.add(fmt.Sprintf("move #%d to done", issueNum), err)
+		} else {
+			moved = true
 		}
 	}
 
 	if err := runCloseWithClient(cmd, client, owner, repo, issueNum, normalizedReason, comment); err != nil {
+		if moved {
+			return fmt.Errorf("issue #%d was moved to done but not closed: %w", issueNum, err)
+		}
 		return err
 	}
 	return failures.err(fmt.Sprintf("closed issue #%d", issueNum))
