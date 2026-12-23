@@ -232,14 +232,19 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 			if err != nil {
 				return err
 			}
-			closedItems, closedUnknown, err := searchListItems(client, project.ID, repoParts[0], repoParts[1], closedFilters, fetchLimit, "closed issues")
-			if err != nil {
-				return err
-			}
+			items, unknown = openItems, openUnknown
 
-			// Merge results
-			items = append(openItems, closedItems...)
-			unknown = append(openUnknown, closedUnknown...)
+			// Closed issues follow the open ones, so under a cap they only
+			// need to fill what the open ones left.
+			if fetchLimit == 0 || len(openItems) < fetchLimit {
+				closedWant := max(fetchLimit-len(openItems), 0)
+				closedItems, closedUnknown, err := searchListItems(client, project.ID, repoParts[0], repoParts[1], closedFilters, closedWant, "closed issues")
+				if err != nil {
+					return err
+				}
+				items = append(items, closedItems...)
+				unknown = append(unknown, closedUnknown...)
+			}
 		} else {
 			// Single-call strategy: Use GitHub Search API for filtered queries
 			searchFilters := api.SearchFilters{

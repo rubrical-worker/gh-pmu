@@ -3079,3 +3079,26 @@ func TestRunListWithDeps_OmitsIssuesNotOnTheProject(t *testing.T) {
 		})
 	}
 }
+
+// Open matches that already fill --limit leave no room for closed ones, so the
+// closed search is not widened through every closed issue looking for members.
+func TestRunListWithDeps_StateAllStopsWhenOpenIssuesFillTheLimit(t *testing.T) {
+	mock := newMockListClient()
+	mock.searchResultsByState = map[string][]api.Issue{
+		"open":   {membershipIssue("issue-1", 1, "Member"), membershipIssue("issue-2", 2, "Member")},
+		"closed": {membershipIssue("issue-3", 3, "Not on board"), membershipIssue("issue-4", 4, "Not on board"), membershipIssue("issue-5", 5, "Not on board")},
+	}
+	mock.nonMemberIDs = map[string]bool{"issue-3": true, "issue-4": true, "issue-5": true}
+
+	cmd := newListCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+
+	if err := runListWithDeps(cmd, &listOptions{state: "all", limit: 2, jsonFields: "number"}, membershipConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(mock.searchCalls) != 1 {
+		t.Errorf("expected only the open search, got %d searches with limits %v", len(mock.searchCalls), mock.searchLimits)
+	}
+}
