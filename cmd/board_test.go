@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"math"
 	"strings"
@@ -1511,5 +1512,24 @@ func TestOutputBoardBox_TruncatesAndPadsTheStrippedTitle(t *testing.T) {
 		if !strings.Contains(output, want) {
 			t.Errorf("expected %q in the output: %q", want, output)
 		}
+	}
+}
+
+func TestOutputBoardJSON_LeavesControlCharactersInTitles(t *testing.T) {
+	output := printBoard(t, outputBoardJSON, api.BoardItem{Number: 1, Title: jsonHostileText})
+
+	var got []struct {
+		Issues []struct {
+			Title string `json:"title"`
+		} `json:"issues"`
+	}
+	if err := json.Unmarshal([]byte(output), &got); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if len(got) != 1 || len(got[0].Issues) != 1 {
+		t.Fatalf("expected one column holding one issue: %s", output)
+	}
+	if title := got[0].Issues[0].Title; title != jsonHostileText {
+		t.Errorf("--json should keep the title as is, got %q, want %q", title, jsonHostileText)
 	}
 }

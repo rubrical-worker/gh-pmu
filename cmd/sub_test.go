@@ -2220,3 +2220,40 @@ func TestOutputSubListTable_StripsControlCharactersFromTitles(t *testing.T) {
 		}
 	}
 }
+
+// jsonHostileText holds ESC, OSC, C1, DEL and carriage return characters. It
+// leaves out the bare C1 byte of hostileText, which JSON cannot carry.
+const jsonHostileText = "a\x1b[31m\x1b]0;t\x07\u009b2J\x7f\rb"
+
+func TestOutputSubListJSONExtended_LeavesControlCharactersInTitles(t *testing.T) {
+	result := SubListResult{
+		Issue:    &api.Issue{Number: 10, Title: "issue-" + jsonHostileText},
+		Parent:   &api.Issue{Number: 5, Title: "parent-" + jsonHostileText},
+		Children: []api.SubIssue{{Number: 20, Title: "child-" + jsonHostileText}},
+		Siblings: []api.SubIssue{{Number: 11, Title: "sibling-" + jsonHostileText}},
+	}
+
+	var buf bytes.Buffer
+	if err := outputSubListJSONExtended(&buf, result, "all"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got SubListJSONExtended
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if got.Parent == nil || len(got.Children) != 1 || len(got.Siblings) != 1 {
+		t.Fatalf("expected a parent, a child and a sibling: %s", buf.String())
+	}
+	titles := map[string]string{
+		"issue-":   got.Issue.Title,
+		"parent-":  got.Parent.Title,
+		"child-":   got.Children[0].Title,
+		"sibling-": got.Siblings[0].Title,
+	}
+	for marker, title := range titles {
+		if want := marker + jsonHostileText; title != want {
+			t.Errorf("--json should keep the title as is, got %q, want %q", title, want)
+		}
+	}
+}
