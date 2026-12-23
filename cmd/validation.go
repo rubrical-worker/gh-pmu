@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 
@@ -327,11 +328,13 @@ func endsList(lines []string, i int) bool {
 	return isBlockquoted(lines[i]) || headingOrBreakRegex.MatchString(lines[i])
 }
 
-// continuesShallowerListItem reports whether the line at index i is a nested
-// list item rather than the start of an indented code block: an indented list
-// item enclosed by a list item at a shallower indent. The search walks back
-// past blank lines, sibling items and continuation lines, and stops where the
-// list ends (#1090).
+// nestedListItems reports, for each line, whether it is a list item enclosed by
+// a list item at a shallower indent, and so is nested rather than the start of
+// an indented code block. Blank lines, sibling items and continuation lines all
+// stay inside the enclosing item until the list ends (#1090).
+//
+// The open list is carried forward in one pass. Walking back from each indented
+// item instead is quadratic over a long loose list.
 //
 // This is the discriminator that replaced the checkbox carve-out (#908). The
 // carve-out exempted any line containing "- [ ]" or "- [x]" from indented-code
@@ -340,28 +343,26 @@ func endsList(lines []string, i int) bool {
 // that nested and indented checkboxes be validated equally — but it read the
 // glyph instead of the structure, so it also exempted prose that merely
 // mentioned a checkbox.
-func continuesShallowerListItem(lines []string, i int) bool {
-	indent, isItem := listItemIndent(lines[i])
-	if !isItem {
-		return false
-	}
+func nestedListItems(lines []string) []bool {
+	const noList = math.MaxInt
+	nested := make([]bool, len(lines))
+	shallowest := noList // smallest item indent in the open list
 
-	for j := i - 1; j >= 0; j-- {
-		if strings.TrimSpace(lines[j]) == "" {
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "" {
 			continue // a blank line separates a loose list, it does not end one
 		}
-		if prevIndent, prevIsItem := listItemIndent(lines[j]); prevIsItem {
-			if prevIndent < indent {
-				return true
-			}
-			continue // a sibling or deeper item of the same list
-		}
-		if endsList(lines, j) {
-			return false
+		indent, isItem := listItemIndent(line)
+		switch {
+		case isItem:
+			nested[i] = shallowest < indent
+			shallowest = min(shallowest, indent)
+		case endsList(lines, i):
+			shallowest = noList
 		}
 	}
 
-	return false
+	return nested
 }
 
 // isBlockquoted reports whether line begins with a blockquote marker, allowing
@@ -388,6 +389,7 @@ func stripCodeBlocks(body string) string {
 	inFencedCodeBlock := false
 	var openFence fenceDelimiter
 	inIndentedCodeBlock := false
+	nested := nestedListItems(lines)
 
 	for i, line := range lines {
 		trimmedLine := strings.TrimSpace(line)
@@ -440,7 +442,7 @@ func stripCodeBlocks(body string) string {
 		// List context, not the checkbox glyph, decides whether an indented line
 		// is code (#908). A nested list item is legitimately indented and must
 		// keep counting; a line following a paragraph is code and must not.
-		isIndentedCode := isIndented && !continuesShallowerListItem(lines, i)
+		isIndentedCode := isIndented && !nested[i]
 
 		// Check if previous line was blank (indented code blocks are preceded by blank line)
 		prevLineBlank := i == 0 || strings.TrimSpace(lines[i-1]) == ""
