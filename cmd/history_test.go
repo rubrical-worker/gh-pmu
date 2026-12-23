@@ -1038,10 +1038,18 @@ func TestOutputMarkdown_EscapesBackslashAndHTMLInSubjectAuthorAndTargetPath(t *t
 }
 
 func TestEscapeMarkdown_EntityInInputStaysLiteral(t *testing.T) {
-	got := escapeMarkdown("fix: print &lt; & &amp;")
-	want := "fix: print &amp;lt; &amp; &amp;amp;"
+	got := escapeMarkdown("fix: print &lt; &#60; &#x3C; & &amp;")
+	want := "fix: print &amp;lt; &amp;#60; &amp;#x3C; & &amp;amp;"
 	if got != want {
 		t.Errorf("escapeMarkdown entity: got %q, want %q", got, want)
+	}
+}
+
+func TestEscapeMarkdown_BareURLQueryStringIsUnchanged(t *testing.T) {
+	input := "docs: see https://example.com/?a=1&b=2&c=3; then retry"
+	got := escapeMarkdown(input)
+	if got != input {
+		t.Errorf("escapeMarkdown URL: got %q, want %q", got, input)
 	}
 }
 
