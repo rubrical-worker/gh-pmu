@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -201,6 +203,7 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 	}
 
 	var items []api.ProjectItem
+	var unknown []int // issues listed without a determined project membership
 
 	if useSearchAPI {
 		repoParts := strings.Split(repoFilter, "/")
@@ -236,7 +239,7 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 			// Merge results
 			allIssues := append(openIssues, closedIssues...)
 
-			items, err = enrichIssuesWithProjectFields(client, project.ID, allIssues)
+			items, unknown, err = enrichIssuesWithProjectFields(client, project.ID, allIssues)
 			if err != nil {
 				return fmt.Errorf("failed to enrich issues with project fields: %w", err)
 			}
@@ -256,7 +259,7 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 				return fmt.Errorf("failed to search issues: %w", err)
 			}
 
-			items, err = enrichIssuesWithProjectFields(client, project.ID, issues)
+			items, unknown, err = enrichIssuesWithProjectFields(client, project.ID, issues)
 			if err != nil {
 				return fmt.Errorf("failed to enrich issues with project fields: %w", err)
 			}
@@ -275,6 +278,8 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 			return fmt.Errorf("failed to get project items: %w", err)
 		}
 	}
+
+	warnUnknownMembership(cmd.ErrOrStderr(), unknown)
 
 	// The board fields holding status and priority, as the config maps them
 	// (#1027); the filters and the table columns read the same two fields.
@@ -711,23 +716,15 @@ func filterByState(items []api.ProjectItem, state string) []api.ProjectItem {
 
 // enrichIssuesWithProjectFields converts issues to ProjectItems and enriches them with project field values.
 // This is used when fetching via SearchRepositoryIssues to add project-specific fields (Status, Priority, etc.).
-func enrichIssuesWithProjectFields(client listClient, projectID string, issues []api.Issue) ([]api.ProjectItem, error) {
+// It also returns the numbers of the issues whose membership is unknown.
+func enrichIssuesWithProjectFields(client listClient, projectID string, issues []api.Issue) ([]api.ProjectItem, []int, error) {
 	if len(issues) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	// Collect issue IDs for batch enrichment
-	issueIDs := make([]string, 0, len(issues))
-	issueByID := make(map[string]*api.Issue)
-	for i := range issues {
-		issueIDs = append(issueIDs, issues[i].ID)
-		issueByID[issues[i].ID] = &issues[i]
-	}
-
-	// Fetch project field values for all issues
-	fieldValuesByID, err := client.GetProjectFieldsForIssues(projectID, issueIDs)
+	fieldValuesByID, unknown, err := lookupProjectFields(client, projectID, issues)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get project fields: %w", err)
+		return nil, nil, err
 	}
 
 	// Convert to ProjectItems
@@ -746,7 +743,59 @@ func enrichIssuesWithProjectFields(client listClient, projectID string, issues [
 		items = append(items, item)
 	}
 
-	return items, nil
+	return items, unknown, nil
+}
+
+// projectFieldLookup is the part of the list and board clients that reads the
+// project fields of searched issues.
+type projectFieldLookup interface {
+	GetProjectFieldsForIssues(projectID string, issueIDs []string) (map[string][]api.FieldValue, error)
+}
+
+// lookupProjectFields returns the field values of the issues that list and
+// board show, keyed by issue ID. An issue whose membership cannot be determined
+// is shown too: it gets an entry with no field values, and its number is
+// returned so the caller can name it (#1091).
+func lookupProjectFields(client projectFieldLookup, projectID string, issues []api.Issue) (map[string][]api.FieldValue, []int, error) {
+	issueIDs := make([]string, 0, len(issues))
+	for _, issue := range issues {
+		issueIDs = append(issueIDs, issue.ID)
+	}
+
+	values, err := client.GetProjectFieldsForIssues(projectID, issueIDs)
+	var unknownErr *api.MembershipUnknownError
+	if err != nil && !errors.As(err, &unknownErr) {
+		return nil, nil, fmt.Errorf("failed to get project fields: %w", err)
+	}
+	if unknownErr == nil {
+		return values, nil, nil
+	}
+
+	unknownIDs := make(map[string]bool, len(unknownErr.IssueIDs))
+	for _, id := range unknownErr.IssueIDs {
+		unknownIDs[id] = true
+	}
+	var unknown []int
+	for _, issue := range issues {
+		if unknownIDs[issue.ID] {
+			values[issue.ID] = nil
+			unknown = append(unknown, issue.Number)
+		}
+	}
+	return values, unknown, nil
+}
+
+// warnUnknownMembership names the issues kept in the output although their
+// project membership could not be determined.
+func warnUnknownMembership(w io.Writer, numbers []int) {
+	if len(numbers) == 0 {
+		return
+	}
+	refs := make([]string, 0, len(numbers))
+	for _, number := range numbers {
+		refs = append(refs, fmt.Sprintf("#%d", number))
+	}
+	_, _ = fmt.Fprintf(w, "warning: could not determine project membership for %s; treated as project items with no field values\n", strings.Join(refs, ", "))
 }
 
 // listListAvailableFields prints available JSON fields for the list command

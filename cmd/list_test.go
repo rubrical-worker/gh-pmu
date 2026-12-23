@@ -23,6 +23,7 @@ type mockListClient struct {
 	searchResults         []api.Issue
 	searchResultsByState  map[string][]api.Issue // state -> results (for dual-call tests)
 	projectFieldsForIssue map[string][]api.FieldValue
+	unknownIDs            map[string]bool // issues whose membership cannot be determined
 
 	// Call tracking
 	searchCalls           []api.SearchFilters
@@ -102,7 +103,26 @@ func (m *mockListClient) GetProjectFieldsForIssues(projectID string, issueIDs []
 	if m.getProjectFieldsForIssueErr != nil {
 		return nil, m.getProjectFieldsForIssueErr
 	}
-	return m.projectFieldsForIssue, nil
+	return mockFieldLookup(m.projectFieldsForIssue, m.unknownIDs, issueIDs)
+}
+
+// mockFieldLookup answers as api.Client.GetProjectFieldsForIssues does: an
+// entry for every requested issue that is a member, and a
+// *api.MembershipUnknownError naming those in unknown.
+func mockFieldLookup(fields map[string][]api.FieldValue, unknown map[string]bool, issueIDs []string) (map[string][]api.FieldValue, error) {
+	result := make(map[string][]api.FieldValue)
+	var unknownIDs []string
+	for _, id := range issueIDs {
+		if unknown[id] {
+			unknownIDs = append(unknownIDs, id)
+			continue
+		}
+		result[id] = fields[id]
+	}
+	if len(unknownIDs) > 0 {
+		return result, &api.MembershipUnknownError{IssueIDs: unknownIDs}
+	}
+	return result, nil
 }
 
 // ============================================================================
@@ -2875,7 +2895,7 @@ func TestRunListWithDeps_EnrichError(t *testing.T) {
 
 func TestEnrichIssuesWithProjectFields_EmptyInput(t *testing.T) {
 	mock := newMockListClient()
-	items, err := enrichIssuesWithProjectFields(mock, "proj-id", []api.Issue{})
+	items, _, err := enrichIssuesWithProjectFields(mock, "proj-id", []api.Issue{})
 
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
@@ -2898,7 +2918,7 @@ func TestEnrichIssuesWithProjectFields_WithFieldValues(t *testing.T) {
 		{ID: "issue-1", Number: 1, Title: "Test Issue"},
 	}
 
-	items, err := enrichIssuesWithProjectFields(mock, "proj-id", issues)
+	items, _, err := enrichIssuesWithProjectFields(mock, "proj-id", issues)
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
@@ -2918,7 +2938,7 @@ func TestEnrichIssuesWithProjectFields_NoFieldValues(t *testing.T) {
 		{ID: "issue-1", Number: 1, Title: "Test Issue"},
 	}
 
-	items, err := enrichIssuesWithProjectFields(mock, "proj-id", issues)
+	items, _, err := enrichIssuesWithProjectFields(mock, "proj-id", issues)
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
@@ -2960,5 +2980,38 @@ func TestApplyListJQFilter_NormalFilterRuns(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(out)); got != "3" {
 		t.Errorf("Expected jq to evaluate length to 3, got %q", got)
+	}
+}
+
+// ============================================================================
+// Project membership (#1091)
+// ============================================================================
+
+func TestRunListWithDeps_UnknownMembershipIsKeptAndWarned(t *testing.T) {
+	for _, state := range []string{"", "all"} {
+		t.Run("state "+state, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.searchResultsByState = map[string][]api.Issue{
+				"open": {membershipIssue("issue-7", 7, "Unsure")},
+				"":     {membershipIssue("issue-7", 7, "Unsure")},
+			}
+			mock.unknownIDs = map[string]bool{"issue-7": true}
+
+			cmd := newListCommand()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			err := runListWithDeps(cmd, &listOptions{state: state, jsonFields: "number"}, membershipConfig(), mock)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(out.String(), `"number": 7`) {
+				t.Errorf("expected the unknown-membership issue to stay listed, got: %s", out.String())
+			}
+			if !strings.Contains(errOut.String(), "could not determine project membership for #7;") {
+				t.Errorf("expected a warning naming #7, got: %q", errOut.String())
+			}
+		})
 	}
 }

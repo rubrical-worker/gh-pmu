@@ -164,6 +164,7 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 	}
 
 	var items []api.BoardItem
+	var unknown []int // issues shown without a determined project membership
 
 	// The board fields holding status and priority, as the config maps them
 	// (#1027); both query strategies below read the same two fields.
@@ -195,7 +196,7 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 			}
 
 			allIssues := append(openIssues, closedIssues...)
-			items, err = enrichIssuesToBoardItems(client, project.ID, allIssues, repoFilter, statusFieldName, priorityFieldName)
+			items, unknown, err = enrichIssuesToBoardItems(client, project.ID, allIssues, repoFilter, statusFieldName, priorityFieldName)
 			if err != nil {
 				return fmt.Errorf("failed to enrich issues: %w", err)
 			}
@@ -210,7 +211,7 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 				return fmt.Errorf("failed to search issues: %w", err)
 			}
 
-			items, err = enrichIssuesToBoardItems(client, project.ID, issues, repoFilter, statusFieldName, priorityFieldName)
+			items, unknown, err = enrichIssuesToBoardItems(client, project.ID, issues, repoFilter, statusFieldName, priorityFieldName)
 			if err != nil {
 				return fmt.Errorf("failed to enrich issues: %w", err)
 			}
@@ -231,6 +232,8 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 			items = filterBoardItemsByState(items, opts.state)
 		}
 	}
+
+	warnUnknownMembership(cmd.ErrOrStderr(), unknown)
 
 	// Apply priority filter if specified
 	if opts.priority != "" {
@@ -381,23 +384,15 @@ func warnTruncatedBoardItems(w io.Writer, items []api.BoardItem) {
 // This is used when fetching via SearchRepositoryIssues to add project-specific fields (Status, Priority, etc.).
 // Status and Priority come from the board fields named statusFieldName and
 // priorityFieldName, matched ignoring case as before (#1027).
-func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api.Issue, repository, statusFieldName, priorityFieldName string) ([]api.BoardItem, error) {
+// It also returns the numbers of the issues whose membership is unknown.
+func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api.Issue, repository, statusFieldName, priorityFieldName string) ([]api.BoardItem, []int, error) {
 	if len(issues) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	// Collect issue IDs for batch enrichment
-	issueIDs := make([]string, 0, len(issues))
-	issueByID := make(map[string]*api.Issue)
-	for i := range issues {
-		issueIDs = append(issueIDs, issues[i].ID)
-		issueByID[issues[i].ID] = &issues[i]
-	}
-
-	// Fetch project field values for all issues
-	fieldValuesByID, err := client.GetProjectFieldsForIssues(projectID, issueIDs)
+	fieldValuesByID, unknown, err := lookupProjectFields(client, projectID, issues)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get project fields: %w", err)
+		return nil, nil, err
 	}
 
 	// Convert to BoardItems
@@ -425,7 +420,7 @@ func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api
 		items = append(items, item)
 	}
 
-	return items, nil
+	return items, unknown, nil
 }
 
 // groupBoardItemsByStatus groups board items by their status field value

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -3683,6 +3684,63 @@ func TestGetProjectFieldsForIssues_EmptyInput(t *testing.T) {
 	}
 }
 
+// #1091: the lookup reports membership. An entry means the issue is an item on
+// the project; no entry means it is not, unless the error names it as unknown.
+func TestGetProjectFieldsForIssues_ReportsMembership(t *testing.T) {
+	const (
+		nonMember = "I_kwDOAAAAAA1"
+		noValues  = "I_kwDOAAAAAA2"
+		pastPage  = "I_kwDOAAAAAA3"
+		errored   = "I_kwDOAAAAAA4"
+		onPage    = "I_kwDOAAAAAA5"
+		partial   = "I_kwDOAAAAAA6"
+	)
+	client := &Client{rawGQL: &mockRawGraphQL{response: []byte(`{
+		"data": {
+			"n0": {"id": "I_kwDOAAAAAA1", "projectItems": {"nodes": [{"project": {"id": "PVT_other"}, "fieldValues": {"nodes": []}}], "pageInfo": {"hasNextPage": false}}},
+			"n1": {"id": "I_kwDOAAAAAA2", "projectItems": {"nodes": [{"project": {"id": "PVT_1"}, "fieldValues": {"nodes": []}}], "pageInfo": {"hasNextPage": false}}},
+			"n2": {"id": "I_kwDOAAAAAA3", "projectItems": {"nodes": [{"project": {"id": "PVT_other"}, "fieldValues": {"nodes": []}}], "pageInfo": {"hasNextPage": true}}},
+			"n3": null,
+			"n4": {"id": "I_kwDOAAAAAA5", "projectItems": {"nodes": [{"project": {"id": "PVT_1"}, "fieldValues": {"nodes": []}}], "pageInfo": {"hasNextPage": true}}},
+			"n5": {"id": "I_kwDOAAAAAA6", "projectItems": null}
+		},
+		"errors": [
+			{"type": "NOT_FOUND", "message": "Could not resolve to a node", "path": ["n3"]},
+			{"type": "FORBIDDEN", "message": "Resource not accessible", "path": ["n5", "projectItems"]}
+		]
+	}`)}}
+
+	result, err := client.GetProjectFieldsForIssues("PVT_1", []string{nonMember, noValues, pastPage, errored, onPage, partial})
+
+	var unknown *MembershipUnknownError
+	if !errors.As(err, &unknown) {
+		t.Fatalf("expected a *MembershipUnknownError, got %v", err)
+	}
+	if want := []string{pastPage, errored, partial}; !reflect.DeepEqual(unknown.IssueIDs, want) {
+		t.Errorf("unknown membership = %v, want %v", unknown.IssueIDs, want)
+	}
+	var members []string
+	for id := range result {
+		members = append(members, id)
+	}
+	sort.Strings(members)
+	if want := []string{noValues, onPage}; !reflect.DeepEqual(members, want) {
+		t.Errorf("members = %v, want %v", members, want)
+	}
+}
+
+// Membership past the first page is only known to be unread when the query asks.
+func TestGetProjectFieldsForIssues_QueryAsksForMoreProjectItems(t *testing.T) {
+	raw := &mockRawGraphQL{response: []byte(`{"data":{}}`)}
+	client := &Client{rawGQL: raw}
+
+	_, _ = client.GetProjectFieldsForIssues("PVT_1", []string{"I_kwDOAAAAAA1"})
+
+	if !strings.Contains(raw.lastQuery, "pageInfo { hasNextPage }") {
+		t.Errorf("query should ask whether project items run past one page: %s", raw.lastQuery)
+	}
+}
+
 // ============================================================================
 // GetProjectItems With Limit Tests
 // ============================================================================
@@ -4793,7 +4851,8 @@ func TestGetProjectFieldsForIssuesBatch_AliasErrorStaysPerIssue(t *testing.T) {
 	}`)}}
 
 	result, err := client.getProjectFieldsForIssuesBatch("PVT_1", []string{"I_kwDOAAAAAA1", "I_kwDOAAAAAA2"})
-	if err != nil {
+	var unknown *MembershipUnknownError
+	if !errors.As(err, &unknown) {
 		t.Fatalf("an alias-scoped error must not fail the batch, got: %v", err)
 	}
 	if len(result["I_kwDOAAAAAA1"]) != 1 {
@@ -4801,6 +4860,9 @@ func TestGetProjectFieldsForIssuesBatch_AliasErrorStaysPerIssue(t *testing.T) {
 	}
 	if _, ok := result["I_kwDOAAAAAA2"]; ok {
 		t.Errorf("expected no entry for the errored alias")
+	}
+	if !reflect.DeepEqual(unknown.IssueIDs, []string{"I_kwDOAAAAAA2"}) {
+		t.Errorf("expected the errored alias reported as unknown, got %v", unknown.IssueIDs)
 	}
 }
 

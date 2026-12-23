@@ -18,6 +18,7 @@ type mockBoardClient struct {
 	issues        []api.Issue
 	issuesByState map[string][]api.Issue // state -> results (for dual-call tests)
 	fieldsByID    map[string][]api.FieldValue
+	unknownIDs    map[string]bool // issues whose membership cannot be determined
 
 	// Call tracking
 	searchCalls                 []api.SearchFilters
@@ -76,10 +77,7 @@ func (m *mockBoardClient) GetProjectFieldsForIssues(projectID string, issueIDs [
 	if m.getFieldsForIssues != nil {
 		return nil, m.getFieldsForIssues
 	}
-	if m.fieldsByID == nil {
-		return make(map[string][]api.FieldValue), nil
-	}
-	return m.fieldsByID, nil
+	return mockFieldLookup(m.fieldsByID, m.unknownIDs, issueIDs)
 }
 
 // ============================================================================
@@ -987,7 +985,7 @@ func TestEnrichIssuesToBoardItems(t *testing.T) {
 		{ID: "issue-2", Number: 2, Title: "Issue Two", State: "CLOSED"},
 	}
 
-	items, err := enrichIssuesToBoardItems(mock, "proj-1", issues, "test-org/test-repo", "Status", "Priority")
+	items, _, err := enrichIssuesToBoardItems(mock, "proj-1", issues, "test-org/test-repo", "Status", "Priority")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1139,7 +1137,7 @@ func TestEnrichIssuesToBoardItems_ReadsNamedFields(t *testing.T) {
 	}
 	issues := []api.Issue{{ID: "issue-1", Number: 1, Title: "Issue One", State: "OPEN"}}
 
-	items, err := enrichIssuesToBoardItems(mock, "proj-1", issues, "test-org/test-repo", "Workflow", "Urgency")
+	items, _, err := enrichIssuesToBoardItems(mock, "proj-1", issues, "test-org/test-repo", "Workflow", "Urgency")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1157,7 +1155,7 @@ func TestEnrichIssuesToBoardItems_ReadsNamedFields(t *testing.T) {
 func TestEnrichIssuesToBoardItems_EmptyInput(t *testing.T) {
 	mock := newMockBoardClient()
 
-	items, err := enrichIssuesToBoardItems(mock, "proj-1", []api.Issue{}, "test-org/test-repo", "Status", "Priority")
+	items, _, err := enrichIssuesToBoardItems(mock, "proj-1", []api.Issue{}, "test-org/test-repo", "Status", "Priority")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1299,6 +1297,54 @@ func TestSafeFdToInt(t *testing.T) {
 			}
 			if ok && got != tt.want {
 				t.Errorf("safeFdToInt(%d) = %d, want %d", tt.fd, got, tt.want)
+			}
+		})
+	}
+}
+
+// ============================================================================
+// Project membership (#1091)
+// ============================================================================
+
+// membershipIssue is a search result for the membership tests.
+func membershipIssue(id string, number int, title string) api.Issue {
+	return api.Issue{ID: id, Number: number, Title: title, State: "OPEN", Repository: api.Repository{Owner: "test-org", Name: "test-repo"}}
+}
+
+// membershipConfig configures a repository, which selects the search path.
+func membershipConfig() *config.Config {
+	return &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"test-org/test-repo"},
+		Fields: map[string]config.Field{
+			"status": {Field: "Status", Values: map[string]string{"backlog": "Backlog"}},
+		},
+	}
+}
+
+func TestRunBoardWithDeps_UnknownMembershipIsKeptAndWarned(t *testing.T) {
+	for _, state := range []string{"open", "all"} {
+		t.Run(state, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.issuesByState = map[string][]api.Issue{
+				"open": {membershipIssue("issue-7", 7, "Unsure")},
+			}
+			mock.unknownIDs = map[string]bool{"issue-7": true}
+
+			cmd := newBoardCommand()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			err := runBoardWithDeps(cmd, &boardOptions{state: state, noBorder: true}, membershipConfig(), mock)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(out.String(), "#7 Unsure") {
+				t.Errorf("expected the unknown-membership issue to stay on the board, got: %s", out.String())
+			}
+			if !strings.Contains(errOut.String(), "could not determine project membership for #7;") {
+				t.Errorf("expected a warning naming #7, got: %q", errOut.String())
 			}
 		})
 	}
