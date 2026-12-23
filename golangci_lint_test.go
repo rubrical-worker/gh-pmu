@@ -1,6 +1,7 @@
 // @subject .github/workflows/ci.yml
 // @subject .golangci.yml
 // @subject framework-config.json
+// @subject Project/Test-Strategy.md
 //
 // Contract test for the golangci-lint setup CI and the local gate share (#1105):
 // the pinned version, the committed config, the command both run and the
@@ -187,5 +188,32 @@ func TestCILint_RunsTheSameCommandAsTheLocalSuite(t *testing.T) {
 	}
 	if strings.Contains(local, "--no-config") || strings.Contains(local, "--config") {
 		t.Errorf("%q overrides .golangci.yml", local)
+	}
+}
+
+// markdownSection returns the text of the document's "## heading" section.
+func markdownSection(t *testing.T, path, heading string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	text := "\n" + strings.ReplaceAll(string(data), "\r\n", "\n")
+	_, rest, found := strings.Cut(text, "\n## "+heading+"\n")
+	if !found {
+		t.Fatalf("%s has no %q section", path, heading)
+	}
+	section, _, _ := strings.Cut(rest, "\n## ")
+	return section
+}
+
+func TestTestStrategy_StatesPinnedVersionAndSharedConfig(t *testing.T) {
+	section := markdownSection(t, "Project/Test-Strategy.md", "Lint")
+
+	if want := "golangci-lint " + loadCILintStep(t).With["version"]; !strings.Contains(section, want) {
+		t.Errorf("Lint section does not state %q, the version ci.yml pins:\n%s", want, section)
+	}
+	if want := "`.golangci.yml` is the config shared by CI and the local gate"; !strings.Contains(section, want) {
+		t.Errorf("Lint section does not say %q:\n%s", want, section)
 	}
 }

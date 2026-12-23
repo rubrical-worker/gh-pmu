@@ -31,6 +31,12 @@ Multi-layer testing with emphasis on table-driven unit tests against mocked API 
 
 ---
 
+## Lint
+
+CI and the local gate run golangci-lint v2.16.0, and `.golangci.yml` is the config shared by CI and the local gate. It lists the enabled linters and every exclusion. CI installs that version through the `version:` input in `.github/workflows/ci.yml`; a local gate uses whatever binary is installed, so install the same version.
+
+---
+
 ## Test Pyramid
 
 | Level | Approach | Runs in |
