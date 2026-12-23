@@ -1807,7 +1807,26 @@ func TestCountUncheckedBoxes_BlockStructure(t *testing.T) {
 		{"a lazy === is text, not an underline", "- item\n===\n        - [ ] x", 1},
 		{"an indented === is text, not an underline", "Text\n    ===\n    - [ ] x", 1},
 		{"= signs followed by words are text", "Text\n=== x\n    - [ ] x", 1},
-		{"= signs after words are text", "a =\n    - [ ] x", 1},
+		{"= signs after words are text", "Text\na =\n    - [ ] x", 1},
+		{"a heading ends it", "Text\n## Heading\n    - [ ] example", 0},
+		{"a bare # is a heading", "#\n    - [ ] example", 0},
+		{"a tag without a space is text", "Text\n#tag\n    - [ ] x", 1},
+		{"seven # signs are text", "Text\n####### x\n    - [ ] x", 1},
+		// What counts as a thematic break.
+		{"underscores make a break", "___\n    - [ ] example", 0},
+		{"a break followed by words is text", "Text\n*** note\n    - [ ] x", 1},
+		{"dashes after words are text", "Text ---\n    - [ ] x", 1},
+		{"dashes indented as code are not a break", "Text\n    ---\n    - [ ] x", 1},
+		// Where items and code start.
+		{"a list marker after words opens no item", "see - note\n\n    - [ ] x", 0},
+		{"an item interrupts a paragraph", "Prose\n- parent\n\n    - [ ] child", 1},
+		{"three spaces are not yet code", "Prose\n\n   - [ ] x", 1},
+		{"a tab before a quoted fence opens no block", "Prose\n\t> ```\n- [ ] real", 1},
+		// Where a fence ends.
+		{"the other fence character does not close", "```\n~~~\n- [ ] a\n- [ ] b\n```\n- [ ] real", 1},
+		{"a blank line does not end a fence in an item", "- item\n\n  ```\n\n  - [ ] example\n  ```\n- [ ] real", 1},
+		{"a closer is read relative to its item", "- item\n\n    ```\n    ```\n\n    - [ ] child", 1},
+		{"a fence opened on the item line ends with the item", "- ```\n  code\n- [ ] real", 1},
 	}
 
 	for _, tt := range tests {
