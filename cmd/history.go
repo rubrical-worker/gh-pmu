@@ -1058,7 +1058,12 @@ func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
 
 		// Commit body (if present)
 		if commit.Body != "" {
-			fmt.Printf("\n%s\n", bodyStyle.Render(stripControlChars(commit.Body)))
+			fmt.Println()
+			// A line at a time: rendered as one block, every line is padded to
+			// the widest, with a kept tab measured as no width.
+			for _, line := range strings.Split(stripControlChars(commit.Body), "\n") {
+				fmt.Println(bodyStyle.Render(line))
+			}
 		}
 		fmt.Println()
 

@@ -2110,3 +2110,19 @@ func TestRenderHistoryScreen_StripsBeforeTruncating(t *testing.T) {
 		}
 	}
 }
+
+// lipgloss measures a tab it keeps as no width, so a body rendered as one block
+// would be padded past its widest line and could wrap in a narrow terminal.
+func TestRenderDetailedHistoryScreen_DoesNotPadBodyLines(t *testing.T) {
+	commit := hostileCommit()
+	commit.Body = "the longest line of this commit body\n\t\tindented\n\nend"
+
+	output := captureScreen(t, func() {
+		renderDetailedHistoryScreen([]CommitInfo{commit}, "notes.txt")
+	})
+
+	want := "\n\n" + commit.Body + "\n\n"
+	if !strings.Contains(output, want) {
+		t.Errorf("expected the body lines without added padding, missing %q in: %q", want, output)
+	}
+}
