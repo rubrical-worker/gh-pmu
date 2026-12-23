@@ -1,5 +1,6 @@
 // @subject .github/workflows/ci.yml
 // @subject .golangci.yml
+// @subject framework-config.json
 //
 // Contract test for the golangci-lint setup CI and the local gate share (#1105):
 // the pinned version, the committed config, the command both run and the
@@ -7,6 +8,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"reflect"
 	"regexp"
@@ -138,5 +140,52 @@ func TestGolangciConfig_ListsEnabledLintersAndExclusions(t *testing.T) {
 func TestCILint_VerifiesTheConfig(t *testing.T) {
 	if got, set := loadCILintStep(t).With["verify"]; set && got != "true" {
 		t.Errorf("ci.yml sets verify: %q, want the config verified", got)
+	}
+}
+
+// localLintCommand returns the golangci-lint suite's command in
+// framework-config.json, the one the local gate runs.
+func localLintCommand(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile("framework-config.json")
+	if err != nil {
+		t.Fatalf("read framework-config.json: %v", err)
+	}
+	var cfg struct {
+		Testing struct {
+			Suites []struct {
+				ID   string `json:"id"`
+				Full string `json:"full"`
+			} `json:"suites"`
+		} `json:"testing"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatalf("parse framework-config.json: %v", err)
+	}
+	for _, suite := range cfg.Testing.Suites {
+		if suite.ID == "golangci-lint" {
+			return suite.Full
+		}
+	}
+	t.Fatal("framework-config.json has no golangci-lint suite")
+	return ""
+}
+
+// With none of these inputs set, the action runs `golangci-lint run <args>`.
+// Each of them adds flags of its own or changes what is linted.
+func TestCILint_RunsTheSameCommandAsTheLocalSuite(t *testing.T) {
+	step := loadCILintStep(t)
+	local := localLintCommand(t)
+
+	if ci := "golangci-lint run " + step.With["args"]; ci != local {
+		t.Errorf("CI runs %q, the local suite runs %q", ci, local)
+	}
+	for _, input := range []string{"working-directory", "only-new-issues", "install-only", "experimental"} {
+		if got, set := step.With[input]; set {
+			t.Errorf("ci.yml sets %s: %q, which changes the command CI runs", input, got)
+		}
+	}
+	if strings.Contains(local, "--no-config") || strings.Contains(local, "--config") {
+		t.Errorf("%q overrides .golangci.yml", local)
 	}
 }
