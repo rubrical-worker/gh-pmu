@@ -273,30 +273,31 @@ func parseFenceDelimiter(line string) (fenceDelimiter, bool) {
 }
 
 // listItemPrefixRegex matches a list item once its indent is gone, capturing
-// the marker and the spaces after it.
-var listItemPrefixRegex = regexp.MustCompile(`^(` + listMarker + `)( +)`)
+// the marker and the whitespace after it.
+var listItemPrefixRegex = regexp.MustCompile(`^(` + listMarker + `)([ \t]+)`)
 
 // headingOrBreakRegex matches an ATX heading or a thematic break once its
 // indent is gone.
 var headingOrBreakRegex = regexp.MustCompile(`^(?:#{1,6}(?:\s|$)|(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})\s*$)`)
 
-// splitIndent returns the visual indent of a line and the text after it. A tab
-// counts as four columns, matching the width the indented-code test uses.
-func splitIndent(line string) (int, string) {
-	indent := 0
-	i := 0
-	for i < len(line) {
-		if line[i] == 0x20 {
-			indent++
-		} else if line[i] == 0x09 {
-			indent += 4
+// advanceColumn returns the column reached by writing the spaces and tabs in ws
+// from column. A tab moves to the next multiple of four.
+func advanceColumn(column int, ws string) int {
+	for i := 0; i < len(ws); i++ {
+		if ws[i] == '\t' {
+			column += 4 - column%4
 		} else {
-			break
+			column++
 		}
-		i++
 	}
 
-	return indent, line[i:]
+	return column
+}
+
+// splitIndent returns the visual indent of a line and the text after it.
+func splitIndent(line string) (int, string) {
+	rest := strings.TrimLeft(line, " \t")
+	return advanceColumn(0, line[:len(line)-len(rest)]), rest
 }
 
 // dedent removes up to columns of indent from line, so a fence inside a list
@@ -309,15 +310,17 @@ func dedent(line string, columns int) string {
 	return strings.Repeat(" ", max(indent-columns, 0)) + rest
 }
 
-// itemContentWidth reports whether rest is a list item, bulleted or ordered,
-// and how many columns past its indent the item content starts.
-func itemContentWidth(rest string) (int, bool) {
+// itemContentWidth reports whether rest, found at column indent, is a list item,
+// bulleted or ordered, and how many columns past indent its content starts.
+func itemContentWidth(indent int, rest string) (int, bool) {
 	match := listItemPrefixRegex.FindStringSubmatch(rest)
 	if match == nil {
 		return 0, false
 	}
 
-	marker, spaces := match[1], len(match[2])
+	marker := match[1]
+	afterMarker := indent + len(marker)
+	spaces := advanceColumn(afterMarker, match[2]) - afterMarker
 	// Five or more spaces, or nothing after them: only one belongs to the
 	// marker, and the rest is content.
 	if spaces > 4 || strings.TrimSpace(rest[len(match[0]):]) == "" {
@@ -369,7 +372,7 @@ func (c *blockContext) addLine(line string) bool {
 	isCode := indent >= column+4
 	isBlock := !isCode && headingOrBreakRegex.MatchString(rest)
 	// A spaced thematic break ("- - -") also looks like a list item.
-	width, isItem := itemContentWidth(rest)
+	width, isItem := itemContentWidth(indent, rest)
 	isItem = isItem && !isCode && !isBlock
 
 	if c.paragraph && !isBlock && !isItem {

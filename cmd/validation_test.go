@@ -1791,6 +1791,8 @@ func TestCountUncheckedBoxes_BlockStructure(t *testing.T) {
 		{"four spaces after a marker all belong to it", "-    text\n\n    - [ ] x", 0},
 		{"five or more spaces after a marker count as one", "-     code\n\n      - [ ] x", 0},
 		{"spaces after an empty item count as one", "-    \n  text\n\n      - [ ] x", 0},
+		{"a tab after a marker runs to the next tab stop", "1.\tparent\n\n    - [ ] child", 1},
+		{"a tab in an indent runs to the next tab stop", "- a\n\n  \t- [ ] c", 1},
 		// What leaves a paragraph open.
 		{"a line directly after a quoted line continues it", "> note\n    - [ ] x", 1},
 	}
