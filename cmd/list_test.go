@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -26,6 +27,7 @@ type mockListClient struct {
 	projectFieldsForIssue map[string][]api.FieldValue
 	unknownIDs            map[string]bool // issues whose membership cannot be determined
 	nonMemberIDs          map[string]bool // issues with no item in the project
+	searchCap             int             // most results a search returns (0 for no cap)
 
 	// Call tracking
 	searchCalls           []api.SearchFilters
@@ -96,6 +98,11 @@ func (m *mockListClient) SearchRepositoryIssues(owner, repo string, filters api.
 	results := m.searchResults
 	if byState, ok := m.searchResultsByState[filters.State]; ok {
 		results = byState
+	}
+	// Like the real client: a limit reached within the cap returns quietly,
+	// and running out of results short of the matches is an error.
+	if m.searchCap > 0 && len(results) > m.searchCap && (limit <= 0 || limit > m.searchCap) {
+		return nil, &api.SearchTruncatedError{IssueCount: len(results), Collected: m.searchCap}
 	}
 	if limit > 0 && len(results) > limit {
 		results = results[:limit]
@@ -3101,4 +3108,74 @@ func TestRunListWithDeps_StateAllStopsWhenOpenIssuesFillTheLimit(t *testing.T) {
 	if len(mock.searchCalls) != 1 {
 		t.Errorf("expected only the open search, got %d searches with limits %v", len(mock.searchCalls), mock.searchLimits)
 	}
+}
+
+// GitHub search returns at most 1000 matches, so a capped list stops there and
+// shows the project items it found rather than failing.
+func TestRunListWithDeps_LimitKeepsMembersFoundWithinTheSearchCap(t *testing.T) {
+	tests := []struct {
+		name  string
+		state string
+		limit int
+		want  []int
+	}{
+		{"widened search", "", 3, []int{2, 5}},
+		{"limit above the cap", "", 1500, []int{2, 5}},
+		{"widened closed search keeps open items", "all", 3, []int{2001}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.searchCap = 1000
+			mock.nonMemberIDs = map[string]bool{}
+			var many []api.Issue
+			for n := 1; n <= 1200; n++ {
+				id := fmt.Sprintf("issue-%d", n)
+				many = append(many, membershipIssue(id, n, "Issue"))
+				mock.nonMemberIDs[id] = tt.state == "all" || (n != 2 && n != 5)
+			}
+			mock.searchResultsByState = map[string][]api.Issue{"": many}
+			if tt.state == "all" {
+				mock.searchResultsByState = map[string][]api.Issue{
+					"open":   {membershipIssue("issue-2001", 2001, "Member")},
+					"closed": many,
+				}
+			}
+
+			cmd := newListCommand()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			opts := &listOptions{state: tt.state, limit: tt.limit, jsonFields: "number"}
+			if err := runListWithDeps(cmd, opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("listed issues = %v, want %v", got, tt.want)
+			}
+			if !strings.Contains(errOut.String(), "stopped at the first 1000 matching") {
+				t.Errorf("expected a warning that the search stopped at 1000, got: %q", errOut.String())
+			}
+		})
+	}
+}
+
+// listedNumbers returns the issue numbers in list's JSON output.
+func listedNumbers(t *testing.T, output []byte) []int {
+	t.Helper()
+	var result struct {
+		Items []struct {
+			Number int `json:"number"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(output, &result); err != nil {
+		t.Fatalf("invalid JSON %q: %v", output, err)
+	}
+	var numbers []int
+	for _, item := range result.Items {
+		numbers = append(numbers, item.Number)
+	}
+	return numbers
 }

@@ -228,7 +228,7 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 				closedFilters.Labels = []string{opts.label}
 			}
 
-			openItems, openUnknown, err := searchListItems(client, project.ID, repoParts[0], repoParts[1], openFilters, fetchLimit, "open issues")
+			openItems, openUnknown, err := searchListItems(cmd.ErrOrStderr(), client, project.ID, repoParts[0], repoParts[1], openFilters, fetchLimit, "open issues")
 			if err != nil {
 				return err
 			}
@@ -238,7 +238,7 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 			// need to fill what the open ones left.
 			if fetchLimit == 0 || len(openItems) < fetchLimit {
 				closedWant := max(fetchLimit-len(openItems), 0)
-				closedItems, closedUnknown, err := searchListItems(client, project.ID, repoParts[0], repoParts[1], closedFilters, closedWant, "closed issues")
+				closedItems, closedUnknown, err := searchListItems(cmd.ErrOrStderr(), client, project.ID, repoParts[0], repoParts[1], closedFilters, closedWant, "closed issues")
 				if err != nil {
 					return err
 				}
@@ -256,7 +256,7 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 				searchFilters.Labels = []string{opts.label}
 			}
 
-			items, unknown, err = searchListItems(client, project.ID, repoParts[0], repoParts[1], searchFilters, fetchLimit, "issues")
+			items, unknown, err = searchListItems(cmd.ErrOrStderr(), client, project.ID, repoParts[0], repoParts[1], searchFilters, fetchLimit, "issues")
 			if err != nil {
 				return err
 			}
@@ -711,14 +711,20 @@ func filterByState(items []api.ProjectItem, state string) []api.ProjectItem {
 	return filtered
 }
 
+// searchResultCap is the most matches GitHub search returns. A search limited
+// to it returns them; one asking for more of a larger result fails as truncated.
+const searchResultCap = 1000
+
 // searchListItems searches the repository and returns the results that are
 // items on the project, with the numbers of those whose membership is unknown.
 // want is how many items the caller needs (0 for all of them). --limit counts
 // project members (#1091), so a capped search holding fewer than want of them is
 // repeated with a larger cap until it has enough or has returned every match.
-// what names the issues searched for in the error message.
-func searchListItems(client listClient, projectID, owner, repo string, filters api.SearchFilters, want int, what string) ([]api.ProjectItem, []int, error) {
-	fetch := want
+// A capped search never asks for more than searchResultCap: when that holds
+// fewer than want of them, those found are returned and w is told.
+// what names the issues searched for in messages.
+func searchListItems(w io.Writer, client listClient, projectID, owner, repo string, filters api.SearchFilters, want int, what string) ([]api.ProjectItem, []int, error) {
+	fetch := min(want, searchResultCap)
 	for {
 		issues, err := client.SearchRepositoryIssues(owner, repo, filters, fetch)
 		if err != nil {
@@ -731,7 +737,11 @@ func searchListItems(client listClient, projectID, owner, repo string, filters a
 		if fetch == 0 || len(items) >= want || len(issues) < fetch {
 			return items, unknown, nil
 		}
-		fetch = max(2*fetch, 100)
+		if fetch >= searchResultCap {
+			_, _ = fmt.Fprintf(w, "warning: stopped at the first %d matching %s, the most GitHub search returns; there may be more project items\n", searchResultCap, what)
+			return items, unknown, nil
+		}
+		fetch = min(max(2*fetch, 100), searchResultCap)
 	}
 }
 
