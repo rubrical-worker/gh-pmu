@@ -455,7 +455,9 @@ func outputViewMultiJSON(cmd *cobra.Command, opts *viewOptions, results []viewRe
 	}
 
 	w := cmd.OutOrStdout()
-	fmt.Fprintln(w, string(jsonBytes))
+	if _, err := fmt.Fprintln(w, string(jsonBytes)); err != nil {
+		return fmt.Errorf("failed to write JSON: %w", err)
+	}
 	return nil
 }
 

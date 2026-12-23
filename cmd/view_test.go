@@ -2385,6 +2385,25 @@ func TestRunViewMulti_JSONArray(t *testing.T) {
 	}
 }
 
+// brokenPipeWriter fails every write with err.
+type brokenPipeWriter struct{ err error }
+
+func (w brokenPipeWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestRunViewMulti_JSONWriteFailureIsReturned(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	cmd := &cobra.Command{}
+	cmd.SetOut(brokenPipeWriter{err: writeErr})
+	opts := &viewOptions{jsonFields: "number"}
+	refs := []viewIssueRef{{owner: "o", repo: "r", number: 42}}
+
+	err := runViewMulti(cmd, opts, newMultiMockViewClient(), refs, nil)
+
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected the write failure to be returned, got: %v", err)
+	}
+}
+
 func TestRunViewMulti_TableWithSeparator(t *testing.T) {
 	mock := newMultiMockViewClient()
 
