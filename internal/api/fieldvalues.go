@@ -178,16 +178,21 @@ func (n projectFieldValueNode) fieldValue() (typeName, fieldName, value string) 
 	return n.TypeName, "", ""
 }
 
-// issueFieldRejection matches a GraphQL validation error naming the issue field
-// value types — what a server whose schema predates organization issue fields
-// returns for the whole document (#935).
-var issueFieldRejection = regexp.MustCompile(`\b(ProjectV2ItemIssueFieldValue|IssueField[A-Za-z]*Value)\b`)
+// issueFieldRejection matches a GraphQL validation error from a server whose
+// schema predates organization issue fields, which rejects the whole document:
+// one naming the issue field value types (the read queries, #935), or the
+// Organization.issueFields field or an IssueField* fragment type (the field
+// definition lookup, #1092). The last two match the validation wording only, so
+// an access error on the organization.issueFields path does not match.
+var issueFieldRejection = regexp.MustCompile(`\b(ProjectV2ItemIssueFieldValue|IssueField[A-Za-z]*Value)\b` +
+	`|Field 'issueFields' doesn't exist on type 'Organization'` +
+	`|No such type IssueField[A-Za-z]*,`)
 
-// issueFieldsRejected reports whether err is the server rejecting the issue
-// field fragment. The first such rejection marks the client so every later read
-// omits the fragment up front, and warns once; a caller seeing true retries
-// once without the fragment. Any other error, or a rejection after the client
-// is already marked, returns false.
+// issueFieldsRejected reports whether err is the server rejecting organization
+// issue fields. The first such rejection marks the client so every later read
+// omits them up front, and warns once; a caller seeing true carries on without
+// them. Any other error, or a rejection after the client is already marked,
+// returns false.
 func (c *Client) issueFieldsRejected(err error) bool {
 	if err == nil || c.issueFieldsUnsupported || !issueFieldRejection.MatchString(err.Error()) {
 		return false

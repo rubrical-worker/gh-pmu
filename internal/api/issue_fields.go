@@ -84,10 +84,15 @@ func SetIssueFieldOverridesLoaderForTesting(fn func() (map[string]string, error)
 	return func() { issueFieldOverridesLoader = prev }
 }
 
-// classifyIssueFields marks each project field backed by an org issue field.
+// classifyIssueFields marks each project field backed by an org issue field. On
+// a server whose schema has no organization issue fields, the project fields are
+// returned unclassified (#1092).
 func (c *Client) classifyIssueFields(projectID, orgLogin string, fields []ProjectField) ([]ProjectField, error) {
 	issueFields, err := c.fetchOrgIssueFields(orgLogin)
 	if err != nil {
+		if c.issueFieldsRejected(err) {
+			return fields, nil
+		}
 		return nil, err
 	}
 	if len(issueFields) == 0 {
@@ -169,7 +174,8 @@ func nameTypeMatch(f ProjectField, issueFields []orgIssueField) *orgIssueField {
 // fetchOrgIssueFields returns every issue field the organization defines,
 // paginating to completion. A failure — typically a token without access to
 // the org's issue fields — is returned, never treated as "no issue fields":
-// silently falling back to the project-field path is what drops Priority.
+// silently falling back to the project-field path is what drops Priority. Only
+// classifyIssueFields degrades, and only for a schema rejection.
 func (c *Client) fetchOrgIssueFields(orgLogin string) ([]orgIssueField, error) {
 	var all []orgIssueField
 	var cursor *string

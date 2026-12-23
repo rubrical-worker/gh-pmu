@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -437,6 +438,88 @@ func TestGetProjectFields_OrgIssueFieldsDenied_FailsLoud(t *testing.T) {
 	}
 	if !strings.Contains(msg, "Resource not accessible by personal access token") {
 		t.Errorf("error should include GitHub's message: %v", msg)
+	}
+}
+
+// orgLookupHandler answers an org-owned board whose issueFields lookup returns
+// lookupResponse.
+func orgLookupHandler(lookupResponse string) func(req scriptedRequest) string {
+	return func(req scriptedRequest) string {
+		switch req.Op {
+		case "GetProjectFields":
+			return projectFieldsJSON("Organization", "acme",
+				singleSelectNode("PVTSSF_status", "Status", "Backlog"),
+				plainFieldNode("PVTF_start", "Start date", "DATE"))
+		case "GetOrganizationIssueFields":
+			return lookupResponse
+		}
+		return ""
+	}
+}
+
+// #1092: a server whose schema has no organization issue fields rejects the
+// whole issueFields document; field resolution must still return the project
+// fields.
+func TestGetProjectFields_OrgIssueFieldsSchemaRejected_ReturnsProjectFields(t *testing.T) {
+	cases := map[string]string{
+		"missing field":         `{"errors":[{"message":"Field 'issueFields' doesn't exist on type 'Organization'"}]}`,
+		"missing fragment type": `{"errors":[{"message":"No such type IssueFieldCommon, so it can't be a fragment condition"}]}`,
+	}
+	for name, rejection := range cases {
+		t.Run(name, func(t *testing.T) {
+			c, transport := newScriptedClient(t, orgLookupHandler(rejection))
+			var warnings bytes.Buffer
+			c.warnOut = &warnings
+
+			fields, err := c.GetProjectFields("PVT_org")
+			if err != nil {
+				t.Fatalf("GetProjectFields: %v", err)
+			}
+			if len(fields) != 2 {
+				t.Fatalf("fields = %d, want the 2 project fields", len(fields))
+			}
+			for _, f := range fields {
+				if f.IssueField != nil {
+					t.Errorf("%s classified as issue field: %+v", f.Name, *f.IssueField)
+				}
+			}
+			if got := len(transport.requestsFor("GetProjectIssueFieldPairs")); got != 0 {
+				t.Errorf("pairing queries = %d, want 0", got)
+			}
+			if n := strings.Count(warnings.String(), "does not support organization issue fields"); n != 1 {
+				t.Errorf("warnings = %d, want 1: %q", n, warnings.String())
+			}
+		})
+	}
+}
+
+// #1092: an access or transport failure of the same lookup is not a schema
+// rejection and stays an error.
+func TestGetProjectFields_OrgIssueFieldsOtherFailures_StayErrors(t *testing.T) {
+	cases := map[string]struct{ response, want string }{
+		"access": {
+			`{"data":{"organization":null},"errors":[{"type":"FORBIDDEN","path":["organization","issueFields"],"message":"Resource not accessible by personal access token"}]}`,
+			"Resource not accessible by personal access token",
+		},
+		"undecodable response": {`<html>bad gateway</html>`, "invalid character"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			c, _ := newScriptedClient(t, orgLookupHandler(tc.response))
+			var warnings bytes.Buffer
+			c.warnOut = &warnings
+
+			_, err := c.GetProjectFields("PVT_org")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected an error containing %q, got %v", tc.want, err)
+			}
+			if c.issueFieldsUnsupported {
+				t.Errorf("client marked issue fields unsupported after a %s failure", name)
+			}
+			if warnings.Len() != 0 {
+				t.Errorf("unexpected warning: %q", warnings.String())
+			}
+		})
 	}
 }
 
