@@ -285,6 +285,12 @@ var headingOrBreakRegex = regexp.MustCompile(`^(?:#{1,6}(?:\s|$)|(?:(?:-[ \t]*){
 // is gone.
 var setextUnderlineRegex = regexp.MustCompile(`^(?:=+|-+)\s*$`)
 
+// nonParagraphRegex matches a line that may belong to something other than a
+// paragraph: a quote, an HTML block or comment, a table or a footnote
+// definition. It errs toward matching, since a lone marker then opens an item
+// and a box under it is counted rather than dropped as code (#1100).
+var nonParagraphRegex = regexp.MustCompile(`^(?:[<>]|\[\^)|\||-->|\?>|\]\]>|</(?i:pre|script|style|textarea)>`)
+
 // advanceColumn returns the column reached by writing the spaces and tabs in ws
 // from column. A tab moves to the next multiple of four.
 func advanceColumn(column int, ws string) int {
@@ -351,8 +357,10 @@ func parseListItem(indent int, rest string) (width int, content string, empty, i
 type blockContext struct {
 	items     []int // content column of each open item, outermost first
 	paragraph bool  // a paragraph is open, which indented and lazy lines continue
-	quoted    bool  // that paragraph is inside a blockquote
-	emptyItem bool  // the innermost item has no content yet
+	// notProse marks an open block that may be no paragraph, so an underline
+	// or an empty item does not treat it as one. It lasts as long as the block.
+	notProse  bool
+	emptyItem bool // the innermost item has no content yet
 }
 
 // reach returns how many open items hold a line at indent, and the content
@@ -373,7 +381,7 @@ func (c *blockContext) reach(indent int) (depth, column int) {
 func (c *blockContext) interrupt(indent int) {
 	depth, _ := c.reach(indent)
 	c.items = c.items[:depth]
-	c.paragraph, c.quoted, c.emptyItem = false, false, false
+	c.paragraph, c.notProse, c.emptyItem = false, false, false
 }
 
 // blank records a blank line, which closes the open paragraph. It also ends an
@@ -393,9 +401,8 @@ func (c *blockContext) addLine(line string) (isCode bool, itemText string) {
 	indent, rest := splitIndent(line)
 	depth, column := c.reach(indent)
 	isCode = indent >= column+4
-	// The line is in the same block as the open paragraph, neither outside its
-	// item nor outside its blockquote.
-	besideParagraph := c.paragraph && !c.quoted && depth == len(c.items)
+	// The line is in the same block as an open paragraph, not outside its item.
+	besideParagraph := c.paragraph && !c.notProse && depth == len(c.items)
 
 	// An underline makes the open paragraph a heading, which ends it. It cannot
 	// be a lazy line.
@@ -411,6 +418,7 @@ func (c *blockContext) addLine(line string) (isCode bool, itemText string) {
 	isItem = isItem && !isCode && !isBlock && interrupts
 
 	if c.paragraph && !isBlock && !isItem {
+		c.notProse = c.notProse || nonParagraphRegex.MatchString(rest)
 		return false, "" // an indented or lazy line continuing the paragraph
 	}
 
@@ -428,11 +436,12 @@ func (c *blockContext) addLine(line string) (isCode bool, itemText string) {
 			c.emptyItem = empty
 		}
 		// Nothing, code or a heading on the item line leaves no paragraph for a
-		// later line to continue, and a quote there leaves a quoted one.
+		// later line to continue.
 		c.paragraph = itemText != "" && !headingOrBreakRegex.MatchString(itemText)
-		c.quoted = isBlockquoted(itemText)
+		c.notProse = nonParagraphRegex.MatchString(itemText)
 	case !isBlock:
 		c.paragraph = true
+		c.notProse = nonParagraphRegex.MatchString(rest)
 	}
 
 	return false, itemText
@@ -514,7 +523,7 @@ func stripCodeBlocks(body string) string {
 			// line or a quoted heading does not leave open.
 			quoted := strings.TrimSpace(stripBlockquotePrefix(line))
 			blocks.paragraph = quoted != "" && !headingOrBreakRegex.MatchString(quoted)
-			blocks.quoted = true
+			blocks.notProse = true
 			continue
 		}
 

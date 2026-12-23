@@ -1922,3 +1922,36 @@ func TestCountUncheckedBoxes_EmptyItemBoundaries(t *testing.T) {
 		})
 	}
 }
+
+// Only a paragraph holds off an empty item. The walker also holds open lines
+// that are no CommonMark paragraph, and a marker after one of those still opens
+// an item (#1100).
+func TestCountUncheckedBoxes_LoneMarkerAfterNonParagraph(t *testing.T) {
+	const nested = "\n   d\n\n    - [ ] x"
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"ordered marker after a multi-line comment", "<!--\nhint\n-->\n1. " + nested},
+		{"asterisk after a multi-line comment", "<!--\nhint\n-->\n* " + nested},
+		{"plus after a multi-line comment", "<!--\r\nhint\r\n-->\r\n+ " + nested},
+		{"bare marker after a comment", "<!-- hint -->\n1." + nested},
+		{"dash after a comment is no underline", "<!-- hint -->\n-" + nested},
+		{"after a comment holding a blank line", "<!--\n\nhint\n-->\n1. " + nested},
+		{"after a comment closed before more text", "<!--\n\nhint --> done\n1. " + nested},
+		{"after a pre block holding a blank line", "<pre>\n\ncode</pre>\n1. " + nested},
+		{"after a comment on the item line", "- <!-- hint -->\n  1. \n     d\n\n       - [ ] x"},
+		{"after a table", "| a |\n|---|\n| 1 |\n1. " + nested},
+		{"after a table row without pipes", "| a |\n|---|\nb\n1. " + nested},
+		{"after a footnote definition", "[^1]: note\n1. " + nested},
+		{"after a quote indented into an item", "10. item\n\n    > note\n    1. \n       d\n\n        - [ ] x"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != 1 {
+				t.Errorf("countUncheckedBoxes() = %d, want 1", got)
+			}
+		})
+	}
+}
