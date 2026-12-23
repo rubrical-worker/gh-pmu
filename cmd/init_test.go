@@ -4227,3 +4227,27 @@ func TestWriteConfigWithMetadata_ReinitUnreadableDefaults(t *testing.T) {
 		})
 	}
 }
+
+// An existing value alias replaces the generated one of any case, since value
+// aliases resolve case-insensitively: a remap such as P1 -> P2 still holds for
+// p1 after re-init (#1086).
+func TestWriteConfigWithMetadata_ReinitMatchesValueAliasesIgnoringCase(t *testing.T) {
+	existing := `{"fields":{"priority":{"field":"Priority","values":{"P1":"P2"}}}}`
+	cases := map[string][]FieldMetadata{
+		"options on the board":   {selectField("Priority", "P0", "P1", "P2")},
+		"field not on the board": nil,
+	}
+	for name, fields := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, _ := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x", Fields: fields})
+
+			want := map[string]string{"p0": "P0", "P1": "P2", "p2": "P2"}
+			if !reflect.DeepEqual(got.Fields["priority"].Values, want) {
+				t.Errorf("priority values = %v, want %v", got.Fields["priority"].Values, want)
+			}
+			if resolved := got.ResolveFieldValue("priority", "p1"); resolved != "P2" {
+				t.Errorf("p1 resolves to %q, want P2", resolved)
+			}
+		})
+	}
+}

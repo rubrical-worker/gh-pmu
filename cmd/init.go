@@ -1007,10 +1007,11 @@ func mergeRepositories(current, previous []string) []string {
 
 // mergeFieldMapping lays the existing mapping of an alias init also generates
 // over the generated one, keeping the generated value aliases the user's do not
-// replace (#1086). An existing value alias takes the board's spelling of its
-// option; one naming no option on the board gives way to a generated alias of
-// the same name, reported to warn, and is otherwise kept, as it may be
-// deliberate.
+// replace (#1086). Value alias names are matched ignoring case, as
+// ResolveFieldValue reads them. An existing value alias takes the board's
+// spelling of its option; one naming no option on the board gives way to a
+// generated alias of the same name, reported to warn, and is otherwise kept,
+// as it may be deliberate.
 func mergeFieldMapping(key string, generated, previous FieldMapping, metadata *ProjectMetadata, warn io.Writer) FieldMapping {
 	merged := FieldMapping{Field: generated.Field, Values: generated.Values, IssueField: previous.IssueField}
 	repointed := previous.Field != "" && !strings.EqualFold(previous.Field, generated.Field)
@@ -1030,20 +1031,38 @@ func mergeFieldMapping(key string, generated, previous FieldMapping, metadata *P
 		merged.Values = optionAliases(options)
 	}
 
-	if merged.Values == nil && len(previous.Values) > 0 {
-		merged.Values = map[string]string{}
+	if len(previous.Values) == 0 {
+		return merged
 	}
+	generatedValues := merged.Values
+	merged.Values = map[string]string{}
 	for alias, value := range previous.Values {
 		if i := slices.IndexFunc(options, func(o OptionMetadata) bool { return strings.EqualFold(o.Name, value) }); i >= 0 {
 			merged.Values[alias] = options[i].Name
-		} else if replacement, taken := merged.Values[alias]; !taken || len(options) == 0 {
-			merged.Values[alias] = value
-		} else {
+		} else if replacement, taken := lookupAlias(generatedValues, alias); taken && len(options) > 0 {
 			fmt.Fprintf(warn, "Warning: %s alias %q named %q, which is not an option of %s; it now maps to %q\n",
 				key, alias, value, merged.Field, replacement)
+		} else {
+			merged.Values[alias] = value
+		}
+	}
+	for alias, value := range generatedValues {
+		if _, replaced := lookupAlias(merged.Values, alias); !replaced {
+			merged.Values[alias] = value
 		}
 	}
 	return merged
+}
+
+// lookupAlias returns the value of the alias in values named name, ignoring
+// case.
+func lookupAlias(values map[string]string, name string) (string, bool) {
+	for alias, value := range values {
+		if strings.EqualFold(alias, name) {
+			return value, true
+		}
+	}
+	return "", false
 }
 
 // optionAliases maps each option's CLI alias to its name, nil for no options.
