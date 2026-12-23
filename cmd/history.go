@@ -566,8 +566,18 @@ func outputHistoryJSON(commits []CommitInfo) error {
 	return encoder.Encode(commits)
 }
 
-// escapeMarkdown escapes markdown special characters for use in table cells.
+// mdReplacer backslash-escapes markdown special characters and writes < and >
+// as entities so that raw HTML stays text. A line break, which a path argument
+// can hold, becomes a space. It makes one pass over the input, so the
+// backslashes and entities it adds are not escaped again, while a backslash
+// already in the input cannot cancel the escape added after it.
 var mdReplacer = strings.NewReplacer(
+	"\r\n", " ",
+	"\r", " ",
+	"\n", " ",
+	`\`, `\\`,
+	`<`, `&lt;`,
+	`>`, `&gt;`,
 	`|`, `\|`,
 	`[`, `\[`,
 	`]`, `\]`,
@@ -576,8 +586,14 @@ var mdReplacer = strings.NewReplacer(
 	"`", "\\`",
 )
 
+// entityReference matches input that markdown would decode as an entity.
+var entityReference = regexp.MustCompile(`&(#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);`)
+
+// escapeMarkdown escapes text from commits and arguments for the markdown report.
+// Only an & that starts an entity is rewritten, so that the entity is shown as
+// typed; any other & stays, so that a bare URL's query string is not altered.
 func escapeMarkdown(s string) string {
-	return mdReplacer.Replace(s)
+	return mdReplacer.Replace(entityReference.ReplaceAllString(s, "&amp;${1};"))
 }
 
 // reservedFilenameRun matches a run of path separators, dots and the characters
@@ -619,7 +635,7 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 
 	// Generate markdown content
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("# History: %s\n\n", targetPath))
+	fmt.Fprintf(&b, "# History: %s\n\n", escapeMarkdown(targetPath))
 	b.WriteString(fmt.Sprintf("Generated: %s\n\n", time.Now().Format("2006-01-02 15:04:05")))
 	b.WriteString("---\n\n")
 
