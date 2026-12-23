@@ -1,7 +1,7 @@
 ---
-version: "v0.130.0"
+version: "v0.132.0"
 description: Discover and catalog screen elements from source code, using the IDPF framework.
-argument-hint: "[#NN] [--help]"
+argument-hint: "[#NN] [--from-screenshot <path> | --from-screenshots <dir>] [--help]"
 copyright: "Rubrical Works (c) 2026"
 ---
 
@@ -16,11 +16,11 @@ Catalogs UI screen elements from source into per-screen specs. Fully interactive
 | `#NN` | No | Enhancement, bug, or proposal issue: context plus spec-reference writeback. |
 | `--from-screenshot <path>` | No | AC11 — extract one spec from a screenshot. Validated by `validateScreenshotFile` (`.claude/scripts/shared/lib/screenshot-input.js`; NFR-3 mime allowlist png/jpeg/webp). |
 | `--from-screenshots <dir>` | No | AC12 — bulk-extract; each file validated by `validateScreenshotFile`, non-images skipped with warning. |
-| `--showcase` | No | Living Style Guide showcase (#2429, Story 1.3): catalog entries as UI Components and Iconography. Mutually exclusive with `--apply-decisions`. |
-| `--apply-decisions` | No | Apply pending `Design-System/showcase/decisions.json` decisions without the server (#2429, Story 1.4); implicit resume otherwise — `applyCatalogScreens` (`.claude/scripts/shared/showcase-resume.js`) logs rows to `Mockups/.showcase-applied.jsonl`. |
 | `--help` | No | Open this command's docs page. Takes precedence over every other argument and performs no action. |
 
 **`--help` takes precedence over every other argument and performs no action:** run `node .claude/scripts/shared/command-help.js catalog-screens`, report its output, and STOP.
+
+**Removed flags (#4253):** `--showcase` and `--apply-decisions` were removed with the Living Style Guide showcase; this command starts no server. When one is passed, never drop it and carry on: report `{flag} was removed. Open this project in Praxis Hub Manager to view Mockups/.` for each one, then STOP: create no task list and run no step.
 Former arguments (screen names, `--scope`, `--update`) are now part of the interactive flow.
 ## Execution Instructions
 **REQUIRED:** Before executing:
@@ -240,5 +240,6 @@ The prune is **part of** this step, and this step is **numbered**, so an unprune
 | `Mockups/{Name}/Specs/` missing | Create directory automatically |
 | File collision on write | Ask user: overwrite, alternative name, or skip |
 | Schema file missing | "Shared schema not found at .claude/metadata/screen-spec-schema.json" → STOP |
+| A flag listed under **Removed flags** is passed | "{flag} was removed. Open this project in Praxis Hub Manager to view Mockups/." → STOP. Never discarded silently. |
 
 **End of /catalog-screens Command**

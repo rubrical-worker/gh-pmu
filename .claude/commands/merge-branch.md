@@ -1,5 +1,5 @@
 ---
-version: "v0.130.0"
+version: "v0.132.0"
 description: Merge a branch to main through the IDPF framework's gated checks.
 argument-hint: "[--skip-gates] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -53,11 +53,13 @@ Always run (cannot disable):
 git status --porcelain
 ```
 **FAIL if output non-empty.**
-#### Gate 1.2: Tests Pass
+#### Gate 1.2: Tests Pass (#4461)
+Runs the declared verification set, never a named runner: `resolveSuites()` (`.claude/scripts/shared/lib/test-runner.js`) once, then `sweepInvocations()` with `sweepScope: 'all'`, no `selections` — each run is its suite's `full` command, after any declared `prepare`. As `/work` Step 4f and `/qa --full-test`:
 ```bash
-npm test 2>/dev/null || echo "No test script configured"
+node -e "const t=require('./.claude/scripts/shared/lib/test-runner.js');const r=t.resolveSuites(process.cwd());console.log(JSON.stringify({source:r.source,...t.sweepInvocations({suites:r.suites,sweepScope:'all',source:r.source,error:r.error})}))"
 ```
-**FAIL if tests fail.** Skip if no script.
+Run every phase of every run in order from its `cwd`, continuing past a failure so no pass masks one. Report each command on its own line with its `classifyRunResult()` verdict verbatim, never re-derived. `manualOnly` (`execution: "manual-only"`) and `skipped` (`sweep: false`) suites are named **not run** — declared, not evidence, never a pass.
+**FAIL if any command's verdict is not a pass**; a non-zero exit is a failure, never a skip. `source: "none"` (nothing is declared) and `source: "unreadable"` (config error) are each a gap, never green, named in the gate summary.
 
 <!-- USER-EXTENSION-START: gates -->
 #### Gate 1.3: E2E Tests Pass

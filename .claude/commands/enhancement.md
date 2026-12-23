@@ -1,5 +1,5 @@
 ---
-version: "v0.130.0"
+version: "v0.132.0"
 description: Create an enhancement issue from the IDPF framework's standard template.
 argument-hint: "<title> [--prior-art] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -123,7 +123,7 @@ Write one entry to `$ENHANCEMENT_ENTRY_FILE`:
 The script renders the standard enhancement template — Description, Motivation, Proposed Solution, Scope, Acceptance Criteria — filling omitted fields with "To be documented". Populate from the user's description; omit a field only without enough input.
 **Sweep ran (Step 2b):** set `fields.priorArt` to the `**Prior Art:**` line built from `bodyFormat` strings; the script places it after `**Description:**`. No sweep → omit it, so absence still reads as "no sweep ran".
 `{priority}` is the enhancement default: the rubric's `settings.enhancementDefault` (`.claude/metadata/priority-rubric.json`), printed as `enhancementDefault` by `node .claude/scripts/shared/lib/priority-scale.js` after checking it is on the board's priority scale. The script refuses an entry without one rather than defaulting: priority is decided by the caller, never in the script.
-`gatesApplied` names only gates Step 2a actually applied — leave out any it did not reach, so `gatesNotApplied` reports it instead of hiding it.
+`gatesApplied` names the gates Step 2a applied; the script requires both `verificationGate` and `phaseFeasibility`, else it refuses the entry (`ok: false`) and files nothing. A gate that ran and changed nothing was applied. Apply an unreached gate now, then declare it — never declare one not applied. To file without, add `--gates-skipped "<reason>"` to the script command below (`--render-to` too); the result records the reason. Results also carry `gateHints`, a heuristic trigger-phrase scan of each acceptance criterion that judges nothing: re-read a criterion it names.
 Create:
 ```bash
 node .claude/scripts/shared/file-issue.js --input $ENHANCEMENT_ENTRY_FILE

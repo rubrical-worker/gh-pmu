@@ -1,5 +1,5 @@
 ---
-version: "v0.130.0"
+version: "v0.132.0"
 description: Manage GitHub Actions CI workflows interactively, using the IDPF framework.
 argument-hint: "[--list|--validate|--add <feature> [--file <workflow>] [--paths <p1,p2>]|--recommend|--watch [--sha <commit>]] (no args shows status) [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -33,7 +33,7 @@ Display summary of existing workflows: name, trigger events, OS targets, languag
 node .claude/scripts/shared/ci-status.js
 ```
 ### `/ci --list` — List Available CI Features
-Lists all CI features (21 in `ci-features.json`) grouped by tier (v1 High Value, v2 Medium Value) with enabled/disabled status and one-line descriptions. Shows summary count.
+Lists all CI features (21 in `ci-features.json`) grouped by tier (v1 High Value, v2 Medium Value) with enabled/disabled status and one-line descriptions. Shows summary count, then the `test-scaffold` skill pointer (#4419) from `lib/test-scaffold-pointer.js` when a testing domain it covers is active and the skill is installed; otherwise nothing.
 ```bash
 node .claude/scripts/shared/ci-list.js
 ```
@@ -60,7 +60,7 @@ node .claude/scripts/shared/ci-validate.js
 4. Confirm target file with user before modifying
 5. Add feature configuration via `ci-modify.js` (YAML-safe)
 6. Back up the workflow to `.github/workflows/.backup/` before writing; once the written file parses, delete the backup (and the emptied `.backup/`) so nothing is left for a later `git add`. A failed write keeps the backup and the result names its path (`backupPath`) (#3793)
-7. Report changes and target file
+7. Report changes and target file; a successful add ends with the same `test-scaffold` pointer, a refused add carries none
 
 **Trigger features:**
 - `paths-ignore`: patterns from the repo layout — doc dirs and IDPF artifact dirs present (`Proposal/`, `Construction/`, `Project/`, `Mockups/`) plus root `'*.md'`; warns on any pattern (generated or existing) matching `.claude/commands/*.md` or other runtime markdown. Added only to existing `push`/`pull_request` events with no path filter — never adds a trigger. Nothing to ignore or no such event → refused, nothing written.
@@ -89,7 +89,7 @@ node .claude/scripts/shared/ci-add.js <feature> [--file <workflow>] [--paths <p1
    - **Every recommendation and advisory from this analysis states the CI signal it removes or defers** — its `tradeoff`, printed as `Gives up:` in report, menu and apply confirmation
 4. Present numbered selectable menu via `ci-recommend-ui.js`
 5. Apply selected recommendations via `ci-apply.js`
-6. Report summary
+6. Report summary; a run that applied anything ends with the same `test-scaffold` pointer, once
 
 <!-- USER-EXTENSION-START: post-recommend -->
 <!-- USER-EXTENSION-END: post-recommend -->

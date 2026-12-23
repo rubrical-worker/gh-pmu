@@ -1,5 +1,5 @@
 ---
-version: "v0.130.0"
+version: "v0.132.0"
 description: Review a test plan against its PRD, using the IDPF framework.
 argument-hint: "#issue [--mode ...] [--force] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -134,7 +134,7 @@ Two parts in order; the prune is **part of** this step, not a trailing step a re
 | Preamble `ok: false` | `errors[0].message` → STOP |
 | Test plan missing | Path error → STOP |
 | PRD missing | Path error → STOP |
-| Issue closed | Ask user (from preamble) |
+| Issue closed | Preamble returns `CLOSED` with no context to review → report its message and the reopen steps (reopen it, move it to Ready, then run `/review-test-plan` again) → STOP |
 | Write fails | Report error → STOP |
 ---
 **End of /review-test-plan Command**

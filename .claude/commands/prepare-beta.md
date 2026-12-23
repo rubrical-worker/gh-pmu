@@ -1,5 +1,5 @@
 ---
-version: "v0.130.0"
+version: "v0.132.0"
 description: Tag a beta from a feature branch without merging to main, using the IDPF framework.
 argument-hint: "[--skip-coverage] [--skip-review] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -24,7 +24,7 @@ Tag a beta from a feature branch without merging to main.
 ## Execution Instructions
 **REQUIRED:** `TaskCreate` one task per numbered phase/step and one per non-empty `USER-EXTENSION` block; skip commented-out extensions. Mark `in_progress` -> `completed`. **Post-Compaction:** re-read spec, `TaskList`, resume from first incomplete task.
 ---
-**Prompt shape (#3233).** Every **ASK USER** below follows `{frameworkPath}/Reference/AskUserQuestion-Shape.md`: context first as markdown (results as a table), never an options table: Claude Code lists each option's number, label and `description` itself (#4359); a one-sentence question; unprefixed labels (a prefixed label renders doubled, `1. 1.Proceed`); a one-line `description` per option saying what it does; what the user must see while choosing goes in the `question` text as plain lines, never a markdown table, above the question sentence, and no option carries `preview` (2.1.339 refuses it, #4353); `ask-question-shape-hook.js` acts only on the tool's hard limits (blocks more than 4 options, trims a header over 12 chars); the rest is convention.
+**Prompt shape (#3233).** Every **ASK USER** below follows `{frameworkPath}/Reference/AskUserQuestion-Shape.md`: context first as markdown (results as a table), never an options table: Claude Code lists each option's number, label and `description` itself (#4359); a one-sentence question; unprefixed labels (a prefixed label renders doubled, `1. 1.Proceed`); a one-line `description` per option saying what it does; what the user must see while choosing goes in the `question` text as plain lines, never a markdown table, above the question sentence, and no option carries `preview` (2.1.339 refuses it, #4353); `ask-question-shape-hook.js` acts on the tool's hard limits (blocks more than 4 options, trims a header over 12 chars) and refuses an option `preview` or a multi-line option `description` (#4498); the rest is convention.
 
 ## Pre-Checks
 ### Verify NOT on Main
@@ -226,6 +226,7 @@ grep -lE '^[[:space:]]*tags:' .github/workflows/*.yml .github/workflows/*.yaml 2
 node .claude/scripts/shared/wait-for-ci.js --branch $VERSION --timeout 900
 ```
 **If the run fails or times out, STOP and report** its URL and conclusion.
+**On exit 6 (`job_stuck`), STOP and report the named job:** `data.job.name`, `data.condition` (`not_started` or `stalled`), `data.waitedMs`. The job stuck again after the script's one cancel and re-run, or the retry itself failed — then `data.retry.error` names the failed step and the run may be left cancelled, not re-run. Check the runner before re-running this step (#4289).
 **Scope to the TAG, not the checked-out branch (#2889, #2653):** a tag-triggered run carries the tag name as `headBranch`; the checked-out branch would match the Step 4.1 branch-push run instead. **`--branch` is not optional (#2464):** bare, the newest run repo-wide supplies the verdict — and this is the only CI check on the beta path. `--timeout 900` states the 15-minute budget explicitly (#2257) — `wait-for-ci.js`'s `MAX_CAP`, so the whole request is enforced; a larger one is clamped and reported (#3022).
 ### Step 4.4: Update Release Notes
 ```bash

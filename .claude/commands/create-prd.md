@@ -1,5 +1,5 @@
 ---
-version: "v0.130.0"
+version: "v0.132.0"
 description: Transform a proposal into an Agile PRD using the IDPF framework.
 argument-hint: "<issue-number> | --extract [<directory>] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -158,7 +158,7 @@ Re-read `.claude/metadata/ac-feasibility-prompts.json`. For each AC produced in 
 
 **"Document updated" AC (#3646).** When each story's scope changes the project's architecture, constraints, test strategy or a key decision, **ASK USER** whether to add an AC naming the living document it updates — `Project/Architecture.md`, `Project/Constraints.md`, `Project/Test-Strategy.md` or a `Construction/Design-Decisions/` entry (e.g. `- [ ] Project/Architecture.md updated to describe <the change>`). An AC may name `CHARTER.md` only when the work introduces a new kind of entity or adopts a new technology: a new Key Entities or Tech Stack row, with no count and no version. Never an AC updating a count or a version in `CHARTER.md` — counts are derived, versions live in manifests; `/review-issue` flags one (`charter-ac-stored-value`). Declined → nothing added.
 ### Phase 4.7: Story Dependencies (#3785)
-Every story gets a `**Depends on:**` line (prd-template field) — `Story X.Y, Story X.Z` or `none`. `/create-backlog` copies it into each story issue and `/work --nonstop`/`--concurrent` order members from it, so an omitted edge starts a story before what it uses exists.
+Every story gets a `**Depends on:**` line (prd-template field) — `Story X.Y, Story X.Z` or `none`. `/create-backlog` copies it into each story issue and `/work` orders members from it, so an omitted edge starts a story before what it uses exists.
 **The inference rule lives in one place — `.claude/scripts/shared/lib/story-dependency-inference.js` (`RULE`) — never restated here.** Run it on the final stories (after Phase 4.6): write the draft `### Story X.Y` blocks to `.tmp-prd-stories-{random}.md` (suffix shelled out once, `05-windows-shell.md` § Naming the temp file), then:
 ```bash
 node .claude/scripts/shared/lib/story-dependency-inference.js --prd $STORIES_FILE
@@ -204,6 +204,31 @@ Skill present → both. Missing → ASCII only: print `mermaid-uml skill is not 
 | Component | OFF | System architecture |
 | State | OFF | State machines |
 **Mermaid style:** read `.claude/skills/mermaid-uml/SKILL.md` (verified in 5.5a) and follow its `resources/*.md` relative to the skill directory. **Do NOT invoke it with the Skill tool** — read the file, so Phase 6 still runs. If missing since 5.5a, report `mermaid-uml skill not installed. Install via Praxis Hub Manager.` and fall back to ASCII. **MUST** write each diagram as the skill's `.md` (holds the ```mermaid block; renders on GitHub) + `.html` (browser viewer) pair at `PRD/{PRD-Name}/Diagrams/{Epic-Name}/{type}-{description}.md` / `.html`; link the `.md` from the PRD's Diagrams table; commit both.
+**Pair check (MUST):** verify the pair, never assume it — run from the project root. Each `Diagrams/` `.md` lacking its `.html` gets the viewer from the skill's `resources/viewer-template.html` (source escaped per the skill) and a `viewer written: <path>` line; a `.md` with no ```mermaid block prints `no mermaid block: <path>` and exits non-zero — fix it, re-run. Relay every line.
+```bash
+node - "PRD/{PRD-Name}/Diagrams" <<'EOF'
+const fs = require('fs');
+const path = require('path');
+const root = process.argv[2];
+const template = fs.readFileSync('.claude/skills/mermaid-uml/resources/viewer-template.html', 'utf8');
+const fence = /\x60{3}mermaid\r?\n([\s\S]*?)\r?\n\x60{3}/;
+const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => {
+  const f = path.join(d, e.name);
+  return e.isDirectory() ? walk(f) : e.name.endsWith('.md') ? [f] : [];
+});
+let failed = 0;
+for (const md of fs.existsSync(root) ? walk(root) : []) {
+  const html = md.slice(0, -3) + '.html';
+  if (fs.existsSync(html)) continue;
+  const m = fs.readFileSync(md, 'utf8').match(fence);
+  if (!m) { console.error('no mermaid block: ' + md); failed = 1; continue; }
+  const source = m[1].replace(/<(?=[\/\\]|!--)/g, '<\\');
+  fs.writeFileSync(html, template.replace('{{MERMAID_SOURCE}}', () => source));
+  console.log('viewer written: ' + html);
+}
+process.exit(failed);
+EOF
+```
 **ASCII style:** generate UML **inline** in PRD markdown with box-drawing characters. Rules: wrap in ` ```text ... ``` ` for monospace; no plain-ASCII substitutes (`+`, `-`, `|`); proper monospace alignment (one col per char); place under `### Diagrams` per epic. No `Diagrams/` directory — all inline.
 **ASCII templates:**
 | Type | Key Elements |
@@ -225,7 +250,7 @@ Skill present → both. Missing → ASCII only: print `mermaid-uml skill is not 
 <!-- USER-EXTENSION-END: pre-generation -->
 
 ### Phase 6: Generate PRD
-Structure: `PRD/{PRD-Name}/PRD-{PRD-Name}.md` with a `Diagrams/{Epic-Name}/{type}-{description}.md` + `.html` pair under it (Mermaid; the PRD links the `.md`). ASCII style: diagrams inline, no `Diagrams/`. Flat legacy PRDs (`PRD/PRD-{name}.md`) grandfathered.
+Structure: `PRD/{PRD-Name}/PRD-{PRD-Name}.md` with a `Diagrams/{Epic-Name}/{type}-{description}.md` + `.html` pair under it (Mermaid; the PRD links the `.md`; the `PRD/{name}/` commit includes each `.html` the pair check wrote). ASCII style: diagrams inline, no `Diagrams/`. Flat legacy PRDs (`PRD/PRD-{name}.md`) grandfathered.
 Create PRD at `PRD/{name}/PRD-{name}.md`. Load template `{frameworkPath}/Templates/artifacts/prd-template.md` and populate. **Graceful degradation:** template missing — warn `"PRD template file missing, using inline fallback."`, use sections: Overview, Epics, User Stories, Diagrams, Technical Notes, Non-Functional Requirements, Out of Scope, Dependencies, Open Questions.
 
 <!-- USER-EXTENSION-START: post-generation -->
@@ -351,7 +376,7 @@ node .claude/scripts/shared/commit-artifacts.js --issue $issue_num --paths "PRD/
 | No changes to commit | Status `noop`; skip, continue — non-blocking |
 | Unrelated staged changes | Helper commits named paths only — they stay out, still staged |
 | Proposal already in `Implemented/` | `Proposal/{Name}.md` reported in `missing`; commit covers `PRD/{name}/` |
-| Diagrams (Mermaid) | `PRD/{name}/Diagrams/` (`.md` + `.html` pair) — covered by `PRD/{name}/` |
+| Diagrams (Mermaid) | `PRD/{name}/Diagrams/` (`.md` + `.html` pair, including each `.html` the 5.5b pair check wrote) — covered by `PRD/{name}/` |
 | Status `failed` (hook rejection) or `refused` (closing keyword in the message) | Report its `error`; on disk, uncommitted — never roll back |
 **Message discipline:** helper writes `Refs #$issue_num — …`, refuses `Fixes`/`Closes`/`Resolves` (`.claude/rules/02-github-workflow.md`) — Step 2 already closed the proposal.
 

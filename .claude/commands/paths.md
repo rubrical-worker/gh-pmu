@@ -1,7 +1,7 @@
 ---
-version: "v0.130.0"
+version: "v0.132.0"
 description: Analyze paths collaboratively for proposals and enhancements, using the IDPF framework.
-argument-hint: "#issue [--help]"
+argument-hint: "#issue [--quick] [--dry-run] [--auto] [--categories IDs] [--from-code [path]] [--help]"
 copyright: "Rubrical Works (c) 2026"
 ---
 <!-- EXTENSIBLE -->
@@ -60,6 +60,7 @@ Validate path, scan `.ts/.tsx/.js/.jsx`, warn if >50 files. Invoke skill with `p
 Search `## Path Analysis`. Use `context.partial`.
 **Partial marker:** Load completed categories, resume at `context.resumeFrom`.
 **Full found:** Load as starting point for re-run.
+An italic description line under a `###` heading (`--auto`, Step 6) is not a path: load only numbered items.
 **Not found:** Empty path sets.
 ### Step 4: Turn-Based Discovery (or Dry-Run, or Automatic)
 **`--auto`:** Generate candidates for every category in `context.config.categories` (preamble already applied `--quick`/`--categories`) in one pass — no per-category `AskUserQuestion`, no 4c/4d prompt, no breadcrumbs. Generate every path the content supports, not a 2–3 slate; score each (4f); then Step 5 confirms the whole list once.
@@ -115,6 +116,7 @@ Path Analysis Summary ({total} paths):
 **No proposal file:** `gh issue comment`.
 **Format:** `## Path Analysis` with `###` per category, numbered items, dated footer.
 **`--auto`:** each item ends with its scores in the shape `.claude/metadata/paths-config.json` `scoring` `format` documents, one slot per dimension, e.g. `1. <path> — F:4 C:2 V:5` (or `F:unscored` where 4f could not justify one). Footer adds `(Automatic pass)`.
+**`--auto` descriptions:** beneath each `###` category heading, before its numbered paths, write that category's `description` from `context.config.categories` as one italic line `*{category.description}*` (the Step 4a breadcrumb text; never restated here) — both destinations. A re-run replaces the whole section, so each description is written once, never a second line under a heading that has one.
 **`--quick`:** Footer note `(Quick pass — 3/{total} categories)`.
 **File write fails:** `"Failed to update proposal file: {error}"` → **STOP**
 **After a successful write:** Step 6b records application on the issue — the proposal file is not the only record.
@@ -125,7 +127,7 @@ const { generateACsFromPaths } = require('.claude/scripts/shared/lib/paths-ac-ge
 const result = generateACsFromPaths(pathsByCategory, issueType, existingACs);
 ```
 `pathsByCategory` from Step 5; `issueType` from preamble; `existingACs` are current `- [ ]` lines from issue body.
-**`--auto`:** strip each path's score suffix with the `.claude/metadata/paths-config.json` `scoring` `pattern` before passing paths to `generateACsFromPaths` — scores rank paths for the reviewer, are not AC text, and would skew the duplicate match.
+**`--auto`:** strip each path's score suffix with the `.claude/metadata/paths-config.json` `scoring` `pattern` before passing paths to `generateACsFromPaths` — scores rank paths for the reviewer, are not AC text, and would skew the duplicate match. The description line is not a path: build `pathsByCategory` from numbered paths only.
 
 **`result.skipped`:** Continue silently (non-enhancement).
 
@@ -148,6 +150,7 @@ const { composePathMarker, applyPathMarker } = require('.claude/scripts/shared/l
 const marker = composePathMarker({ pathCount, destination, run, automatic });
 const updated = applyPathMarker(body, marker);
 ```
+`pathCount` counts numbered paths only, never the `--auto` description line.
 **Marker format** (composed by `composePathMarker`):
 ```
 **Path Analysis:** {N} paths — {destination} ({YYYY-MM-DD})

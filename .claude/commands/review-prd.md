@@ -1,5 +1,5 @@
 ---
-version: "v0.130.0"
+version: "v0.132.0"
 description: Review a PRD with tracked history, using the IDPF framework.
 argument-hint: "#issue [--with ...] [--mode ...] [--force] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -129,7 +129,7 @@ Two parts in order; the prune is **part of** this step, not a trailing step a re
 | Preamble `ok: false` | `errors[0].message` → STOP |
 | PRD not found | Path error → STOP |
 | Test plan missing | Warn, continue |
-| Issue closed | Ask user (from preamble context) |
+| Issue closed | Preamble returns `CLOSED` with no context to review → report its message and the reopen steps (reopen it, move it to Ready, then run `/review-prd` again) → STOP |
 | Write fails | Report error → STOP |
 ---
 **End of /review-prd Command**

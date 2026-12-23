@@ -1,5 +1,5 @@
 ---
-version: "v0.130.0"
+version: "v0.132.0"
 description: Prepare a release by opening a PR, merging to main, and tagging, using the IDPF framework.
 argument-hint: "[version] [--skip-coverage] [--skip-review] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -26,7 +26,7 @@ Validate, create PR to main, merge, and tag for deployment.
 3. **Track Progress:** Mark tasks `in_progress` → `completed`
 4. **Post-Compaction:** Re-read spec and call `TaskList` to resume from first incomplete task
 **Task Rules:** One task per numbered phase/step; one per active extension; skip commented-out extensions.
-**Prompt shape (#3233).** Every **ASK USER** below follows `{frameworkPath}/Reference/AskUserQuestion-Shape.md`: context printed first as markdown (a results table where there are results), never an options table: Claude Code lists each option's number, label and `description` itself (#4359); a one-sentence question; unprefixed option labels (a prefixed label renders doubled, `1. 1.Proceed`); a one-line `description` per option stating what that choice does. What the user must see while choosing goes in the `question` text as plain lines, never a markdown table, above the question sentence; no option carries `preview` (2.1.339 refuses it, #4353). Each prompt names its context, question, options and descriptions; `.claude/hooks/ask-question-shape-hook.js` acts only on the tool's hard limits (blocks more than 4 options, trims a header over 12 characters); the rest of the shape is convention.
+**Prompt shape (#3233).** Every **ASK USER** below follows `{frameworkPath}/Reference/AskUserQuestion-Shape.md`: context printed first as markdown (a results table where there are results), never an options table: Claude Code lists each option's number, label and `description` itself (#4359); a one-sentence question; unprefixed option labels (a prefixed label renders doubled, `1. 1.Proceed`); a one-line `description` per option stating what that choice does. What the user must see while choosing goes in the `question` text as plain lines, never a markdown table, above the question sentence; no option carries `preview` (2.1.339 refuses it, #4353). Each prompt names its context, question, options and descriptions; `.claude/hooks/ask-question-shape-hook.js` acts on the tool's hard limits (blocks more than 4 options, trims a header over 12 characters) and refuses an option `preview` or a multi-line option `description` (#4498); the rest of the shape is convention.
 
 ## Pre-Checks
 ### Check for Uncommitted Changes
@@ -467,7 +467,7 @@ It prints `{ path, reason, runId, runs, workflows }` and waits nothing:
 gh workflow run "$WF" --ref main
 node .claude/scripts/shared/wait-for-ci.js --sha "$MERGE_SHA" --workflow "$WF" --timeout 900
 ```
-  **Exit 3 on a dispatched wait STOPs before tagging** — the run was started and never appeared on `MERGE_SHA` (`main` moved again, or the dispatch failed), so the commit to be tagged is untested. `--workflow` keeps a push run that finishes first from standing in for it. Exit 1, 2 or 5 is handled as below.
+  **Exit 3 on a dispatched wait STOPs before tagging** — the run was started and never appeared on `MERGE_SHA` (`main` moved again, or the dispatch failed), so the commit to be tagged is untested. `--workflow` keeps a push run that finishes first from standing in for it. Exit 1, 2, 5 or 6 is handled as below.
   - Then wait on the push-triggered runs for the commit:
 ```bash
 node .claude/scripts/shared/wait-for-ci.js --sha "$MERGE_SHA" --timeout 900
@@ -475,6 +475,7 @@ node .claude/scripts/shared/wait-for-ci.js --sha "$MERGE_SHA" --timeout 900
 **If `MERGE_SHA` differs from `PR_MERGE_SHA`, report both SHAs before waiting** — `main` moved after the merge, and the decision returns `wait`. Wait on `MERGE_SHA` regardless: it is what Step 4.6 tags.
 **Why the wait can be skipped (#3444).** The decision skips only on evidence: `MERGE_SHA` is the PR's merge commit, its tree equals the PR head's, and every workflow the merged tree runs on push to the default branch also runs on `pull_request` and passed on the PR head with no skipped job — as did every workflow that runs only on a pull_request into the default branch (#3676). Workflows pair with runs by workflow id, never by name. Missing evidence — a push-only workflow, a skipped PR job, a missing or unsuccessful PR run, a failed `gh`/`git` lookup — returns `wait` with that reason; it never skips on missing evidence. Step 4.7's tag-scoped wait is unaffected.
 **On exit 1, 2 or 5 (failed, timed out, or still running at the cap), STOP before tagging.** Report the payload's `runId` and `conclusion` (or `status`) and the run's URL (`gh run view <runId> --json url --jq .url`). Do not continue to Step 4.6: the tag push is irreversible and starts any distribution deploy.
+**On exit 6 (`job_stuck`), STOP and report the named job:** `data.job.name`, `data.condition` (`not_started` or `stalled`), `data.waitedMs`. The job stuck again after the script's one cancel and re-run, or the retry itself failed — then `data.retry.error` names the failed step and the run may be left cancelled, not re-run. Check the runner before re-running this step (#4289).
 **On exit 3 (`no_runs` / `no_executing_runs`) from the push-run wait: report "No CI run on merge commit $MERGE_SHA — continuing without a post-merge gate." and continue.** Since #3676 exit 3 here never hides a workflow that gated the PR: with the plan known, each was dispatched above, or the step stopped, so exit 3 means no workflow covers `main` at all.
 **Why exit 3 continues here when Step 4.7 STOPs (#3255, #2952).** Step 4.7 first establishes that a tag-triggered workflow exists; this step does not, and for a project running CI on pull requests only no run on the merge commit is the honest outcome. `wait-for-ci.js` waits out a 90-second registration window before `no_runs`.
 **Scoped to the SHA, never the branch.** `--branch main` would let any other `main` run supply the verdict; `--sha` gates exactly the tagged commit.
@@ -522,6 +523,7 @@ grep -lE '^[[:space:]]*tags:' .github/workflows/*.yml .github/workflows/*.yaml 2
 node .claude/scripts/shared/wait-for-ci.js --branch $VERSION --timeout 900
 ```
 **If the run fails or times out, STOP and report** its URL and conclusion. Do not continue to Step 4.8 — the tag is already pushed, so this is the last point at which a broken publish can be caught before the release is announced.
+**On exit 6 (`job_stuck`), STOP and report the named job:** `data.job.name`, `data.condition` (`not_started` or `stalled`), `data.waitedMs`. The job stuck again after the script's one cancel and re-run, or the retry itself failed — then `data.retry.error` names the failed step and the run may be left cancelled, not re-run. Check the runner before re-running this step (#4289).
 **On exit 3 (`no_runs` / `no_executing_runs`): report "expected run not found" and STOP.** Do not continue. Past the trigger check a tag-triggered workflow is known to exist, so exit 3 means the gate examined nothing, not that there was nothing to gate on. Report the payload's `status`, `waitedMs` and the tag; check `gh run list --branch $VERSION` by hand before re-running this step (#2952).
 **Why STOP here when other callers continue (#2952):** `/work` Step 1a and `/prepare-beta` never establish that a run must exist, so exit 3 there is an honest "nothing to wait for". `wait-for-ci.js` waits out a registration window before `no_runs` (re-polls every 15s for up to 90s), so a surviving `no_runs` is a real absence, not a race.
 **Scope the wait to the TAG, not the checked-out branch (#2653).** After Step 4.4 the checked-out branch is `main`, and a tag-triggered run carries the **tag name** as its `headBranch`; filtering on the checked-out branch let the newest `main` run supply the verdict — **vacuous in exactly the projects that have tag-triggered workflows**. `$VERSION` is the tag, so the existing filter matches with no change to `selectRun()`. (The defective form is described, not quoted: a guard test rejects that literal anywhere in this step.)
