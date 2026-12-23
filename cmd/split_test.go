@@ -328,6 +328,26 @@ Some description here.
 `,
 			expected: []string{"Task with leading space", "Task with tab"},
 		},
+		{
+			name:     "empty checkbox does not take the following checked item",
+			input:    "- [ ] \n- [x] done\n",
+			expected: []string{},
+		},
+		{
+			name:     "empty checkbox does not take the following prose",
+			input:    "- [ ] \nSome ordinary prose.\n",
+			expected: []string{},
+		},
+		{
+			name:     "empty checkbox does not take prose after a blank line with CRLF endings",
+			input:    "- [ ]\r\n\r\nSome ordinary prose.\r\n",
+			expected: []string{},
+		},
+		{
+			name:     "empty checkbox leaves the following unchecked item intact",
+			input:    "- [ ] \n- [ ] Real task\n",
+			expected: []string{"Real task"},
+		},
 	}
 
 	for _, tt := range tests {
