@@ -3488,6 +3488,14 @@ func TestParseBranchTitle(t *testing.T) {
 	}
 }
 
+// #1088: a stray space before the codename must not reach the Branch value.
+func TestExtractBranchVersion_TrimsSurroundingSpace(t *testing.T) {
+	got := extractBranchVersion("Branch: release/v1.0.0  (Phoenix)")
+	if got != "release/v1.0.0" {
+		t.Errorf("extractBranchVersion() = %q, want %q", got, "release/v1.0.0")
+	}
+}
+
 // =============================================================================
 // Benchmark Tests for Branch Current Optimization
 // =============================================================================
