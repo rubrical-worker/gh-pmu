@@ -3250,3 +3250,29 @@ func listedNumbers(t *testing.T, output []byte) []int {
 	}
 	return numbers
 }
+
+// --limit takes any integer, and zero or less means no limit.
+func TestRunListWithDeps_StateAllNonPositiveLimitSearchesOpenAndClosed(t *testing.T) {
+	for _, limit := range []int{0, -1} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			mock := newMockListClient()
+			mock.searchResultsByState = map[string][]api.Issue{
+				"open":   {membershipIssue("issue-1", 1, "Open")},
+				"closed": {membershipIssue("issue-2", 2, "Closed")},
+			}
+
+			cmd := newListCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			opts := &listOptions{state: "all", limit: limit, jsonFields: "number"}
+			if err := runListWithDeps(cmd, opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, []int{1, 2}) {
+				t.Errorf("listed issues = %v, want [1 2]", got)
+			}
+		})
+	}
+}

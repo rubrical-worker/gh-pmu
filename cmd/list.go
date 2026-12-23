@@ -236,7 +236,7 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 
 			// Closed issues follow the open ones, so under a cap they only
 			// need to fill what the open ones left.
-			if fetchLimit == 0 || len(openItems) < fetchLimit {
+			if fetchLimit <= 0 || len(openItems) < fetchLimit {
 				closedWant := max(fetchLimit-len(openItems), 0)
 				closedItems, closedUnknown, err := searchListItems(cmd.ErrOrStderr(), client, project.ID, repoParts[0], repoParts[1], closedFilters, closedWant, "closed issues")
 				if err != nil {
@@ -723,7 +723,7 @@ const searchResultCap = 1000
 
 // searchListItems searches the repository and returns the results that are
 // items on the project, with the numbers of those whose membership is unknown.
-// want is how many items the caller needs (0 for all of them). --limit counts
+// want is how many items the caller needs (0 or less for all of them). --limit counts
 // project members (#1091), so a capped search holding fewer than want of them is
 // repeated with a larger cap until it has enough or has returned every match.
 // A capped search never asks for more than searchResultCap: when that holds
@@ -740,7 +740,7 @@ func searchListItems(w io.Writer, client listClient, projectID, owner, repo stri
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to enrich issues with project fields: %w", err)
 		}
-		if fetch == 0 || len(items) >= want || len(issues) < fetch {
+		if fetch <= 0 || len(items) >= want || len(issues) < fetch {
 			return items, unknown, nil
 		}
 		if fetch >= searchResultCap {
