@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -123,13 +124,19 @@ func runClose(cmd *cobra.Command, args []string, opts *closeOptions) error {
 }
 
 // runCloseWithDeps moves the issue to done when updateStatus is non-nil, then
-// closes it. A failed status move warns and the close goes ahead, but the
-// command returns a partial-success error so the exit code shows the issue was
-// closed without reaching done (#980). A failed close is a plain failure.
+// closes it. A move the transition rules refuse (#1093) stops the command: the
+// issue stays open and nothing is written. Any other failed status move warns
+// and the close goes ahead, but the command returns a partial-success error so
+// the exit code shows the issue was closed without reaching done (#980). A
+// failed close is a plain failure.
 func runCloseWithDeps(cmd *cobra.Command, client closeClient, owner, repo string, issueNum int, normalizedReason, comment string, updateStatus func() error) error {
 	var failures partialFailures
 	if updateStatus != nil {
 		if err := updateStatus(); err != nil {
+			var refusal *ValidationError
+			if errors.As(err, &refusal) {
+				return fmt.Errorf("issue #%d not closed and its status not changed: %w", issueNum, err)
+			}
 			fmt.Fprintf(os.Stderr, "Warning: failed to update status: %v\n", err)
 			failures.add(fmt.Sprintf("move #%d to done", issueNum), err)
 		}
@@ -263,6 +270,20 @@ func updateStatusToDoneWithDeps(issueNum int, repoOverride string, cfg *config.C
 	itemID, err := client.GetProjectItemIDForIssue(project.ID, owner, repo, issueNum)
 	if err != nil {
 		return fmt.Errorf("failed to find issue in project: %w", err)
+	}
+
+	// Moving to done is subject to the same IDPF rules as move (#1093). The
+	// rules for done read only the body, so no field values or branch trackers
+	// are fetched.
+	if cfg.IsIDPF() {
+		issue, err := client.GetIssue(owner, repo, issueNum)
+		if err != nil {
+			return fmt.Errorf("failed to get issue #%d for validation: %w", issueNum, err)
+		}
+		ctx := &issueValidationContext{Number: issueNum, Body: issue.Body}
+		if refusal := validateStatusTransition(cfg, ctx, "done", "", false); refusal != nil {
+			return refusal
+		}
 	}
 
 	// Resolve "done" status value and the configured status field name (falling

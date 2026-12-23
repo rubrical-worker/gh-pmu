@@ -776,3 +776,81 @@ func TestRunCloseWithDeps_UpdateStatusSucceeds(t *testing.T) {
 		t.Errorf("expected the issue to be closed, got %q", mock.closedIssueID)
 	}
 }
+
+// ============================================================================
+// close --update-status done-transition validation (#1093)
+// ============================================================================
+
+func idpfCloseConfig() *config.Config {
+	return &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"test-org/test-repo"},
+		Framework:    "IDPF",
+		Fields: map[string]config.Field{
+			"status": {
+				Field:  "Status",
+				Values: map[string]string{"done": "Done"},
+			},
+		},
+	}
+}
+
+// runCloseUpdateStatus runs close --update-status on issue #42 against mock and
+// returns what was written to stdout by the status move, and the error.
+func runCloseUpdateStatus(t *testing.T, cfg *config.Config, mock *mockCloseClient, comment string) (string, error) {
+	t.Helper()
+	stdout, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer func() { _ = stdout.Close() }()
+
+	cmd := newCloseCommand()
+	cmd.SetOut(new(bytes.Buffer))
+	runErr := runCloseWithDeps(cmd, mock, "test-org", "test-repo", 42, "completed", comment, func() error {
+		return updateStatusToDoneWithDeps(42, "", cfg, mock, stdout)
+	})
+
+	output, err := os.ReadFile(stdout.Name())
+	if err != nil {
+		t.Fatalf("failed to read output: %v", err)
+	}
+	return string(output), runErr
+}
+
+func TestRunCloseWithDeps_UpdateStatusRefusedLeavesIssueUntouched(t *testing.T) {
+	cases := map[string]struct {
+		body        string
+		wantMessage string
+	}{
+		"empty body":         {body: "  \n", wantMessage: "Empty body"},
+		"unchecked criteria": {body: "## AC\n- [x] one\n- [ ] two\n", wantMessage: "1 unchecked checkbox(es)"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockCloseClient()
+			mock.issue.Body = tc.body
+
+			_, err := runCloseUpdateStatus(t, idpfCloseConfig(), mock, "closing comment")
+
+			if err == nil {
+				t.Fatal("expected the close to be refused, got nil error")
+			}
+			if !strings.Contains(err.Error(), tc.wantMessage) {
+				t.Errorf("expected error containing %q, got: %v", tc.wantMessage, err)
+			}
+			if api.IsPartialSuccess(err) {
+				t.Errorf("a refusal must not be a partial success: %v", err)
+			}
+			if len(mock.setFieldCalls) != 0 {
+				t.Errorf("status must not be written, got %+v", mock.setFieldCalls)
+			}
+			if mock.closedIssueID != "" {
+				t.Errorf("issue must stay open, closed %q", mock.closedIssueID)
+			}
+			if mock.commentIssueID != "" {
+				t.Errorf("no comment must be posted, got %q", mock.commentBody)
+			}
+		})
+	}
+}
