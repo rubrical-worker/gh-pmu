@@ -11,6 +11,7 @@
     "electron-cross-build",
     "electron-development",
     "error-handling-patterns",
+    "install-go",
     "mermaid-uml",
     "mutation-testing",
     "tdd-failure-recovery",
