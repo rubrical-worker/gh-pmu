@@ -1037,6 +1037,22 @@ func TestOutputMarkdown_EscapesBackslashAndHTMLInSubjectAuthorAndTargetPath(t *t
 	}
 }
 
+func TestEscapeMarkdown_EntityInInputStaysLiteral(t *testing.T) {
+	got := escapeMarkdown("fix: print &lt; & &amp;")
+	want := "fix: print &amp;lt; &amp; &amp;amp;"
+	if got != want {
+		t.Errorf("escapeMarkdown entity: got %q, want %q", got, want)
+	}
+}
+
+func TestEscapeMarkdown_LineBreaksStayOnOneLine(t *testing.T) {
+	got := escapeMarkdown("src/a\r\n## b\nc\rd")
+	want := "src/a ## b c d"
+	if got != want {
+		t.Errorf("escapeMarkdown line breaks: got %q, want %q", got, want)
+	}
+}
+
 // windowsReservedFilenameChars are the characters Windows forbids in a filename:
 // the printable reserved set plus the control characters 0x01-0x1F.
 const windowsReservedFilenameChars = `<>:"/\|?*` +

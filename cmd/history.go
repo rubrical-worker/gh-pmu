@@ -567,11 +567,17 @@ func outputHistoryJSON(commits []CommitInfo) error {
 }
 
 // mdReplacer backslash-escapes markdown special characters and writes < and >
-// as entities so that raw HTML stays text. It makes one pass over the input, so
-// the backslashes and entities it adds are not escaped again, while a backslash
-// already in the input cannot cancel the escape added after it.
+// as entities so that raw HTML stays text; & is written as an entity too, so an
+// entity in the input is shown as typed. A line break, which a path argument can
+// hold, becomes a space. It makes one pass over the input, so the backslashes
+// and entities it adds are not escaped again, while a backslash already in the
+// input cannot cancel the escape added after it.
 var mdReplacer = strings.NewReplacer(
+	"\r\n", " ",
+	"\r", " ",
+	"\n", " ",
 	`\`, `\\`,
+	`&`, `&amp;`,
 	`<`, `&lt;`,
 	`>`, `&gt;`,
 	`|`, `\|`,
