@@ -427,7 +427,7 @@ func resolveCurrentBranchForList(client listClient, repoFilter string) (string, 
 	if err != nil {
 		return "", err
 	}
-	return trackerBranchValue(tracker.Title), nil
+	return strings.TrimSpace(trackerBranchValue(tracker.Title)), nil
 }
 
 // filterByBranchFieldValue filters items by the branch field value

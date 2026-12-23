@@ -1063,6 +1063,7 @@ func TestRunListWithDeps_BranchCurrentSeveralTrackers_ErrorsWithNames(t *testing
 func TestRunListWithDeps_BranchCurrentFiltersOnTrackerVersion(t *testing.T) {
 	tests := []struct{ title, value string }{
 		{"Branch: release/v1.0.0 (Phoenix)", "release/v1.0.0"},
+		{"Branch: release/v1.0.0  (Phoenix)", "release/v1.0.0"}, // stray space
 		{"Branch: Release: something (Phoenix)", "Release: something"},
 	}
 
