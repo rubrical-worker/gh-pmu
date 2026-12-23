@@ -1799,6 +1799,15 @@ func TestCountUncheckedBoxes_BlockStructure(t *testing.T) {
 		{"code directly after it is not a continuation", "- ```\n  ```\n      - [ ] example", 0},
 		// What leaves a paragraph open.
 		{"a line directly after a quoted line continues it", "> note\n    - [ ] x", 1},
+		{"a blank quoted line ends it", "> note\n>\n    - [ ] example", 0},
+		{"a quoted heading leaves none open", "> ## Note\n    - [ ] example", 0},
+		{"a === underline ends it", "Title\n===\n    - [ ] example", 0},
+		{"a short dash underline ends it", "Title\n--\n    - [ ] example", 0},
+		{"=== under no paragraph is text", "===\n    - [ ] x", 1},
+		{"a lazy === is text, not an underline", "- item\n===\n        - [ ] x", 1},
+		{"an indented === is text, not an underline", "Text\n    ===\n    - [ ] x", 1},
+		{"= signs followed by words are text", "Text\n=== x\n    - [ ] x", 1},
+		{"= signs after words are text", "a =\n    - [ ] x", 1},
 	}
 
 	for _, tt := range tests {

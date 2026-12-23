@@ -280,6 +280,10 @@ var listItemPrefixRegex = regexp.MustCompile(`^(` + listMarker + `)([ \t]+)`)
 // indent is gone.
 var headingOrBreakRegex = regexp.MustCompile(`^(?:#{1,6}(?:\s|$)|(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})\s*$)`)
 
+// setextUnderlineRegex matches the line under a setext heading once its indent
+// is gone.
+var setextUnderlineRegex = regexp.MustCompile(`^(?:=+|-+)\s*$`)
+
 // advanceColumn returns the column reached by writing the spaces and tabs in ws
 // from column. A tab moves to the next multiple of four.
 func advanceColumn(column int, ws string) int {
@@ -371,8 +375,16 @@ func (c *blockContext) interrupt(indent int) {
 // content written after its markers.
 func (c *blockContext) addLine(line string) (isCode bool, itemText string) {
 	indent, rest := splitIndent(line)
-	_, column := c.reach(indent)
+	depth, column := c.reach(indent)
 	isCode = indent >= column+4
+
+	// An underline makes the open paragraph a heading, which ends it. It cannot
+	// be a lazy line, so it has to reach the innermost item.
+	if c.paragraph && !isCode && depth == len(c.items) && setextUnderlineRegex.MatchString(rest) {
+		c.paragraph = false
+		return false, ""
+	}
+
 	isBlock := !isCode && headingOrBreakRegex.MatchString(rest)
 	// A spaced thematic break ("- - -") also looks like a list item.
 	width, content, isItem := parseListItem(indent, rest)
@@ -472,7 +484,10 @@ func stripCodeBlocks(body string) string {
 		// delimiter (#907), and consuming it here would leave its block unclosed.
 		if isBlockquoted(line) {
 			blocks.interrupt(indent)
-			blocks.paragraph = true // a lazy line may continue the quoted paragraph
+			// A lazy line may continue a quoted paragraph, which a blank quoted
+			// line or a quoted heading does not leave open.
+			quoted := strings.TrimSpace(stripBlockquotePrefix(line))
+			blocks.paragraph = quoted != "" && !headingOrBreakRegex.MatchString(quoted)
 			continue
 		}
 
