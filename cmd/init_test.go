@@ -4327,3 +4327,27 @@ func TestWriteConfigWithMetadata_ReinitDropsUnreadableEntries(t *testing.T) {
 		}
 	}
 }
+
+// Keys a field alias carries that init does not model are written back, on an
+// alias init generates and on a custom one, as config.Save keeps them (#1086).
+func TestWriteConfigWithMetadata_ReinitKeepsUnmodeledAliasKeys(t *testing.T) {
+	existing := `{"fields":{
+  "status":{"field":"Status","values":{},"note":{"owner":"ops"}},
+  "area":{"field":"Area","note":"x"}
+}}`
+	got, _ := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x"})
+
+	for alias, want := range map[string]string{"status": `"note":{"owner":"ops"}`, "area": `"note":"x"`} {
+		data, err := json.Marshal(got.Fields[alias])
+		if err != nil {
+			t.Fatalf("marshal %s: %v", alias, err)
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, data); err != nil {
+			t.Fatalf("compact %s: %v", alias, err)
+		}
+		if !strings.Contains(compact.String(), want) {
+			t.Errorf("fields.%s = %s, want %s kept", alias, compact.String(), want)
+		}
+	}
+}

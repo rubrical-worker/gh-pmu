@@ -635,6 +635,20 @@ type FieldMapping struct {
 	Field      string            `yaml:"field" json:"field"`
 	Values     map[string]string `yaml:"values" json:"values"`
 	IssueField string            `yaml:"issue_field,omitempty" json:"issue_field,omitempty"`
+
+	// existing is the entry re-init carried this alias over from, if any.
+	existing json.RawMessage
+}
+
+// MarshalJSON writes the modeled keys followed by any the existing entry
+// carried that FieldMapping does not model, as config.Field does (#1086).
+func (f FieldMapping) MarshalJSON() ([]byte, error) {
+	type alias FieldMapping
+	encoded, err := json.Marshal(alias(f))
+	if err != nil {
+		return nil, err
+	}
+	return config.MergeUnownedKeys(encoded, f.existing, alias(f))
 }
 
 // ProjectMetadata holds cached project information from GitHub API.
@@ -984,6 +998,7 @@ func carryOverConfigEdits(next *ConfigFileWithMetadata, previous []byte, metadat
 		if generated, ok := next.Fields[alias]; ok {
 			mapping = mergeFieldMapping(alias, generated, mapping, metadata, warn)
 		}
+		mapping.existing = old.Fields[alias]
 		next.Fields[alias] = mapping
 		warnUnresolvableAlias(alias, mapping, metadata, warn)
 	}
