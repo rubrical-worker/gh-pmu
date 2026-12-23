@@ -541,19 +541,18 @@ func (p *movePlan) describe(format string, a ...interface{}) {
 }
 
 // currentBranchForMove resolves --branch current to the active branch, read
-// from the branch tracker in the first issue's repository.
+// from the branch tracker in the first issue's repository. It refuses zero or
+// several active trackers, and writes the same value create and list use.
 func currentBranchForMove(client moveClient, first issueInfo) (string, error) {
 	branchIssues, err := client.GetOpenIssuesByLabel(first.Owner, first.Repo, "branch")
 	if err != nil {
 		return "", fmt.Errorf("failed to get branch issues: %w", err)
 	}
-	activeTracker := findActiveBranchForMove(branchIssues)
-	if activeTracker == nil {
-		return "", fmt.Errorf("no active branch found")
+	tracker, err := resolveSingleActiveBranchTracker(branchIssues)
+	if err != nil {
+		return "", err
 	}
-	// Support both "Branch: " and "Release: " prefixes for backwards compatibility
-	releaseValue := strings.TrimPrefix(activeTracker.Title, "Branch: ")
-	return strings.TrimPrefix(releaseValue, "Release: "), nil
+	return trackerBranchValue(tracker.Title), nil
 }
 
 // moveValidation is the outcome of the IDPF checks on a move.
@@ -1212,18 +1211,6 @@ func (c *subIssueCollector) processParentSubIssues(parent parentInfo, subIssues 
 	}
 
 	return infos, nextLevel
-}
-
-// findActiveBranchForMove finds the active branch tracker from a list of issues
-// Returns the first open branch issue found (there should only be one active at a time)
-// Supports both "Branch: " (new) and "Release: " (legacy) prefixes for backwards compatibility
-func findActiveBranchForMove(issues []api.Issue) *api.Issue {
-	for i := range issues {
-		if strings.HasPrefix(issues[i].Title, "Branch: ") || strings.HasPrefix(issues[i].Title, "Release: ") {
-			return &issues[i]
-		}
-	}
-	return nil
 }
 
 // printGateWaivers writes the unchecked lines accepted via configured gate
