@@ -735,6 +735,11 @@ func (c *Config) AddFieldMetadata(field FieldMetadata) {
 	// Check if field already exists, update if so
 	for i, f := range c.Metadata.Fields {
 		if f.Name == field.Name {
+			// A caller builds field fresh, without the keys the cached entry
+			// carried that FieldMetadata does not model, so keep them (#936).
+			if field.unknown == nil {
+				field.unknown = f.unknown
+			}
 			c.Metadata.Fields[i] = field
 			return
 		}

@@ -1372,6 +1372,57 @@ func TestConfig_AddFieldMetadata_UpdateExisting(t *testing.T) {
 	}
 }
 
+func TestConfig_AddFieldMetadata_ReplaceKeepsUnmodeledKeys(t *testing.T) {
+	// ARRANGE: A loaded config whose cached field entry carries an unmodeled key
+	dir := t.TempDir()
+	path := filepath.Join(dir, ConfigFileName)
+	original := `{
+  "project": {"owner": "test", "number": 1},
+  "metadata": {
+    "fields": [
+      {"name": "Status", "id": "old-id", "data_type": "SINGLE_SELECT", "future_key": "keep-me"}
+    ]
+  }
+}`
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("failed to load config: %v", err)
+	}
+
+	// ACT: Replace the entry with a freshly built one of the same name, and save
+	cfg.AddFieldMetadata(FieldMetadata{Name: "Status", ID: "new-id", DataType: "SINGLE_SELECT"})
+	if err := cfg.Save(dir); err != nil {
+		t.Fatalf("failed to save config: %v", err)
+	}
+
+	// ASSERT: The serialized entry is the new one and still has the unmodeled key
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("failed to read saved config: %v", err)
+	}
+	var got struct {
+		Metadata struct {
+			Fields []map[string]any `json:"fields"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(saved, &got); err != nil {
+		t.Fatalf("failed to parse saved config: %v", err)
+	}
+	if len(got.Metadata.Fields) != 1 {
+		t.Fatalf("Expected 1 field, got %d", len(got.Metadata.Fields))
+	}
+	entry := got.Metadata.Fields[0]
+	if entry["id"] != "new-id" {
+		t.Errorf("Expected field ID 'new-id', got %v", entry["id"])
+	}
+	if entry["future_key"] != "keep-me" {
+		t.Errorf("Expected unmodeled key future_key to be 'keep-me', got %v", entry["future_key"])
+	}
+}
+
 func TestConfig_AddFieldMetadata_MultipleFields(t *testing.T) {
 	// ARRANGE: Empty config
 	cfg := &Config{
