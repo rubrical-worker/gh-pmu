@@ -310,12 +310,13 @@ func dedent(line string, columns int) string {
 	return strings.Repeat(" ", max(indent-columns, 0)) + rest
 }
 
-// itemContentWidth reports whether rest, found at column indent, is a list item,
-// bulleted or ordered, and how many columns past indent its content starts.
-func itemContentWidth(indent int, rest string) (int, bool) {
+// parseListItem reports whether rest, found at column indent, is a list item,
+// bulleted or ordered, how many columns past indent its content starts, and the
+// content that follows on the same line.
+func parseListItem(indent int, rest string) (width int, content string, isItem bool) {
 	match := listItemPrefixRegex.FindStringSubmatch(rest)
 	if match == nil {
-		return 0, false
+		return 0, "", false
 	}
 
 	marker := match[1]
@@ -323,11 +324,12 @@ func itemContentWidth(indent int, rest string) (int, bool) {
 	spaces := advanceColumn(afterMarker, match[2]) - afterMarker
 	// Five or more spaces, or nothing after them: only one belongs to the
 	// marker, and the rest is content.
-	if spaces > 4 || strings.TrimSpace(rest[len(match[0]):]) == "" {
-		spaces = 1
+	content = rest[len(match[0]):]
+	if spaces > 4 || strings.TrimSpace(content) == "" {
+		return len(marker) + 1, "", true
 	}
 
-	return len(marker) + spaces, true
+	return len(marker) + spaces, content, true
 }
 
 // blockContext tracks the open list items and paragraph as stripCodeBlocks
@@ -372,7 +374,7 @@ func (c *blockContext) addLine(line string) bool {
 	isCode := indent >= column+4
 	isBlock := !isCode && headingOrBreakRegex.MatchString(rest)
 	// A spaced thematic break ("- - -") also looks like a list item.
-	width, isItem := itemContentWidth(indent, rest)
+	width, content, isItem := parseListItem(indent, rest)
 	isItem = isItem && !isCode && !isBlock
 
 	if c.paragraph && !isBlock && !isItem {
@@ -384,7 +386,12 @@ func (c *blockContext) addLine(line string) bool {
 	case isCode:
 		return true
 	case isItem:
-		c.items = append(c.items, indent+width)
+		// One line can open several lists ("- - item"), each with its own
+		// content column.
+		for column := indent; isItem; width, content, isItem = parseListItem(column, content) {
+			column += width
+			c.items = append(c.items, column)
+		}
 		c.paragraph = true
 	case !isBlock:
 		c.paragraph = true
