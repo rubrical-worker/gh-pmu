@@ -613,7 +613,8 @@ func outputBoardBox(cmd *cobra.Command, grouped map[string][]api.BoardItem, colu
 			var cell string
 			if row < len(items) {
 				item := items[row]
-				cell = fmt.Sprintf("#%d %s", item.Number, item.Title)
+				// Stripped before truncating and padding, which count runes.
+				cell = fmt.Sprintf("#%d %s", item.Number, stripControlChars(item.Title))
 			}
 			cell = truncateString(cell, colWidth-2)
 			padding := colWidth - utf8.RuneCountInString(cell) - 1
@@ -651,7 +652,7 @@ func outputBoardSimple(cmd *cobra.Command, grouped map[string][]api.BoardItem, c
 			continue
 		}
 		for _, item := range items {
-			_, _ = fmt.Fprintf(out, "  #%d %s\n", item.Number, item.Title)
+			_, _ = fmt.Fprintf(out, "  #%d %s\n", item.Number, stripControlChars(item.Title))
 		}
 	}
 	_, _ = fmt.Fprintln(out)
