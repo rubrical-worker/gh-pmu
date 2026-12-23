@@ -229,3 +229,16 @@ func TestDevelopmentDoc_StatesPinnedVersionBesideLintInstructions(t *testing.T) 
 		t.Errorf("Code Style section does not state %q, the version ci.yml pins:\n%s", want, section)
 	}
 }
+
+func TestTestStrategy_DocumentsTheVersionBumpStep(t *testing.T) {
+	section := markdownSection(t, "Project/Test-Strategy.md", "Lint")
+	_, step, found := strings.Cut(section, "\n### Bumping the pinned version\n")
+	if !found {
+		t.Fatalf("Lint section has no version bump step:\n%s", section)
+	}
+	for _, want := range []string{"one commit", "`version:` input", "`.github/workflows/ci.yml`", "reviewed like any other change"} {
+		if !strings.Contains(step, want) {
+			t.Errorf("version bump step does not mention %q:\n%s", want, step)
+		}
+	}
+}
