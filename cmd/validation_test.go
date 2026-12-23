@@ -3,6 +3,7 @@ package cmd
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -1656,5 +1657,204 @@ func TestBlockquoteRuleDoesNotChangeAnyCount(t *testing.T) {
 	// document, so anything reading that output sees the exclusion.
 	if got := stripCodeBlocks(body); got != "- [ ] real unchecked\n- [x] real checked" {
 		t.Errorf("stripCodeBlocks() = %q, want the quoted lines removed", got)
+	}
+}
+
+// A line that merely starts with a backtick run is not always a fence (#1090).
+// Reading it as one opens a block that may never close, dropping every later
+// unchecked box, or closes an open block early and inverts the block state.
+func TestGetUncheckedItems_FenceInfoStrings(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     string
+		expected []string
+	}{
+		{
+			name:     "backtick run with a backtick in its info string opens no block",
+			body:     "```x``` is the syntax\n- [ ] real",
+			expected: []string{"  [ ] real"},
+		},
+		{
+			name:     "fence line with an info string does not close an open block",
+			body:     "```\n```go\n- [ ] example\n```\n- [ ] real",
+			expected: []string{"  [ ] real"},
+		},
+		{
+			name:     "closer followed by whitespace and a carriage return still closes",
+			body:     "```\r\n- [ ] example\r\n``` \t\r\n- [ ] real\r",
+			expected: []string{"  [ ] real"},
+		},
+		{
+			name:     "tilde opener may carry a backtick in its info string",
+			body:     "~~~ a`b\n- [ ] example\n~~~\n- [ ] real",
+			expected: []string{"  [ ] real"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := getUncheckedItems(tt.body); !reflect.DeepEqual(got, tt.expected) {
+				t.Errorf("getUncheckedItems() = %q, want %q", got, tt.expected)
+			}
+		})
+	}
+}
+
+// GitHub renders ordered task-list items too, so a criterion written in a
+// numbered list has to be counted like a bulleted one (#1090).
+func TestCheckboxCounts_OrderedMarkers(t *testing.T) {
+	body := "1. [ ] dot\n2) [ ] paren\n  10. [ ] indented\n3. [x] done dot\n4) [X] done paren\n1.[ ] no space\nv1. [ ] not a marker"
+
+	if got := countUncheckedBoxes(body); got != 3 {
+		t.Errorf("countUncheckedBoxes() = %d, want 3", got)
+	}
+	if got := countCheckedBoxes(body); got != 2 {
+		t.Errorf("countCheckedBoxes() = %d, want 2", got)
+	}
+	want := []string{"  [ ] dot", "  [ ] paren", "  [ ] indented"}
+	if got := getUncheckedItems(body); !reflect.DeepEqual(got, want) {
+		t.Errorf("getUncheckedItems() = %q, want %q", got, want)
+	}
+}
+
+// An indented checkbox belongs to the list it sits in even when blank lines and
+// continuation text separate it from the enclosing item (#1090).
+func TestCountUncheckedBoxes_NestedUnderListItem(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"after a blank line under a numbered item", "1. parent\n\n    - [ ] child"},
+		{"after a blank line under a parenthesis-numbered item", "1) parent\n\n    - [ ] child"},
+		{"numbered child under a bulleted item", "- parent\n\n    1. [ ] child"},
+		{"after an indented continuation paragraph", "- parent\n\n  more about the parent\n\n    - [ ] child"},
+		{"after a four-space continuation paragraph", "1. parent\n\n    more about the parent\n\n    - [ ] child"},
+		{"after a tab-indented continuation paragraph", "- parent\r\n\r\n\tmore about the parent\r\n\r\n\t- [ ] child\r"},
+		{"after a lazy continuation line", "- parent that wraps\nonto a second line\n\n    - [ ] child"},
+		{"after a fenced block belonging to the item", "- parent\n\n  ```\n  code\n  ```\n\n    - [ ] child"},
+		{"second of two loose nested items", "- parent\n\n    - [x] first\n\n    - [ ] child"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != 1 {
+				t.Errorf("countUncheckedBoxes() = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// An item's reach must stop where the list has ended, or an indented code
+// example below a list would be counted as a criterion (#1090).
+func TestCountUncheckedBoxes_CodeAfterAListEnds(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"after a spaced dash thematic break", "- item\n- - -\n\n    - [ ] example"},
+		{"after a spaced asterisk thematic break", "- item\n* * *\n\n    - [ ] example"},
+		{"list-like line inside the code opens no list", "- item\n\nExample:\n\n    - name: a\n      values:\n        - [ ] b"},
+		{"later lines of that code block stay code", "- item\n\nExample:\n\n    - name: a\n      values:\n    other\n    - [ ] c"},
+		{"code six columns past the item content", "- item\n\n  Example:\n\n        - [ ] sample"},
+		{"code directly inside an item", "- item\n\n      - [ ] sample"},
+		{"after a paragraph left of the content column", "1. parent\n\n  Prose\n\n    - [ ] example"},
+		{"fenced block indented under an item", "- item\n\n    ```\n    - [ ] example\n    ```"},
+		{"after a paragraph that follows a blank line", "- item\n\nProse.\n\n    - [ ] example"},
+		{"after two code lines below prose", "- item\n\nProse.\n\n    - [ ] one\n\n    - [ ] two"},
+		{"after a heading", "- item\n## Heading\n\n    - [ ] example"},
+		{"directly after a heading with no blank line", "## Heading\n    - [ ] example"},
+		{"directly after a closing fence with no blank line", "```\ncode\n```\n    - [ ] example"},
+		{"after an unindented fenced block", "- item\n```\ncode\n```\n\n    - [ ] example"},
+		{"after a thematic break", "- item\n---\n\n    - [ ] example"},
+		{"after a blockquote", "- item\n> quoted\n\n    - [ ] example"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != 0 {
+				t.Errorf("countUncheckedBoxes() = %d, want 0", got)
+			}
+		})
+	}
+}
+
+// Each case pins one rule of the block structure that decides whether an
+// indented line is code (#1090): 0 means the box is example text, 1 that it is a
+// nested criterion or continues a paragraph.
+func TestCountUncheckedBoxes_BlockStructure(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		// Where an item's content starts.
+		{"four spaces after a marker all belong to it", "-    text\n\n    - [ ] x", 0},
+		{"five or more spaces after a marker count as one", "-     code\n\n      - [ ] x", 0},
+		{"spaces after an empty item count as one", "-    \n  text\n\n      - [ ] x", 0},
+		{"a tab after a marker runs to the next tab stop", "1.\tparent\n\n    - [ ] child", 1},
+		{"a tab in an indent runs to the next tab stop", "- a\n\n  \t- [ ] c", 1},
+		{"each marker on a line opens its own item", "- - item\n\n      - [ ] child", 1},
+		// A fence opened on the item line.
+		{"its indented closer is not read as an opener", "1. ```\n   cmd\n   ```\n\n   - [ ] child", 1},
+		{"code directly after it is not a continuation", "- ```\n  ```\n      - [ ] example", 0},
+		// What leaves a paragraph open.
+		{"a line directly after a quoted line continues it", "> note\n    - [ ] x", 1},
+		{"a blank quoted line ends it", "> note\n>\n    - [ ] example", 0},
+		{"a quoted heading leaves none open", "> ## Note\n    - [ ] example", 0},
+		{"a === underline ends it", "Title\n===\n    - [ ] example", 0},
+		{"a short dash underline ends it", "Title\n--\n    - [ ] example", 0},
+		{"=== under no paragraph is text", "===\n    - [ ] x", 1},
+		{"a lazy === is text, not an underline", "- item\n===\n        - [ ] x", 1},
+		{"an indented === is text, not an underline", "Text\n    ===\n    - [ ] x", 1},
+		{"= signs followed by words are text", "Text\n=== x\n    - [ ] x", 1},
+		{"= signs after words are text", "Text\na =\n    - [ ] x", 1},
+		{"a heading ends it", "Text\n## Heading\n    - [ ] example", 0},
+		{"a bare # is a heading", "#\n    - [ ] example", 0},
+		{"a tag without a space is text", "Text\n#tag\n    - [ ] x", 1},
+		{"seven # signs are text", "Text\n####### x\n    - [ ] x", 1},
+		// What counts as a thematic break.
+		{"underscores make a break", "___\n    - [ ] example", 0},
+		{"a break followed by words is text", "Text\n*** note\n    - [ ] x", 1},
+		{"dashes after words are text", "Text ---\n    - [ ] x", 1},
+		{"dashes indented as code are not a break", "Text\n    ---\n    - [ ] x", 1},
+		// Where items and code start.
+		{"a list marker after words opens no item", "see - note\n\n    - [ ] x", 0},
+		{"an item interrupts a paragraph", "Prose\n- parent\n\n    - [ ] child", 1},
+		{"three spaces are not yet code", "Prose\n\n   - [ ] x", 1},
+		{"a tab before a quoted fence opens no block", "Prose\n\t> ```\n- [ ] real", 1},
+		// Where a fence ends.
+		{"the other fence character does not close", "```\n~~~\n- [ ] a\n- [ ] b\n```\n- [ ] real", 1},
+		{"a blank line does not end a fence in an item", "- item\n\n  ```\n\n  - [ ] example\n  ```\n- [ ] real", 1},
+		{"a closer is read relative to its item", "- item\n\n    ```\n    ```\n\n    - [ ] child", 1},
+		{"a fence opened on the item line ends with the item", "- ```\n  code\n- [ ] real", 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != tt.want {
+				t.Errorf("countUncheckedBoxes() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// A fence may sit at a list item's content column, four or more spaces in. It
+// ends with the item, so it must not swallow the criteria that follow (#1090).
+func TestGetUncheckedItems_FenceInsideListItem(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"closed fence", "1. item\n\n      ```\n      - [ ] example\n      ```\n- [ ] real"},
+		{"unclosed fence ends with its item", "- item\n\n    ```\n    code\n- [ ] real"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want := []string{"  [ ] real"}
+			if got := getUncheckedItems(tt.body); !reflect.DeepEqual(got, want) {
+				t.Errorf("getUncheckedItems() = %q, want %q", got, want)
+			}
+		})
 	}
 }
