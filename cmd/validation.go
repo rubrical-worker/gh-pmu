@@ -366,38 +366,40 @@ func (c *blockContext) interrupt(indent int) {
 	c.paragraph = false
 }
 
-// addLine records a non-blank line outside any fence or blockquote, and reports
-// whether it is indented code.
-func (c *blockContext) addLine(line string) bool {
+// addLine records a non-blank line outside any fence or blockquote. It reports
+// whether the line is indented code and, when the line opens a list item, the
+// content written after its markers.
+func (c *blockContext) addLine(line string) (isCode bool, itemText string) {
 	indent, rest := splitIndent(line)
 	_, column := c.reach(indent)
-	isCode := indent >= column+4
+	isCode = indent >= column+4
 	isBlock := !isCode && headingOrBreakRegex.MatchString(rest)
 	// A spaced thematic break ("- - -") also looks like a list item.
 	width, content, isItem := parseListItem(indent, rest)
 	isItem = isItem && !isCode && !isBlock
 
 	if c.paragraph && !isBlock && !isItem {
-		return false // an indented or lazy line continuing the paragraph
+		return false, "" // an indented or lazy line continuing the paragraph
 	}
 
 	c.interrupt(indent)
 	switch {
 	case isCode:
-		return true
+		return true, ""
 	case isItem:
 		// One line can open several lists ("- - item"), each with its own
 		// content column.
 		for column := indent; isItem; width, content, isItem = parseListItem(column, content) {
 			column += width
 			c.items = append(c.items, column)
+			itemText = content
 		}
 		c.paragraph = true
 	case !isBlock:
 		c.paragraph = true
 	}
 
-	return false
+	return false, itemText
 }
 
 // isBlockquoted reports whether line begins with a blockquote marker, allowing
@@ -483,7 +485,18 @@ func stripCodeBlocks(body string) string {
 			continue
 		}
 
-		inIndentedCodeBlock = blocks.addLine(line)
+		isCode, itemText := blocks.addLine(line)
+		inIndentedCodeBlock = isCode
+
+		// A fence may open on the item line itself ("- ```"). Missing it would
+		// read the closer as an opener and drop what follows.
+		if fence, isDelimiter := parseFenceDelimiter(itemText); isDelimiter {
+			inFencedCodeBlock = true
+			openFence, fenceColumn = fence, blocks.items[len(blocks.items)-1]
+			blocks.paragraph = false
+			continue
+		}
+
 		if !inIndentedCodeBlock {
 			filteredLines = append(filteredLines, line)
 		}

@@ -1794,6 +1794,9 @@ func TestCountUncheckedBoxes_BlockStructure(t *testing.T) {
 		{"a tab after a marker runs to the next tab stop", "1.\tparent\n\n    - [ ] child", 1},
 		{"a tab in an indent runs to the next tab stop", "- a\n\n  \t- [ ] c", 1},
 		{"each marker on a line opens its own item", "- - item\n\n      - [ ] child", 1},
+		// A fence opened on the item line.
+		{"its indented closer is not read as an opener", "1. ```\n   cmd\n   ```\n\n   - [ ] child", 1},
+		{"code directly after it is not a continuation", "- ```\n  ```\n      - [ ] example", 0},
 		// What leaves a paragraph open.
 		{"a line directly after a quoted line continues it", "> note\n    - [ ] x", 1},
 	}
