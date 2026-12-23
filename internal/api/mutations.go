@@ -1544,7 +1544,11 @@ func (c *Client) GetProjectItemID(projectID, issueID string) (string, error) {
 	return "", fmt.Errorf("issue not found in project")
 }
 
-// GetProjectItemFieldValue returns the value of a field on a project item
+// GetProjectItemFieldValue returns the value of a field on a project item.
+//
+// Only project text and single-select fields are read. Number, date and
+// iteration fields, and organization issue fields, report found=false even when
+// they hold a value, so found=false does not prove such a field is empty.
 func (c *Client) GetProjectItemFieldValue(projectID, itemID, fieldName string) (string, bool, error) {
 	var cursor *string
 	for {
@@ -1591,6 +1595,7 @@ func (c *Client) getProjectItemFieldValuePage(itemID, fieldName string, cursor *
 			ProjectV2Item struct {
 				FieldValues struct {
 					Nodes []struct {
+						TypeName                    string `graphql:"__typename"`
 						ProjectV2ItemFieldTextValue struct {
 							Text  string
 							Field projectFieldCommon `graphql:"field"`
@@ -1621,12 +1626,18 @@ func (c *Client) getProjectItemFieldValuePage(itemID, fieldName string, cursor *
 		return "", false, pageInfo{}, fmt.Errorf("failed to get field value: %w", err)
 	}
 
+	// The decoder fills both fragments from a node's one `field` key, so only
+	// __typename tells which fragment's value the node carries (#1085).
 	for _, fv := range query.Node.ProjectV2Item.FieldValues.Nodes {
-		if fv.ProjectV2ItemFieldTextValue.Field.Name() == fieldName {
-			return fv.ProjectV2ItemFieldTextValue.Text, true, pageInfo{}, nil
-		}
-		if fv.ProjectV2ItemFieldSingleSelectValue.Field.Name() == fieldName {
-			return fv.ProjectV2ItemFieldSingleSelectValue.Name, true, pageInfo{}, nil
+		switch fv.TypeName {
+		case typeTextValue:
+			if fv.ProjectV2ItemFieldTextValue.Field.Name() == fieldName {
+				return fv.ProjectV2ItemFieldTextValue.Text, true, pageInfo{}, nil
+			}
+		case typeSingleSelectValue:
+			if fv.ProjectV2ItemFieldSingleSelectValue.Field.Name() == fieldName {
+				return fv.ProjectV2ItemFieldSingleSelectValue.Name, true, pageInfo{}, nil
+			}
 		}
 	}
 
