@@ -47,6 +47,11 @@ Reason aliases:
 
 Both underscore and space versions are accepted and normalized.
 
+In an IDPF project, --update-status applies the same checks as moving to
+done with 'gh pmu move': the body must not be empty and every checkbox must
+be checked. When a check fails, the status is unchanged and the issue stays
+open.
+
 Examples:
   # Close as not planned (using underscore alias)
   gh pmu close 123 --reason not_planned
@@ -289,7 +294,15 @@ func updateStatusToDoneWithDeps(issueNum int, repoOverride string, cfg *config.C
 		}
 		ctx := &issueValidationContext{Number: issueNum, Body: issue.Body}
 		if refusal := validateStatusTransition(cfg, ctx, "done", "", false); refusal != nil {
+			// The suggestion is written for move, and close has no --force.
+			if validateStatusTransition(cfg, ctx, "done", "", true) == nil {
+				refusal.Suggestion = closeForceSuggestion(issueNum, repoOverride)
+			}
 			return refusal
+		}
+		if _, waived := partitionUncheckedItems(issue.Body, cfg.CheckboxGateMarkers); len(waived) > 0 {
+			printGateWaivers(stdout, []string{fmt.Sprintf("#%d: %d unchecked AC line(s) accepted as gates:\n    %s",
+				issueNum, len(waived), strings.Join(trimItemPrefixes(waived), "\n    "))})
 		}
 	}
 
@@ -306,4 +319,14 @@ func updateStatusToDoneWithDeps(issueNum int, repoOverride string, cfg *config.C
 
 	fmt.Fprintf(stdout, "✓ Updated issue #%d status to %s\n", issueNum, doneValue)
 	return nil
+}
+
+// closeForceSuggestion tells how to get past a refusal that --force bypasses,
+// naming the move that accepts the flag.
+func closeForceSuggestion(issueNum int, repoOverride string) string {
+	move := fmt.Sprintf("gh pmu move %d --status done --force", issueNum)
+	if repoOverride != "" {
+		move += " --repo " + repoOverride
+	}
+	return fmt.Sprintf("Complete these items before closing. To bypass, run '%s', then close without --update-status.\nClaude: Review GitHub-Workflow rules before using --force.", move)
 }

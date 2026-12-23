@@ -876,3 +876,44 @@ func TestRunCloseWithDeps_CloseFailureAfterStatusMoveSaysIssueWasMoved(t *testin
 		t.Errorf("a failed close must not be a partial success: %v", err)
 	}
 }
+
+// close has no --force, so a refusal it could bypass must name the move that
+// can, against the repository the close targeted.
+func TestRunCloseWithDeps_CheckboxRefusalNamesMoveForce(t *testing.T) {
+	mock := newMockCloseClient()
+	mock.issue.Body = "- [ ] two\n"
+	stdout, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer func() { _ = stdout.Close() }()
+
+	err = updateStatusToDoneWithDeps(42, "other-org/other-repo", idpfCloseConfig(), mock, stdout)
+
+	if err == nil {
+		t.Fatal("expected a refusal, got nil error")
+	}
+	want := "gh pmu move 42 --status done --force --repo other-org/other-repo"
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("expected error containing %q, got: %v", want, err)
+	}
+}
+
+// Lines accepted by a configured gate marker are reported, as move reports
+// them, so a pass is never silent about what it accepted (#923).
+func TestRunCloseWithDeps_UpdateStatusReportsGateWaivers(t *testing.T) {
+	mock := newMockCloseClient()
+	mock.issue.Body = "- [x] one\n- [ ] ship it (post-merge)\n"
+	cfg := idpfCloseConfig()
+	cfg.CheckboxGateMarkers = []string{"(post-merge)"}
+
+	output, err := runCloseUpdateStatus(t, cfg, mock, "")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "#42: 1 unchecked AC line(s) accepted as gates:"
+	if !strings.Contains(output, want) {
+		t.Errorf("expected output containing %q, got: %q", want, output)
+	}
+}
