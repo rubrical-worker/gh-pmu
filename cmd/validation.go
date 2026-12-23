@@ -273,8 +273,9 @@ func parseFenceDelimiter(line string) (fenceDelimiter, bool) {
 }
 
 // listItemPrefixRegex matches a list item once its indent is gone, capturing
-// the marker and the whitespace after it.
-var listItemPrefixRegex = regexp.MustCompile(`^(` + listMarker + `)([ \t]+)`)
+// the marker and the whitespace after it. A marker alone on its line, LF or
+// CRLF, is an item too (#1100).
+var listItemPrefixRegex = regexp.MustCompile(`^(` + listMarker + `)([ \t]+|\r?$)`)
 
 // headingOrBreakRegex matches an ATX heading or a thematic break once its
 // indent is gone.
@@ -315,12 +316,13 @@ func dedent(line string, columns int) string {
 }
 
 // parseListItem reports whether rest, found at column indent, is a list item,
-// bulleted or ordered, how many columns past indent its content starts, and the
-// content that follows on the same line.
-func parseListItem(indent int, rest string) (width int, content string, isItem bool) {
+// bulleted or ordered, how many columns past indent its content starts, the
+// content that follows on the same line, and whether the item is empty, with
+// nothing after its marker.
+func parseListItem(indent int, rest string) (width int, content string, empty, isItem bool) {
 	match := listItemPrefixRegex.FindStringSubmatch(rest)
 	if match == nil {
-		return 0, "", false
+		return 0, "", false, false
 	}
 
 	marker := match[1]
@@ -329,11 +331,12 @@ func parseListItem(indent int, rest string) (width int, content string, isItem b
 	// Five or more spaces, or nothing after them: only one belongs to the
 	// marker, and the rest is content.
 	content = rest[len(match[0]):]
-	if spaces > 4 || strings.TrimSpace(content) == "" {
-		return len(marker) + 1, "", true
+	empty = strings.TrimSpace(content) == ""
+	if spaces > 4 || empty {
+		return len(marker) + 1, "", empty, true
 	}
 
-	return len(marker) + spaces, content, true
+	return len(marker) + spaces, content, false, true
 }
 
 // blockContext tracks the open list items and paragraph as stripCodeBlocks
@@ -348,6 +351,8 @@ func parseListItem(indent int, rest string) (width int, content string, isItem b
 type blockContext struct {
 	items     []int // content column of each open item, outermost first
 	paragraph bool  // a paragraph is open, which indented and lazy lines continue
+	quoted    bool  // that paragraph is inside a blockquote
+	emptyItem bool  // the innermost item has no content yet
 }
 
 // reach returns how many open items hold a line at indent, and the content
@@ -363,11 +368,22 @@ func (c *blockContext) reach(indent int) (depth, column int) {
 }
 
 // interrupt records a line that ends the open paragraph, and every item the
-// line is not indented far enough to belong to.
+// line is not indented far enough to belong to. An empty item that stays open
+// now has this line as its content.
 func (c *blockContext) interrupt(indent int) {
 	depth, _ := c.reach(indent)
 	c.items = c.items[:depth]
-	c.paragraph = false
+	c.paragraph, c.quoted, c.emptyItem = false, false, false
+}
+
+// blank records a blank line, which closes the open paragraph. It also ends an
+// item that is still empty: an item may begin with at most one blank line, the
+// one its marker leaves (#1100).
+func (c *blockContext) blank() {
+	if c.emptyItem {
+		c.items = c.items[:len(c.items)-1]
+	}
+	c.paragraph, c.emptyItem = false, false
 }
 
 // addLine records a non-blank line outside any fence or blockquote. It reports
@@ -377,18 +393,22 @@ func (c *blockContext) addLine(line string) (isCode bool, itemText string) {
 	indent, rest := splitIndent(line)
 	depth, column := c.reach(indent)
 	isCode = indent >= column+4
+	// The line is in the same block as the open paragraph, neither outside its
+	// item nor outside its blockquote.
+	besideParagraph := c.paragraph && !c.quoted && depth == len(c.items)
 
 	// An underline makes the open paragraph a heading, which ends it. It cannot
-	// be a lazy line, so it has to reach the innermost item.
-	if c.paragraph && !isCode && depth == len(c.items) && setextUnderlineRegex.MatchString(rest) {
+	// be a lazy line.
+	if besideParagraph && !isCode && setextUnderlineRegex.MatchString(rest) {
 		c.paragraph = false
 		return false, ""
 	}
 
 	isBlock := !isCode && headingOrBreakRegex.MatchString(rest)
 	// A spaced thematic break ("- - -") also looks like a list item.
-	width, content, isItem := parseListItem(indent, rest)
-	isItem = isItem && !isCode && !isBlock
+	width, content, empty, isItem := parseListItem(indent, rest)
+	interrupts := !empty || !besideParagraph // an empty item cannot interrupt a paragraph
+	isItem = isItem && !isCode && !isBlock && interrupts
 
 	if c.paragraph && !isBlock && !isItem {
 		return false, "" // an indented or lazy line continuing the paragraph
@@ -401,12 +421,14 @@ func (c *blockContext) addLine(line string) (isCode bool, itemText string) {
 	case isItem:
 		// One line can open several lists ("- - item"), each with its own
 		// content column.
-		for column := indent; isItem; width, content, isItem = parseListItem(column, content) {
+		for column := indent; isItem; width, content, empty, isItem = parseListItem(column, content) {
 			column += width
 			c.items = append(c.items, column)
 			itemText = content
+			c.emptyItem = empty
 		}
-		c.paragraph = true
+		// An empty item holds no paragraph for a later line to continue.
+		c.paragraph = !c.emptyItem
 	case !isBlock:
 		c.paragraph = true
 	}
@@ -490,11 +512,12 @@ func stripCodeBlocks(body string) string {
 			// line or a quoted heading does not leave open.
 			quoted := strings.TrimSpace(stripBlockquotePrefix(line))
 			blocks.paragraph = quoted != "" && !headingOrBreakRegex.MatchString(quoted)
+			blocks.quoted = true
 			continue
 		}
 
 		if isBlank {
-			blocks.paragraph = false
+			blocks.blank()
 			// A blank line does not end an indented code block.
 			if !inIndentedCodeBlock {
 				filteredLines = append(filteredLines, line)
