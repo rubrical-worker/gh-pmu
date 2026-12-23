@@ -2341,6 +2341,7 @@ func TestRunCreate_BranchCurrentStripsOneTrackerPrefix(t *testing.T) {
 	tests := []struct{ title, want string }{
 		{"Branch: v1.0.0", "v1.0.0"},
 		{"Release: v1.0.0 (Phoenix)", "v1.0.0"},
+		{"Branch: release/v1.0.0  (Phoenix)", "release/v1.0.0"}, // stray space: must match what list filters on
 		{"Branch: Release: something (Phoenix)", "Release: something"},
 	}
 

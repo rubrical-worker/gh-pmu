@@ -582,14 +582,14 @@ func stripBranchPrefix(title string) string {
 }
 
 // trackerBranchValue is the Branch field value for a branch tracker title: one
-// prefix stripped (#756), then any " (Codename)" suffix, as extractBranchVersion
-// does for branch add.
+// prefix stripped (#756), then any " (Codename)" suffix and surrounding space.
+// create and list both use it, so list matches what create wrote.
 func trackerBranchValue(title string) string {
 	value := stripBranchPrefix(title)
 	if idx := strings.Index(value, " ("); idx > 0 {
 		value = value[:idx]
 	}
-	return value
+	return strings.TrimSpace(value)
 }
 
 // resolveCreateBranchValue resolves the --branch/--release value: "current"
