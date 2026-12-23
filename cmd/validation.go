@@ -430,8 +430,10 @@ func isBlockquoted(line string) bool {
 }
 
 // stripCodeBlocks removes content inside fenced code blocks (``` or ~~~) and
-// indented code blocks (4 spaces or tab) from the body. This prevents example
-// checkboxes in code blocks from being counted as acceptance criteria.
+// indented code blocks (four columns past the content of an enclosing list item,
+// or past the margin outside a list) from the body, along with blockquoted
+// lines. This prevents example checkboxes from being counted as acceptance
+// criteria.
 func stripCodeBlocks(body string) string {
 	lines := strings.Split(body, "\n")
 	var filteredLines []string
