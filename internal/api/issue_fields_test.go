@@ -441,6 +441,13 @@ func TestGetProjectFields_OrgIssueFieldsDenied_FailsLoud(t *testing.T) {
 	}
 }
 
+// Validation errors in the shape GitHub returns them; go-gh appends the path to
+// the message.
+const (
+	missingIssueFieldsJSON    = `{"errors":[{"path":["query","organization","issueFields"],"extensions":{"code":"undefinedField","typeName":"Organization","fieldName":"issueFields"},"message":"Field 'issueFields' doesn't exist on type 'Organization'"}]}`
+	missingIssueFieldTypeJSON = `{"errors":[{"path":["query","organization","issueFields","nodes","... on IssueFieldCommon"],"extensions":{"code":"undefinedType","typeName":"IssueFieldCommon"},"message":"No such type IssueFieldCommon, so it can't be a fragment condition"}]}`
+)
+
 // orgLookupHandler answers an org-owned board whose issueFields lookup returns
 // lookupResponse.
 func orgLookupHandler(lookupResponse string) func(req scriptedRequest) string {
@@ -462,8 +469,8 @@ func orgLookupHandler(lookupResponse string) func(req scriptedRequest) string {
 // fields.
 func TestGetProjectFields_OrgIssueFieldsSchemaRejected_ReturnsProjectFields(t *testing.T) {
 	cases := map[string]string{
-		"missing field":         `{"errors":[{"message":"Field 'issueFields' doesn't exist on type 'Organization'"}]}`,
-		"missing fragment type": `{"errors":[{"message":"No such type IssueFieldCommon, so it can't be a fragment condition"}]}`,
+		"missing field":         missingIssueFieldsJSON,
+		"missing fragment type": missingIssueFieldTypeJSON,
 	}
 	for name, rejection := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -497,10 +504,8 @@ func TestGetProjectFields_OrgIssueFieldsSchemaRejected_ReturnsProjectFields(t *t
 // from this lookup or from a read query's rejection (#935) — the lookup is not
 // sent, and nothing more is warned.
 func TestGetProjectFields_IssueFieldsUnsupported_SkipsLookup(t *testing.T) {
-	const rejection = `{"errors":[{"message":"Field 'issueFields' doesn't exist on type 'Organization'"}]}`
-
 	t.Run("marked by the lookup itself", func(t *testing.T) {
-		c, transport := newScriptedClient(t, orgLookupHandler(rejection))
+		c, transport := newScriptedClient(t, orgLookupHandler(missingIssueFieldsJSON))
 		var warnings bytes.Buffer
 		c.warnOut = &warnings
 
@@ -518,7 +523,7 @@ func TestGetProjectFields_IssueFieldsUnsupported_SkipsLookup(t *testing.T) {
 	})
 
 	t.Run("already marked", func(t *testing.T) {
-		c, transport := newScriptedClient(t, orgLookupHandler(rejection))
+		c, transport := newScriptedClient(t, orgLookupHandler(missingIssueFieldsJSON))
 		var warnings bytes.Buffer
 		c.warnOut = &warnings
 		c.issueFieldsUnsupported = true
