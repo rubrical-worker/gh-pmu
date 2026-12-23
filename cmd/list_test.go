@@ -1042,6 +1042,57 @@ func TestRunListWithDeps_ReleaseWithParentheses(t *testing.T) {
 	}
 }
 
+// #1088: with several active branches, --branch current must not pick one.
+func TestRunListWithDeps_BranchCurrentSeveralTrackers_ErrorsWithNames(t *testing.T) {
+	mock := newMockListClient()
+	mock.openIssuesByLabel = []api.Issue{
+		{Number: 100, Title: "Branch: release/v1.0.0 (Phoenix)"},
+		{Number: 101, Title: "Release: patch/v0.9.1"},
+	}
+	cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}, Repositories: []string{"o/r"}}
+
+	err := runListWithDeps(newListCommand(), &listOptions{branch: "current"}, cfg, mock)
+
+	want := "multiple active branches. Specify one: release/v1.0.0, patch/v0.9.1"
+	if err == nil || err.Error() != want {
+		t.Fatalf("expected error %q, got: %v", want, err)
+	}
+}
+
+// #1088: list filters on the value create and branch add write for the tracker.
+func TestRunListWithDeps_BranchCurrentFiltersOnTrackerVersion(t *testing.T) {
+	tests := []struct{ title, value string }{
+		{"Branch: release/v1.0.0 (Phoenix)", "release/v1.0.0"},
+		{"Branch: Release: something (Phoenix)", "Release: something"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.title, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.openIssuesByLabel = []api.Issue{{Number: 100, Title: tt.title}}
+			mock.searchResults = []api.Issue{
+				{ID: "on", Number: 1, Title: "On the branch", State: "OPEN"},
+				{ID: "off", Number: 2, Title: "Elsewhere", State: "OPEN"},
+			}
+			mock.projectFieldsForIssue["on"] = []api.FieldValue{{Field: "Branch", Value: tt.value}}
+			mock.projectFieldsForIssue["off"] = []api.FieldValue{{Field: "Branch", Value: "release/v2.0.0"}}
+			cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}, Repositories: []string{"o/r"}}
+			cmd := newListCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			if err := runListWithDeps(cmd, &listOptions{branch: "current"}, cfg, mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			output := buf.String()
+			if !strings.Contains(output, "On the branch") || strings.Contains(output, "Elsewhere") {
+				t.Errorf("expected only the issue on branch %q, got: %s", tt.value, output)
+			}
+		})
+	}
+}
+
 func TestListCommand_Exists(t *testing.T) {
 	cmd := NewRootCommand()
 	cmd.SetArgs([]string{"list", "--help"})

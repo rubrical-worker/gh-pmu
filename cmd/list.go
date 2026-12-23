@@ -406,8 +406,9 @@ func filterByEmptyField(items []api.ProjectItem, fieldName string) []api.Project
 
 // resolveCurrentBranchForList resolves --branch current to the active branch
 // tracker's name. It returns an error on every failure path (no repository, a
-// malformed repo, a lookup failure, or no matching tracker) so the caller never
-// silently filters by the literal string "current".
+// malformed repo, a lookup failure, or not exactly one active tracker) so the
+// caller never silently filters by the literal string "current" or by one of
+// several active branches.
 func resolveCurrentBranchForList(client listClient, repoFilter string) (string, error) {
 	if repoFilter == "" {
 		return "", fmt.Errorf("cannot resolve --branch current: no repository configured (use --repo owner/repo)")
@@ -422,23 +423,11 @@ func resolveCurrentBranchForList(client listClient, repoFilter string) (string, 
 		return "", fmt.Errorf("cannot resolve --branch current: %w", err)
 	}
 
-	for _, issue := range releaseIssues {
-		var branch string
-		switch {
-		case strings.HasPrefix(issue.Title, "Branch: "):
-			branch = strings.TrimPrefix(issue.Title, "Branch: ")
-		case strings.HasPrefix(issue.Title, "Release: "):
-			branch = strings.TrimPrefix(issue.Title, "Release: ")
-		default:
-			continue
-		}
-		if idx := strings.Index(branch, " ("); idx > 0 {
-			branch = branch[:idx]
-		}
-		return strings.TrimSpace(branch), nil
+	tracker, err := resolveSingleActiveBranchTracker(releaseIssues)
+	if err != nil {
+		return "", err
 	}
-
-	return "", fmt.Errorf("no active branch found")
+	return trackerBranchValue(tracker.Title), nil
 }
 
 // filterByBranchFieldValue filters items by the branch field value
