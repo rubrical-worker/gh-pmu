@@ -259,7 +259,7 @@ func setupTestEnvironmentWithConfig(t *testing.T, handler *mockGraphQLHandler, c
 
 	configPath := filepath.Join(tmpDir, ".gh-pmu.json")
 	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		os.RemoveAll(tmpDir)
+		_ = os.RemoveAll(tmpDir)
 		t.Fatalf("failed to write config: %v", err)
 	}
 
@@ -276,7 +276,7 @@ func setupTestEnvironmentWithConfig(t *testing.T, handler *mockGraphQLHandler, c
 	// Change to temp directory
 	if err := os.Chdir(tmpDir); err != nil {
 		server.Close()
-		os.RemoveAll(tmpDir)
+		_ = os.RemoveAll(tmpDir)
 		t.Fatalf("failed to chdir: %v", err)
 	}
 
@@ -285,7 +285,7 @@ func setupTestEnvironmentWithConfig(t *testing.T, handler *mockGraphQLHandler, c
 		api.SetTestTransport(nil)
 		api.SetTestAuthToken("")
 		server.Close()
-		os.RemoveAll(tmpDir)
+		_ = os.RemoveAll(tmpDir)
 	}
 
 	return tmpDir, cleanup
@@ -338,7 +338,7 @@ func TestRunList_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -373,7 +373,7 @@ func TestRunList_InvalidConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	// Write invalid config (missing required fields)
 	configPath := filepath.Join(tmpDir, ".gh-pmu.json")
@@ -437,7 +437,7 @@ func TestRunView_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -503,7 +503,7 @@ func TestRunMove_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -573,7 +573,7 @@ func TestRunClose_WithUpdateStatus_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -633,7 +633,7 @@ func TestRunFieldList_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -747,7 +747,7 @@ func TestRunHistory_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -809,7 +809,7 @@ func TestRunBoard_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -906,7 +906,7 @@ func TestRunIntake_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -994,7 +994,7 @@ func TestRunSplit_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -1104,7 +1104,7 @@ func TestRunTriage_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -1194,7 +1194,7 @@ func TestRunSubAdd_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -1260,7 +1260,7 @@ func TestRunSubCreate_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -1329,7 +1329,7 @@ func TestRunSubList_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -1397,7 +1397,7 @@ func TestRunCreate_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -1460,7 +1460,7 @@ func TestRunSubRemove_ConfigNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	server := httptest.NewServer(handler)
 	defer server.Close()

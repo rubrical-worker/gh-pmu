@@ -600,8 +600,8 @@ func TestApplyEnvOverrides_NoEnvVars_Unchanged(t *testing.T) {
 		},
 	}
 	// Ensure env vars are not set
-	os.Unsetenv("GH_PM_PROJECT_OWNER")
-	os.Unsetenv("GH_PM_PROJECT_NUMBER")
+	_ = os.Unsetenv("GH_PM_PROJECT_OWNER")
+	_ = os.Unsetenv("GH_PM_PROJECT_NUMBER")
 
 	// ACT: Apply overrides
 	cfg.ApplyEnvOverrides()
@@ -1723,8 +1723,8 @@ func TestCreateTempFile_CreatesFileInTmpDir(t *testing.T) {
 		t.Fatalf("Expected no error, got: %v", err)
 	}
 	defer func() {
-		file.Close()
-		os.Remove(file.Name())
+		_ = file.Close()
+		_ = os.Remove(file.Name())
 	}()
 
 	// ASSERT: File is in tmp directory
@@ -1763,8 +1763,8 @@ func TestCreateTempFile_UsesPattern(t *testing.T) {
 		t.Fatalf("Expected no error, got: %v", err)
 	}
 	defer func() {
-		file.Close()
-		os.Remove(file.Name())
+		_ = file.Close()
+		_ = os.Remove(file.Name())
 	}()
 
 	// ASSERT: File name matches pattern

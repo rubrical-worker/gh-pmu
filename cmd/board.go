@@ -385,7 +385,7 @@ func warnTruncatedBoardItems(w io.Writer, items []api.BoardItem) {
 	if len(refs) == 0 {
 		return
 	}
-	fmt.Fprintf(w, "warning: field values truncated for %s; Status or Priority may be missing\n", strings.Join(refs, ", "))
+	_, _ = fmt.Fprintf(w, "warning: field values truncated for %s; Status or Priority may be missing\n", strings.Join(refs, ", "))
 }
 
 // enrichIssuesToBoardItems converts issues to BoardItems and enriches them with project field values.
@@ -543,7 +543,7 @@ func outputBoardBox(cmd *cobra.Command, grouped map[string][]api.BoardItem, colu
 	termWidth := getTerminalWidth()
 	numCols := len(columns)
 	if numCols == 0 {
-		fmt.Fprintln(cmd.OutOrStdout(), "No status columns configured")
+		_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No status columns configured")
 		return nil
 	}
 
@@ -571,17 +571,17 @@ func outputBoardBox(cmd *cobra.Command, grouped map[string][]api.BoardItem, colu
 	out := cmd.OutOrStdout()
 
 	// Top border
-	fmt.Fprint(out, boardTopLeft)
+	_, _ = fmt.Fprint(out, boardTopLeft)
 	for i := range columns {
-		fmt.Fprint(out, strings.Repeat(boardHorizontal, colWidth))
+		_, _ = fmt.Fprint(out, strings.Repeat(boardHorizontal, colWidth))
 		if i < numCols-1 {
-			fmt.Fprint(out, boardTopTee)
+			_, _ = fmt.Fprint(out, boardTopTee)
 		}
 	}
-	fmt.Fprintln(out, boardTopRight)
+	_, _ = fmt.Fprintln(out, boardTopRight)
 
 	// Header row
-	fmt.Fprint(out, boardVertical)
+	_, _ = fmt.Fprint(out, boardVertical)
 	for _, col := range columns {
 		items := grouped[col.value]
 		header := fmt.Sprintf("%s (%d)", col.value, len(items))
@@ -590,24 +590,24 @@ func outputBoardBox(cmd *cobra.Command, grouped map[string][]api.BoardItem, colu
 		if padding < 0 {
 			padding = 0
 		}
-		fmt.Fprintf(out, " %s%s", header, strings.Repeat(" ", padding))
-		fmt.Fprint(out, boardVertical)
+		_, _ = fmt.Fprintf(out, " %s%s", header, strings.Repeat(" ", padding))
+		_, _ = fmt.Fprint(out, boardVertical)
 	}
-	fmt.Fprintln(out)
+	_, _ = fmt.Fprintln(out)
 
 	// Header separator
-	fmt.Fprint(out, boardLeftTee)
+	_, _ = fmt.Fprint(out, boardLeftTee)
 	for i := range columns {
-		fmt.Fprint(out, strings.Repeat(boardHorizontal, colWidth))
+		_, _ = fmt.Fprint(out, strings.Repeat(boardHorizontal, colWidth))
 		if i < numCols-1 {
-			fmt.Fprint(out, boardCross)
+			_, _ = fmt.Fprint(out, boardCross)
 		}
 	}
-	fmt.Fprintln(out, boardRightTee)
+	_, _ = fmt.Fprintln(out, boardRightTee)
 
 	// Data rows
 	for row := 0; row < maxRows; row++ {
-		fmt.Fprint(out, boardVertical)
+		_, _ = fmt.Fprint(out, boardVertical)
 		for _, col := range columns {
 			items := grouped[col.value]
 			var cell string
@@ -620,21 +620,21 @@ func outputBoardBox(cmd *cobra.Command, grouped map[string][]api.BoardItem, colu
 			if padding < 0 {
 				padding = 0
 			}
-			fmt.Fprintf(out, " %s%s", cell, strings.Repeat(" ", padding))
-			fmt.Fprint(out, boardVertical)
+			_, _ = fmt.Fprintf(out, " %s%s", cell, strings.Repeat(" ", padding))
+			_, _ = fmt.Fprint(out, boardVertical)
 		}
-		fmt.Fprintln(out)
+		_, _ = fmt.Fprintln(out)
 	}
 
 	// Bottom border
-	fmt.Fprint(out, boardBottomLeft)
+	_, _ = fmt.Fprint(out, boardBottomLeft)
 	for i := range columns {
-		fmt.Fprint(out, strings.Repeat(boardHorizontal, colWidth))
+		_, _ = fmt.Fprint(out, strings.Repeat(boardHorizontal, colWidth))
 		if i < numCols-1 {
-			fmt.Fprint(out, boardBottomTee)
+			_, _ = fmt.Fprint(out, boardBottomTee)
 		}
 	}
-	fmt.Fprintln(out, boardBottomRight)
+	_, _ = fmt.Fprintln(out, boardBottomRight)
 
 	return nil
 }
@@ -645,16 +645,16 @@ func outputBoardSimple(cmd *cobra.Command, grouped map[string][]api.BoardItem, c
 
 	for _, col := range columns {
 		items := grouped[col.value]
-		fmt.Fprintf(out, "\n## %s (%d)\n", col.value, len(items))
+		_, _ = fmt.Fprintf(out, "\n## %s (%d)\n", col.value, len(items))
 		if len(items) == 0 {
-			fmt.Fprintln(out, "  (empty)")
+			_, _ = fmt.Fprintln(out, "  (empty)")
 			continue
 		}
 		for _, item := range items {
-			fmt.Fprintf(out, "  #%d %s\n", item.Number, item.Title)
+			_, _ = fmt.Fprintf(out, "  #%d %s\n", item.Number, item.Title)
 		}
 	}
-	fmt.Fprintln(out)
+	_, _ = fmt.Fprintln(out)
 
 	return nil
 }

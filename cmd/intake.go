@@ -442,7 +442,7 @@ func intakeFieldValues(cfg *config.Config, applyFields map[string]string) []inta
 
 func outputIntakeTable(cmd *cobra.Command, issues []api.Issue) error {
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NUMBER\tTITLE\tREPOSITORY\tSTATE")
+	_, _ = fmt.Fprintln(w, "NUMBER\tTITLE\tREPOSITORY\tSTATE")
 
 	for _, issue := range issues {
 		title := issue.Title
@@ -450,7 +450,7 @@ func outputIntakeTable(cmd *cobra.Command, issues []api.Issue) error {
 			title = title[:47] + "..."
 		}
 		repoName := fmt.Sprintf("%s/%s", issue.Repository.Owner, issue.Repository.Name)
-		fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", issue.Number, title, repoName, issue.State)
+		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", issue.Number, title, repoName, issue.State)
 	}
 
 	return w.Flush()

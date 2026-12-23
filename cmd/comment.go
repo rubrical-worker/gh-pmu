@@ -181,8 +181,8 @@ func runCommentWithDeps(cmd *cobra.Command, opts *commentOptions, client comment
 		return fmt.Errorf("failed to add comment: %w", err)
 	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "Added comment to issue #%d\n", opts.issueNumber)
-	fmt.Fprintf(cmd.OutOrStdout(), "%s#issuecomment-%d\n", issue.URL, comment.DatabaseId)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Added comment to issue #%d\n", opts.issueNumber)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s#issuecomment-%d\n", issue.URL, comment.DatabaseId)
 
 	return nil
 }

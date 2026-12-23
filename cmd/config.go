@@ -163,7 +163,7 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 		if clientErr != nil {
 			// Explicitly asked for, so say why it did not happen — but do not
 			// fail the verification the user also asked for.
-			fmt.Fprintf(out, "Warning: could not resolve project.view: %v\n", clientErr)
+			_, _ = fmt.Fprintf(out, "Warning: could not resolve project.view: %v\n", clientErr)
 		} else if err := resolveAndPersistView(cfg, configPath, client, out, true); err != nil {
 			return err
 		}
@@ -186,7 +186,7 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 		if fixReport, err = runConfigFix(cfg, configPath, client, out); err != nil {
 			return err
 		}
-		fmt.Fprintln(out)
+		_, _ = fmt.Fprintln(out)
 	}
 
 	// Read local config
@@ -201,7 +201,7 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 	if err != nil {
 		// git's reason is on stderr; the error alone says only "exit status 128"
 		// (#1059) — the same rendering the startup integrity warning uses.
-		fmt.Fprintf(out, "Warning: could not read committed config: %s\n", readFailureReason(err))
+		_, _ = fmt.Fprintf(out, "Warning: could not read committed config: %s\n", readFailureReason(err))
 		committedContent = nil
 	}
 
@@ -216,36 +216,36 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 	// no checksum file is present, so this only fires for real failures.
 	currentChecksum, err := integrity.ComputeChecksum(configPath)
 	if err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not compute checksum: %v\n", err)
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not compute checksum: %v\n", err)
 	}
 	storedChecksum, err := integrity.LoadChecksum(configDir)
 	if err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not read stored checksum: %v\n", err)
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not read stored checksum: %v\n", err)
 	}
 
-	fmt.Fprintf(out, "Config: %s\n", configPath)
-	fmt.Fprintf(out, "SHA-256: %s\n", currentChecksum)
+	_, _ = fmt.Fprintf(out, "Config: %s\n", configPath)
+	_, _ = fmt.Fprintf(out, "SHA-256: %s\n", currentChecksum)
 
 	if storedChecksum != "" {
 		if currentChecksum == storedChecksum {
-			fmt.Fprintf(out, "Checksum: matches stored value\n")
+			_, _ = fmt.Fprintf(out, "Checksum: matches stored value\n")
 		} else {
-			fmt.Fprintf(out, "Checksum: MISMATCH (stored: %s)\n", storedChecksum)
+			_, _ = fmt.Fprintf(out, "Checksum: MISMATCH (stored: %s)\n", storedChecksum)
 		}
 	}
 
 	if !result.Drifted {
-		fmt.Fprintf(out, "\nNo drift detected — local config matches HEAD.\n")
+		_, _ = fmt.Fprintf(out, "\nNo drift detected — local config matches HEAD.\n")
 	} else {
-		fmt.Fprintf(out, "\nDrift detected — local config differs from HEAD:\n")
-		fmt.Fprintf(out, "  Changed:\n")
+		_, _ = fmt.Fprintf(out, "\nDrift detected — local config differs from HEAD:\n")
+		_, _ = fmt.Fprintf(out, "  Changed:\n")
 		for _, change := range result.Changes {
-			fmt.Fprintf(out, "    • %s\n", change)
+			_, _ = fmt.Fprintf(out, "    • %s\n", change)
 		}
 		if len(result.Unchanged) > 0 {
-			fmt.Fprintf(out, "  Unchanged:\n")
+			_, _ = fmt.Fprintf(out, "  Unchanged:\n")
 			for _, section := range result.Unchanged {
-				fmt.Fprintf(out, "    - %s\n", section)
+				_, _ = fmt.Fprintf(out, "    - %s\n", section)
 			}
 		}
 	}
@@ -264,22 +264,22 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 	if opts.remote {
 		remoteContent, err := gitShowFile(configDir, configPathspec("origin/main", configName))
 		if err != nil {
-			fmt.Fprintf(out, "\nRemote: could not read origin/main config: %s\n", readFailureReason(err))
+			_, _ = fmt.Fprintf(out, "\nRemote: could not read origin/main config: %s\n", readFailureReason(err))
 		} else {
 			remoteResult, err := integrity.CompareContent(localContent, remoteContent)
 			if err == nil {
 				if !remoteResult.Drifted {
-					fmt.Fprintf(out, "\nRemote: local config matches origin/main.\n")
+					_, _ = fmt.Fprintf(out, "\nRemote: local config matches origin/main.\n")
 				} else {
-					fmt.Fprintf(out, "\nRemote: local config differs from origin/main:\n")
-					fmt.Fprintf(out, "  Changed:\n")
+					_, _ = fmt.Fprintf(out, "\nRemote: local config differs from origin/main:\n")
+					_, _ = fmt.Fprintf(out, "  Changed:\n")
 					for _, change := range remoteResult.Changes {
-						fmt.Fprintf(out, "    • %s\n", change)
+						_, _ = fmt.Fprintf(out, "    • %s\n", change)
 					}
 					if len(remoteResult.Unchanged) > 0 {
-						fmt.Fprintf(out, "  Unchanged:\n")
+						_, _ = fmt.Fprintf(out, "  Unchanged:\n")
 						for _, section := range remoteResult.Unchanged {
-							fmt.Fprintf(out, "    - %s\n", section)
+							_, _ = fmt.Fprintf(out, "    - %s\n", section)
 						}
 					}
 				}
@@ -311,7 +311,7 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 	// Last line, so it is not lost above the report: the repair is drift
 	// until it is committed.
 	if fixReport != nil && fixReport.ConfigChanged {
-		fmt.Fprintf(out, "\n.gh-pmu.json changed: the repair must be committed (until then config verify reports it as drift).\n")
+		_, _ = fmt.Fprintf(out, "\n.gh-pmu.json changed: the repair must be committed (until then config verify reports it as drift).\n")
 	}
 
 	strict := isStrictModeEither(localContent, committedContent)
@@ -417,19 +417,19 @@ func runConfigFix(cfg *config.Config, configPath string, client configFixClient,
 	}
 	if res.Skip != nil {
 		report.Skipped = append(report.Skipped, configFixSkip{Field: fieldName, Reason: res.Skip.Code, Detail: res.Skip.Detail})
-		fmt.Fprintf(w, "%s: skipped — %s%s\n", fieldName, res.Skip.Detail, res.Skip.retryHint("gh pmu config verify --fix"))
+		_, _ = fmt.Fprintf(w, "%s: skipped — %s%s\n", fieldName, res.Skip.Detail, res.Skip.retryHint("gh pmu config verify --fix"))
 		return report, nil
 	}
 	if res.Field == nil {
 		// No Priority field on the board: init creates it with every default.
-		fmt.Fprintf(w, "Nothing to fix: project has no %s field (run 'gh pmu init' to create it).\n", fieldName)
+		_, _ = fmt.Fprintf(w, "Nothing to fix: project has no %s field (run 'gh pmu init' to create it).\n", fieldName)
 		return report, nil
 	}
 
 	field := res.Field
 	for _, name := range res.Added {
 		report.Fixed = append(report.Fixed, configFixChange{Field: field.Name, Action: fixActionAddedOption, Value: name})
-		fmt.Fprintf(w, "%s: added %q\n", field.Name, name)
+		_, _ = fmt.Fprintf(w, "%s: added %q\n", field.Name, name)
 	}
 	if len(res.Added) > 0 {
 		// Re-read the board, as init's refetch does, so the cached metadata
@@ -446,15 +446,15 @@ func runConfigFix(cfg *config.Config, configPath string, client configFixClient,
 	changes, aliasSkips := refreshFieldConfig(cfg, "priority", field, defaultPriorityOptionNames(defs.Fields.CreateIfMissing))
 	for _, c := range changes {
 		if c.Action == fixActionAddedAlias {
-			fmt.Fprintf(w, "%s: added alias %s\n", c.Field, c.Value)
+			_, _ = fmt.Fprintf(w, "%s: added alias %s\n", c.Field, c.Value)
 		} else {
-			fmt.Fprintf(w, "%s: refreshed cached field metadata\n", c.Field)
+			_, _ = fmt.Fprintf(w, "%s: refreshed cached field metadata\n", c.Field)
 		}
 	}
 	report.Fixed = append(report.Fixed, changes...)
 	for _, s := range aliasSkips {
 		report.Skipped = append(report.Skipped, s.skip)
-		fmt.Fprintf(w, "%s: skipped — %s; add an alias for %s to fields.priority.values by hand\n", s.skip.Field, s.skip.Detail, s.option)
+		_, _ = fmt.Fprintf(w, "%s: skipped — %s; add an alias for %s to fields.priority.values by hand\n", s.skip.Field, s.skip.Detail, s.option)
 	}
 
 	if len(changes) > 0 {
@@ -468,7 +468,7 @@ func runConfigFix(cfg *config.Config, configPath string, client configFixClient,
 		report.ConfigChanged = true
 	}
 	if len(report.Fixed) == 0 && len(report.Skipped) == 0 {
-		fmt.Fprintf(w, "Nothing to fix: default field options are on the board and in .gh-pmu.json.\n")
+		_, _ = fmt.Fprintf(w, "Nothing to fix: default field options are on the board and in .gh-pmu.json.\n")
 	}
 	return report, nil
 }
@@ -625,11 +625,11 @@ func resolveAndPersistView(cfg *config.Config, configPath string, resolver backl
 
 	number, found, err := resolver.ResolveBacklogViewNumber(cfg.Project.Owner, cfg.Project.Number)
 	if err != nil {
-		fmt.Fprintf(w, "Warning: could not resolve the Backlog board view: %v\n", err)
+		_, _ = fmt.Fprintf(w, "Warning: could not resolve the Backlog board view: %v\n", err)
 		return nil
 	}
 	if !found {
-		fmt.Fprintf(w, "Note: project %s/%d has no Backlog board view — project.view left unset.\n",
+		_, _ = fmt.Fprintf(w, "Note: project %s/%d has no Backlog board view — project.view left unset.\n",
 			cfg.Project.Owner, cfg.Project.Number)
 		return nil
 	}
@@ -642,7 +642,7 @@ func resolveAndPersistView(cfg *config.Config, configPath string, resolver backl
 		return fmt.Errorf("project.view was written but its checksum could not be updated: %w", err)
 	}
 
-	fmt.Fprintf(w, "Resolved project.view = %d (Backlog board view).\n", number)
+	_, _ = fmt.Fprintf(w, "Resolved project.view = %d (Backlog board view).\n", number)
 	return nil
 }
 
@@ -893,12 +893,12 @@ func writeMissingDefaultOptionsAlert(w io.Writer, advisories []defaultOptionAdvi
 		if padding < 1 {
 			padding = 1
 		}
-		fmt.Fprintf(w, "│%s%s│\n", text, strings.Repeat(" ", padding))
+		_, _ = fmt.Fprintf(w, "│%s%s│\n", text, strings.Repeat(" ", padding))
 	}
 
-	fmt.Fprintf(w, "\n┌─%s─┐\n", border)
+	_, _ = fmt.Fprintf(w, "\n┌─%s─┐\n", border)
 	row("  ⚠ DEFAULT FIELD OPTIONS MISSING")
-	fmt.Fprintf(w, "├─%s─┤\n", border)
+	_, _ = fmt.Fprintf(w, "├─%s─┤\n", border)
 	row("")
 	row("  .gh-pmu.json has no alias for these default options:")
 	row("")
@@ -920,7 +920,7 @@ func writeMissingDefaultOptionsAlert(w io.Writer, advisories []defaultOptionAdvi
 		}
 	}
 	row("")
-	fmt.Fprintf(w, "└─%s─┘\n", border)
+	_, _ = fmt.Fprintf(w, "└─%s─┘\n", border)
 }
 
 // writeMissingStatusAlert writes a boxed warning naming each missing required
@@ -933,12 +933,12 @@ func writeMissingStatusAlert(w io.Writer, missing []string) {
 		if padding < 1 {
 			padding = 1
 		}
-		fmt.Fprintf(w, "│%s%s│\n", text, strings.Repeat(" ", padding))
+		_, _ = fmt.Fprintf(w, "│%s%s│\n", text, strings.Repeat(" ", padding))
 	}
 
-	fmt.Fprintf(w, "\n┌─%s─┐\n", border)
+	_, _ = fmt.Fprintf(w, "\n┌─%s─┐\n", border)
 	row("  ⚠ REQUIRED STATUS VALUES MISSING")
-	fmt.Fprintf(w, "├─%s─┤\n", border)
+	_, _ = fmt.Fprintf(w, "├─%s─┤\n", border)
 	row("")
 	row("  .gh-pmu.json has no Status alias for these required values:")
 	row("")
@@ -949,7 +949,7 @@ func writeMissingStatusAlert(w io.Writer, missing []string) {
 	row("  Add them to the project board and refresh the aliases with:")
 	row("    gh pmu status --update")
 	row("")
-	fmt.Fprintf(w, "└─%s─┘\n", border)
+	_, _ = fmt.Fprintf(w, "└─%s─┘\n", border)
 }
 
 // writeCriticalAlert writes a boxed warning to the given writer for critical field changes.
@@ -957,12 +957,12 @@ func writeCriticalAlert(w io.Writer, changes []criticalFieldChange) {
 	const width = 63
 	border := strings.Repeat("─", width)
 
-	fmt.Fprintf(w, "\n┌─%s─┐\n", border)
-	fmt.Fprintf(w, "│  ⚠ CRITICAL CONFIG CHANGE DETECTED%s│\n", strings.Repeat(" ", width-35))
-	fmt.Fprintf(w, "├─%s─┤\n", border)
-	fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
-	fmt.Fprintf(w, "│  The following identity fields have changed from HEAD:%s│\n", strings.Repeat(" ", width-55))
-	fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
+	_, _ = fmt.Fprintf(w, "\n┌─%s─┐\n", border)
+	_, _ = fmt.Fprintf(w, "│  ⚠ CRITICAL CONFIG CHANGE DETECTED%s│\n", strings.Repeat(" ", width-35))
+	_, _ = fmt.Fprintf(w, "├─%s─┤\n", border)
+	_, _ = fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
+	_, _ = fmt.Fprintf(w, "│  The following identity fields have changed from HEAD:%s│\n", strings.Repeat(" ", width-55))
+	_, _ = fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
 
 	for _, c := range changes {
 		line := fmt.Sprintf("    %s:  %s  →  %s", c.Field, c.OldValue, c.NewValue)
@@ -970,15 +970,15 @@ func writeCriticalAlert(w io.Writer, changes []criticalFieldChange) {
 		if padding < 1 {
 			padding = 1
 		}
-		fmt.Fprintf(w, "│%s%s│\n", line, strings.Repeat(" ", padding))
+		_, _ = fmt.Fprintf(w, "│%s%s│\n", line, strings.Repeat(" ", padding))
 	}
 
-	fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
-	fmt.Fprintf(w, "│  All gh pmu commands will now target the NEW values.%s│\n", strings.Repeat(" ", width-53))
-	fmt.Fprintf(w, "│  If this is unintentional, restore with:%s│\n", strings.Repeat(" ", width-41))
-	fmt.Fprintf(w, "│    git checkout -- .gh-pmu.json%s│\n", strings.Repeat(" ", width-31))
-	fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
-	fmt.Fprintf(w, "└─%s─┘\n", border)
+	_, _ = fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
+	_, _ = fmt.Fprintf(w, "│  All gh pmu commands will now target the NEW values.%s│\n", strings.Repeat(" ", width-53))
+	_, _ = fmt.Fprintf(w, "│  If this is unintentional, restore with:%s│\n", strings.Repeat(" ", width-41))
+	_, _ = fmt.Fprintf(w, "│    git checkout -- .gh-pmu.json%s│\n", strings.Repeat(" ", width-31))
+	_, _ = fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
+	_, _ = fmt.Fprintf(w, "└─%s─┘\n", border)
 }
 
 // gitShowFile runs git show to read a file from a given ref.

@@ -119,7 +119,7 @@ func TestUpdateStatusToDoneWithDeps_Success(t *testing.T) {
 
 	// Create a temp file to capture output
 	stdout, _ := os.CreateTemp("", "stdout")
-	defer os.Remove(stdout.Name())
+	defer func() { _ = os.Remove(stdout.Name()) }()
 
 	err := updateStatusToDoneWithDeps(42, "", cfg, mock, stdout)
 	if err != nil {
@@ -156,7 +156,7 @@ func TestUpdateStatusToDoneWithDeps_UsesConfiguredFieldName(t *testing.T) {
 	}
 
 	stdout, _ := os.CreateTemp("", "stdout")
-	defer os.Remove(stdout.Name())
+	defer func() { _ = os.Remove(stdout.Name()) }()
 
 	if err := updateStatusToDoneWithDeps(42, "", cfg, mock, stdout); err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -183,7 +183,7 @@ func TestUpdateStatusToDoneWithDeps_FieldNameFallback(t *testing.T) {
 	}
 
 	stdout, _ := os.CreateTemp("", "stdout")
-	defer os.Remove(stdout.Name())
+	defer func() { _ = os.Remove(stdout.Name()) }()
 
 	if err := updateStatusToDoneWithDeps(42, "", cfg, mock, stdout); err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -206,7 +206,7 @@ func TestUpdateStatusToDoneWithDeps_WithRepoOverride(t *testing.T) {
 	}
 
 	stdout, _ := os.CreateTemp("", "stdout")
-	defer os.Remove(stdout.Name())
+	defer func() { _ = os.Remove(stdout.Name()) }()
 
 	err := updateStatusToDoneWithDeps(42, "other-org/other-repo", cfg, mock, stdout)
 	if err != nil {
@@ -221,7 +221,7 @@ func TestUpdateStatusToDoneWithDeps_InvalidRepoFormat(t *testing.T) {
 	}
 
 	stdout, _ := os.CreateTemp("", "stdout")
-	defer os.Remove(stdout.Name())
+	defer func() { _ = os.Remove(stdout.Name()) }()
 
 	err := updateStatusToDoneWithDeps(42, "invalid-format", cfg, mock, stdout)
 	if err == nil {
@@ -240,7 +240,7 @@ func TestUpdateStatusToDoneWithDeps_NoRepoConfigured(t *testing.T) {
 	}
 
 	stdout, _ := os.CreateTemp("", "stdout")
-	defer os.Remove(stdout.Name())
+	defer func() { _ = os.Remove(stdout.Name()) }()
 
 	err := updateStatusToDoneWithDeps(42, "", cfg, mock, stdout)
 	if err == nil {
@@ -261,7 +261,7 @@ func TestUpdateStatusToDoneWithDeps_GetProjectError(t *testing.T) {
 	}
 
 	stdout, _ := os.CreateTemp("", "stdout")
-	defer os.Remove(stdout.Name())
+	defer func() { _ = os.Remove(stdout.Name()) }()
 
 	err := updateStatusToDoneWithDeps(42, "", cfg, mock, stdout)
 	if err == nil {
@@ -282,7 +282,7 @@ func TestUpdateStatusToDoneWithDeps_IssueNotInProject(t *testing.T) {
 	}
 
 	stdout, _ := os.CreateTemp("", "stdout")
-	defer os.Remove(stdout.Name())
+	defer func() { _ = os.Remove(stdout.Name()) }()
 
 	err := updateStatusToDoneWithDeps(42, "", cfg, mock, stdout)
 	if err == nil {
@@ -309,7 +309,7 @@ func TestUpdateStatusToDoneWithDeps_SetFieldError(t *testing.T) {
 	}
 
 	stdout, _ := os.CreateTemp("", "stdout")
-	defer os.Remove(stdout.Name())
+	defer func() { _ = os.Remove(stdout.Name()) }()
 
 	err := updateStatusToDoneWithDeps(42, "", cfg, mock, stdout)
 	if err == nil {

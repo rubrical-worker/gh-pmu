@@ -1912,7 +1912,7 @@ func TestRunViewWithDeps_BodyStdout(t *testing.T) {
 	err := runViewWithDeps(cmd, opts, mock, "owner", "repo", 42)
 
 	// Restore stdout and read captured output
-	w.Close()
+	_ = w.Close()
 	os.Stdout = oldStdout
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -1948,7 +1948,7 @@ func TestRunViewWithDeps_BodyStdout_EmptyBody(t *testing.T) {
 	err := runViewWithDeps(cmd, opts, mock, "owner", "repo", 99)
 
 	// Restore stdout and read captured output
-	w.Close()
+	_ = w.Close()
 	os.Stdout = oldStdout
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -2358,7 +2358,7 @@ func TestRunViewMulti_JSONArray(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
+	_ = w.Close()
 	os.Stdout = old
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -2421,7 +2421,7 @@ func TestRunViewMulti_TableWithSeparator(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
+	_ = w.Close()
 	os.Stdout = old
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -2472,7 +2472,7 @@ func TestRunViewMulti_SameNumberDifferentRepos(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
+	_ = w.Close()
 	os.Stdout = old
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -2515,8 +2515,8 @@ func TestRunViewMulti_InvalidIssuePartialSuccess(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
-	wErr.Close()
+	_ = w.Close()
+	_ = wErr.Close()
 	os.Stdout = old
 	os.Stderr = oldErr
 	var buf bytes.Buffer
@@ -2601,7 +2601,7 @@ func TestRunViewMulti_JQWithArray(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
+	_ = w.Close()
 	os.Stdout = old
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)

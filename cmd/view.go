@@ -466,9 +466,9 @@ func outputViewMultiTable(cmd *cobra.Command, results []viewResult) error {
 	w := cmd.OutOrStdout()
 	for i, r := range results {
 		if i > 0 {
-			fmt.Fprintln(w)
-			fmt.Fprintln(w, strings.Repeat("\u2550", 60))
-			fmt.Fprintln(w)
+			_, _ = fmt.Fprintln(w)
+			_, _ = fmt.Fprintln(w, strings.Repeat("\u2550", 60))
+			_, _ = fmt.Fprintln(w)
 		}
 		if err := outputViewTable(cmd, r.issue, r.fieldValues, r.subIssues, r.parentIssue, r.comments); err != nil {
 			return err
@@ -515,7 +515,7 @@ func runViewWithDeps(cmd *cobra.Command, opts *viewOptions, client viewClient, o
 
 	// Handle --body-stdout flag: output body directly to stdout
 	if opts.bodyStdout {
-		fmt.Fprint(cmd.OutOrStdout(), issue.Body)
+		_, _ = fmt.Fprint(cmd.OutOrStdout(), issue.Body)
 		return nil
 	}
 
@@ -637,7 +637,7 @@ func outputViewJSON(cmd *cobra.Command, opts *viewOptions, issue *api.Issue, fie
 	}
 
 	// Output JSON
-	fmt.Fprintln(cmd.OutOrStdout(), string(jsonBytes))
+	_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(jsonBytes))
 	return nil
 }
 
@@ -852,13 +852,13 @@ func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.Fie
 	w := controlStripper{cmd.OutOrStdout()}
 
 	// Title and state
-	fmt.Fprintf(w, "%s #%d\n", issue.Title, issue.Number)
-	fmt.Fprintf(w, "State: %s\n", issue.State)
-	fmt.Fprintf(w, "URL: %s\n", issue.URL)
-	fmt.Fprintln(w)
+	_, _ = fmt.Fprintf(w, "%s #%d\n", issue.Title, issue.Number)
+	_, _ = fmt.Fprintf(w, "State: %s\n", issue.State)
+	_, _ = fmt.Fprintf(w, "URL: %s\n", issue.URL)
+	_, _ = fmt.Fprintln(w)
 
 	// Author
-	fmt.Fprintf(w, "Author: @%s\n", issue.Author.Login)
+	_, _ = fmt.Fprintf(w, "Author: @%s\n", issue.Author.Login)
 
 	// Assignees
 	if len(issue.Assignees) > 0 {
@@ -866,7 +866,7 @@ func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.Fie
 		for _, a := range issue.Assignees {
 			assignees = append(assignees, "@"+a.Login)
 		}
-		fmt.Fprintf(w, "Assignees: %s\n", strings.Join(assignees, ", "))
+		_, _ = fmt.Fprintf(w, "Assignees: %s\n", strings.Join(assignees, ", "))
 	}
 
 	// Labels
@@ -875,33 +875,33 @@ func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.Fie
 		for _, l := range issue.Labels {
 			labels = append(labels, l.Name)
 		}
-		fmt.Fprintf(w, "Labels: %s\n", strings.Join(labels, ", "))
+		_, _ = fmt.Fprintf(w, "Labels: %s\n", strings.Join(labels, ", "))
 	}
 
 	// Milestone
 	if issue.Milestone != nil {
-		fmt.Fprintf(w, "Milestone: %s\n", issue.Milestone.Title)
+		_, _ = fmt.Fprintf(w, "Milestone: %s\n", issue.Milestone.Title)
 	}
 
 	// Project field values
 	if len(fieldValues) > 0 {
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "Project Fields:")
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w, "Project Fields:")
 		for _, fv := range fieldValues {
-			fmt.Fprintf(w, "  %s: %s\n", fv.Field, fv.Value)
+			_, _ = fmt.Fprintf(w, "  %s: %s\n", fv.Field, fv.Value)
 		}
 	}
 
 	// Parent issue
 	if parentIssue != nil {
-		fmt.Fprintln(w)
-		fmt.Fprintf(w, "Parent Issue: #%d - %s\n", parentIssue.Number, parentIssue.Title)
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintf(w, "Parent Issue: #%d - %s\n", parentIssue.Number, parentIssue.Title)
 	}
 
 	// Sub-issues with progress bar
 	if len(subIssues) > 0 {
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "Sub-Issues:")
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w, "Sub-Issues:")
 		closedCount := 0
 		for _, sub := range subIssues {
 			state := "[ ]"
@@ -914,11 +914,11 @@ func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.Fie
 				parentRepo := issue.Repository.Owner + "/" + issue.Repository.Name
 				subRepo := sub.Repository.Owner + "/" + sub.Repository.Name
 				if subRepo != parentRepo {
-					fmt.Fprintf(w, "  %s %s#%d - %s\n", state, subRepo, sub.Number, sub.Title)
+					_, _ = fmt.Fprintf(w, "  %s %s#%d - %s\n", state, subRepo, sub.Number, sub.Title)
 					continue
 				}
 			}
-			fmt.Fprintf(w, "  %s #%d - %s\n", state, sub.Number, sub.Title)
+			_, _ = fmt.Fprintf(w, "  %s #%d - %s\n", state, sub.Number, sub.Title)
 		}
 
 		// Progress bar and percentage
@@ -928,7 +928,7 @@ func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.Fie
 			percentage = (closedCount * 100) / total
 		}
 		progressBar := renderProgressBar(closedCount, total, 20)
-		fmt.Fprintf(w, "\n%s %d of %d sub-issues complete (%d%%)\n", progressBar, closedCount, total, percentage)
+		_, _ = fmt.Fprintf(w, "\n%s %d of %d sub-issues complete (%d%%)\n", progressBar, closedCount, total, percentage)
 	}
 
 	// Body. Branch trackers created before the template fix carry a dead
@@ -939,19 +939,19 @@ func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.Fie
 		body = stripEmptySubIssuesSection(body)
 	}
 	if body != "" {
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "---")
-		fmt.Fprintln(w, body)
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w, "---")
+		_, _ = fmt.Fprintln(w, body)
 	}
 
 	// Comments
 	if len(comments) > 0 {
-		fmt.Fprintln(w)
-		fmt.Fprintf(w, "Comments (%d):\n", len(comments))
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintf(w, "Comments (%d):\n", len(comments))
 		for _, c := range comments {
-			fmt.Fprintln(w)
-			fmt.Fprintf(w, "@%s commented on %s:\n", c.Author, c.CreatedAt)
-			fmt.Fprintln(w, c.Body)
+			_, _ = fmt.Fprintln(w)
+			_, _ = fmt.Fprintf(w, "@%s commented on %s:\n", c.Author, c.CreatedAt)
+			_, _ = fmt.Fprintln(w, c.Body)
 		}
 	}
 
@@ -1022,7 +1022,7 @@ func writeBodyToFile(w io.Writer, number int, body string) error {
 		return fmt.Errorf("failed to write body file: %w", err)
 	}
 
-	fmt.Fprintln(w, filePath)
+	_, _ = fmt.Fprintln(w, filePath)
 	return nil
 }
 
@@ -1134,9 +1134,9 @@ func listAvailableFields(cmd *cobra.Command, fields []string) error {
 	copy(sorted, fields)
 	sort.Strings(sorted)
 
-	fmt.Fprintln(cmd.OutOrStdout(), "Specify one or more comma-separated fields for `--json`:")
+	_, _ = fmt.Fprintln(cmd.OutOrStdout(), "Specify one or more comma-separated fields for `--json`:")
 	for _, field := range sorted {
-		fmt.Fprintf(cmd.OutOrStdout(), "  %s\n", field)
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  %s\n", field)
 	}
 	return nil
 }

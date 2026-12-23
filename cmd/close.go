@@ -227,7 +227,7 @@ func runCloseWithClient(cmd *cobra.Command, client closeClient, owner, repo stri
 		return fmt.Errorf("failed to close issue #%d: %w", issueNum, err)
 	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "✓ Closed issue #%d\n", issueNum)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "✓ Closed issue #%d\n", issueNum)
 	return nil
 }
 
@@ -334,7 +334,7 @@ func updateStatusToDoneWithDeps(issueNum int, repoOverride string, cfg *config.C
 		return fmt.Errorf("failed to update status: %w", err)
 	}
 
-	fmt.Fprintf(stdout, "✓ Updated issue #%d status to %s\n", issueNum, doneValue)
+	_, _ = fmt.Fprintf(stdout, "✓ Updated issue #%d status to %s\n", issueNum, doneValue)
 	return nil
 }
 

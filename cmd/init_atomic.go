@@ -46,7 +46,7 @@ func runInitPostCreate(client initPostCreateClient, in *initPostCreateInputs) er
 	rollback := func(step string, cause error, configRewritten bool) error {
 		printInitFailureTrailer(in.ErrOut, in.NewProject.Number, step, configRewritten)
 		if delErr := client.DeleteProject(in.NewProject.ID); delErr != nil {
-			fmt.Fprintf(in.ErrOut, "warning: rollback DeleteProject(%s) failed: %v\n", in.NewProject.ID, delErr)
+			_, _ = fmt.Fprintf(in.ErrOut, "warning: rollback DeleteProject(%s) failed: %v\n", in.NewProject.ID, delErr)
 		}
 		return cause
 	}
@@ -75,12 +75,12 @@ func runInitPostCreate(client initPostCreateClient, in *initPostCreateInputs) er
 		for _, labelDef := range in.Defs.Labels {
 			exists, err := client.LabelExists(in.RepoOwner, in.RepoName, labelDef.Name)
 			if err != nil {
-				fmt.Fprintf(in.ErrOut, "Warning: failed to check label %q: %v\n", labelDef.Name, err)
+				_, _ = fmt.Fprintf(in.ErrOut, "Warning: failed to check label %q: %v\n", labelDef.Name, err)
 				continue
 			}
 			if !exists {
 				if err := client.CreateLabel(in.RepoOwner, in.RepoName, labelDef.Name, labelDef.Color, labelDef.Description); err != nil {
-					fmt.Fprintf(in.ErrOut, "Warning: failed to create label %q: %v\n", labelDef.Name, err)
+					_, _ = fmt.Fprintf(in.ErrOut, "Warning: failed to create label %q: %v\n", labelDef.Name, err)
 				}
 			}
 		}
@@ -91,7 +91,7 @@ func runInitPostCreate(client initPostCreateClient, in *initPostCreateInputs) er
 	// writing the config, and report a partial success (#938).
 	fields, refetchErr := client.GetProjectFields(in.NewProject.ID)
 	if refetchErr != nil {
-		fmt.Fprintf(in.ErrOut, "Warning: failed to refetch project fields: %v\n", refetchErr)
+		_, _ = fmt.Fprintf(in.ErrOut, "Warning: failed to refetch project fields: %v\n", refetchErr)
 		fields = projectFields
 	}
 

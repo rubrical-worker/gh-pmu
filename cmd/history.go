@@ -881,7 +881,7 @@ func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer
 
 	client, err := newCommitCommentClient()
 	if err != nil {
-		fmt.Fprintf(warn, "Warning: failed to fetch commit comments: could not create REST client: %v\n", err)
+		_, _ = fmt.Fprintf(warn, "Warning: failed to fetch commit comments: could not create REST client: %v\n", err)
 		failures.add("create REST client for commit comments", err)
 		return
 	}
@@ -889,7 +889,7 @@ func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer
 	for i := range commits {
 		comments, err := fetchCommitComments(client, commits[i].Hash, owner, repo)
 		if err != nil {
-			fmt.Fprintf(warn, "Warning: failed to fetch comments for commit %s: %v\n", commits[i].Hash, err)
+			_, _ = fmt.Fprintf(warn, "Warning: failed to fetch comments for commit %s: %v\n", commits[i].Hash, err)
 			failures.add(fmt.Sprintf("fetch comments for commit %s", commits[i].Hash), err)
 			continue
 		}

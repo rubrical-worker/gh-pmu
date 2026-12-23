@@ -69,13 +69,13 @@ func runAccept(cmd *cobra.Command, opts *acceptOptions) error {
 	out := cmd.OutOrStdout()
 
 	// Display terms
-	fmt.Fprintln(out)
-	fmt.Fprintln(out, defaults.Terms())
+	_, _ = fmt.Fprintln(out)
+	_, _ = fmt.Fprintln(out, defaults.Terms())
 
 	// Shared acceptance notice
-	fmt.Fprintln(out, "NOTE: By accepting, you accept on behalf of all users and")
-	fmt.Fprintln(out, "collaborators of this repository's gh-pmu configuration.")
-	fmt.Fprintln(out)
+	_, _ = fmt.Fprintln(out, "NOTE: By accepting, you accept on behalf of all users and")
+	_, _ = fmt.Fprintln(out, "collaborators of this repository's gh-pmu configuration.")
+	_, _ = fmt.Fprintln(out)
 
 	if !opts.yes {
 		return fmt.Errorf("--yes flag is required to accept terms")
@@ -99,10 +99,10 @@ func runAccept(cmd *cobra.Command, opts *acceptOptions) error {
 
 	// Keep the stored checksum in step with the save, unless it already mismatched.
 	if err := syncChecksumAfterWrite(configDir, checksumState, "accept", cmd.ErrOrStderr()); err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
 	}
 
-	fmt.Fprintf(out, "Terms accepted by %s (v%s).\n", user, getVersion())
+	_, _ = fmt.Fprintf(out, "Terms accepted by %s (v%s).\n", user, getVersion())
 	return nil
 }
 

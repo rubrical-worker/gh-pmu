@@ -541,8 +541,8 @@ func TestRunFilterWithDeps_GetProjectError(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Test"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -566,8 +566,8 @@ func TestRunFilterWithDeps_GetProjectItemsError_OnFallback(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Test"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -589,8 +589,8 @@ func TestRunFilterWithDeps_EmptyInput(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, "")
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -612,8 +612,8 @@ func TestRunFilterWithDeps_InvalidJSON(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, "not valid json")
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -643,8 +643,8 @@ func TestRunFilterWithDeps_NoMatchingIssues(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Test Issue", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -690,8 +690,8 @@ func TestRunFilterWithDeps_FilterByStatus(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}, {"number": 2, "title": "Issue 2", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -739,8 +739,8 @@ func TestRunFilterWithDeps_FilterByPriority(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}, {"number": 2, "title": "Issue 2", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -790,8 +790,8 @@ func TestRunFilterWithDeps_FilterByStatus_UsesMappedFieldName(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}, {"number": 2, "title": "Issue 2", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -838,8 +838,8 @@ func TestRunFilterWithDeps_FilterByPriority_UsesMappedFieldName(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}, {"number": 2, "title": "Issue 2", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -870,8 +870,8 @@ func TestRunFilterWithDeps_FilterByAssignee(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open", "assignees": [{"login": "user1"}]}, {"number": 2, "title": "Issue 2", "state": "open", "assignees": [{"login": "user2"}]}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -903,8 +903,8 @@ func TestRunFilterWithDeps_FilterByLabel(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open", "labels": [{"name": "bug"}]}, {"number": 2, "title": "Issue 2", "state": "open", "labels": [{"name": "enhancement"}]}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -937,8 +937,8 @@ func TestRunFilterWithDeps_JSONOutput(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -982,8 +982,8 @@ func TestRunFilterWithDeps_UsesTargetedQuery_WithURL(t *testing.T) {
 		{"number": 1, "title": "Issue 1", "state": "open", "url": "https://github.com/owner/repo/issues/1"},
 		{"number": 2, "title": "Issue 2", "state": "open", "url": "https://github.com/owner/repo/issues/2"}
 	]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -1021,8 +1021,8 @@ func TestRunFilterWithDeps_UsesTargetedQuery_WithConfigRepo(t *testing.T) {
 
 	// Input without URLs - should fall back to config repo
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -1059,8 +1059,8 @@ func TestRunFilterWithDeps_FallsBackToFullFetch_OnTargetedError(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -1091,8 +1091,8 @@ func TestRunFilterWithDeps_ErrorsWhenNoRefsBuilt(t *testing.T) {
 
 	// No URL in input
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -1242,8 +1242,8 @@ func TestHasPipedInput_RegularFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.Remove(tmpfile.Name())
-	defer tmpfile.Close()
+	defer func() { _ = os.Remove(tmpfile.Name()) }()
+	defer func() { _ = tmpfile.Close() }()
 
 	if _, err := tmpfile.WriteString("test data"); err != nil {
 		t.Fatal(err)
@@ -1266,8 +1266,8 @@ func TestStreamingJSONParse_ValidArray(t *testing.T) {
 	jsonData := `[{"number":1,"title":"Test","url":"https://github.com/o/r/issues/1"},{"number":2,"title":"Test2","url":"https://github.com/o/r/issues/2"}]`
 
 	stdin := createTempStdin(t, jsonData)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	mock := newMockFilterClient()
 	mock.project = &api.Project{ID: "proj-1", Title: "Test"}
@@ -1287,8 +1287,8 @@ func TestStreamingJSONParse_ValidArray(t *testing.T) {
 
 func TestStreamingJSONParse_EmptyStdin(t *testing.T) {
 	stdin := createTempStdin(t, "")
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	mock := newMockFilterClient()
 	cfg := &config.Config{

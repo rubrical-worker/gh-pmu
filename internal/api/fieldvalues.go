@@ -202,7 +202,7 @@ func (c *Client) issueFieldsRejected(err error) bool {
 	if w == nil {
 		w = os.Stderr
 	}
-	fmt.Fprintln(w, "Warning: this GitHub server does not support organization issue fields; issue field values are not shown.")
+	_, _ = fmt.Fprintln(w, "Warning: this GitHub server does not support organization issue fields; issue field values are not shown.")
 	return true
 }
 
