@@ -1794,6 +1794,47 @@ func TestRunMoveWithDeps_ReleaseCurrentNoActive(t *testing.T) {
 	}
 }
 
+func TestRunMoveWithDeps_BranchCurrentRefusesSeveralActiveBranches(t *testing.T) {
+	mock := setupMockWithIssue(42, "Test Issue", "item-42")
+	mock.openIssuesByLabel["branch"] = []api.Issue{
+		{ID: "TRACKER_200", Number: 200, Title: "Branch: release/v1.3.0", State: "OPEN"},
+		{ID: "TRACKER_201", Number: 201, Title: "Branch: patch/v1.2.1", State: "OPEN"},
+	}
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(new(bytes.Buffer))
+
+	err := runMoveWithDeps(cmd, []string{"42"}, &moveOptions{branch: "current"}, testMoveConfig(), mock)
+
+	const want = "multiple active branches. Specify one: release/v1.3.0, patch/v1.2.1"
+	if err == nil || err.Error() != want {
+		t.Errorf("Expected error %q, got: %v", want, err)
+	}
+	if len(mock.fieldUpdates) != 0 {
+		t.Errorf("Expected no field writes, got: %+v", mock.fieldUpdates)
+	}
+}
+
+func TestRunMoveWithDeps_BranchCurrentDropsCodenameSuffix(t *testing.T) {
+	mock := setupMockWithIssue(42, "Test Issue", "item-42")
+	mock.openIssuesByLabel["branch"] = []api.Issue{
+		{ID: "TRACKER_200", Number: 200, Title: "Release: v1.3.0 (Phoenix)", State: "OPEN"},
+	}
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(new(bytes.Buffer))
+
+	err := runMoveWithDeps(cmd, []string{"42"}, &moveOptions{branch: "current"}, testMoveConfig(), mock)
+
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	want := []fieldUpdate{{projectID: "proj-1", itemID: "item-42", fieldName: "Release", value: "v1.3.0"}}
+	if !reflect.DeepEqual(mock.fieldUpdates, want) {
+		t.Errorf("Expected field writes %+v, got: %+v", want, mock.fieldUpdates)
+	}
+}
+
 // =============================================================================
 // REQ-007: Backlog Flag Tests
 // =============================================================================
