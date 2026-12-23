@@ -2399,7 +2399,7 @@ func TestGetSubIssues_Pagination(t *testing.T) {
 // connection a loop paginates reports a page it cannot advance past (#975).
 func stallPageInfo(v reflect.Value, endCursor string) {
 	switch v.Kind() {
-	case reflect.Ptr, reflect.Interface:
+	case reflect.Pointer, reflect.Interface:
 		if !v.IsNil() {
 			stallPageInfo(v.Elem(), endCursor)
 		}
@@ -2587,7 +2587,8 @@ func TestGetRepositoryIssues_Pagination(t *testing.T) {
 
 				nodeType := nodes.Type().Elem()
 
-				if callCount == 1 {
+				switch callCount {
+				case 1:
 					// First page - return issues 1-2 with hasNextPage=true
 					newNodes := reflect.MakeSlice(nodes.Type(), 2, 2)
 
@@ -2612,7 +2613,7 @@ func TestGetRepositoryIssues_Pagination(t *testing.T) {
 					// Set PageInfo for first page
 					pageInfoField.FieldByName("HasNextPage").SetBool(true)
 					pageInfoField.FieldByName("EndCursor").SetString("cursor-1")
-				} else if callCount == 2 {
+				case 2:
 					// Second page - return issue 3 with hasNextPage=false
 					newNodes := reflect.MakeSlice(nodes.Type(), 1, 1)
 
@@ -2676,7 +2677,8 @@ func TestGetProjectItems_Pagination_MultiplePages(t *testing.T) {
 
 				nodeType := nodes.Type().Elem()
 
-				if callCount == 1 {
+				switch callCount {
+				case 1:
 					// First page - return items 1-2 with hasNextPage=true
 					newNodes := reflect.MakeSlice(nodes.Type(), 2, 2)
 
@@ -2711,7 +2713,7 @@ func TestGetProjectItems_Pagination_MultiplePages(t *testing.T) {
 					// Set pagination info - more pages available
 					pageInfoField.FieldByName("HasNextPage").SetBool(true)
 					pageInfoField.FieldByName("EndCursor").SetString("cursor-page-1")
-				} else if callCount == 2 {
+				case 2:
 					// Second page - return item 3 with hasNextPage=false
 					newNodes := reflect.MakeSlice(nodes.Type(), 1, 1)
 
@@ -4203,7 +4205,8 @@ func TestGetOpenIssuesByLabel_Pagination(t *testing.T) {
 
 				nodeType := nodes.Type().Elem()
 
-				if callCount == 1 {
+				switch callCount {
+				case 1:
 					// First page - return issues 1-2 with hasNextPage=true
 					newNodes := reflect.MakeSlice(nodes.Type(), 2, 2)
 
@@ -4234,7 +4237,7 @@ func TestGetOpenIssuesByLabel_Pagination(t *testing.T) {
 
 					pageInfoField.FieldByName("HasNextPage").SetBool(true)
 					pageInfoField.FieldByName("EndCursor").SetString("cursor-1")
-				} else if callCount == 2 {
+				case 2:
 					// Second page - return issue 3 with hasNextPage=false
 					newNodes := reflect.MakeSlice(nodes.Type(), 1, 1)
 
@@ -4294,7 +4297,8 @@ func TestGetClosedIssuesByLabel_Pagination(t *testing.T) {
 
 				nodeType := nodes.Type().Elem()
 
-				if callCount == 1 {
+				switch callCount {
+				case 1:
 					// First page - return issues 1-2 with hasNextPage=true
 					newNodes := reflect.MakeSlice(nodes.Type(), 2, 2)
 
@@ -4324,7 +4328,7 @@ func TestGetClosedIssuesByLabel_Pagination(t *testing.T) {
 
 					pageInfoField.FieldByName("HasNextPage").SetBool(true)
 					pageInfoField.FieldByName("EndCursor").SetString("cursor-1")
-				} else if callCount == 2 {
+				case 2:
 					// Second page - return issue 3 with hasNextPage=false
 					newNodes := reflect.MakeSlice(nodes.Type(), 1, 1)
 

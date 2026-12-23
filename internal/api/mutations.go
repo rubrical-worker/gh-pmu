@@ -1297,7 +1297,7 @@ func (c *Client) CreateIssueWithOptions(owner, repo, title, body string, labels,
 			if w == nil {
 				w = os.Stderr
 			}
-			fmt.Fprintf(w, "Warning: milestone %q not found\n", milestone)
+			_, _ = fmt.Fprintf(w, "Warning: milestone %q not found\n", milestone)
 		} else if err != nil {
 			// Any other failure (auth, rate limit, network) is not "not found".
 			// This runs before the createIssue mutation, so returning creates nothing.

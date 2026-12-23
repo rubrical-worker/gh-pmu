@@ -962,7 +962,7 @@ func TestSubCreate_BodyAndBodyFileMutualExclusivity(t *testing.T) {
 	}
 	_, _ = tmpfile.WriteString("Body from file")
 	_ = tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
+	defer func() { _ = os.Remove(tmpfile.Name()) }()
 
 	cmd := NewRootCommand()
 	cmd.SetArgs([]string{

@@ -281,13 +281,13 @@ func outputFilterTable(cmd *cobra.Command, issues []FilterInput) error {
 
 	// Simple table output
 	w := cmd.OutOrStdout()
-	fmt.Fprintln(w, "NUMBER\tTITLE\tSTATE")
+	_, _ = fmt.Fprintln(w, "NUMBER\tTITLE\tSTATE")
 	for _, issue := range issues {
 		title := issue.Title
 		if len(title) > 50 {
 			title = title[:47] + "..."
 		}
-		fmt.Fprintf(w, "#%d\t%s\t%s\n", issue.Number, title, issue.State)
+		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\n", issue.Number, title, issue.State)
 	}
 	return nil
 }

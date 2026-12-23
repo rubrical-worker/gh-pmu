@@ -83,9 +83,9 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 		// compare against, drift cannot be ruled out, so the command is blocked.
 		// Only the local config can declare strict here — HEAD's is unreadable.
 		if isStrictMode(localContent) {
-			fmt.Fprintf(w, "Warning: .gh-pmu config integrity could not be checked: the committed config (HEAD) could not be read:\n")
-			fmt.Fprintf(w, "  %s\n", readFailureReason(err))
-			fmt.Fprintf(w, "Commit %s, or run 'gh pmu config verify' for full details.\n\n", configName)
+			_, _ = fmt.Fprintf(w, "Warning: .gh-pmu config integrity could not be checked: the committed config (HEAD) could not be read:\n")
+			_, _ = fmt.Fprintf(w, "  %s\n", readFailureReason(err))
+			_, _ = fmt.Fprintf(w, "Commit %s, or run 'gh pmu config verify' for full details.\n\n", configName)
 			return fmt.Errorf("config integrity check failed (strict mode) — the committed config could not be read from HEAD")
 		}
 		// Warn mode: no committed version — skip check (might be new repo)
@@ -109,11 +109,11 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 	}
 
 	// Drift detected — warn user
-	fmt.Fprintf(w, "Warning: .gh-pmu config drift detected (local differs from HEAD):\n")
+	_, _ = fmt.Fprintf(w, "Warning: .gh-pmu config drift detected (local differs from HEAD):\n")
 	for _, change := range result.Changes {
-		fmt.Fprintf(w, "  • %s\n", change)
+		_, _ = fmt.Fprintf(w, "  • %s\n", change)
 	}
-	fmt.Fprintf(w, "Run 'gh pmu config verify' for full details.\n\n")
+	_, _ = fmt.Fprintf(w, "Run 'gh pmu config verify' for full details.\n\n")
 
 	// Strict mode: block command execution. Decided from HEAD-or-local so removing
 	// the strict key locally cannot disable enforcement while HEAD still declares it.

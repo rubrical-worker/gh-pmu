@@ -126,7 +126,7 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 			if existing == nil {
 				// Label doesn't exist — create it
 				if dryRun {
-					fmt.Fprintf(out, "  would create: %s (#%s)\n", labelDef.Name, labelDef.Color)
+					_, _ = fmt.Fprintf(out, "  would create: %s (#%s)\n", labelDef.Name, labelDef.Color)
 					created++
 					continue
 				}
@@ -155,7 +155,7 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 					if descDiffers {
 						changes = append(changes, "description")
 					}
-					fmt.Fprintf(out, "  would update: %s (%s)\n", labelDef.Name, strings.Join(changes, ", "))
+					_, _ = fmt.Fprintf(out, "  would update: %s (%s)\n", labelDef.Name, strings.Join(changes, ", "))
 					updated++
 					continue
 				}
@@ -187,7 +187,7 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 			}
 
 			if dryRun {
-				fmt.Fprintf(out, "  would create: %s (#%s)\n", labelDef.Name, labelDef.Color)
+				_, _ = fmt.Fprintf(out, "  would create: %s (#%s)\n", labelDef.Name, labelDef.Color)
 				created++
 				continue
 			}
@@ -206,9 +206,9 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 	}
 
 	if dryRun {
-		fmt.Fprintf(out, "\nDry run: %d to create, %d to update\n", created, updated)
+		_, _ = fmt.Fprintf(out, "\nDry run: %d to create, %d to update\n", created, updated)
 	} else {
-		fmt.Fprintf(out, "\nSync complete: %d created, %d updated, %d failed\n", created, updated, failed)
+		_, _ = fmt.Fprintf(out, "\nSync complete: %d created, %d updated, %d failed\n", created, updated, failed)
 	}
 
 	ok := created + updated + unchanged
@@ -271,7 +271,7 @@ func runLabelListWithDeps(cmd *cobra.Command, opts *labelListOptions, client lab
 	out := cmd.OutOrStdout()
 
 	if len(labels) == 0 {
-		fmt.Fprintln(out, "No labels found.")
+		_, _ = fmt.Fprintln(out, "No labels found.")
 		return nil
 	}
 
@@ -288,10 +288,10 @@ func runLabelListWithDeps(cmd *cobra.Command, opts *labelListOptions, client lab
 		if defs.IsStandardLabel(l.Name) {
 			kind = "standard"
 		}
-		fmt.Fprintf(out, "  %-*s  #%-6s  %-8s  %s\n", maxName, l.Name, l.Color, kind, l.Description)
+		_, _ = fmt.Fprintf(out, "  %-*s  #%-6s  %-8s  %s\n", maxName, l.Name, l.Color, kind, l.Description)
 	}
 
-	fmt.Fprintf(out, "\n%d labels (%d standard, %d custom)\n",
+	_, _ = fmt.Fprintf(out, "\n%d labels (%d standard, %d custom)\n",
 		len(labels), countStandard(labels, defs), len(labels)-countStandard(labels, defs))
 
 	return nil

@@ -252,7 +252,7 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Output success to stdout (minimal for CI/CD parsing)
-	fmt.Fprintf(cmd.OutOrStdout(), "Created .gh-pmu.json for %s (#%d) [copied from source project #%d]\n",
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Created .gh-pmu.json for %s (#%d) [copied from source project #%d]\n",
 		newProject.Title, newProject.Number, opts.sourceProject)
 
 	return nil
@@ -336,11 +336,11 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		if errors.Is(err, api.ErrFieldResolverUnavailable) {
 			recovered, missing := client.FetchFieldsByNames(project.ID, api.StandardProjectV2FieldNames)
 			total := len(api.StandardProjectV2FieldNames)
-			fmt.Fprintf(cmd.ErrOrStderr(),
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
 				"warning: ProjectV2 fields resolver unavailable (GraphQL 5xx); recovered %d/%d standard fields via per-name lookup.\n",
 				len(recovered), total)
 			if len(missing) > 0 {
-				fmt.Fprintf(cmd.ErrOrStderr(),
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
 					"  unreadable: %s\n  re-run 'gh pmu init' once GitHub recovers to capture the full set.\n",
 					strings.Join(missing, ", "))
 			}
@@ -368,7 +368,7 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		ensureOptionalProjectFields(client, project.ID, defs.Fields.CreateIfMissing, cmd.ErrOrStderr())
 		refetched, err := client.GetProjectFields(project.ID)
 		if err != nil {
-			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to refetch project fields: %v\n", err)
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to refetch project fields: %v\n", err)
 		} else {
 			projectFields = refetched
 		}
@@ -406,7 +406,7 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		return fmt.Errorf("failed to write config: %w", err)
 	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "Created .gh-pmu.json for %s (#%d) [connected to existing project]\n",
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Created .gh-pmu.json for %s (#%d) [connected to existing project]\n",
 		project.Title, project.Number)
 
 	return nil
@@ -944,7 +944,7 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 	// config is already written, and runInitPostCreate rolls back (deleting the
 	// new project) on any error from this function.
 	if err := integrity.UpdateChecksumForConfig(jsonPath); err != nil {
-		fmt.Fprintf(warn, "Warning: config was written but its checksum could not be updated: %v\n", err)
+		_, _ = fmt.Fprintf(warn, "Warning: config was written but its checksum could not be updated: %v\n", err)
 	}
 
 	return nil
@@ -969,7 +969,7 @@ func carryOverConfigEdits(next *ConfigFileWithMetadata, previous []byte, metadat
 	// old is used even when this reports an error.
 	readErr := json.Unmarshal(previous, &old)
 	if readErr != nil {
-		fmt.Fprintf(warn, "Warning: the existing %s could not be fully read; settings that could not be read were not carried over: %v\n", config.ConfigFileName, readErr)
+		_, _ = fmt.Fprintf(warn, "Warning: the existing %s could not be fully read; settings that could not be read were not carried over: %v\n", config.ConfigFileName, readErr)
 	}
 
 	// An entry config loading rejects would make the rewritten file unusable.
@@ -977,7 +977,7 @@ func carryOverConfigEdits(next *ConfigFileWithMetadata, previous []byte, metadat
 		if loadableRepository(repo) {
 			return false
 		}
-		fmt.Fprintf(warn, "Warning: dropped invalid repository %q from the existing %s\n", repo, config.ConfigFileName)
+		_, _ = fmt.Fprintf(warn, "Warning: dropped invalid repository %q from the existing %s\n", repo, config.ConfigFileName)
 		return true
 	})
 	next.Repositories = mergeRepositories(next.Repositories, old.Repositories)
@@ -1012,7 +1012,7 @@ func decodeEntries[T any](section string, raw map[string]json.RawMessage, warn i
 	for _, name := range slices.Sorted(maps.Keys(raw)) {
 		var entry T
 		if err := json.Unmarshal(raw[name], &entry); err != nil {
-			fmt.Fprintf(warn, "Warning: %s.%s in the existing %s could not be read and was not carried over: %v\n", section, name, config.ConfigFileName, err)
+			_, _ = fmt.Fprintf(warn, "Warning: %s.%s in the existing %s could not be read and was not carried over: %v\n", section, name, config.ConfigFileName, err)
 			continue
 		}
 		entries[name] = entry
@@ -1030,7 +1030,7 @@ func warnUnresolvableAlias(key string, mapping FieldMapping, metadata *ProjectMe
 	}
 	field := findFieldMetadata(metadata, mapping.Field)
 	if field == nil {
-		fmt.Fprintf(warn, "Warning: fields.%s names field %q, which is not among the project's fields; it is kept as written, with no aliases generated from the project\n",
+		_, _ = fmt.Fprintf(warn, "Warning: fields.%s names field %q, which is not among the project's fields; it is kept as written, with no aliases generated from the project\n",
 			key, mapping.Field)
 		return
 	}
@@ -1040,7 +1040,7 @@ func warnUnresolvableAlias(key string, mapping FieldMapping, metadata *ProjectMe
 	for _, alias := range slices.Sorted(maps.Keys(mapping.Values)) {
 		value := mapping.Values[alias]
 		if !slices.ContainsFunc(field.Options, func(o OptionMetadata) bool { return o.Name == value }) {
-			fmt.Fprintf(warn, "Warning: fields.%s alias %q names %q, which is not an option of %s; it is kept as written\n",
+			_, _ = fmt.Fprintf(warn, "Warning: fields.%s alias %q names %q, which is not an option of %s; it is kept as written\n",
 				key, alias, value, field.Name)
 		}
 	}
@@ -1110,7 +1110,7 @@ func mergeFieldMapping(key string, generated, previous FieldMapping, metadata *P
 		if i := slices.IndexFunc(options, func(o OptionMetadata) bool { return strings.EqualFold(o.Name, value) }); i >= 0 {
 			merged.Values[alias] = options[i].Name
 		} else if replacement, taken := lookupAlias(generatedValues, alias); taken && len(options) > 0 {
-			fmt.Fprintf(warn, "Warning: %s alias %q named %q, which is not an option of %s; it now maps to %q\n",
+			_, _ = fmt.Fprintf(warn, "Warning: %s alias %q named %q, which is not an option of %s; it now maps to %q\n",
 				key, alias, value, merged.Field, replacement)
 		} else {
 			merged.Values[alias] = value
@@ -1246,14 +1246,14 @@ func ensureOptionalProjectFields(client optionalFieldClient, projectID string, d
 	for _, optField := range defs {
 		exists, err := client.FieldExists(projectID, optField.Name)
 		if err != nil {
-			fmt.Fprintf(errOut, "Warning: failed to check field %q: %v\n", optField.Name, err)
+			_, _ = fmt.Fprintf(errOut, "Warning: failed to check field %q: %v\n", optField.Name, err)
 			continue
 		}
 		if exists {
 			continue
 		}
 		if _, err := client.CreateProjectField(projectID, optField.Name, optField.Type, optField.Options); err != nil {
-			fmt.Fprintf(errOut, "Warning: failed to create field %q: %v\n", optField.Name, err)
+			_, _ = fmt.Fprintf(errOut, "Warning: failed to create field %q: %v\n", optField.Name, err)
 		}
 	}
 }
@@ -1312,13 +1312,13 @@ func reconcileInitStatus(client statusOptionsUpdater, projectFields []api.Projec
 	}
 
 	if field.FromCache {
-		fmt.Fprintf(errOut, "Warning: skipping Status reconcile: live field data is unavailable (cached metadata in use); run 'gh pmu status --update' once GitHub recovers\n")
+		_, _ = fmt.Fprintf(errOut, "Warning: skipping Status reconcile: live field data is unavailable (cached metadata in use); run 'gh pmu status --update' once GitHub recovers\n")
 		return nil
 	}
 
 	plan, err := planStatusReconcile(field.Options, canonical, statusReconcileInit)
 	if err != nil {
-		fmt.Fprintf(errOut, "Warning: skipping Status reconcile: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "Warning: skipping Status reconcile: %v\n", err)
 		return nil
 	}
 	if !plan.Changed {
@@ -1331,9 +1331,9 @@ func reconcileInitStatus(client statusOptionsUpdater, projectFields []api.Projec
 	for _, entry := range plan.Entries {
 		switch {
 		case entry.has(statusActionAdded):
-			fmt.Fprintf(errOut, "Status: added %q\n", entry.Name)
+			_, _ = fmt.Fprintf(errOut, "Status: added %q\n", entry.Name)
 		case entry.has(statusActionRenamed):
-			fmt.Fprintf(errOut, "Status: renamed %q to %q\n", entry.Previous, entry.Name)
+			_, _ = fmt.Fprintf(errOut, "Status: renamed %q to %q\n", entry.Previous, entry.Name)
 		}
 	}
 	return nil
@@ -1356,12 +1356,12 @@ func reconcileInitPriority(client statusOptionsUpdater, projectFields []api.Proj
 	res := reconcilePriorityOptions(client, projectFields, "Priority", createIfMissing)
 	switch {
 	case res.Skip != nil:
-		fmt.Fprintf(errOut, "Warning: skipping Priority reconcile: %s%s\n", res.Skip.Detail, res.Skip.retryHint("gh pmu init"))
+		_, _ = fmt.Fprintf(errOut, "Warning: skipping Priority reconcile: %s%s\n", res.Skip.Detail, res.Skip.retryHint("gh pmu init"))
 	case res.Err != nil:
-		fmt.Fprintf(errOut, "Warning: failed to add default Priority values: %v\n", res.Err)
+		_, _ = fmt.Fprintf(errOut, "Warning: failed to add default Priority values: %v\n", res.Err)
 	default:
 		for _, name := range res.Added {
-			fmt.Fprintf(errOut, "Priority: added %q\n", name)
+			_, _ = fmt.Fprintf(errOut, "Priority: added %q\n", name)
 		}
 	}
 }

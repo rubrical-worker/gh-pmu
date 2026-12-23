@@ -60,10 +60,10 @@ func TestIntegrationTests_StartGHThroughTestutil(t *testing.T) {
 			if !ok {
 				return true
 			}
-			switch {
-			case name == "gh":
+			switch name {
+			case "gh":
 				t.Errorf("%s: starts gh with a bare exec.Command, which does not receive TEST_GH_TOKEN as GH_TOKEN; use testutil.GHCommand", fset.Position(call.Pos()))
-			case name == "sh" || name == "bash":
+			case "sh", "bash":
 				ast.Inspect(call, func(m ast.Node) bool {
 					if s, ok := stringLit(m); ok && shellRunsGH.MatchString(s) {
 						t.Errorf("%s: starts gh through %s with a bare exec.Command, which does not receive TEST_GH_TOKEN as GH_TOKEN; use testutil.GHCommand", fset.Position(call.Pos()), name)

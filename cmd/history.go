@@ -637,7 +637,7 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 	// Generate markdown content
 	var b strings.Builder
 	fmt.Fprintf(&b, "# History: %s\n\n", escapeMarkdown(targetPath))
-	b.WriteString(fmt.Sprintf("Generated: %s\n\n", time.Now().Format("2006-01-02 15:04:05")))
+	fmt.Fprintf(&b, "Generated: %s\n\n", time.Now().Format("2006-01-02 15:04:05"))
 	b.WriteString("---\n\n")
 
 	// Summary counts
@@ -647,11 +647,11 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 	}
 
 	b.WriteString("## Summary\n\n")
-	b.WriteString(fmt.Sprintf("**Total Commits:** %d\n\n", len(commits)))
+	fmt.Fprintf(&b, "**Total Commits:** %d\n\n", len(commits))
 	typeOrder := []string{"Fix", "Add", "Update", "Remove", "Refactor", "Docs", "Test", "Chore", "Change"}
 	for _, t := range typeOrder {
 		if count, ok := typeCounts[t]; ok && count > 0 {
-			b.WriteString(fmt.Sprintf("- **%s:** %d\n", t, count))
+			fmt.Fprintf(&b, "- **%s:** %d\n", t, count)
 		}
 	}
 	b.WriteString("\n---\n\n")
@@ -672,14 +672,14 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 			issuesStr = strings.Join(issueLinks, ", ")
 		}
 
-		b.WriteString(fmt.Sprintf("| `%s` | %s | %s | %s | %s | %s |\n",
+		fmt.Fprintf(&b, "| `%s` | %s | %s | %s | %s | %s |\n",
 			escapeMarkdown(commit.Hash),
 			commit.Date.Format("2006-01-02"),
 			escapeMarkdown(commit.Author),
 			escapeMarkdown(commit.ChangeType),
 			escapeMarkdown(commit.Subject),
 			issuesStr,
-		))
+		)
 	}
 
 	// Write file
@@ -881,7 +881,7 @@ func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer
 
 	client, err := newCommitCommentClient()
 	if err != nil {
-		fmt.Fprintf(warn, "Warning: failed to fetch commit comments: could not create REST client: %v\n", err)
+		_, _ = fmt.Fprintf(warn, "Warning: failed to fetch commit comments: could not create REST client: %v\n", err)
 		failures.add("create REST client for commit comments", err)
 		return
 	}
@@ -889,7 +889,7 @@ func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer
 	for i := range commits {
 		comments, err := fetchCommitComments(client, commits[i].Hash, owner, repo)
 		if err != nil {
-			fmt.Fprintf(warn, "Warning: failed to fetch comments for commit %s: %v\n", commits[i].Hash, err)
+			_, _ = fmt.Fprintf(warn, "Warning: failed to fetch comments for commit %s: %v\n", commits[i].Hash, err)
 			failures.add(fmt.Sprintf("fetch comments for commit %s", commits[i].Hash), err)
 			continue
 		}
@@ -955,7 +955,7 @@ func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) 
 // getCommitFiles returns the list of files changed in a commit, filtered by paths
 func getCommitFiles(hash string, paths []string) ([]string, int) {
 	args := []string{"show", "--name-only", "--format=", hash}
-	if len(paths) > 0 && !(len(paths) == 1 && paths[0] == ".") {
+	if len(paths) > 0 && (len(paths) != 1 || paths[0] != ".") {
 		args = append(args, "--")
 		args = append(args, paths...)
 	}
@@ -1315,8 +1315,8 @@ func generateHistoryHTML(commits []CommitInfo, targetPath, repoOwner, repoName s
 `)
 
 	// Header
-	sb.WriteString(fmt.Sprintf("  <h1>📜 History: %s</h1>\n", html.EscapeString(targetPath)))
-	sb.WriteString(fmt.Sprintf("  <p class=\"summary\">%d commits</p>\n\n", len(commits)))
+	fmt.Fprintf(&sb, "  <h1>📜 History: %s</h1>\n", html.EscapeString(targetPath))
+	fmt.Fprintf(&sb, "  <p class=\"summary\">%d commits</p>\n\n", len(commits))
 
 	// Count types and totals for summary
 	typeCounts := make(map[string]int)
@@ -1334,43 +1334,43 @@ func generateHistoryHTML(commits []CommitInfo, targetPath, repoOwner, repoName s
 		// Hash with link to GitHub
 		commitURL := fmt.Sprintf("https://github.com/%s/%s/commit/%s",
 			url.PathEscape(repoOwner), url.PathEscape(repoName), url.PathEscape(commit.Hash))
-		sb.WriteString(fmt.Sprintf("      <a href=\"%s\" class=\"hash\" target=\"_blank\">%s</a>\n",
-			html.EscapeString(commitURL), html.EscapeString(commit.Hash)))
+		fmt.Fprintf(&sb, "      <a href=\"%s\" class=\"hash\" target=\"_blank\">%s</a>\n",
+			html.EscapeString(commitURL), html.EscapeString(commit.Hash))
 
 		// Meta info
-		sb.WriteString(fmt.Sprintf("      <span class=\"meta\"> | %s | <span class=\"author\">%s</span> | %s</span>\n",
+		fmt.Fprintf(&sb, "      <span class=\"meta\"> | %s | <span class=\"author\">%s</span> | %s</span>\n",
 			commit.Date.Format("2006-01-02"),
 			html.EscapeString(commit.Author),
-			relativeTime(commit.Date)))
+			relativeTime(commit.Date))
 
 		sb.WriteString("    </div>\n")
 		sb.WriteString("    <div class=\"commit-body\">\n")
 
 		// Subject
-		sb.WriteString(fmt.Sprintf("      <div class=\"subject\">%s</div>\n", html.EscapeString(commit.Subject)))
+		fmt.Fprintf(&sb, "      <div class=\"subject\">%s</div>\n", html.EscapeString(commit.Subject))
 
 		// Body
 		if commit.Body != "" {
-			sb.WriteString(fmt.Sprintf("      <div class=\"body-text\">%s</div>\n", html.EscapeString(commit.Body)))
+			fmt.Fprintf(&sb, "      <div class=\"body-text\">%s</div>\n", html.EscapeString(commit.Body))
 		}
 
 		// Details row
 		sb.WriteString("      <div class=\"details\">\n")
 
 		// Type badge
-		sb.WriteString(fmt.Sprintf("        <div class=\"detail-row\"><span class=\"type type-%s\">%s</span></div>\n",
-			commit.ChangeType, commit.ChangeType))
+		fmt.Fprintf(&sb, "        <div class=\"detail-row\"><span class=\"type type-%s\">%s</span></div>\n",
+			commit.ChangeType, commit.ChangeType)
 
 		// Issue references
 		for _, ref := range commit.References {
-			sb.WriteString(fmt.Sprintf("        <div class=\"detail-row\">Issue: <a href=\"%s\" class=\"issue-link\" target=\"_blank\">#%d</a></div>\n",
-				html.EscapeString(ref.URL), ref.Number))
+			fmt.Fprintf(&sb, "        <div class=\"detail-row\">Issue: <a href=\"%s\" class=\"issue-link\" target=\"_blank\">#%d</a></div>\n",
+				html.EscapeString(ref.URL), ref.Number)
 		}
 
 		// Stats
 		if commit.Insertions > 0 || commit.Deletions > 0 {
-			sb.WriteString(fmt.Sprintf("        <div class=\"detail-row stats\"><span class=\"ins\">+%d</span> <span class=\"del\">-%d</span></div>\n",
-				commit.Insertions, commit.Deletions))
+			fmt.Fprintf(&sb, "        <div class=\"detail-row stats\"><span class=\"ins\">+%d</span> <span class=\"del\">-%d</span></div>\n",
+				commit.Insertions, commit.Deletions)
 		}
 
 		sb.WriteString("      </div>\n")
@@ -1379,9 +1379,9 @@ func generateHistoryHTML(commits []CommitInfo, targetPath, repoOwner, repoName s
 		if len(commit.Comments) > 0 {
 			for _, comment := range commit.Comments {
 				sb.WriteString("      <div class=\"comment\">\n")
-				sb.WriteString(fmt.Sprintf("        <span class=\"comment-author\">@%s</span> <span class=\"comment-date\">%s</span>\n",
-					html.EscapeString(comment.Author), relativeTime(comment.Date)))
-				sb.WriteString(fmt.Sprintf("        <div class=\"comment-body\">%s</div>\n", html.EscapeString(comment.Body)))
+				fmt.Fprintf(&sb, "        <span class=\"comment-author\">@%s</span> <span class=\"comment-date\">%s</span>\n",
+					html.EscapeString(comment.Author), relativeTime(comment.Date))
+				fmt.Fprintf(&sb, "        <div class=\"comment-body\">%s</div>\n", html.EscapeString(comment.Body))
 				sb.WriteString("      </div>\n")
 			}
 		}
@@ -1402,8 +1402,8 @@ func generateHistoryHTML(commits []CommitInfo, targetPath, repoOwner, repoName s
 	}
 	sb.WriteString(strings.Join(parts, " "))
 	if totalIns > 0 || totalDel > 0 {
-		sb.WriteString(fmt.Sprintf("<br><span class=\"stats\">Total changes: <span class=\"ins\">+%d</span> <span class=\"del\">-%d</span></span>",
-			totalIns, totalDel))
+		fmt.Fprintf(&sb, "<br><span class=\"stats\">Total changes: <span class=\"ins\">+%d</span> <span class=\"del\">-%d</span></span>",
+			totalIns, totalDel)
 	}
 	sb.WriteString("\n  </div>\n")
 

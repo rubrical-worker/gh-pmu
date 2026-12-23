@@ -103,27 +103,27 @@ func (u *UI) color(c, text string) string {
 
 // Success prints a green checkmark with message
 func (u *UI) Success(msg string) {
-	fmt.Fprintf(u.out, "%s %s\n", u.color(Green, SymbolCheck), msg)
+	_, _ = fmt.Fprintf(u.out, "%s %s\n", u.color(Green, SymbolCheck), msg)
 }
 
 // Error prints a red cross with message
 func (u *UI) Error(msg string) {
-	fmt.Fprintf(u.out, "%s %s\n", u.color(Red, SymbolCross), msg)
+	_, _ = fmt.Fprintf(u.out, "%s %s\n", u.color(Red, SymbolCross), msg)
 }
 
 // Warning prints a yellow warning with message
 func (u *UI) Warning(msg string) {
-	fmt.Fprintf(u.out, "%s %s\n", u.color(Yellow, SymbolWarning), msg)
+	_, _ = fmt.Fprintf(u.out, "%s %s\n", u.color(Yellow, SymbolWarning), msg)
 }
 
 // Info prints an info symbol with message
 func (u *UI) Info(msg string) {
-	fmt.Fprintf(u.out, "%s %s\n", u.color(Cyan, SymbolInfo), msg)
+	_, _ = fmt.Fprintf(u.out, "%s %s\n", u.color(Cyan, SymbolInfo), msg)
 }
 
 // Step prints a step indicator (e.g., "Step 1 of 3: Title")
 func (u *UI) Step(current, total int, title string) {
-	fmt.Fprintf(u.out, "\n%s\n", u.color(Bold+Cyan, fmt.Sprintf("Step %d of %d: %s", current, total, title)))
+	_, _ = fmt.Fprintf(u.out, "\n%s\n", u.color(Bold+Cyan, fmt.Sprintf("Step %d of %d: %s", current, total, title)))
 }
 
 // Header prints a styled header box
@@ -134,14 +134,14 @@ func (u *UI) Header(title, subtitle string) {
 	}
 
 	// Top border
-	fmt.Fprintf(u.out, "%s%s%s\n",
+	_, _ = fmt.Fprintf(u.out, "%s%s%s\n",
 		u.color(Cyan, BoxTopLeft),
 		u.color(Cyan, strings.Repeat(BoxHorizontal, width)),
 		u.color(Cyan, BoxTopRight))
 
 	// Title line
 	titlePadding := width - visibleWidth(title) - 2
-	fmt.Fprintf(u.out, "%s  %s%s%s\n",
+	_, _ = fmt.Fprintf(u.out, "%s  %s%s%s\n",
 		u.color(Cyan, BoxVertical),
 		u.color(Bold+White, title),
 		strings.Repeat(" ", titlePadding),
@@ -150,7 +150,7 @@ func (u *UI) Header(title, subtitle string) {
 	// Subtitle line
 	if subtitle != "" {
 		subtitlePadding := width - visibleWidth(subtitle) - 2
-		fmt.Fprintf(u.out, "%s  %s%s%s\n",
+		_, _ = fmt.Fprintf(u.out, "%s  %s%s%s\n",
 			u.color(Cyan, BoxVertical),
 			u.color(Dim+White, subtitle),
 			strings.Repeat(" ", subtitlePadding),
@@ -158,7 +158,7 @@ func (u *UI) Header(title, subtitle string) {
 	}
 
 	// Bottom border
-	fmt.Fprintf(u.out, "%s%s%s\n",
+	_, _ = fmt.Fprintf(u.out, "%s%s%s\n",
 		u.color(Cyan, BoxBottomLeft),
 		u.color(Cyan, strings.Repeat(BoxHorizontal, width)),
 		u.color(Cyan, BoxBottomRight))
@@ -184,7 +184,7 @@ func (u *UI) Box(lines []string) {
 	}
 
 	// Top border
-	fmt.Fprintf(u.out, "%s%s%s\n",
+	_, _ = fmt.Fprintf(u.out, "%s%s%s\n",
 		BoxTopLeftAlt,
 		strings.Repeat(BoxHorizontal, width),
 		BoxTopRightAlt)
@@ -196,7 +196,7 @@ func (u *UI) Box(lines []string) {
 		if padding < 0 {
 			padding = 0
 		}
-		fmt.Fprintf(u.out, "%s  %s%s%s\n",
+		_, _ = fmt.Fprintf(u.out, "%s  %s%s%s\n",
 			BoxVertical,
 			line,
 			strings.Repeat(" ", padding),
@@ -204,7 +204,7 @@ func (u *UI) Box(lines []string) {
 	}
 
 	// Bottom border
-	fmt.Fprintf(u.out, "%s%s%s\n",
+	_, _ = fmt.Fprintf(u.out, "%s%s%s\n",
 		BoxBottomLeftAlt,
 		strings.Repeat(BoxHorizontal, width),
 		BoxBottomRightAlt)
@@ -248,7 +248,7 @@ func (u *UI) SummaryBox(title string, items map[string]string, order []string) {
 	}
 
 	// Top border
-	fmt.Fprintf(u.out, "\n%s%s%s\n",
+	_, _ = fmt.Fprintf(u.out, "\n%s%s%s\n",
 		u.color(Green, BoxTopLeft),
 		u.color(Green, strings.Repeat(BoxHorizontal, width)),
 		u.color(Green, BoxTopRight))
@@ -260,7 +260,7 @@ func (u *UI) SummaryBox(title string, items map[string]string, order []string) {
 		if padding < 0 {
 			padding = 0
 		}
-		fmt.Fprintf(u.out, "%s  %s%s%s\n",
+		_, _ = fmt.Fprintf(u.out, "%s  %s%s%s\n",
 			u.color(Green, BoxVertical),
 			line,
 			strings.Repeat(" ", padding),
@@ -268,7 +268,7 @@ func (u *UI) SummaryBox(title string, items map[string]string, order []string) {
 	}
 
 	// Bottom border
-	fmt.Fprintf(u.out, "%s%s%s\n",
+	_, _ = fmt.Fprintf(u.out, "%s%s%s\n",
 		u.color(Green, BoxBottomLeft),
 		u.color(Green, strings.Repeat(BoxHorizontal, width)),
 		u.color(Green, BoxBottomRight))
@@ -360,7 +360,7 @@ func (s *Spinner) Start() {
 		for {
 			select {
 			case <-stopCh:
-				fmt.Fprintf(s.out, "\r%s\r", strings.Repeat(" ", maxWidth))
+				_, _ = fmt.Fprintf(s.out, "\r%s\r", strings.Repeat(" ", maxWidth))
 				return
 			case <-ticker.C:
 				s.mu.Lock()
@@ -377,7 +377,7 @@ func (s *Spinner) Start() {
 				if color {
 					frame = Cyan + frame + Reset
 				}
-				fmt.Fprintf(s.out, "\r%s %s", frame, msg)
+				_, _ = fmt.Fprintf(s.out, "\r%s %s", frame, msg)
 			}
 		}
 	}()

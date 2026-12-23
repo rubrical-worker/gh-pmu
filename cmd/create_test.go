@@ -1087,13 +1087,15 @@ func TestReadBodyFile_ReadsFileContent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create temp file: %v", err)
 	}
-	defer os.Remove(tmpfile.Name())
+	defer func() { _ = os.Remove(tmpfile.Name()) }()
 
 	content := "This is the issue body.\n\nWith multiple lines."
 	if _, err := tmpfile.WriteString(content); err != nil {
 		t.Fatalf("Failed to write temp file: %v", err)
 	}
-	tmpfile.Close()
+	if err := tmpfile.Close(); err != nil {
+		t.Fatalf("failed to close temp file: %v", err)
+	}
 
 	// Read it back
 	result, err := readBodyFile(tmpfile.Name())
@@ -1193,8 +1195,10 @@ func TestRunCreate_BodyAndBodyFileMutuallyExclusive(t *testing.T) {
 	if _, err := tmpfile.WriteString("Body from file"); err != nil {
 		t.Fatalf("Failed to write temp file: %v", err)
 	}
-	tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
+	if err := tmpfile.Close(); err != nil {
+		t.Fatalf("failed to close temp file: %v", err)
+	}
+	defer func() { _ = os.Remove(tmpfile.Name()) }()
 
 	cmd := NewRootCommand()
 	cmd.SetArgs([]string{
@@ -1274,8 +1278,10 @@ func TestRunCreate_BodyFileReadsContent(t *testing.T) {
 	if _, err := tmpfile.WriteString("Body content from file"); err != nil {
 		t.Fatalf("Failed to write temp file: %v", err)
 	}
-	tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
+	if err := tmpfile.Close(); err != nil {
+		t.Fatalf("failed to close temp file: %v", err)
+	}
+	defer func() { _ = os.Remove(tmpfile.Name()) }()
 
 	cmd := NewRootCommand()
 	cmd.SetArgs([]string{
@@ -2382,8 +2388,10 @@ func TestRunCreateWithDeps_BodyAndBodyFileMutuallyExclusiveInDeps(t *testing.T) 
 	if _, err := tmpfile.WriteString("Body from file"); err != nil {
 		t.Fatalf("Failed to write temp file: %v", err)
 	}
-	tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
+	if err := tmpfile.Close(); err != nil {
+		t.Fatalf("failed to close temp file: %v", err)
+	}
+	defer func() { _ = os.Remove(tmpfile.Name()) }()
 
 	cmd := newCreateCommand()
 	opts := &createOptions{
@@ -2451,8 +2459,10 @@ body: "Test body"
 	if _, err := tmpfile.WriteString(yamlContent); err != nil {
 		t.Fatalf("Failed to write temp file: %v", err)
 	}
-	tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
+	if err := tmpfile.Close(); err != nil {
+		t.Fatalf("failed to close temp file: %v", err)
+	}
+	defer func() { _ = os.Remove(tmpfile.Name()) }()
 
 	cmd := newCreateCommand()
 
@@ -2479,8 +2489,10 @@ func TestRunCreateFromFileWithDeps_JSONFile(t *testing.T) {
 	if _, err := tmpfile.WriteString(jsonContent); err != nil {
 		t.Fatalf("Failed to write temp file: %v", err)
 	}
-	tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
+	if err := tmpfile.Close(); err != nil {
+		t.Fatalf("failed to close temp file: %v", err)
+	}
+	defer func() { _ = os.Remove(tmpfile.Name()) }()
 
 	cmd := newCreateCommand()
 	opts := &createOptions{fromFile: tmpfile.Name()}
@@ -2523,8 +2535,10 @@ func TestRunCreateFromFileWithDeps_MissingTitle(t *testing.T) {
 	if _, err := tmpfile.WriteString(yamlContent); err != nil {
 		t.Fatalf("Failed to write temp file: %v", err)
 	}
-	tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
+	if err := tmpfile.Close(); err != nil {
+		t.Fatalf("failed to close temp file: %v", err)
+	}
+	defer func() { _ = os.Remove(tmpfile.Name()) }()
 
 	cmd := newCreateCommand()
 	opts := &createOptions{fromFile: tmpfile.Name()}
@@ -2553,7 +2567,9 @@ func writeTempIssueFile(t *testing.T, ext, content string) string {
 	if _, err := f.WriteString(content); err != nil {
 		t.Fatalf("WriteString: %v", err)
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		t.Fatalf("failed to close temp file: %v", err)
+	}
 	t.Cleanup(func() { _ = os.Remove(f.Name()) })
 	return f.Name()
 }
@@ -2767,8 +2783,10 @@ func TestRunCreateWithDeps_BodyStdinAndBodyFileMutuallyExclusive(t *testing.T) {
 	if _, err := tmpfile.WriteString("Body from file"); err != nil {
 		t.Fatalf("Failed to write temp file: %v", err)
 	}
-	tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
+	if err := tmpfile.Close(); err != nil {
+		t.Fatalf("failed to close temp file: %v", err)
+	}
+	defer func() { _ = os.Remove(tmpfile.Name()) }()
 
 	cmd := newCreateCommand()
 	opts := &createOptions{

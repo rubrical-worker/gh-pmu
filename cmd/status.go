@@ -128,16 +128,16 @@ func runStatusUpdateWithDeps(cmd *cobra.Command, cfg *config.Config, configDir s
 			return err
 		}
 		current = updated
-		fmt.Fprintf(out, "Updated %s field on %s:\n", field.Name, project.Title)
+		_, _ = fmt.Fprintf(out, "Updated %s field on %s:\n", field.Name, project.Title)
 	} else {
-		fmt.Fprintf(out, "%s field on %s already has the required values and default colors.\n", field.Name, project.Title)
+		_, _ = fmt.Fprintf(out, "%s field on %s already has the required values and default colors.\n", field.Name, project.Title)
 	}
 	for _, entry := range plan.Entries {
 		line := fmt.Sprintf("  %-18s %s", entry.Name, strings.Join(entry.Actions, ", "))
 		if entry.Previous != "" {
 			line += fmt.Sprintf(" (was %q)", entry.Previous)
 		}
-		fmt.Fprintln(out, line)
+		_, _ = fmt.Fprintln(out, line)
 	}
 
 	refreshStatusConfig(cfg, field, current, plan)
@@ -147,7 +147,7 @@ func runStatusUpdateWithDeps(cmd *cobra.Command, cfg *config.Config, configDir s
 		return fmt.Errorf("status field updated but .gh-pmu.json could not be saved: %w", err)
 	}
 	if err := syncChecksumAfterWrite(configDir, checksumState, "status --update", cmd.ErrOrStderr()); err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
 	}
 	return nil
 }

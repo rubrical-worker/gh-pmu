@@ -38,8 +38,8 @@ func printInitFailureTrailer(w io.Writer, projectNumber int, failedStep string, 
 	if projectNumber > 0 {
 		projectField = fmt.Sprintf("%d", projectNumber)
 	}
-	fmt.Fprintln(w, "gh-pmu init failed:")
-	fmt.Fprintf(w, "  destinationProjectNumber=%s\n", projectField)
-	fmt.Fprintf(w, "  failedStep=%s\n", failedStep)
-	fmt.Fprintf(w, "  configRewritten=%t\n", configRewritten)
+	_, _ = fmt.Fprintln(w, "gh-pmu init failed:")
+	_, _ = fmt.Fprintf(w, "  destinationProjectNumber=%s\n", projectField)
+	_, _ = fmt.Fprintf(w, "  failedStep=%s\n", failedStep)
+	_, _ = fmt.Fprintf(w, "  configRewritten=%t\n", configRewritten)
 }

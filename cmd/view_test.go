@@ -1912,7 +1912,7 @@ func TestRunViewWithDeps_BodyStdout(t *testing.T) {
 	err := runViewWithDeps(cmd, opts, mock, "owner", "repo", 42)
 
 	// Restore stdout and read captured output
-	w.Close()
+	_ = w.Close()
 	os.Stdout = oldStdout
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -1948,7 +1948,7 @@ func TestRunViewWithDeps_BodyStdout_EmptyBody(t *testing.T) {
 	err := runViewWithDeps(cmd, opts, mock, "owner", "repo", 99)
 
 	// Restore stdout and read captured output
-	w.Close()
+	_ = w.Close()
 	os.Stdout = oldStdout
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -2358,7 +2358,7 @@ func TestRunViewMulti_JSONArray(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
+	_ = w.Close()
 	os.Stdout = old
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -2385,6 +2385,37 @@ func TestRunViewMulti_JSONArray(t *testing.T) {
 	}
 }
 
+// brokenPipeWriter fails every write with err.
+type brokenPipeWriter struct{ err error }
+
+func (w brokenPipeWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestRunViewMulti_JSONWriteFailureIsReturned(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	cmd := &cobra.Command{}
+	cmd.SetOut(brokenPipeWriter{err: writeErr})
+	opts := &viewOptions{jsonFields: "number"}
+	refs := []viewIssueRef{{owner: "o", repo: "r", number: 42}}
+
+	err := runViewMulti(cmd, opts, newMultiMockViewClient(), refs, nil)
+
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected the write failure to be returned, got: %v", err)
+	}
+}
+
+func TestOutputViewJSON_WriteFailureIsReturned(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	cmd := &cobra.Command{}
+	cmd.SetOut(brokenPipeWriter{err: writeErr})
+
+	err := outputViewJSON(cmd, &viewOptions{jsonFields: "number"}, &api.Issue{Number: 42}, nil, nil, nil, nil)
+
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected the write failure to be returned, got: %v", err)
+	}
+}
+
 func TestRunViewMulti_TableWithSeparator(t *testing.T) {
 	mock := newMultiMockViewClient()
 
@@ -2402,7 +2433,7 @@ func TestRunViewMulti_TableWithSeparator(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
+	_ = w.Close()
 	os.Stdout = old
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -2453,7 +2484,7 @@ func TestRunViewMulti_SameNumberDifferentRepos(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
+	_ = w.Close()
 	os.Stdout = old
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -2496,8 +2527,8 @@ func TestRunViewMulti_InvalidIssuePartialSuccess(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
-	wErr.Close()
+	_ = w.Close()
+	_ = wErr.Close()
 	os.Stdout = old
 	os.Stderr = oldErr
 	var buf bytes.Buffer
@@ -2582,7 +2613,7 @@ func TestRunViewMulti_JQWithArray(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
+	_ = w.Close()
 	os.Stdout = old
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)

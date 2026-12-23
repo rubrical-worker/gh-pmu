@@ -587,24 +587,74 @@ func TestBranchStartCommand_HasDryRunFlag(t *testing.T) {
 
 func TestRunBranchStartWithDeps_TrackerFailureIncludesRecoveryGuidance(t *testing.T) {
 	// #871 finding 4: the git branch is created before the tracker/project setup.
-	// A failure afterwards leaves partial state; the error must name the created
-	// branch and give recovery guidance rather than a bare error.
-	mock := setupMockForBranch()
-	mock.createIssueErr = errors.New("tracker create failed")
-	cfg := testBranchConfig()
-	cleanup := setupBranchTestDir(t, cfg)
-	defer cleanup()
+	// A failure at any later step leaves partial state, so each one must report
+	// the cause and give recovery guidance naming the branch.
+	const branch = "release/v1.2.0"
 
-	cmd, _ := newTestBranchCmd()
-	opts := &branchStartOptions{branchName: "release/v1.2.0"}
-
-	err := runBranchStartWithDeps(cmd, opts, cfg, mock)
-	if err == nil {
-		t.Fatal("expected error when tracker creation fails")
+	tests := []struct {
+		name     string
+		fail     func(*mockBranchClient, error)
+		wantErr  string
+		wantHint string
+	}{
+		{
+			name:    "creating the tracker issue",
+			fail:    func(m *mockBranchClient, err error) { m.createIssueErr = err },
+			wantErr: "failed to create tracker issue: boom",
+			wantHint: `Partial state: git branch "release/v1.2.0" was created but has no tracker. ` +
+				"Delete it with 'git branch -D release/v1.2.0' and retry, or create the tracker manually.\n",
+		},
+		{
+			name:    "getting the project",
+			fail:    func(m *mockBranchClient, err error) { m.getProjectErr = err },
+			wantErr: "failed to get project: boom",
+			wantHint: `Partial state: git branch "release/v1.2.0" and tracker issue #100 exist but project setup did not complete. ` +
+				"Fix the problem and re-run, or use 'gh pmu branch reopen release/v1.2.0'.\n",
+		},
+		{
+			name:    "adding the issue to the project",
+			fail:    func(m *mockBranchClient, err error) { m.addToProjectErr = err },
+			wantErr: "failed to add issue to project: boom",
+			wantHint: `Partial state: git branch "release/v1.2.0" and tracker issue #100 exist but the tracker is not on the project board. ` +
+				"Add it manually or delete #100 and retry.\n",
+		},
+		{
+			name:    "setting the status",
+			fail:    func(m *mockBranchClient, err error) { m.setFieldErr = err },
+			wantErr: "failed to set status: boom",
+			wantHint: `Partial state: git branch "release/v1.2.0" and tracker issue #100 exist and are on the board but the status was not set. ` +
+				"Set it manually with 'gh pmu move 100 --status in_progress'.\n",
+		},
 	}
-	msg := err.Error()
-	if !strings.Contains(msg, "release/v1.2.0") {
-		t.Errorf("expected error to name the already-created branch for recovery, got: %v", err)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cause := errors.New("boom")
+			mock := setupMockForBranch()
+			tt.fail(mock, cause)
+			cfg := testBranchConfig()
+			cleanup := setupBranchTestDir(t, cfg)
+			defer cleanup()
+
+			cmd, stdout := newTestBranchCmd()
+			stderr := new(bytes.Buffer)
+			cmd.SetErr(stderr)
+
+			err := runBranchStartWithDeps(cmd, &branchStartOptions{branchName: branch}, cfg, mock)
+
+			if !errors.Is(err, cause) {
+				t.Fatalf("expected the error to wrap the cause, got: %v", err)
+			}
+			if err.Error() != tt.wantErr {
+				t.Errorf("error = %q, want %q", err.Error(), tt.wantErr)
+			}
+			if stderr.String() != tt.wantHint {
+				t.Errorf("stderr = %q, want %q", stderr.String(), tt.wantHint)
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("expected nothing on stdout, got: %q", stdout.String())
+			}
+		})
 	}
 }
 
@@ -742,7 +792,7 @@ func TestBranchValidateVersion_ValidSemver_Accepted(t *testing.T) {
 	}
 }
 
-// AC-018-2: Given `release start --version 1.2`, Then error: "Invalid version format. Use semver: X.Y.Z"
+// AC-018-2: Given `release start --version 1.2`, Then error: "invalid version format. Use semver: X.Y.Z"
 func TestBranchValidateVersion_InvalidFormat_ReturnsError(t *testing.T) {
 	invalidVersions := []string{
 		"1.2",
@@ -760,9 +810,9 @@ func TestBranchValidateVersion_InvalidFormat_ReturnsError(t *testing.T) {
 			continue
 		}
 
-		errMsg := err.Error()
-		if !strings.Contains(errMsg, "Invalid version format") {
-			t.Errorf("Expected error message to contain 'Invalid version format', got: %s", errMsg)
+		const want = "invalid version format. Use semver: X.Y.Z"
+		if err.Error() != want {
+			t.Errorf("error = %q, want %q", err.Error(), want)
 		}
 	}
 }
@@ -1317,6 +1367,20 @@ func TestRunBranchCurrentWithDeps_JSONFullOutput(t *testing.T) {
 }
 
 // AC: --json=<fields> selects specific fields
+func TestBranchCurrentOutputJSON_WriteFailureIsReturned(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	cmd := &cobra.Command{}
+	cmd.SetOut(brokenPipeWriter{err: writeErr})
+	tracker := &api.Issue{Number: 100, Title: "Branch: v1.2.0"}
+
+	err := branchCurrentOutputJSON(cmd, &branchCurrentOptions{jsonFlag: "*", jsonSet: true},
+		"testowner", "testrepo", tracker, "v1.2.0", 0, setupMockForBranch())
+
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected the write failure to be returned, got: %v", err)
+	}
+}
+
 func TestRunBranchCurrentWithDeps_JSONFieldSelection(t *testing.T) {
 	// ARRANGE
 	mock := setupMockForBranch()

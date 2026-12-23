@@ -628,11 +628,11 @@ func validateMove(w io.Writer, opts *moveOptions, cfg *config.Config, client mov
 	// confirmation to bypass (issue #778: --force implies --yes), so no
 	// additional confirmation gate is required here.
 	if len(v.forceWarnings) > 0 {
-		fmt.Fprintf(w, "Warning: --force bypasses checkbox validation:\n")
+		_, _ = fmt.Fprintf(w, "Warning: --force bypasses checkbox validation:\n")
 		for _, warning := range v.forceWarnings {
-			fmt.Fprintf(w, "  %s\n", warning)
+			_, _ = fmt.Fprintf(w, "  %s\n", warning)
 		}
-		fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w)
 	}
 	// Report gate waivers so a pass is never silent about what it accepted.
 	// A dry run reports them after its banner instead (#951).
@@ -646,43 +646,43 @@ func validateMove(w io.Writer, opts *moveOptions, cfg *config.Config, client mov
 // goes ahead only with --yes.
 func previewMove(w io.Writer, opts *moveOptions, issuesToUpdate []issueInfo, plan *movePlan, validation *moveValidation) (proceed bool, err error) {
 	if opts.dryRun {
-		fmt.Fprintln(w, "Dry run - no changes will be made")
-		fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w, "Dry run - no changes will be made")
+		_, _ = fmt.Fprintln(w)
 		printGateWaivers(w, validation.gateWaivers)
 	}
 
-	fmt.Fprintf(w, "Issues to update (%d):\n", len(issuesToUpdate))
+	_, _ = fmt.Fprintf(w, "Issues to update (%d):\n", len(issuesToUpdate))
 	for _, info := range issuesToUpdate {
 		indent := strings.Repeat("  ", info.Depth)
 		status := validation.results[info.Number]
 		if info.ItemID == "" {
-			fmt.Fprintf(w, "%s* #%d - %s (not in project, will skip)\n", indent, info.Number, info.Title)
+			_, _ = fmt.Fprintf(w, "%s* #%d - %s (not in project, will skip)\n", indent, info.Number, info.Title)
 		} else if opts.dryRun && status != "" && status != "pass" && status != "pass (--force)" && status != "skip" {
 			// Show validation failure in dry-run mode
-			fmt.Fprintf(w, "%s* #%d - %s [FAIL: %s]\n", indent, info.Number, info.Title, status)
+			_, _ = fmt.Fprintf(w, "%s* #%d - %s [FAIL: %s]\n", indent, info.Number, info.Title, status)
 		} else if opts.dryRun && status == "pass (--force)" {
-			fmt.Fprintf(w, "%s* #%d - %s [PASS with --force]\n", indent, info.Number, info.Title)
+			_, _ = fmt.Fprintf(w, "%s* #%d - %s [PASS with --force]\n", indent, info.Number, info.Title)
 		} else {
-			fmt.Fprintf(w, "%s* #%d - %s\n", indent, info.Number, info.Title)
+			_, _ = fmt.Fprintf(w, "%s* #%d - %s\n", indent, info.Number, info.Title)
 		}
 	}
 
-	fmt.Fprintln(w, "\nChanges to apply:")
+	_, _ = fmt.Fprintln(w, "\nChanges to apply:")
 	for _, desc := range plan.changeDescriptions {
-		fmt.Fprintf(w, "  * %s\n", desc)
+		_, _ = fmt.Fprintf(w, "  * %s\n", desc)
 	}
 
 	if opts.dryRun {
 		// Show validation summary in dry-run mode
 		if validation.errors.HasErrors() {
-			fmt.Fprintln(w)
-			fmt.Fprintln(w, "Validation would FAIL:")
+			_, _ = fmt.Fprintln(w)
+			_, _ = fmt.Fprintln(w, "Validation would FAIL:")
 			for _, e := range validation.errors.Errors {
-				fmt.Fprintf(w, "  - Issue #%d: %s\n", e.IssueNumber, e.Message)
+				_, _ = fmt.Fprintf(w, "  - Issue #%d: %s\n", e.IssueNumber, e.Message)
 			}
-			fmt.Fprintln(w, "\nFix all issues or use --force to bypass.")
+			_, _ = fmt.Fprintln(w, "\nFix all issues or use --force to bypass.")
 		} else {
-			fmt.Fprintln(w, "\nValidation: PASS")
+			_, _ = fmt.Fprintln(w, "\nValidation: PASS")
 		}
 		return false, nil
 	}
@@ -690,7 +690,7 @@ func previewMove(w io.Writer, opts *moveOptions, issuesToUpdate []issueInfo, pla
 	if !opts.yes {
 		return false, fmt.Errorf("use --yes to confirm bulk update of %d issues", len(issuesToUpdate))
 	}
-	fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w)
 	return true, nil
 }
 
@@ -770,13 +770,13 @@ func executeMove(w io.Writer, cfg *config.Config, client moveClient, projectID s
 	for _, info := range issuesToUpdate {
 		indent := strings.Repeat("  ", info.Depth)
 		if multiIssueMode {
-			fmt.Fprintf(w, "%sUpdating #%d... ", indent, info.Number)
+			_, _ = fmt.Fprintf(w, "%sUpdating #%d... ", indent, info.Number)
 		}
 
 		if info.ItemID == "" {
 			skippedCount++
 			if multiIssueMode {
-				fmt.Fprintln(w, "skipped (not in project)")
+				_, _ = fmt.Fprintln(w, "skipped (not in project)")
 			}
 			continue
 		}
@@ -784,7 +784,7 @@ func executeMove(w io.Writer, cfg *config.Config, client moveClient, projectID s
 		if !run.applyToIssue(info, itemResults, batched) {
 			errorCount++
 			if multiIssueMode {
-				fmt.Fprintln(w, "failed")
+				_, _ = fmt.Fprintln(w, "failed")
 			}
 			continue
 		}
@@ -793,24 +793,24 @@ func executeMove(w io.Writer, cfg *config.Config, client moveClient, projectID s
 
 		updatedCount++
 		if multiIssueMode {
-			fmt.Fprintln(w, "done")
+			_, _ = fmt.Fprintln(w, "done")
 		} else {
-			fmt.Fprintf(w, "Updated issue #%d: %s\n", info.Number, info.Title)
+			_, _ = fmt.Fprintf(w, "Updated issue #%d: %s\n", info.Number, info.Title)
 			for _, desc := range plan.changeDescriptions {
-				fmt.Fprintf(w, "  * %s\n", desc)
+				_, _ = fmt.Fprintf(w, "  * %s\n", desc)
 			}
-			fmt.Fprintf(w, "https://github.com/%s/%s/issues/%d\n", info.Owner, info.Repo, info.Number)
+			_, _ = fmt.Fprintf(w, "https://github.com/%s/%s/issues/%d\n", info.Owner, info.Repo, info.Number)
 		}
 	}
 
 	if multiIssueMode {
-		fmt.Fprintf(w, "\nSummary: %d updated, %d skipped, %d failed\n", updatedCount, skippedCount, errorCount)
+		_, _ = fmt.Fprintf(w, "\nSummary: %d updated, %d skipped, %d failed\n", updatedCount, skippedCount, errorCount)
 	}
 
 	// IDPF: Warn about potential workflow rule violations after --force bypass
 	if cfg.IsIDPF() && len(validation.forceWarnings) > 0 && updatedCount > 0 {
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "WARNING: Workflow rules may have been violated.")
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w, "WARNING: Workflow rules may have been violated.")
 	}
 
 	return failures.result(fmt.Sprintf("updated %d issue(s)", updatedCount), updatedCount)
@@ -1233,7 +1233,7 @@ func printGateWaivers(w io.Writer, gateWaivers []string) {
 		return
 	}
 	for _, g := range gateWaivers {
-		fmt.Fprintf(w, "%s\n", g)
+		_, _ = fmt.Fprintf(w, "%s\n", g)
 	}
-	fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w)
 }

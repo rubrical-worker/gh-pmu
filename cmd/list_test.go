@@ -2117,8 +2117,9 @@ func TestFilterByLabel(t *testing.T) {
 // Full integration testing with actual GitHub API is done in integration tests.
 
 func TestFilterByHasSubIssues_FunctionSignatureCheck(t *testing.T) {
-	// Verify the function has the expected signature
-	var _ func(*cobra.Command, listClient, []api.ProjectItem) ([]api.ProjectItem, bool) = filterByHasSubIssues
+	// Verify the function has the expected signature: the conversion compiles
+	// only if it does.
+	var _ = (func(*cobra.Command, listClient, []api.ProjectItem) ([]api.ProjectItem, bool))(filterByHasSubIssues)
 }
 
 func TestFilterByHasSubIssues_EmptyItems(t *testing.T) {
@@ -3326,5 +3327,17 @@ func TestRunListWithDeps_StateAllNonPositiveLimitSearchesOpenAndClosed(t *testin
 				t.Errorf("listed issues = %v, want [1 2]", got)
 			}
 		})
+	}
+}
+
+func TestOutputListJSON_WriteFailureIsReturned(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	cmd := &cobra.Command{}
+	cmd.SetOut(brokenPipeWriter{err: writeErr})
+
+	err := outputListJSON(cmd, nil, &listOptions{jsonFields: "number"})
+
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected the write failure to be returned, got: %v", err)
 	}
 }

@@ -238,7 +238,7 @@ func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) 
 	}
 
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tQUERY\tACTIONS")
+	_, _ = fmt.Fprintln(w, "NAME\tQUERY\tACTIONS")
 
 	for name, tc := range cfg.Triage {
 		actions := describeActions(&tc)
@@ -246,7 +246,7 @@ func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) 
 		if len(query) > 40 {
 			query = query[:37] + "..."
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\n", name, query, actions)
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\n", name, query, actions)
 	}
 
 	return w.Flush()
@@ -637,7 +637,7 @@ func ensureIssueInProject(client triageClient, projectID, issueID string) (strin
 
 func outputTriageTable(cmd *cobra.Command, issues []api.Issue) error {
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NUMBER\tTITLE\tSTATE\tLABELS")
+	_, _ = fmt.Fprintln(w, "NUMBER\tTITLE\tSTATE\tLABELS")
 
 	for _, issue := range issues {
 		title := issue.Title
@@ -654,7 +654,7 @@ func outputTriageTable(cmd *cobra.Command, issues []api.Issue) error {
 			labelStr = "-"
 		}
 
-		fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", issue.Number, title, issue.State, labelStr)
+		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", issue.Number, title, issue.State, labelStr)
 	}
 
 	return w.Flush()

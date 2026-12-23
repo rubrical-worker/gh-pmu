@@ -53,9 +53,9 @@ func (e *ValidationErrors) Error() string {
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Validation failed for %d issues:\n", len(e.Errors)))
+	fmt.Fprintf(&sb, "Validation failed for %d issues:\n", len(e.Errors))
 	for _, err := range e.Errors {
-		sb.WriteString(fmt.Sprintf("\n  - Issue #%d: %s", err.IssueNumber, err.Message))
+		fmt.Fprintf(&sb, "\n  - Issue #%d: %s", err.IssueNumber, err.Message)
 	}
 	return sb.String()
 }

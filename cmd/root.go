@@ -176,7 +176,7 @@ func refreshConfigVersion(cmd *cobra.Command) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		if os.Getenv("GH_PMU_DEBUG") != "" {
-			fmt.Fprintf(cmd.ErrOrStderr(), "Debug: version refresh skipped (getwd failed): %v\n", err)
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Debug: version refresh skipped (getwd failed): %v\n", err)
 		}
 		return
 	}
@@ -224,7 +224,7 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 
 	wrote, err := config.RefreshVersion(dir, currentVersion)
 	if err != nil {
-		fmt.Fprintf(w, "Warning: config version refresh failed: %v\n", err)
+		_, _ = fmt.Fprintf(w, "Warning: config version refresh failed: %v\n", err)
 		return
 	}
 	if !wrote {
@@ -238,11 +238,11 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 	// issue field, or an option whose derived alias is already taken) is left
 	// to that advisory: --fix cannot help with it.
 	if content, err := readConfigForHint(filepath.Join(dir, config.ConfigFileName)); err != nil {
-		fmt.Fprintf(w, "Warning: could not check the config for missing default field options: %v\n", err)
+		_, _ = fmt.Fprintf(w, "Warning: could not check the config for missing default field options: %v\n", err)
 	} else {
 		for _, a := range missingDefaultOptions(content) {
 			if a.Repairable {
-				fmt.Fprintf(w, "Note: %s lacks default option(s) %s; run '%s' to add them.\n",
+				_, _ = fmt.Fprintf(w, "Note: %s lacks default option(s) %s; run '%s' to add them.\n",
 					a.Field, strings.Join(a.Missing, ", "), remedyConfigVerifyFix)
 			}
 		}
@@ -255,7 +255,7 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 	// was: recomputing it would vouch for content nobody verified and hide the
 	// mismatch from config verify (#1037).
 	if err := syncChecksumAfterWrite(dir, checksumState, "the version refresh", w); err != nil {
-		fmt.Fprintf(w, "Warning: could not update checksum: %v\n", err)
+		_, _ = fmt.Fprintf(w, "Warning: could not update checksum: %v\n", err)
 	}
 }
 
@@ -278,9 +278,9 @@ func syncChecksumAfterWrite(dir string, before preStampChecksum, action string, 
 	case checksumMatched:
 		return integrity.UpdateChecksumForConfig(filepath.Join(dir, config.ConfigFileName))
 	case checksumMismatched:
-		fmt.Fprintf(w, "Warning: stored checksum did not match the config before %s; left unchanged — run 'gh pmu config verify' to review.\n", action)
+		_, _ = fmt.Fprintf(w, "Warning: stored checksum did not match the config before %s; left unchanged — run 'gh pmu config verify' to review.\n", action)
 	case checksumUnknown:
-		fmt.Fprintf(w, "Warning: could not compare the config with its stored checksum before %s; checksum left unchanged — run 'gh pmu config verify' to review.\n", action)
+		_, _ = fmt.Fprintf(w, "Warning: could not compare the config with its stored checksum before %s; checksum left unchanged — run 'gh pmu config verify' to review.\n", action)
 	}
 	return nil
 }
@@ -346,7 +346,7 @@ func checkAcceptance(cmd *cobra.Command) error {
 	cwd, err := os.Getwd()
 	if err != nil {
 		if os.Getenv("GH_PMU_DEBUG") != "" {
-			fmt.Fprintf(cmd.ErrOrStderr(), "Debug: acceptance check skipped (getwd failed): %v\n", err)
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Debug: acceptance check skipped (getwd failed): %v\n", err)
 		}
 		return nil
 	}
@@ -397,9 +397,9 @@ func runDailyIntegrityCheck(cmd *cobra.Command) error {
 // printTermsAndHint writes the full terms text and acceptance hints to stderr.
 func printTermsAndHint(cmd *cobra.Command) {
 	w := cmd.ErrOrStderr()
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, defaults.Terms())
-	fmt.Fprintln(w, "Run 'gh pmu accept --yes' for non-interactive acceptance.")
-	fmt.Fprintln(w, "Acceptance persists in .gh-pmu.json (one-time per repo).")
-	fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, defaults.Terms())
+	_, _ = fmt.Fprintln(w, "Run 'gh pmu accept --yes' for non-interactive acceptance.")
+	_, _ = fmt.Fprintln(w, "Acceptance persists in .gh-pmu.json (one-time per repo).")
+	_, _ = fmt.Fprintln(w)
 }

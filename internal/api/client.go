@@ -264,7 +264,7 @@ func (h *httpRawGraphQL) DoRawBody(body []byte, headers map[string]string) ([]by
 	if err != nil {
 		return nil, fmt.Errorf("GraphQL request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	// Read one byte past the limit so an oversized response is detected rather
 	// than silently truncated into a JSON parse error (#991).

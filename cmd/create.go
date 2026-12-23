@@ -402,17 +402,17 @@ func printCreateDryRun(cmd *cobra.Command, cfg *config.Config, targets *createTa
 		milestone = "(none)"
 	}
 
-	fmt.Fprintln(w, "Dry run: no issue will be created.")
-	fmt.Fprintf(w, "  Repository: %s\n", p.repo)
-	fmt.Fprintf(w, "  Project:    %s (%s #%d)\n", targets.project.Title, targets.projectOwner, targets.projectNumber)
-	fmt.Fprintf(w, "  Title:      %s\n", p.title)
-	fmt.Fprintf(w, "  Body:       %s\n", p.bodySource)
-	fmt.Fprintf(w, "  Labels:     %s\n", orNone(p.labels))
-	fmt.Fprintf(w, "  Assignees:  %s\n", orNone(p.assignees))
-	fmt.Fprintf(w, "  Milestone:  %s\n", milestone)
-	fmt.Fprintf(w, "  Status:     %s\n", fieldValue("status", "Status", p.status, cfg.Defaults.Status))
-	fmt.Fprintf(w, "  Priority:   %s\n", fieldValue("priority", "Priority", p.priority, cfg.Defaults.Priority))
-	fmt.Fprintf(w, "  Branch:     %s\n", branch)
+	_, _ = fmt.Fprintln(w, "Dry run: no issue will be created.")
+	_, _ = fmt.Fprintf(w, "  Repository: %s\n", p.repo)
+	_, _ = fmt.Fprintf(w, "  Project:    %s (%s #%d)\n", targets.project.Title, targets.projectOwner, targets.projectNumber)
+	_, _ = fmt.Fprintf(w, "  Title:      %s\n", p.title)
+	_, _ = fmt.Fprintf(w, "  Body:       %s\n", p.bodySource)
+	_, _ = fmt.Fprintf(w, "  Labels:     %s\n", orNone(p.labels))
+	_, _ = fmt.Fprintf(w, "  Assignees:  %s\n", orNone(p.assignees))
+	_, _ = fmt.Fprintf(w, "  Milestone:  %s\n", milestone)
+	_, _ = fmt.Fprintf(w, "  Status:     %s\n", fieldValue("status", "Status", p.status, cfg.Defaults.Status))
+	_, _ = fmt.Fprintf(w, "  Priority:   %s\n", fieldValue("priority", "Priority", p.priority, cfg.Defaults.Priority))
+	_, _ = fmt.Fprintf(w, "  Branch:     %s\n", branch)
 }
 
 // createBodySource names where create takes the issue body from.

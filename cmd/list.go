@@ -366,7 +366,7 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 
 	// Print note if sub-issue filter had failures
 	if hasSubIssuesFilterFailed && outputErr == nil {
-		fmt.Fprintln(cmd.OutOrStdout(), "\nNote: some items included without sub-issue verification")
+		_, _ = fmt.Fprintln(cmd.OutOrStdout(), "\nNote: some items included without sub-issue verification")
 	}
 
 	return outputErr
@@ -501,7 +501,7 @@ func filterByHasSubIssues(cmd *cobra.Command, client listClient, items []api.Pro
 		counts, err := client.GetSubIssueCounts(key.owner, key.repo, numbers)
 		if err != nil {
 			// Warn about the failure but don't exclude items
-			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not fetch sub-issue counts for %s/%s: %v\n", key.owner, key.repo, err)
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not fetch sub-issue counts for %s/%s: %v\n", key.owner, key.repo, err)
 			failedRepos = append(failedRepos, key)
 			continue
 		}
@@ -547,7 +547,7 @@ func outputTable(cmd *cobra.Command, items []api.ProjectItem, statusFieldName, p
 	}
 
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NUMBER\tTITLE\tSTATUS\tPRIORITY\tASSIGNEES")
+	_, _ = fmt.Fprintln(w, "NUMBER\tTITLE\tSTATUS\tPRIORITY\tASSIGNEES")
 
 	for _, item := range items {
 		if item.Issue == nil {
@@ -574,7 +574,7 @@ func outputTable(cmd *cobra.Command, items []api.ProjectItem, statusFieldName, p
 			title = title[:47] + "..."
 		}
 
-		fmt.Fprintf(w, "#%d\t%s\t%s\t%s\t%s\n",
+		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\t%s\t%s\n",
 			item.Issue.Number,
 			title,
 			status,
@@ -1027,6 +1027,8 @@ func outputListJSON(cmd *cobra.Command, items []api.ProjectItem, opts *listOptio
 		}
 	}
 
-	fmt.Fprintln(cmd.OutOrStdout(), string(data))
+	if _, err := fmt.Fprintln(cmd.OutOrStdout(), string(data)); err != nil {
+		return fmt.Errorf("failed to write JSON: %w", err)
+	}
 	return nil
 }
