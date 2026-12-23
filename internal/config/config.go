@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -837,9 +838,20 @@ func ensureGitignore(projectRoot string) error {
 	if err != nil {
 		return fmt.Errorf("failed to open .gitignore: %w", err)
 	}
-	defer file.Close()
+	return appendAndClose(file, content)
+}
 
-	if _, err := file.WriteString(content); err != nil {
+// appendAndClose writes content to file and closes it. A failed close is
+// returned too, because a buffered write can surface its error only there. The
+// write error wins when both fail.
+func appendAndClose(file io.WriteCloser, content string) (err error) {
+	defer func() {
+		if closeErr := file.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("failed to close .gitignore: %w", closeErr)
+		}
+	}()
+
+	if _, err := io.WriteString(file, content); err != nil {
 		return fmt.Errorf("failed to write to .gitignore: %w", err)
 	}
 

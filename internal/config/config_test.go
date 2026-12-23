@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -2113,6 +2114,49 @@ func TestEnsureGitignore_AppendsToExistingFile(t *testing.T) {
 	// Should still have the original content
 	if !strings.Contains(string(content), "node_modules/") {
 		t.Errorf("Expected .gitignore to still contain 'node_modules/', got: %s", string(content))
+	}
+}
+
+// failingWriteCloser fails Write or Close with the given errors.
+type failingWriteCloser struct {
+	writeErr error
+	closeErr error
+	closed   bool
+}
+
+func (f *failingWriteCloser) Write(p []byte) (int, error) {
+	if f.writeErr != nil {
+		return 0, f.writeErr
+	}
+	return len(p), nil
+}
+
+func (f *failingWriteCloser) Close() error {
+	f.closed = true
+	return f.closeErr
+}
+
+func TestAppendAndClose_CloseFailureIsReturned(t *testing.T) {
+	closeErr := errors.New("disk quota exceeded")
+
+	err := appendAndClose(&failingWriteCloser{closeErr: closeErr}, "tmp/\n")
+
+	if !errors.Is(err, closeErr) {
+		t.Fatalf("expected the close failure to be returned, got: %v", err)
+	}
+}
+
+func TestAppendAndClose_WriteFailureWinsAndFileIsClosed(t *testing.T) {
+	writeErr := errors.New("write failed")
+	file := &failingWriteCloser{writeErr: writeErr, closeErr: errors.New("close failed")}
+
+	err := appendAndClose(file, "tmp/\n")
+
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected the write failure to be returned, got: %v", err)
+	}
+	if !file.closed {
+		t.Error("expected the file to be closed after a failed write")
 	}
 }
 
