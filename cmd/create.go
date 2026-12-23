@@ -573,24 +573,23 @@ func validateCreateOptions(status, body, release string) error {
 	return nil
 }
 
-// findActiveBranchForCreate finds the active branch tracker from a list of issues
-// Returns nil if no active branch is found
-// Supports both "Branch: " (new) and "Release: " (legacy) title formats
-func findActiveBranchForCreate(issues []api.Issue) *api.Issue {
-	for i := range issues {
-		if strings.HasPrefix(issues[i].Title, "Branch: ") || strings.HasPrefix(issues[i].Title, "Release: ") {
-			return &issues[i]
-		}
-	}
-	return nil
-}
-
 // stripBranchPrefix removes a single branch tracker prefix ("Branch: " or "Release: ") from a title.
 func stripBranchPrefix(title string) string {
 	if strings.HasPrefix(title, "Branch: ") {
 		return strings.TrimPrefix(title, "Branch: ")
 	}
 	return strings.TrimPrefix(title, "Release: ")
+}
+
+// trackerBranchValue is the Branch field value for a branch tracker title: one
+// prefix stripped (#756), then any " (Codename)" suffix, as extractBranchVersion
+// does for branch add.
+func trackerBranchValue(title string) string {
+	value := stripBranchPrefix(title)
+	if idx := strings.Index(value, " ("); idx > 0 {
+		value = value[:idx]
+	}
+	return value
 }
 
 // resolveCreateBranchValue resolves the --branch/--release value: "current"
@@ -604,12 +603,14 @@ func resolveCreateBranchValue(client createClient, owner, repo, branchFlag strin
 	if err != nil {
 		return "", fmt.Errorf("failed to get branch issues: %w", err)
 	}
-	activeRelease := findActiveBranchForCreate(releaseIssues)
-	if activeRelease == nil {
+	if len(findAllActiveBranches(releaseIssues)) == 0 {
 		return "", fmt.Errorf("no active branch found. Run 'gh pmu branch start' to create one")
 	}
-	// Support both "Branch: " and "Release: " prefixes
-	return stripBranchPrefix(activeRelease.Title), nil
+	tracker, err := resolveSingleActiveBranchTracker(releaseIssues)
+	if err != nil {
+		return "", err
+	}
+	return trackerBranchValue(tracker.Title), nil
 }
 
 // createTargets is everything create reads from the API before it writes.

@@ -1439,77 +1439,6 @@ func TestValidateCreateOptions_CaseInsensitive(t *testing.T) {
 }
 
 // ============================================================================
-// findActiveBranchForCreate Tests
-// ============================================================================
-
-func TestFindActiveReleaseForCreate_FindsActiveRelease(t *testing.T) {
-	issues := []api.Issue{
-		{Number: 1, Title: "Bug: Something"},
-		{Number: 2, Title: "Release: v1.0.0"},
-		{Number: 3, Title: "Feature: New thing"},
-	}
-
-	result := findActiveBranchForCreate(issues)
-	if result == nil {
-		t.Fatal("Expected to find active release")
-	}
-	if result.Number != 2 {
-		t.Errorf("Expected issue #2, got #%d", result.Number)
-	}
-}
-
-func TestFindActiveReleaseForCreate_NoActiveRelease(t *testing.T) {
-	issues := []api.Issue{
-		{Number: 1, Title: "Bug: Something"},
-		{Number: 2, Title: "Feature: New thing"},
-	}
-
-	result := findActiveBranchForCreate(issues)
-	if result != nil {
-		t.Errorf("Expected nil for no active release, got #%d", result.Number)
-	}
-}
-
-func TestFindActiveReleaseForCreate_EmptyIssues(t *testing.T) {
-	var issues []api.Issue
-
-	result := findActiveBranchForCreate(issues)
-	if result != nil {
-		t.Error("Expected nil for empty issues slice")
-	}
-}
-
-func TestFindActiveReleaseForCreate_ReturnsFirstMatch(t *testing.T) {
-	issues := []api.Issue{
-		{Number: 1, Title: "Release: v1.0.0"},
-		{Number: 2, Title: "Release: v2.0.0"},
-	}
-
-	result := findActiveBranchForCreate(issues)
-	if result == nil {
-		t.Fatal("Expected to find active release")
-	}
-	if result.Number != 1 {
-		t.Errorf("Expected first match (issue #1), got #%d", result.Number)
-	}
-}
-
-func TestFindActiveReleaseForCreate_ExactPrefixMatch(t *testing.T) {
-	issues := []api.Issue{
-		{Number: 1, Title: "ReleaseNotes: v1.0.0"}, // Not a release
-		{Number: 2, Title: "Release: v2.0.0"},      // Correct prefix
-	}
-
-	result := findActiveBranchForCreate(issues)
-	if result == nil {
-		t.Fatal("Expected to find active release")
-	}
-	if result.Number != 2 {
-		t.Errorf("Expected issue #2 with correct prefix, got #%d", result.Number)
-	}
-}
-
-// ============================================================================
 // stripBranchPrefix Tests
 // ============================================================================
 
@@ -2351,6 +2280,85 @@ func TestRunCreateWithDeps_NoActiveRelease(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "no active branch found") {
 		t.Errorf("expected 'no active branch found' error, got: %v", err)
+	}
+}
+
+// #1088: with several active branches, --branch current must not pick one.
+func TestRunCreate_BranchCurrentSeveralTrackers_RefusesAndCreatesNothing(t *testing.T) {
+	mock := newMockCreateClient()
+	mock.issuesByLabel = []api.Issue{
+		{Number: 100, Title: "Branch: release/v1.0.0 (Phoenix)"},
+		{Number: 101, Title: "Release: patch/v0.9.1"},
+	}
+	cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
+
+	opts := &createOptions{title: "Test Issue", release: "current"}
+	err := runCreateWithDeps(newCreateCommand(), opts, cfg, mock, "owner", "repo")
+
+	want := "multiple active branches. Specify one: release/v1.0.0, patch/v0.9.1"
+	if err == nil || err.Error() != want {
+		t.Fatalf("expected error %q, got: %v", want, err)
+	}
+	if mock.createCalls != 0 {
+		t.Errorf("expected no issue to be created, CreateIssueWithOptions called %d time(s)", mock.createCalls)
+	}
+}
+
+// #1088: create and branch add must stamp the same Branch value for one tracker.
+func TestRunCreate_BranchCurrentCodenameTracker_WritesWhatBranchAddWrites(t *testing.T) {
+	tracker := api.Issue{ID: "TRACKER", Number: 100, Title: "Branch: release/v1.0.0 (Phoenix)"}
+
+	addMock := setupMockForBranch()
+	addMock.openIssues = []api.Issue{tracker}
+	addMock.issueByNumber = &api.Issue{ID: "ISSUE_42", Number: 42}
+	addMock.projectItemID = "ITEM_42"
+	addCfg := testBranchConfig()
+	addCfg.Fields["branch"] = config.Field{Field: "Branch"}
+	addCmd, _ := newTestBranchCmd()
+	if err := runBranchAddWithDeps(addCmd, &branchAddOptions{issueNumber: 42}, addCfg, addMock); err != nil {
+		t.Fatalf("branch add: %v", err)
+	}
+	if len(addMock.setFieldCalls) != 1 {
+		t.Fatalf("expected branch add to write one field, got %+v", addMock.setFieldCalls)
+	}
+
+	createMock := newMockCreateClient()
+	createMock.issuesByLabel = []api.Issue{tracker}
+	cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
+	opts := &createOptions{title: "Test Issue", release: "current"}
+	if err := runCreateWithDeps(newCreateCommand(), opts, cfg, createMock, "owner", "repo"); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	want := []createSetFieldCall{{fieldName: "Branch", value: addMock.setFieldCalls[0].value}}
+	if !reflect.DeepEqual(createMock.setFieldCalls, want) {
+		t.Errorf("create wrote %+v, want %+v", createMock.setFieldCalls, want)
+	}
+}
+
+// #756: only one tracker prefix is stripped from the value create writes.
+func TestRunCreate_BranchCurrentStripsOneTrackerPrefix(t *testing.T) {
+	tests := []struct{ title, want string }{
+		{"Branch: v1.0.0", "v1.0.0"},
+		{"Release: v1.0.0 (Phoenix)", "v1.0.0"},
+		{"Branch: Release: something (Phoenix)", "Release: something"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.title, func(t *testing.T) {
+			mock := newMockCreateClient()
+			mock.issuesByLabel = []api.Issue{{Number: 100, Title: tt.title}}
+			cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
+			opts := &createOptions{title: "Test Issue", release: "current"}
+			if err := runCreateWithDeps(newCreateCommand(), opts, cfg, mock, "owner", "repo"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			want := []createSetFieldCall{{fieldName: "Branch", value: tt.want}}
+			if !reflect.DeepEqual(mock.setFieldCalls, want) {
+				t.Errorf("create wrote %+v, want %+v", mock.setFieldCalls, want)
+			}
+		})
 	}
 }
 
