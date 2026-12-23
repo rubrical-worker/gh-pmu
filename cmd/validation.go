@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"fmt"
-	"math"
 	"regexp"
 	"strings"
 
@@ -273,11 +272,13 @@ func parseFenceDelimiter(line string) (fenceDelimiter, bool) {
 	return fenceDelimiter{char: char, length: length, bare: strings.Trim(info, " \t\r") == ""}, true
 }
 
-// listItemPrefixRegex matches the start of a list item once its indent is gone.
-var listItemPrefixRegex = regexp.MustCompile(`^` + listMarker + ` `)
+// listItemPrefixRegex matches a list item once its indent is gone, capturing
+// the marker and the spaces after it.
+var listItemPrefixRegex = regexp.MustCompile(`^(` + listMarker + `)( +)`)
 
-// headingOrBreakRegex matches an ATX heading or a thematic break.
-var headingOrBreakRegex = regexp.MustCompile(`^\s*(?:#{1,6}(?:\s|$)|(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})\s*$)`)
+// headingOrBreakRegex matches an ATX heading or a thematic break once its
+// indent is gone.
+var headingOrBreakRegex = regexp.MustCompile(`^(?:#{1,6}(?:\s|$)|(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})\s*$)`)
 
 // splitIndent returns the visual indent of a line and the text after it. A tab
 // counts as four columns, matching the width the indented-code test uses.
@@ -298,71 +299,95 @@ func splitIndent(line string) (int, string) {
 	return indent, line[i:]
 }
 
-// listItemIndent returns the visual indent of a markdown list item line,
-// bulleted or ordered, and whether the line is one.
-func listItemIndent(line string) (int, bool) {
+// dedent removes up to columns of indent from line, so a fence inside a list
+// item is read relative to that item.
+func dedent(line string, columns int) string {
+	if columns == 0 {
+		return line // nothing to remove; keep tabs as written
+	}
 	indent, rest := splitIndent(line)
-	if !listItemPrefixRegex.MatchString(rest) {
+	return strings.Repeat(" ", max(indent-columns, 0)) + rest
+}
+
+// itemContentWidth reports whether rest is a list item, bulleted or ordered,
+// and how many columns past its indent the item content starts.
+func itemContentWidth(rest string) (int, bool) {
+	match := listItemPrefixRegex.FindStringSubmatch(rest)
+	if match == nil {
 		return 0, false
 	}
 
-	return indent, true
+	marker, spaces := match[1], len(match[2])
+	// Five or more spaces, or nothing after them: only one belongs to the
+	// marker, and the rest is content.
+	if spaces > 4 || strings.TrimSpace(rest[len(match[0]):]) == "" {
+		spaces = 1
+	}
+
+	return len(marker) + spaces, true
 }
 
-// endsList reports whether the non-item line at index i closes the list above
-// it rather than continuing one of its items. An indented line is item content.
-// An unindented one continues an item only as a lazy paragraph line: a blank
-// line before it, or being a heading, thematic break, fence or blockquote, ends
-// the list.
-func endsList(lines []string, i int) bool {
-	if indent, _ := splitIndent(lines[i]); indent >= 2 {
-		return false
-	}
-	if i == 0 || strings.TrimSpace(lines[i-1]) == "" {
-		return true
-	}
-	if _, isFence := parseFenceDelimiter(lines[i]); isFence {
-		return true
-	}
-
-	return isBlockquoted(lines[i]) || headingOrBreakRegex.MatchString(lines[i])
+// blockContext tracks the open list items and paragraph as stripCodeBlocks
+// walks a body, which together decide whether an indented line is code (#1090).
+// An item holds the lines indented to its content column, and code starts four
+// columns past that. It is carried forward in one pass: walking back from each
+// indented line instead is quadratic over a long loose list.
+//
+// Structure, not the checkbox glyph, is what decides (#908). A nested or
+// indented checkbox is validated like any other, while an example in a code
+// block is not, and neither is prose that merely mentions one.
+type blockContext struct {
+	items     []int // content column of each open item, outermost first
+	paragraph bool  // a paragraph is open, which indented and lazy lines continue
 }
 
-// nestedListItems reports, for each line, whether it is a list item enclosed by
-// a list item at a shallower indent, and so is nested rather than the start of
-// an indented code block. Blank lines, sibling items and continuation lines all
-// stay inside the enclosing item until the list ends (#1090).
-//
-// The open list is carried forward in one pass. Walking back from each indented
-// item instead is quadratic over a long loose list.
-//
-// This is the discriminator that replaced the checkbox carve-out (#908). The
-// carve-out exempted any line containing "- [ ]" or "- [x]" from indented-code
-// stripping, which disabled the branch for exactly the lines it exists to
-// strip. It was protecting something real — the originating proposal requires
-// that nested and indented checkboxes be validated equally — but it read the
-// glyph instead of the structure, so it also exempted prose that merely
-// mentioned a checkbox.
-func nestedListItems(lines []string) []bool {
-	const noList = math.MaxInt
-	nested := make([]bool, len(lines))
-	shallowest := noList // smallest item indent in the open list
-
-	for i, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue // a blank line separates a loose list, it does not end one
-		}
-		indent, isItem := listItemIndent(line)
-		switch {
-		case isItem:
-			nested[i] = shallowest < indent
-			shallowest = min(shallowest, indent)
-		case endsList(lines, i):
-			shallowest = noList
+// reach returns how many open items hold a line at indent, and the content
+// column of the innermost of them.
+func (c *blockContext) reach(indent int) (depth, column int) {
+	for depth = len(c.items); depth > 0; depth-- {
+		if c.items[depth-1] <= indent {
+			return depth, c.items[depth-1]
 		}
 	}
 
-	return nested
+	return 0, 0
+}
+
+// interrupt records a line that ends the open paragraph, and every item the
+// line is not indented far enough to belong to.
+func (c *blockContext) interrupt(indent int) {
+	depth, _ := c.reach(indent)
+	c.items = c.items[:depth]
+	c.paragraph = false
+}
+
+// addLine records a non-blank line outside any fence or blockquote, and reports
+// whether it is indented code.
+func (c *blockContext) addLine(line string) bool {
+	indent, rest := splitIndent(line)
+	_, column := c.reach(indent)
+	isCode := indent >= column+4
+	isBlock := !isCode && headingOrBreakRegex.MatchString(rest)
+	// A spaced thematic break ("- - -") also looks like a list item.
+	width, isItem := itemContentWidth(rest)
+	isItem = isItem && !isCode && !isBlock
+
+	if c.paragraph && !isBlock && !isItem {
+		return false // an indented or lazy line continuing the paragraph
+	}
+
+	c.interrupt(indent)
+	switch {
+	case isCode:
+		return true
+	case isItem:
+		c.items = append(c.items, indent+width)
+		c.paragraph = true
+	case !isBlock:
+		c.paragraph = true
+	}
+
+	return false
 }
 
 // isBlockquoted reports whether line begins with a blockquote marker, allowing
@@ -386,40 +411,42 @@ func isBlockquoted(line string) bool {
 func stripCodeBlocks(body string) string {
 	lines := strings.Split(body, "\n")
 	var filteredLines []string
+	var blocks blockContext
 	inFencedCodeBlock := false
 	var openFence fenceDelimiter
+	fenceColumn := 0 // content column of the list item holding the open fence
 	inIndentedCodeBlock := false
-	nested := nestedListItems(lines)
 
-	for i, line := range lines {
-		trimmedLine := strings.TrimSpace(line)
+	for _, line := range lines {
+		isBlank := strings.TrimSpace(line) == ""
+		indent, _ := splitIndent(line)
 
-		// Fenced code block start/end (``` or ~~~), tested against the raw line
-		// so indentation and any blockquote prefix are visible (#907).
-		if fence, isDelimiter := parseFenceDelimiter(line); isDelimiter {
-			if !inFencedCodeBlock {
-				inFencedCodeBlock = true
-				openFence = fence
-				continue // Skip the opening fence line
+		// Skip content inside fenced code blocks.
+		if inFencedCodeBlock {
+			if isBlank || indent >= fenceColumn {
+				// A closer must use the same character, be at least as long as
+				// its opener, so a longer outer fence encloses a shorter quoted
+				// one, and carry no info string. A fence indented four or more
+				// past the opener column is content, not an early closer.
+				fence, isDelimiter := parseFenceDelimiter(dedent(line, fenceColumn))
+				if isDelimiter && fence.char == openFence.char && fence.length >= openFence.length && fence.bare {
+					inFencedCodeBlock = false
+				}
+				continue
 			}
-			// A closer must use the same character, be at least as long as its
-			// opener, so a longer outer fence encloses a shorter quoted one, and
-			// carry no info string.
-			if fence.char == openFence.char && fence.length >= openFence.length && fence.bare {
-				inFencedCodeBlock = false
-				openFence = fenceDelimiter{}
-				continue // Skip the closing fence line
-			}
-			// Too short, the other fence character, or followed by text: content,
-			// not a delimiter.
-			continue
+			// The list item holding the fence has ended, and the fence with it.
+			inFencedCodeBlock = false
 		}
 
-		// Skip content inside fenced code blocks. A fence indented four or more
-		// spaces reaches here rather than the branch above, which is what makes
-		// it content instead of an early closer.
-		if inFencedCodeBlock {
-			continue
+		// Fence openers are tested against the line as written, less only the
+		// indent of an enclosing list item, so indentation and any blockquote
+		// prefix stay visible (#907).
+		_, column := blocks.reach(indent)
+		if fence, isDelimiter := parseFenceDelimiter(dedent(line, column)); isDelimiter {
+			inFencedCodeBlock = true
+			openFence, fenceColumn = fence, column
+			blocks.interrupt(indent)
+			continue // Skip the opening fence line
 		}
 
 		// A blockquote is quoted content — an example, a citation, or someone
@@ -432,29 +459,22 @@ func stripCodeBlocks(body string) string {
 		// This runs AFTER the fence branch on purpose. A blockquoted fence is a
 		// delimiter (#907), and consuming it here would leave its block unclosed.
 		if isBlockquoted(line) {
+			blocks.interrupt(indent)
+			blocks.paragraph = true // a lazy line may continue the quoted paragraph
 			continue
 		}
 
-		// Check for indented code block (4+ spaces or tab at start)
-		// But not if it's a list item (- [ ] or - [x] pattern)
-		isIndented := strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t")
-
-		// List context, not the checkbox glyph, decides whether an indented line
-		// is code (#908). A nested list item is legitimately indented and must
-		// keep counting; a line following a paragraph is code and must not.
-		isIndentedCode := isIndented && !nested[i]
-
-		// Check if previous line was blank (indented code blocks are preceded by blank line)
-		prevLineBlank := i == 0 || strings.TrimSpace(lines[i-1]) == ""
-
-		if isIndentedCode && (inIndentedCodeBlock || prevLineBlank) {
-			inIndentedCodeBlock = true
-			continue // Skip this line (it's part of an indented code block)
-		} else if trimmedLine == "" && inIndentedCodeBlock {
-			// Blank line might end the code block, but keep checking
+		if isBlank {
+			blocks.paragraph = false
+			// A blank line does not end an indented code block.
+			if !inIndentedCodeBlock {
+				filteredLines = append(filteredLines, line)
+			}
 			continue
-		} else {
-			inIndentedCodeBlock = false
+		}
+
+		inIndentedCodeBlock = blocks.addLine(line)
+		if !inIndentedCodeBlock {
 			filteredLines = append(filteredLines, line)
 		}
 	}

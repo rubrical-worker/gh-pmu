@@ -1744,16 +1744,26 @@ func TestCountUncheckedBoxes_NestedUnderListItem(t *testing.T) {
 	}
 }
 
-// Walking back to an enclosing item must stop where the list has ended, or an
-// indented code example below a list would be counted as a criterion (#1090).
+// An item's reach must stop where the list has ended, or an indented code
+// example below a list would be counted as a criterion (#1090).
 func TestCountUncheckedBoxes_CodeAfterAListEnds(t *testing.T) {
 	tests := []struct {
 		name string
 		body string
 	}{
+		{"after a spaced dash thematic break", "- item\n- - -\n\n    - [ ] example"},
+		{"after a spaced asterisk thematic break", "- item\n* * *\n\n    - [ ] example"},
+		{"list-like line inside the code opens no list", "- item\n\nExample:\n\n    - name: a\n      values:\n        - [ ] b"},
+		{"later lines of that code block stay code", "- item\n\nExample:\n\n    - name: a\n      values:\n    other\n    - [ ] c"},
+		{"code six columns past the item content", "- item\n\n  Example:\n\n        - [ ] sample"},
+		{"code directly inside an item", "- item\n\n      - [ ] sample"},
+		{"after a paragraph left of the content column", "1. parent\n\n  Prose\n\n    - [ ] example"},
+		{"fenced block indented under an item", "- item\n\n    ```\n    - [ ] example\n    ```"},
 		{"after a paragraph that follows a blank line", "- item\n\nProse.\n\n    - [ ] example"},
 		{"after two code lines below prose", "- item\n\nProse.\n\n    - [ ] one\n\n    - [ ] two"},
 		{"after a heading", "- item\n## Heading\n\n    - [ ] example"},
+		{"directly after a heading with no blank line", "## Heading\n    - [ ] example"},
+		{"directly after a closing fence with no blank line", "```\ncode\n```\n    - [ ] example"},
 		{"after an unindented fenced block", "- item\n```\ncode\n```\n\n    - [ ] example"},
 		{"after a thematic break", "- item\n---\n\n    - [ ] example"},
 		{"after a blockquote", "- item\n> quoted\n\n    - [ ] example"},
@@ -1763,6 +1773,27 @@ func TestCountUncheckedBoxes_CodeAfterAListEnds(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := countUncheckedBoxes(tt.body); got != 0 {
 				t.Errorf("countUncheckedBoxes() = %d, want 0", got)
+			}
+		})
+	}
+}
+
+// A fence may sit at a list item's content column, four or more spaces in. It
+// ends with the item, so it must not swallow the criteria that follow (#1090).
+func TestGetUncheckedItems_FenceInsideListItem(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"closed fence", "1. item\n\n      ```\n      - [ ] example\n      ```\n- [ ] real"},
+		{"unclosed fence ends with its item", "- item\n\n    ```\n    code\n- [ ] real"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want := []string{"  [ ] real"}
+			if got := getUncheckedItems(tt.body); !reflect.DeepEqual(got, want) {
+				t.Errorf("getUncheckedItems() = %q, want %q", got, want)
 			}
 		})
 	}
