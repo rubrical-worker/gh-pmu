@@ -2876,7 +2876,7 @@ func TestApplyJQFilter_NormalFilterRuns(t *testing.T) {
 // ============================================================================
 
 // hostileText is remote text as another GitHub user could author it: a CSI
-// colour sequence (ESC), an OSC 52 clipboard write, the C1 CSI, OSC and ST code
+// color sequence (ESC), an OSC 52 clipboard write, the C1 CSI, OSC and ST code
 // points, a bare C1 byte that is not valid UTF-8, a carriage return, DEL and a
 // backspace.
 const hostileText = "a\x1b[31mb\x1b]52;c;ZXZpbA==\x07c\u009b2Jd\u009d0;t\u009ce\x9b1mf\rg\x7fh\b"
