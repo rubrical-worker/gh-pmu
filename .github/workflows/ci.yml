@@ -138,11 +138,14 @@ jobs:
       - name: Compile-check tag-gated tests (no API calls)
         run: go vet -tags "integration e2e" ./...
 
+      # One exact version, the same one contributors install, so a new release
+      # cannot change what passes without a commit here (#1105). To bump it,
+      # see "Lint" in Project/Test-Strategy.md.
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v9
         with:
-          version: latest
-          args: --timeout=5m
+          version: v2.16.0
+          args: --timeout=5m ./...
 
   # Build waits for Test and Lint to pass
   build:

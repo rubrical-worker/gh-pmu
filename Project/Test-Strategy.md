@@ -31,6 +31,20 @@ Multi-layer testing with emphasis on table-driven unit tests against mocked API 
 
 ---
 
+## Lint
+
+CI and the local gate run golangci-lint v2.16.0, and `.golangci.yml` is the config shared by CI and the local gate. It lists the enabled linters and every exclusion. CI installs that version through the `version:` input in `.github/workflows/ci.yml`; a local gate uses whatever binary is installed, so install the same version.
+
+### Bumping the pinned version
+
+A bump is one commit that changes the `version:` input of the golangci-lint step in `.github/workflows/ci.yml`, reviewed like any other change.
+
+1. Change `version:`, and in the same commit the version stated in this section and in `docs/development.md`; `golangci_lint_test.go` fails while they differ.
+2. Install the new version and run `golangci-lint config verify` and `golangci-lint run --timeout=5m ./...`.
+3. If the new version changes its default linters or checks, decide whether `.golangci.yml` changes too.
+
+---
+
 ## Test Pyramid
 
 | Level | Approach | Runs in |
