@@ -996,35 +996,51 @@ func TestRunCloseWithDeps_ProjectLookupFailureStillValidates(t *testing.T) {
 	}
 }
 
-// An IDPF configuration that does not validate stops before the rules can be
-// checked, so it stops the close too.
-func TestRunCloseWithDeps_InvalidIDPFConfigLeavesIssueOpen(t *testing.T) {
-	origDir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("failed to get working directory: %v", err)
+// A configuration that is there but cannot be used stops before the rules can
+// be checked, so it stops the close too. --repo gets close past its own config
+// read, so these reach the status move.
+func TestRunCloseWithDeps_UnusableConfigLeavesIssueOpen(t *testing.T) {
+	cases := map[string]struct {
+		config string
+		want   string
+	}{
+		"IDPF without project.number": {
+			config: `{"framework":"IDPF","project":{"owner":"test-org"},"repositories":["test-org/test-repo"]}`,
+			want:   "invalid configuration",
+		},
+		"unparseable": {
+			config: `{"framework":"IDPF",`,
+			want:   "failed to load configuration",
+		},
 	}
-	dir := t.TempDir()
-	// No project.number, so Validate fails.
-	data := `{"framework":"IDPF","project":{"owner":"test-org"},"repositories":["test-org/test-repo"]}`
-	if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), []byte(data), 0o600); err != nil {
-		t.Fatalf("failed to write config: %v", err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatalf("failed to chdir to temp dir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(origDir) })
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			origDir, err := os.Getwd()
+			if err != nil {
+				t.Fatalf("failed to get working directory: %v", err)
+			}
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), []byte(tc.config), 0o600); err != nil {
+				t.Fatalf("failed to write config: %v", err)
+			}
+			if err := os.Chdir(dir); err != nil {
+				t.Fatalf("failed to chdir to temp dir: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(origDir) })
 
-	mock := newMockCloseClient()
-	cmd := newCloseCommand()
-	cmd.SetOut(new(bytes.Buffer))
+			mock := newMockCloseClient()
+			cmd := newCloseCommand()
+			cmd.SetOut(new(bytes.Buffer))
 
-	err = runCloseWithDeps(cmd, mock, "test-org", "test-repo", 42, "", "", func() error {
-		return updateStatusToDone(42, "")
-	})
+			err = runCloseWithDeps(cmd, mock, "test-org", "test-repo", 42, "", "", func() error {
+				return updateStatusToDone(42, "test-org/test-repo")
+			})
 
-	assertCloseStopped(t, mock, err)
-	if !strings.Contains(err.Error(), "invalid configuration") {
-		t.Errorf("expected the configuration error, got: %v", err)
+			assertCloseStopped(t, mock, err)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("expected error containing %q, got: %v", tc.want, err)
+			}
+		})
 	}
 }
 
