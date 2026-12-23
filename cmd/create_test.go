@@ -2933,3 +2933,37 @@ func TestRunCreateWithDeps_IDPFExplicitStatusOverridesDefault(t *testing.T) {
 		t.Fatalf("expected the --status value to be validated instead of the default, got: %v", err)
 	}
 }
+
+func TestRunCreateFromFileWithDeps_IDPFValidatesDefaultStatus(t *testing.T) {
+	for _, tc := range idpfDefaultStatusRefusals {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newMockCreateClient()
+			opts := &createOptions{
+				fromFile:   "unused.yaml",
+				parsedFile: &issueFromFile{Title: "T", Body: tc.body},
+				release:    tc.branch,
+			}
+
+			err := runCreateFromFileWithDeps(newCreateCommand(), opts, idpfDefaultStatusCfg(tc.defaultStatus), mock, "o", "r")
+
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+			if mock.createCalls != 0 {
+				t.Errorf("expected no issue to be created, got %d create call(s)", mock.createCalls)
+			}
+		})
+	}
+}
+
+func TestRunCreateFromFileWithDeps_IDPFFileStatusOverridesDefault(t *testing.T) {
+	mock := newMockCreateClient()
+	opts := &createOptions{
+		fromFile:   "unused.yaml",
+		parsedFile: &issueFromFile{Title: "T", Status: "backlog"},
+	}
+
+	if err := runCreateFromFileWithDeps(newCreateCommand(), opts, idpfDefaultStatusCfg("done"), mock, "o", "r"); err != nil {
+		t.Fatalf("expected the file status to be validated instead of the default, got: %v", err)
+	}
+}

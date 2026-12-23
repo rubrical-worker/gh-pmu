@@ -301,17 +301,9 @@ func runCreateWithDeps(cmd *cobra.Command, opts *createOptions, cfg *config.Conf
 		return fmt.Errorf("--title is required")
 	}
 
-	// IDPF validation for create, on the status the new item will get: --status,
-	// else defaults.status, as setCreateFields writes it (#1095).
-	effectiveStatus := opts.status
-	if effectiveStatus == "" {
-		effectiveStatus = cfg.Defaults.Status
-	}
-	if cfg.IsIDPF() && effectiveStatus != "" {
-		statusValue := cfg.ResolveFieldValue("status", effectiveStatus)
-		if err := validateCreateOptions(statusValue, body, opts.release); err != nil {
-			return err
-		}
+	// IDPF validation for create
+	if err := checkIDPFCreate(cfg, opts.status, body, opts.release); err != nil {
+		return err
 	}
 
 	// Merge labels: config defaults + command line
@@ -507,11 +499,8 @@ func runCreateFromFileWithDeps(cmd *cobra.Command, opts *createOptions, cfg *con
 	// IDPF validation on the merged values — same gate as the normal create path,
 	// so from-file cannot bypass the IDPF rules (done needs body + checked boxes,
 	// ready/in_progress/... need a branch).
-	if cfg.IsIDPF() && status != "" {
-		statusValue := cfg.ResolveFieldValue("status", status)
-		if err := validateCreateOptions(statusValue, body, opts.release); err != nil {
-			return err
-		}
+	if err := checkIDPFCreate(cfg, status, body, opts.release); err != nil {
+		return err
 	}
 
 	// Resolve everything create reads from the API before writing anything, so
@@ -538,6 +527,19 @@ func runCreateFromFileWithDeps(cmd *cobra.Command, opts *createOptions, cfg *con
 	}
 
 	return finishCreate(client, cfg, targets, issue, status, priority)
+}
+
+// checkIDPFCreate applies the IDPF rules to the status the new item will get:
+// the flag or file value, else defaults.status, as setCreateFields writes it
+// (#1095). It is a no-op without IDPF or when there is no status at all.
+func checkIDPFCreate(cfg *config.Config, status, body, release string) error {
+	if status == "" {
+		status = cfg.Defaults.Status
+	}
+	if !cfg.IsIDPF() || status == "" {
+		return nil
+	}
+	return validateCreateOptions(cfg.ResolveFieldValue("status", status), body, release)
 }
 
 // validateCreateOptions validates IDPF rules for issue creation
