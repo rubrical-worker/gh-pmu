@@ -1027,3 +1027,23 @@ func TestRunCloseWithDeps_InvalidIDPFConfigLeavesIssueOpen(t *testing.T) {
 		t.Errorf("expected the configuration error, got: %v", err)
 	}
 }
+
+// The body suggestion must edit the issue in the repository the close targeted.
+func TestRunCloseWithDeps_EmptyBodyRefusalNamesRepo(t *testing.T) {
+	mock := newMockCloseClient()
+	stdout, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer func() { _ = stdout.Close() }()
+
+	err = updateStatusToDoneWithDeps(42, "other-org/other-repo", idpfCloseConfig(), mock, stdout)
+
+	if err == nil {
+		t.Fatal("expected a refusal, got nil error")
+	}
+	want := `gh issue edit 42 --body "<description>" --repo other-org/other-repo`
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("expected error containing %q, got: %v", want, err)
+	}
+}

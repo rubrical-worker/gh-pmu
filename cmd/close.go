@@ -291,9 +291,13 @@ func updateStatusToDoneWithDeps(issueNum int, repoOverride string, cfg *config.C
 		}
 		ctx := &issueValidationContext{Number: issueNum, Body: issue.Body}
 		if refusal := validateStatusTransition(cfg, ctx, "done", "", false); refusal != nil {
-			// The suggestion is written for move, and close has no --force.
-			if validateStatusTransition(cfg, ctx, "done", "", true) == nil {
+			// The shared suggestions are written for move, and close has no --force.
+			switch {
+			case validateStatusTransition(cfg, ctx, "done", "", true) == nil:
 				refusal.Suggestion = closeForceSuggestion(issueNum, repoOverride)
+			case repoOverride != "":
+				// Without it, the suggested gh issue edit targets the current repository.
+				refusal.Suggestion += " --repo " + repoOverride
 			}
 			return refusal
 		}
