@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/rubrical-works/gh-pmu/internal/api"
@@ -690,12 +691,17 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 	return nil
 }
 
-// truncate shortens a string to maxLen, adding "..." if truncated
+// truncate shortens a string to maxLen bytes, adding "..." if truncated. The cut
+// falls on a character boundary, so the result can be a few bytes shorter.
 func truncate(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	cut := maxLen - 3
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 // isDirectory checks if a path is a directory

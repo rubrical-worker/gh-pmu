@@ -2126,3 +2126,21 @@ func TestRenderDetailedHistoryScreen_DoesNotPadBodyLines(t *testing.T) {
 		t.Errorf("expected the body lines without added padding, missing %q in: %q", want, output)
 	}
 }
+
+func TestRenderHistoryScreen_TruncatesOnACharacterBoundary(t *testing.T) {
+	commit := hostileCommit()
+	// Two bytes a letter, so each cut point falls inside one.
+	commit.Author = strings.Repeat("é", 9)
+	commit.Subject = "x" + strings.Repeat("é", 30)
+
+	output := captureScreen(t, func() {
+		renderHistoryScreen([]CommitInfo{commit}, "notes.txt", false)
+	})
+
+	assertNoControlChars(t, output) // also fails on invalid UTF-8
+	for _, want := range []string{strings.Repeat("é", 4) + "...", "x" + strings.Repeat("é", 20) + "..."} {
+		if !strings.Contains(output, want) {
+			t.Errorf("expected %q in the output: %q", want, output)
+		}
+	}
+}
