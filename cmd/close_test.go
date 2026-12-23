@@ -917,3 +917,42 @@ func TestRunCloseWithDeps_UpdateStatusReportsGateWaivers(t *testing.T) {
 		t.Errorf("expected output containing %q, got: %q", want, output)
 	}
 }
+
+// The rules apply to the done transition, whatever option name the project
+// maps "done" to.
+func TestUpdateStatusToDoneWithDeps_RefusesUnderRenamedDoneValue(t *testing.T) {
+	mock := newMockCloseClient()
+	cfg := idpfCloseConfig()
+	cfg.Fields["status"] = config.Field{Field: "Status", Values: map[string]string{"done": "Shipped"}}
+
+	_, err := runCloseUpdateStatus(t, cfg, mock, "")
+
+	var refusal *ValidationError
+	if !errors.As(err, &refusal) {
+		t.Fatalf("expected a validation refusal, got: %v", err)
+	}
+	if len(mock.setFieldCalls) != 0 {
+		t.Errorf("status must not be written, got %+v", mock.setFieldCalls)
+	}
+}
+
+// An issue whose body cannot be read is not validated, so its status is not
+// written either.
+func TestUpdateStatusToDoneWithDeps_UnreadableBodyWritesNoStatus(t *testing.T) {
+	mock := newMockCloseClient()
+	mock.getIssueErr = errors.New("api unavailable")
+	stdout, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer func() { _ = stdout.Close() }()
+
+	err = updateStatusToDoneWithDeps(42, "", idpfCloseConfig(), mock, stdout)
+
+	if !errors.Is(err, mock.getIssueErr) {
+		t.Errorf("expected the fetch error to be returned, got: %v", err)
+	}
+	if len(mock.setFieldCalls) != 0 {
+		t.Errorf("status must not be written, got %+v", mock.setFieldCalls)
+	}
+}
