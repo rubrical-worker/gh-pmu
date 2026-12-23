@@ -169,6 +169,18 @@
         "concurrency": "parallel",
         "note": "Regression tests for coverage.js's single-source threshold (#904); prepare-release.md is matched because the test checks it documents no second threshold.",
         "execution": "gate"
+      },
+      {
+        "id": "gofmt",
+        "role": "compile-check",
+        "kind": "script",
+        "match": [
+          "**/*.go"
+        ],
+        "full": "test -z \"$(gofmt -s -l .)\"",
+        "concurrency": "parallel",
+        "note": "Formatting check; mirrors the ci.yml lint job's Check formatting step. List the offending files with gofmt -s -l .",
+        "execution": "gate"
       }
     ],
     "sweepScope": "all"
@@ -197,5 +209,9 @@
   "nonstopFixes": {
     "attempts": 2
   },
-  "reviewCycles": 2
+  "reviewCycles": 2,
+  "activeDomains": [
+    "api-design",
+    "security"
+  ]
 }

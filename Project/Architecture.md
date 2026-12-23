@@ -1,6 +1,6 @@
 # Architecture: gh-pmu
 
-**Last Updated:** 2026-10-19
+**Last Updated:** 2026-12-23
 
 ---
 
@@ -114,7 +114,7 @@ User Input → Cobra Parsing → Config Load → API Call → Format Output
 
 ---
 
-*See also: Tech-Stack.md, Constraints.md*
+*See also: ../CHARTER.md (Tech Stack), Constraints.md*
 
 ## Inventory Notes
 

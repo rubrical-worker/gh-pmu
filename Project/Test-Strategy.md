@@ -1,6 +1,6 @@
 # Test Strategy: gh-pmu
 
-**Last Updated:** 2026-10-19
+**Last Updated:** 2026-12-23
 
 ---
 
@@ -24,6 +24,10 @@ Multi-layer testing with emphasis on table-driven unit tests against mocked API 
 | unit | go test -race (`go-test-race`) | `go test -race ./...` | gate — needs cgo |
 | compile-check | go build (`go-build`) | `go build ./...` | gate |
 | compile-check | verify-config.js (`verify-config`) | `node .claude/scripts/open-release/verify-config.js` | gate |
+| unit | node --test (`node-test-open-release-scripts`) | `node --test .claude/scripts/open-release/verify-config.test.js` | gate |
+| unit | node --test (`node-test-e2e-scripts`) | `node --test ".claude/scripts/e2e/**/*.test.js"` | gate — needs Node 21+ |
+| unit | node --test (`node-test-prepare-release-scripts`) | `node --test .claude/scripts/prepare-release/coverage.test.js` | gate |
+| compile-check | gofmt (`gofmt`) | `test -z "$(gofmt -s -l .)"` | gate |
 
 ---
 
@@ -110,4 +114,4 @@ A feature is considered tested when:
 
 ---
 
-*See also: Charter-Details.md, Constraints.md*
+*See also: ../CHARTER.md, Constraints.md*
