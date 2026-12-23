@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -21,6 +22,7 @@ type mockCloseClient struct {
 	getProjectItemIDErr    error
 	setProjectItemFieldErr error
 	getIssueErr            error
+	getIssueErrOnce        error // fails the first GetIssue only
 	closeIssueErr          error
 	addIssueCommentErr     error
 
@@ -73,6 +75,10 @@ func (m *mockCloseClient) SetProjectItemField(projectID, itemID, fieldName, valu
 }
 
 func (m *mockCloseClient) GetIssue(owner, repo string, number int) (*api.Issue, error) {
+	if err := m.getIssueErrOnce; err != nil {
+		m.getIssueErrOnce = nil
+		return nil, err
+	}
 	if m.getIssueErr != nil {
 		return nil, m.getIssueErr
 	}
@@ -774,5 +780,286 @@ func TestRunCloseWithDeps_UpdateStatusSucceeds(t *testing.T) {
 	}
 	if mock.closedIssueID != "issue-node-123" {
 		t.Errorf("expected the issue to be closed, got %q", mock.closedIssueID)
+	}
+}
+
+// ============================================================================
+// close --update-status done-transition validation (#1093)
+// ============================================================================
+
+func idpfCloseConfig() *config.Config {
+	return &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"test-org/test-repo"},
+		Framework:    "IDPF",
+		Fields: map[string]config.Field{
+			"status": {
+				Field:  "Status",
+				Values: map[string]string{"done": "Done"},
+			},
+		},
+	}
+}
+
+// runCloseUpdateStatus runs close --update-status on issue #42 against mock and
+// returns what was written to stdout by the status move, and the error.
+func runCloseUpdateStatus(t *testing.T, cfg *config.Config, mock *mockCloseClient, comment string) (string, error) {
+	t.Helper()
+	stdout, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer func() { _ = stdout.Close() }()
+
+	cmd := newCloseCommand()
+	cmd.SetOut(new(bytes.Buffer))
+	runErr := runCloseWithDeps(cmd, mock, "test-org", "test-repo", 42, "completed", comment, func() error {
+		return updateStatusToDoneWithDeps(42, "", cfg, mock, stdout)
+	})
+
+	output, err := os.ReadFile(stdout.Name())
+	if err != nil {
+		t.Fatalf("failed to read output: %v", err)
+	}
+	return string(output), runErr
+}
+
+func TestRunCloseWithDeps_UpdateStatusRefusedLeavesIssueUntouched(t *testing.T) {
+	cases := map[string]struct {
+		body        string
+		wantMessage string
+	}{
+		"empty body":         {body: "  \n", wantMessage: "Empty body"},
+		"unchecked criteria": {body: "## AC\n- [x] one\n- [ ] two\n", wantMessage: "1 unchecked checkbox(es)"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockCloseClient()
+			mock.issue.Body = tc.body
+
+			_, err := runCloseUpdateStatus(t, idpfCloseConfig(), mock, "closing comment")
+
+			if err == nil {
+				t.Fatal("expected the close to be refused, got nil error")
+			}
+			if !strings.Contains(err.Error(), tc.wantMessage) {
+				t.Errorf("expected error containing %q, got: %v", tc.wantMessage, err)
+			}
+			if api.IsPartialSuccess(err) {
+				t.Errorf("a refusal must not be a partial success: %v", err)
+			}
+			if len(mock.setFieldCalls) != 0 {
+				t.Errorf("status must not be written, got %+v", mock.setFieldCalls)
+			}
+			if mock.closedIssueID != "" {
+				t.Errorf("issue must stay open, closed %q", mock.closedIssueID)
+			}
+			if mock.commentIssueID != "" {
+				t.Errorf("no comment must be posted, got %q", mock.commentBody)
+			}
+		})
+	}
+}
+
+func TestRunCloseWithDeps_CloseFailureAfterStatusMoveSaysIssueWasMoved(t *testing.T) {
+	mock := newMockCloseClient()
+	mock.issue.Body = "- [x] one\n"
+	mock.closeIssueErr = errors.New("mutation failed")
+
+	_, err := runCloseUpdateStatus(t, idpfCloseConfig(), mock, "")
+
+	if err == nil {
+		t.Fatal("expected an error when the close fails, got nil")
+	}
+	want := "issue #42 was moved to done but not closed"
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("expected error containing %q, got: %v", want, err)
+	}
+	if !errors.Is(err, mock.closeIssueErr) {
+		t.Errorf("expected the close error to be wrapped, got: %v", err)
+	}
+	if api.IsPartialSuccess(err) {
+		t.Errorf("a failed close must not be a partial success: %v", err)
+	}
+}
+
+// close has no --force, so a refusal it could bypass must name the move that
+// can, against the repository the close targeted.
+func TestRunCloseWithDeps_CheckboxRefusalNamesMoveForce(t *testing.T) {
+	mock := newMockCloseClient()
+	mock.issue.Body = "- [ ] two\n"
+	stdout, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer func() { _ = stdout.Close() }()
+
+	err = updateStatusToDoneWithDeps(42, "other-org/other-repo", idpfCloseConfig(), mock, stdout)
+
+	if err == nil {
+		t.Fatal("expected a refusal, got nil error")
+	}
+	want := "gh pmu move 42 --status done --force --repo other-org/other-repo"
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("expected error containing %q, got: %v", want, err)
+	}
+}
+
+// Lines accepted by a configured gate marker are reported, as move reports
+// them, so a pass is never silent about what it accepted (#923).
+func TestRunCloseWithDeps_UpdateStatusReportsGateWaivers(t *testing.T) {
+	mock := newMockCloseClient()
+	mock.issue.Body = "- [x] one\n- [ ] ship it (post-merge)\n"
+	cfg := idpfCloseConfig()
+	cfg.CheckboxGateMarkers = []string{"(post-merge)"}
+
+	output, err := runCloseUpdateStatus(t, cfg, mock, "")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "#42: 1 unchecked AC line(s) accepted as gates:"
+	if !strings.Contains(output, want) {
+		t.Errorf("expected output containing %q, got: %q", want, output)
+	}
+}
+
+// The rules apply to the done transition, whatever option name the project
+// maps "done" to.
+func TestUpdateStatusToDoneWithDeps_RefusesUnderRenamedDoneValue(t *testing.T) {
+	mock := newMockCloseClient()
+	cfg := idpfCloseConfig()
+	cfg.Fields["status"] = config.Field{Field: "Status", Values: map[string]string{"done": "Shipped"}}
+
+	_, err := runCloseUpdateStatus(t, cfg, mock, "")
+
+	var refusal *ValidationError
+	if !errors.As(err, &refusal) {
+		t.Fatalf("expected a validation refusal, got: %v", err)
+	}
+	if len(mock.setFieldCalls) != 0 {
+		t.Errorf("status must not be written, got %+v", mock.setFieldCalls)
+	}
+}
+
+// assertCloseStopped checks that close neither wrote anything nor reported a
+// partial success.
+func assertCloseStopped(t *testing.T, mock *mockCloseClient, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected the close to be stopped, got nil error")
+	}
+	if api.IsPartialSuccess(err) {
+		t.Errorf("a stopped close must not be a partial success: %v", err)
+	}
+	if len(mock.setFieldCalls) != 0 {
+		t.Errorf("status must not be written, got %+v", mock.setFieldCalls)
+	}
+	if mock.closedIssueID != "" {
+		t.Errorf("issue must stay open, closed %q", mock.closedIssueID)
+	}
+	if mock.commentIssueID != "" {
+		t.Errorf("no comment must be posted, got %q", mock.commentBody)
+	}
+}
+
+// A body that cannot be read cannot be validated, so the issue is not closed
+// even when the next fetch would have succeeded.
+func TestRunCloseWithDeps_UnreadableBodyLeavesIssueOpen(t *testing.T) {
+	mock := newMockCloseClient()
+	fetchErr := errors.New("api unavailable")
+	mock.getIssueErrOnce = fetchErr
+
+	_, err := runCloseUpdateStatus(t, idpfCloseConfig(), mock, "closing comment")
+
+	assertCloseStopped(t, mock, err)
+	if !errors.Is(err, fetchErr) {
+		t.Errorf("expected the fetch error to be wrapped, got: %v", err)
+	}
+}
+
+// A project lookup that fails must not let an issue close unchecked.
+func TestRunCloseWithDeps_ProjectLookupFailureStillValidates(t *testing.T) {
+	cases := map[string]func(*mockCloseClient){
+		"project":      func(m *mockCloseClient) { m.getProjectErr = errors.New("project unavailable") },
+		"project item": func(m *mockCloseClient) { m.getProjectItemIDErr = errors.New("lookup failed") },
+	}
+	for name, inject := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockCloseClient()
+			inject(mock)
+
+			_, err := runCloseUpdateStatus(t, idpfCloseConfig(), mock, "")
+
+			assertCloseStopped(t, mock, err)
+		})
+	}
+}
+
+// A configuration that is there but cannot be used stops before the rules can
+// be checked, so it stops the close too. --repo gets close past its own config
+// read, so these reach the status move.
+func TestRunCloseWithDeps_UnusableConfigLeavesIssueOpen(t *testing.T) {
+	cases := map[string]struct {
+		config string
+		want   string
+	}{
+		"IDPF without project.number": {
+			config: `{"framework":"IDPF","project":{"owner":"test-org"},"repositories":["test-org/test-repo"]}`,
+			want:   "invalid configuration",
+		},
+		"unparseable": {
+			config: `{"framework":"IDPF",`,
+			want:   "failed to load configuration",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			origDir, err := os.Getwd()
+			if err != nil {
+				t.Fatalf("failed to get working directory: %v", err)
+			}
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), []byte(tc.config), 0o600); err != nil {
+				t.Fatalf("failed to write config: %v", err)
+			}
+			if err := os.Chdir(dir); err != nil {
+				t.Fatalf("failed to chdir to temp dir: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+			mock := newMockCloseClient()
+			cmd := newCloseCommand()
+			cmd.SetOut(new(bytes.Buffer))
+
+			err = runCloseWithDeps(cmd, mock, "test-org", "test-repo", 42, "", "", func() error {
+				return updateStatusToDone(42, "test-org/test-repo")
+			})
+
+			assertCloseStopped(t, mock, err)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("expected error containing %q, got: %v", tc.want, err)
+			}
+		})
+	}
+}
+
+// The body suggestion must edit the issue in the repository the close targeted.
+func TestRunCloseWithDeps_EmptyBodyRefusalNamesRepo(t *testing.T) {
+	mock := newMockCloseClient()
+	stdout, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer func() { _ = stdout.Close() }()
+
+	err = updateStatusToDoneWithDeps(42, "other-org/other-repo", idpfCloseConfig(), mock, stdout)
+
+	if err == nil {
+		t.Fatal("expected a refusal, got nil error")
+	}
+	want := `gh issue edit 42 --body "<description>" --repo other-org/other-repo`
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("expected error containing %q, got: %v", want, err)
 	}
 }
