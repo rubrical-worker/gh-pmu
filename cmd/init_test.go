@@ -4251,3 +4251,53 @@ func TestWriteConfigWithMetadata_ReinitMatchesValueAliasesIgnoringCase(t *testin
 		})
 	}
 }
+
+// Whatever a carried-over field alias names that the board does not have is
+// kept, as it may be deliberate, and reported (#1086).
+func TestWriteConfigWithMetadata_ReinitWarnsOnUnresolvableAliases(t *testing.T) {
+	board := []FieldMetadata{
+		selectField("Status", "Review"),
+		selectField("Priority", "P0"),
+		selectField("Area", "Frontend"),
+		{ID: "F_Team", Name: "Team", DataType: "TEXT"},
+	}
+	cases := map[string]struct {
+		alias, mapping string
+		warned         []string // nil: no warning at all
+	}{
+		"renamed option": {"status", `{"field":"Status","values":{"in_review":"In review"}}`,
+			[]string{`fields.status alias "in_review"`, `"In review"`}},
+		"custom alias value": {"area", `{"field":"Area","values":{"api":"Backend"}}`,
+			[]string{`fields.area alias "api"`, `"Backend"`}},
+		"repointed to absent field": {"priority", `{"field":"Severity","values":{"sev1":"Critical"}}`,
+			[]string{"fields.priority", `"Severity"`}},
+		"custom alias of absent field": {"size", `{"field":"Size","values":{"s":"Small"}}`,
+			[]string{"fields.size", `"Size"`}},
+		"value on the board":  {"area", `{"field":"Area","values":{"ui":"Frontend"}}`, nil},
+		"value of text field": {"team", `{"field":"Team","values":{"core":"Core team"}}`, nil},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, warn := reinitOver(t, `{"fields":{"`+tc.alias+`":`+tc.mapping+`}}`,
+				&ProjectMetadata{ProjectID: "PVT_x", Fields: board})
+
+			var want config.Field
+			if err := json.Unmarshal([]byte(tc.mapping), &want); err != nil {
+				t.Fatalf("parse mapping: %v", err)
+			}
+			for alias, value := range want.Values {
+				if got.Fields[tc.alias].Values[alias] != value {
+					t.Errorf("%s alias %q = %q, want %q kept", tc.alias, alias, got.Fields[tc.alias].Values[alias], value)
+				}
+			}
+			if tc.warned == nil && warn != "" {
+				t.Errorf("Expected no warning, got: %q", warn)
+			}
+			for _, part := range tc.warned {
+				if !strings.Contains(warn, part) {
+					t.Errorf("Expected the warning to contain %q, got: %q", part, warn)
+				}
+			}
+		})
+	}
+}

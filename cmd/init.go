@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -977,12 +978,51 @@ func carryOverConfigEdits(next *ConfigFileWithMetadata, previous []byte, metadat
 	if old.Triage != nil {
 		next.Triage = old.Triage
 	}
-	for alias, mapping := range old.Fields {
+	for _, alias := range slices.Sorted(maps.Keys(old.Fields)) {
+		mapping := old.Fields[alias]
 		if generated, ok := next.Fields[alias]; ok {
 			mapping = mergeFieldMapping(alias, generated, mapping, metadata, warn)
 		}
 		next.Fields[alias] = mapping
+		warnUnresolvableAlias(alias, mapping, metadata, warn)
 	}
+}
+
+// warnUnresolvableAlias reports what the carried-over field alias key names that
+// the project does not have. The alias is kept, as it may be deliberate, but
+// commands cannot set what it names (#1086). Only single-select values name
+// options; those of other field types are free text.
+func warnUnresolvableAlias(key string, mapping FieldMapping, metadata *ProjectMetadata, warn io.Writer) {
+	if mapping.Field == "" {
+		return
+	}
+	field := findFieldMetadata(metadata, mapping.Field)
+	if field == nil {
+		fmt.Fprintf(warn, "Warning: fields.%s names field %q, which is not among the project's fields; it is kept as written, with no aliases generated from the project\n",
+			key, mapping.Field)
+		return
+	}
+	if field.DataType != "SINGLE_SELECT" {
+		return
+	}
+	for _, alias := range slices.Sorted(maps.Keys(mapping.Values)) {
+		value := mapping.Values[alias]
+		if !slices.ContainsFunc(field.Options, func(o OptionMetadata) bool { return o.Name == value }) {
+			fmt.Fprintf(warn, "Warning: fields.%s alias %q names %q, which is not an option of %s; it is kept as written\n",
+				key, alias, value, field.Name)
+		}
+	}
+}
+
+// findFieldMetadata returns the field of metadata named name, ignoring case,
+// or nil.
+func findFieldMetadata(metadata *ProjectMetadata, name string) *FieldMetadata {
+	for i := range metadata.Fields {
+		if strings.EqualFold(metadata.Fields[i].Name, name) {
+			return &metadata.Fields[i]
+		}
+	}
+	return nil
 }
 
 // loadableRepository reports whether config validation accepts repo as a
@@ -1020,10 +1060,8 @@ func mergeFieldMapping(key string, generated, previous FieldMapping, metadata *P
 	}
 
 	var options []OptionMetadata
-	for _, field := range metadata.Fields {
-		if strings.EqualFold(field.Name, merged.Field) {
-			options = field.Options
-		}
+	if field := findFieldMetadata(metadata, merged.Field); field != nil {
+		options = field.Options
 	}
 	// The generated values are the standard field's: an alias pointed at
 	// another board field takes that field's instead.
