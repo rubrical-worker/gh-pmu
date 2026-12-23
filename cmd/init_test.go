@@ -4020,3 +4020,190 @@ func TestCheckPreservedInitFramework(t *testing.T) {
 		})
 	}
 }
+
+// Re-init keeps the user's edits to the keys init writes, on both init paths:
+// defaults with labels, an added triage rule, a second repository, a custom
+// field alias and a renamed status value alias, next to the newly generated
+// value aliases (#1086).
+func TestInit_Reinit_KeepsUserEditsOnBothPaths(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force"},
+	}
+	existing := `{
+  "project": {"owner": "test", "number": 46},
+  "repositories": ["test/repo", "test/docs"],
+  "framework": "IDPF",
+  "defaults": {"priority": "p1", "status": "ready", "labels": ["team-a"]},
+  "fields": {
+    "area": {"field": "Area", "values": {"ui": "Frontend"}},
+    "status": {"field": "Status", "values": {"wip": "In progress"}}
+  },
+  "triage": {"stale": {"query": "is:open label:stale", "apply": {"labels": ["old"], "fields": {"priority": "p2"}}, "interactive": {"status": true}}}
+}`
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			run := runInitInDir(t, dir, existing, args)
+			if run.err != nil {
+				t.Fatalf("init failed: %v\n%s", run.err, run.stderr)
+			}
+
+			got, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+			if err != nil {
+				t.Fatalf("Failed to load rewritten config: %v", err)
+			}
+			if got.Project.Number != 99 {
+				t.Fatalf("Expected the config rewritten for project #99, got #%d", got.Project.Number)
+			}
+			wantDefaults := config.Defaults{Priority: "p1", Status: "ready", Labels: []string{"team-a"}}
+			if !reflect.DeepEqual(got.Defaults, wantDefaults) {
+				t.Errorf("defaults = %+v, want %+v", got.Defaults, wantDefaults)
+			}
+			wantTriage := map[string]config.Triage{"stale": {
+				Query:       "is:open label:stale",
+				Apply:       config.TriageApply{Labels: []string{"old"}, Fields: map[string]string{"priority": "p2"}},
+				Interactive: config.TriageInteractive{Status: true},
+			}}
+			if !reflect.DeepEqual(got.Triage, wantTriage) {
+				t.Errorf("triage = %+v, want %+v", got.Triage, wantTriage)
+			}
+			if want := []string{"test/repo", "test/docs"}; !reflect.DeepEqual(got.Repositories, want) {
+				t.Errorf("repositories = %v, want %v", got.Repositories, want)
+			}
+			if area := got.Fields["area"]; area.Field != "Area" || area.Values["ui"] != "Frontend" {
+				t.Errorf("custom alias area = %+v, want it kept", area)
+			}
+			status := got.Fields["status"].Values
+			if status["wip"] != "In progress" {
+				t.Errorf("renamed status alias wip = %q, want %q", status["wip"], "In progress")
+			}
+			if status["backlog"] != "Backlog" || status["in_progress"] != "In progress" {
+				t.Errorf("Expected the generated status aliases added, got %v", status)
+			}
+		})
+	}
+}
+
+// reinitOver writes existing as dir's config, re-initializes it with metadata
+// for --repo owner/repo and returns the loaded result and the warnings.
+func reinitOver(t *testing.T, existing string, metadata *ProjectMetadata) (*config.Config, string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".gh-pmu.json")
+	if err := os.WriteFile(path, []byte(existing), 0600); err != nil {
+		t.Fatalf("write existing config: %v", err)
+	}
+	cfg := &InitConfig{ProjectOwner: "owner", ProjectNumber: 1, Repositories: []string{"owner/repo"}}
+	var warn bytes.Buffer
+	if err := writeConfigWithMetadata(dir, cfg, metadata, &warn); err != nil {
+		t.Fatalf("writeConfigWithMetadata: %v", err)
+	}
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("reload config: %v", err)
+	}
+	return loaded, warn.String()
+}
+
+// selectField is a single-select field's metadata with the named options.
+func selectField(name string, options ...string) FieldMetadata {
+	field := FieldMetadata{ID: "F_" + name, Name: name, DataType: "SINGLE_SELECT"}
+	for _, option := range options {
+		field.Options = append(field.Options, OptionMetadata{ID: "O_" + option, Name: option})
+	}
+	return field
+}
+
+// A --repo the existing list does not hold becomes the first repository, the
+// one commands act on, and the existing entries follow. One it holds, in any
+// case, leaves the list as the user wrote it (#1086).
+func TestWriteConfigWithMetadata_ReinitRepositories(t *testing.T) {
+	cases := map[string]struct {
+		existing string
+		want     []string
+	}{
+		"new --repo":           {`["owner/old","owner/docs"]`, []string{"owner/repo", "owner/old", "owner/docs"}},
+		"listed second":        {`["owner/docs","owner/repo"]`, []string{"owner/docs", "owner/repo"}},
+		"listed in other case": {`["Owner/Repo","owner/docs"]`, []string{"Owner/Repo", "owner/docs"}},
+		"empty existing list":  {`[]`, []string{"owner/repo"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, _ := reinitOver(t, `{"repositories":`+tc.existing+`}`, &ProjectMetadata{ProjectID: "PVT_x"})
+			if !reflect.DeepEqual(got.Repositories, tc.want) {
+				t.Errorf("repositories = %v, want %v", got.Repositories, tc.want)
+			}
+		})
+	}
+}
+
+// An existing value alias is kept, taking the board's spelling of its option.
+// One that names no option on the board gives way, with a warning, to a
+// generated alias of the same name, and is otherwise left as written (#1086).
+func TestWriteConfigWithMetadata_ReinitMergesValueAliases(t *testing.T) {
+	existing := `{"fields":{
+  "status":{"field":"Status","values":{"wip":"In Progress","done":"Complete","icebox":"Icebox"}},
+  "priority":{"field":"Priority","values":{"urgent":"P0","p1":"P2"}}
+}}`
+	got, warn := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x", Fields: []FieldMetadata{
+		selectField("Status", "In progress", "Done"),
+		selectField("Priority", "P0", "P1", "P2"),
+	}})
+
+	wantStatus := map[string]string{"wip": "In progress", "in_progress": "In progress", "done": "Done", "icebox": "Icebox"}
+	if !reflect.DeepEqual(got.Fields["status"].Values, wantStatus) {
+		t.Errorf("status values = %v, want %v", got.Fields["status"].Values, wantStatus)
+	}
+	wantPriority := map[string]string{"urgent": "P0", "p0": "P0", "p1": "P2", "p2": "P2"}
+	if !reflect.DeepEqual(got.Fields["priority"].Values, wantPriority) {
+		t.Errorf("priority values = %v, want %v", got.Fields["priority"].Values, wantPriority)
+	}
+	if !strings.Contains(warn, `"done"`) || !strings.Contains(warn, `"Complete"`) {
+		t.Errorf("Expected a warning naming the replaced alias and its old value, got: %q", warn)
+	}
+}
+
+// A status or priority alias pointed at another board field keeps that field
+// and takes its generated aliases from that field's options, never from the
+// standard field's (#1086).
+func TestWriteConfigWithMetadata_ReinitKeepsRepointedFieldAlias(t *testing.T) {
+	existing := `{"fields":{"priority":{"field":"Severity","values":{"sev1":"Critical"}}}}`
+	got, _ := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x", Fields: []FieldMetadata{
+		selectField("Priority", "P0", "P1", "P2"),
+		selectField("Severity", "Critical", "Minor"),
+	}})
+
+	want := config.Field{Field: "Severity", Values: map[string]string{"sev1": "Critical", "critical": "Critical", "minor": "Minor"}}
+	if !reflect.DeepEqual(got.Fields["priority"], want) {
+		t.Errorf("priority alias = %+v, want %+v", got.Fields["priority"], want)
+	}
+}
+
+// An existing config whose settings cannot all be read is reported, and the
+// readable ones are still carried over (#1086).
+func TestWriteConfigWithMetadata_ReinitWarnsOnUnreadableSettings(t *testing.T) {
+	existing := `{"repositories":["owner/repo","owner/docs"],"defaults":{"priority":"p1","status":"ready","labels":"team-a"}}`
+	got, warn := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x"})
+
+	if !strings.Contains(warn, "not carried over") || !strings.Contains(warn, "labels") {
+		t.Errorf("Expected a warning naming the setting that was not carried over, got: %q", warn)
+	}
+	if want := []string{"owner/repo", "owner/docs"}; !reflect.DeepEqual(got.Repositories, want) {
+		t.Errorf("repositories = %v, want %v", got.Repositories, want)
+	}
+}
+
+// An existing repositories entry that config validation rejects is reported and
+// left out, so re-init still writes a config the commands accept (#1086).
+func TestWriteConfigWithMetadata_ReinitDropsInvalidRepositories(t *testing.T) {
+	existing := `{"repositories":["myrepo","owner/docs",7]}`
+	got, warn := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x"})
+
+	if want := []string{"owner/repo", "owner/docs"}; !reflect.DeepEqual(got.Repositories, want) {
+		t.Errorf("repositories = %q, want %q", got.Repositories, want)
+	}
+	if !strings.Contains(warn, `"myrepo"`) {
+		t.Errorf("Expected a warning naming the dropped entry, got: %q", warn)
+	}
+}

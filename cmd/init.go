@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -857,29 +858,12 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 	// Build field mappings dynamically from metadata
 	fieldMappings := buildFieldMappingsFromMetadata(metadata)
 
-	// Read existing acceptance + preserve user-renamed branch alias on re-init
+	// Read existing acceptance on re-init
 	var existingAcceptance *config.Acceptance
 	existingJSONPath := filepath.Join(dir, config.ConfigFileName)
 	if existingCfg, err := config.Load(existingJSONPath); err == nil {
 		if existingCfg.Acceptance != nil && !config.RequiresReAcceptance(existingCfg.Acceptance.Version, getVersion()) {
 			existingAcceptance = existingCfg.Acceptance
-		}
-		if prev, ok := existingCfg.Fields["branch"]; ok && prev.Field != "" {
-			fieldMappings["branch"] = FieldMapping{Field: prev.Field}
-		}
-		// Keep user-set issue field overrides (#932) across re-init. An
-		// override on an alias init does not regenerate keeps its whole alias:
-		// the override means nothing without it (#936).
-		for alias, prev := range existingCfg.Fields {
-			if prev.IssueField == "" {
-				continue
-			}
-			if m, ok := fieldMappings[alias]; ok {
-				m.IssueField = prev.IssueField
-				fieldMappings[alias] = m
-				continue
-			}
-			fieldMappings[alias] = FieldMapping{Field: prev.Field, Values: prev.Values, IssueField: prev.IssueField}
 		}
 	}
 
@@ -915,13 +899,16 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 		},
 	}
 
+	// Re-init rebuilds the file from configFile: the user's edits to the keys it
+	// writes are merged in here (#1086), and keys it does not own, such as
+	// configIntegrity, are carried over from the existing file below (#936).
+	previous, _ := os.ReadFile(existingJSONPath)
+	carryOverConfigEdits(configFile, previous, metadata, warn)
+
 	compact, err := json.Marshal(configFile)
 	if err != nil {
 		return fmt.Errorf("failed to marshal JSON config: %w", err)
 	}
-	// Re-init rebuilds the file from configFile; keys it does not own, such as
-	// configIntegrity, are carried over from the existing file (#936).
-	previous, _ := os.ReadFile(existingJSONPath)
 	if compact, err = config.MergeUnownedKeys(compact, previous, configFile); err != nil {
 		return fmt.Errorf("failed to marshal JSON config: %w", err)
 	}
@@ -947,6 +934,123 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 	return nil
 }
 
+// carryOverConfigEdits merges into next, the config re-init rebuilt, what the
+// existing file previous holds under the keys init writes (#1086). defaults and
+// triage are kept as they are when present, repositories and field aliases are
+// merged. A value that cannot be decoded is reported to warn; the rest is still
+// carried over.
+func carryOverConfigEdits(next *ConfigFileWithMetadata, previous []byte, metadata *ProjectMetadata, warn io.Writer) {
+	if len(previous) == 0 {
+		return
+	}
+	var old struct {
+		Repositories []string                `json:"repositories"`
+		Defaults     *DefaultsConfig         `json:"defaults"`
+		Fields       map[string]FieldMapping `json:"fields"`
+		Triage       map[string]TriageRule   `json:"triage"`
+	}
+	// encoding/json skips a value of the wrong type and decodes the others, so
+	// old is used even when this reports an error.
+	if err := json.Unmarshal(previous, &old); err != nil {
+		fmt.Fprintf(warn, "Warning: the existing %s could not be fully read; settings that could not be read were not carried over: %v\n", config.ConfigFileName, err)
+	}
+
+	// An entry config loading rejects would make the rewritten file unusable.
+	old.Repositories = slices.DeleteFunc(old.Repositories, func(repo string) bool {
+		if loadableRepository(repo) {
+			return false
+		}
+		fmt.Fprintf(warn, "Warning: dropped invalid repository %q from the existing %s\n", repo, config.ConfigFileName)
+		return true
+	})
+	next.Repositories = mergeRepositories(next.Repositories, old.Repositories)
+	if old.Defaults != nil {
+		next.Defaults = *old.Defaults
+	}
+	if old.Triage != nil {
+		next.Triage = old.Triage
+	}
+	for alias, mapping := range old.Fields {
+		if generated, ok := next.Fields[alias]; ok {
+			mapping = mergeFieldMapping(alias, generated, mapping, metadata, warn)
+		}
+		next.Fields[alias] = mapping
+	}
+}
+
+// loadableRepository reports whether config validation accepts repo as a
+// repositories entry.
+func loadableRepository(repo string) bool {
+	probe := config.Config{Project: config.Project{Owner: "owner", Number: 1}, Repositories: []string{repo}}
+	return probe.Validate() == nil
+}
+
+// mergeRepositories returns previous, preceded by any repository of current
+// that it does not list, so a new --repo becomes the one commands act on.
+// Repository names are compared case-insensitively, as GitHub does.
+func mergeRepositories(current, previous []string) []string {
+	var merged []string
+	for _, repo := range current {
+		if !slices.ContainsFunc(previous, func(p string) bool { return strings.EqualFold(p, repo) }) {
+			merged = append(merged, repo)
+		}
+	}
+	return append(merged, previous...)
+}
+
+// mergeFieldMapping lays the existing mapping of an alias init also generates
+// over the generated one, keeping the generated value aliases the user's do not
+// replace (#1086). An existing value alias takes the board's spelling of its
+// option; one naming no option on the board gives way to a generated alias of
+// the same name, reported to warn, and is otherwise kept, as it may be
+// deliberate.
+func mergeFieldMapping(key string, generated, previous FieldMapping, metadata *ProjectMetadata, warn io.Writer) FieldMapping {
+	merged := FieldMapping{Field: generated.Field, Values: generated.Values, IssueField: previous.IssueField}
+	repointed := previous.Field != "" && !strings.EqualFold(previous.Field, generated.Field)
+	if repointed {
+		merged.Field = previous.Field
+	}
+
+	var options []OptionMetadata
+	for _, field := range metadata.Fields {
+		if strings.EqualFold(field.Name, merged.Field) {
+			options = field.Options
+		}
+	}
+	// The generated values are the standard field's: an alias pointed at
+	// another board field takes that field's instead.
+	if repointed {
+		merged.Values = optionAliases(options)
+	}
+
+	if merged.Values == nil && len(previous.Values) > 0 {
+		merged.Values = map[string]string{}
+	}
+	for alias, value := range previous.Values {
+		if i := slices.IndexFunc(options, func(o OptionMetadata) bool { return strings.EqualFold(o.Name, value) }); i >= 0 {
+			merged.Values[alias] = options[i].Name
+		} else if replacement, taken := merged.Values[alias]; !taken || len(options) == 0 {
+			merged.Values[alias] = value
+		} else {
+			fmt.Fprintf(warn, "Warning: %s alias %q named %q, which is not an option of %s; it now maps to %q\n",
+				key, alias, value, merged.Field, replacement)
+		}
+	}
+	return merged
+}
+
+// optionAliases maps each option's CLI alias to its name, nil for no options.
+func optionAliases(options []OptionMetadata) map[string]string {
+	if len(options) == 0 {
+		return nil
+	}
+	values := make(map[string]string, len(options))
+	for _, opt := range options {
+		values[optionNameToAlias(opt.Name)] = opt.Name
+	}
+	return values
+}
+
 // buildFieldMappingsFromMetadata builds field mappings dynamically from project metadata.
 // This ensures all field options (including "Parking Lot") are included in the config.
 func buildFieldMappingsFromMetadata(metadata *ProjectMetadata) map[string]FieldMapping {
@@ -957,26 +1061,16 @@ func buildFieldMappingsFromMetadata(metadata *ProjectMetadata) map[string]FieldM
 		fieldNameLower := strings.ToLower(field.Name)
 
 		if fieldNameLower == "status" && len(field.Options) > 0 {
-			values := make(map[string]string)
-			for _, opt := range field.Options {
-				alias := optionNameToAlias(opt.Name)
-				values[alias] = opt.Name
-			}
 			mappings["status"] = FieldMapping{
 				Field:  field.Name,
-				Values: values,
+				Values: optionAliases(field.Options),
 			}
 		}
 
 		if fieldNameLower == "priority" && len(field.Options) > 0 {
-			values := make(map[string]string)
-			for _, opt := range field.Options {
-				alias := optionNameToAlias(opt.Name)
-				values[alias] = opt.Name
-			}
 			mappings["priority"] = FieldMapping{
 				Field:  field.Name,
-				Values: values,
+				Values: optionAliases(field.Options),
 			}
 		}
 
