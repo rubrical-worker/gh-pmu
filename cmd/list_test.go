@@ -24,6 +24,7 @@ type mockListClient struct {
 	searchResultsByState  map[string][]api.Issue // state -> results (for dual-call tests)
 	projectFieldsForIssue map[string][]api.FieldValue
 	unknownIDs            map[string]bool // issues whose membership cannot be determined
+	nonMemberIDs          map[string]bool // issues with no item in the project
 
 	// Call tracking
 	searchCalls           []api.SearchFilters
@@ -103,13 +104,13 @@ func (m *mockListClient) GetProjectFieldsForIssues(projectID string, issueIDs []
 	if m.getProjectFieldsForIssueErr != nil {
 		return nil, m.getProjectFieldsForIssueErr
 	}
-	return mockFieldLookup(m.projectFieldsForIssue, m.unknownIDs, issueIDs)
+	return mockFieldLookup(m.projectFieldsForIssue, m.nonMemberIDs, m.unknownIDs, issueIDs)
 }
 
 // mockFieldLookup answers as api.Client.GetProjectFieldsForIssues does: an
-// entry for every requested issue that is a member, and a
-// *api.MembershipUnknownError naming those in unknown.
-func mockFieldLookup(fields map[string][]api.FieldValue, unknown map[string]bool, issueIDs []string) (map[string][]api.FieldValue, error) {
+// entry for every requested issue that is a member, none for those in
+// nonMembers, and a *api.MembershipUnknownError naming those in unknown.
+func mockFieldLookup(fields map[string][]api.FieldValue, nonMembers, unknown map[string]bool, issueIDs []string) (map[string][]api.FieldValue, error) {
 	result := make(map[string][]api.FieldValue)
 	var unknownIDs []string
 	for _, id := range issueIDs {
@@ -117,7 +118,9 @@ func mockFieldLookup(fields map[string][]api.FieldValue, unknown map[string]bool
 			unknownIDs = append(unknownIDs, id)
 			continue
 		}
-		result[id] = fields[id]
+		if !nonMembers[id] {
+			result[id] = fields[id]
+		}
 	}
 	if len(unknownIDs) > 0 {
 		return result, &api.MembershipUnknownError{IssueIDs: unknownIDs}

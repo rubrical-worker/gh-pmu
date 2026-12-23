@@ -19,6 +19,7 @@ type mockBoardClient struct {
 	issuesByState map[string][]api.Issue // state -> results (for dual-call tests)
 	fieldsByID    map[string][]api.FieldValue
 	unknownIDs    map[string]bool // issues whose membership cannot be determined
+	nonMemberIDs  map[string]bool // issues with no item in the project
 
 	// Call tracking
 	searchCalls                 []api.SearchFilters
@@ -77,7 +78,7 @@ func (m *mockBoardClient) GetProjectFieldsForIssues(projectID string, issueIDs [
 	if m.getFieldsForIssues != nil {
 		return nil, m.getFieldsForIssues
 	}
-	return mockFieldLookup(m.fieldsByID, m.unknownIDs, issueIDs)
+	return mockFieldLookup(m.fieldsByID, m.nonMemberIDs, m.unknownIDs, issueIDs)
 }
 
 // ============================================================================
@@ -1345,6 +1346,36 @@ func TestRunBoardWithDeps_UnknownMembershipIsKeptAndWarned(t *testing.T) {
 			}
 			if !strings.Contains(errOut.String(), "could not determine project membership for #7;") {
 				t.Errorf("expected a warning naming #7, got: %q", errOut.String())
+			}
+		})
+	}
+}
+
+func TestRunBoardWithDeps_OmitsIssuesNotOnTheProject(t *testing.T) {
+	for _, state := range []string{"open", "all"} {
+		t.Run(state, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.issuesByState = map[string][]api.Issue{
+				"open": {
+					membershipIssue("issue-1", 1, "Not on board"),
+					membershipIssue("issue-2", 2, "No status"),
+				},
+			}
+			mock.nonMemberIDs = map[string]bool{"issue-1": true}
+
+			cmd := newBoardCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			err := runBoardWithDeps(cmd, &boardOptions{state: state, noBorder: true}, membershipConfig(), mock)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if strings.Contains(out.String(), "Not on board") {
+				t.Errorf("expected the issue with no project item to be omitted, got: %s", out.String())
+			}
+			if !strings.Contains(out.String(), "## (none) (1)\n  #2 No status") {
+				t.Errorf("expected the project item with an empty status under (none), got: %s", out.String())
 			}
 		})
 	}

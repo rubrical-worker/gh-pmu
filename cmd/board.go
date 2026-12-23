@@ -384,7 +384,9 @@ func warnTruncatedBoardItems(w io.Writer, items []api.BoardItem) {
 // This is used when fetching via SearchRepositoryIssues to add project-specific fields (Status, Priority, etc.).
 // Status and Priority come from the board fields named statusFieldName and
 // priorityFieldName, matched ignoring case as before (#1027).
-// It also returns the numbers of the issues whose membership is unknown.
+// An issue with no item on the project is not on the board and is left out
+// (#1091). It also returns the numbers of the issues whose membership is
+// unknown, which are kept.
 func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api.Issue, repository, statusFieldName, priorityFieldName string) ([]api.BoardItem, []int, error) {
 	if len(issues) == 0 {
 		return nil, nil, nil
@@ -398,6 +400,11 @@ func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api
 	// Convert to BoardItems
 	items := make([]api.BoardItem, 0, len(issues))
 	for _, issue := range issues {
+		fieldValues, onBoard := fieldValuesByID[issue.ID]
+		if !onBoard {
+			continue
+		}
+
 		item := api.BoardItem{
 			Number:     issue.Number,
 			Title:      issue.Title,
@@ -405,15 +412,12 @@ func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api
 			Repository: repository,
 		}
 
-		// Add field values if available
-		if fieldValues, ok := fieldValuesByID[issue.ID]; ok {
-			for _, fv := range fieldValues {
-				switch {
-				case strings.EqualFold(fv.Field, statusFieldName):
-					item.Status = fv.Value
-				case strings.EqualFold(fv.Field, priorityFieldName):
-					item.Priority = fv.Value
-				}
+		for _, fv := range fieldValues {
+			switch {
+			case strings.EqualFold(fv.Field, statusFieldName):
+				item.Status = fv.Value
+			case strings.EqualFold(fv.Field, priorityFieldName):
+				item.Priority = fv.Value
 			}
 		}
 
