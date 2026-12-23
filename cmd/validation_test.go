@@ -1778,6 +1778,32 @@ func TestCountUncheckedBoxes_CodeAfterAListEnds(t *testing.T) {
 	}
 }
 
+// Each case pins one rule of the block structure that decides whether an
+// indented line is code (#1090): 0 means the box is example text, 1 that it is a
+// nested criterion or continues a paragraph.
+func TestCountUncheckedBoxes_BlockStructure(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		// Where an item's content starts.
+		{"four spaces after a marker all belong to it", "-    text\n\n    - [ ] x", 0},
+		{"five or more spaces after a marker count as one", "-     code\n\n      - [ ] x", 0},
+		{"spaces after an empty item count as one", "-    \n  text\n\n      - [ ] x", 0},
+		// What leaves a paragraph open.
+		{"a line directly after a quoted line continues it", "> note\n    - [ ] x", 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != tt.want {
+				t.Errorf("countUncheckedBoxes() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
 // A fence may sit at a list item's content column, four or more spaces in. It
 // ends with the item, so it must not swallow the criteria that follow (#1090).
 func TestGetUncheckedItems_FenceInsideListItem(t *testing.T) {
