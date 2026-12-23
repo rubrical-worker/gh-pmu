@@ -272,10 +272,15 @@ func parseFenceDelimiter(line string) (fenceDelimiter, bool) {
 	return fenceDelimiter{char: char, length: length, bare: strings.Trim(info, " \t\r") == ""}, true
 }
 
-// listItemIndent returns the visual indent of a markdown list item line and
-// whether the line is one. A tab counts as four columns, matching the width
-// the indented-code test uses.
-func listItemIndent(line string) (int, bool) {
+// listItemPrefixRegex matches the start of a list item once its indent is gone.
+var listItemPrefixRegex = regexp.MustCompile(`^` + listMarker + ` `)
+
+// headingOrBreakRegex matches an ATX heading or a thematic break.
+var headingOrBreakRegex = regexp.MustCompile(`^\s*(?:#{1,6}(?:\s|$)|(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})\s*$)`)
+
+// splitIndent returns the visual indent of a line and the text after it. A tab
+// counts as four columns, matching the width the indented-code test uses.
+func splitIndent(line string) (int, string) {
 	indent := 0
 	i := 0
 	for i < len(line) {
@@ -289,21 +294,44 @@ func listItemIndent(line string) (int, bool) {
 		i++
 	}
 
-	rest := line[i:]
-	if len(rest) < 2 || rest[1] != 0x20 {
-		return 0, false
-	}
-	if rest[0] != 0x2d && rest[0] != 0x2a && rest[0] != 0x2b {
+	return indent, line[i:]
+}
+
+// listItemIndent returns the visual indent of a markdown list item line,
+// bulleted or ordered, and whether the line is one.
+func listItemIndent(line string) (int, bool) {
+	indent, rest := splitIndent(line)
+	if !listItemPrefixRegex.MatchString(rest) {
 		return 0, false
 	}
 
 	return indent, true
 }
 
+// endsList reports whether the non-item line at index i closes the list above
+// it rather than continuing one of its items. An indented line is item content.
+// An unindented one continues an item only as a lazy paragraph line: a blank
+// line before it, or being a heading, thematic break, fence or blockquote, ends
+// the list.
+func endsList(lines []string, i int) bool {
+	if indent, _ := splitIndent(lines[i]); indent >= 2 {
+		return false
+	}
+	if i == 0 || strings.TrimSpace(lines[i-1]) == "" {
+		return true
+	}
+	if _, isFence := parseFenceDelimiter(lines[i]); isFence {
+		return true
+	}
+
+	return isBlockquoted(lines[i]) || headingOrBreakRegex.MatchString(lines[i])
+}
+
 // continuesShallowerListItem reports whether the line at index i is a nested
 // list item rather than the start of an indented code block: an indented list
-// item whose nearest preceding non-blank line is itself a list item at a
-// shallower indent.
+// item enclosed by a list item at a shallower indent. The search walks back
+// past blank lines, sibling items and continuation lines, and stops where the
+// list ends (#1090).
 //
 // This is the discriminator that replaced the checkbox carve-out (#908). The
 // carve-out exempted any line containing "- [ ]" or "- [x]" from indented-code
@@ -322,8 +350,15 @@ func continuesShallowerListItem(lines []string, i int) bool {
 		if strings.TrimSpace(lines[j]) == "" {
 			continue // a blank line separates a loose list, it does not end one
 		}
-		prevIndent, prevIsItem := listItemIndent(lines[j])
-		return prevIsItem && prevIndent < indent
+		if prevIndent, prevIsItem := listItemIndent(lines[j]); prevIsItem {
+			if prevIndent < indent {
+				return true
+			}
+			continue // a sibling or deeper item of the same list
+		}
+		if endsList(lines, j) {
+			return false
+		}
 	}
 
 	return false

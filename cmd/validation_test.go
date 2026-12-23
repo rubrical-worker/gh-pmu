@@ -1716,3 +1716,54 @@ func TestCheckboxCounts_OrderedMarkers(t *testing.T) {
 		t.Errorf("getUncheckedItems() = %q, want %q", got, want)
 	}
 }
+
+// An indented checkbox belongs to the list it sits in even when blank lines and
+// continuation text separate it from the enclosing item (#1090).
+func TestCountUncheckedBoxes_NestedUnderListItem(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"after a blank line under a numbered item", "1. parent\n\n    - [ ] child"},
+		{"after a blank line under a parenthesis-numbered item", "1) parent\n\n    - [ ] child"},
+		{"numbered child under a bulleted item", "- parent\n\n    1. [ ] child"},
+		{"after an indented continuation paragraph", "- parent\n\n  more about the parent\n\n    - [ ] child"},
+		{"after a four-space continuation paragraph", "1. parent\n\n    more about the parent\n\n    - [ ] child"},
+		{"after a tab-indented continuation paragraph", "- parent\r\n\r\n\tmore about the parent\r\n\r\n\t- [ ] child\r"},
+		{"after a lazy continuation line", "- parent that wraps\nonto a second line\n\n    - [ ] child"},
+		{"after a fenced block belonging to the item", "- parent\n\n  ```\n  code\n  ```\n\n    - [ ] child"},
+		{"second of two loose nested items", "- parent\n\n    - [x] first\n\n    - [ ] child"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != 1 {
+				t.Errorf("countUncheckedBoxes() = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// Walking back to an enclosing item must stop where the list has ended, or an
+// indented code example below a list would be counted as a criterion (#1090).
+func TestCountUncheckedBoxes_CodeAfterAListEnds(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"after a paragraph that follows a blank line", "- item\n\nProse.\n\n    - [ ] example"},
+		{"after two code lines below prose", "- item\n\nProse.\n\n    - [ ] one\n\n    - [ ] two"},
+		{"after a heading", "- item\n## Heading\n\n    - [ ] example"},
+		{"after an unindented fenced block", "- item\n```\ncode\n```\n\n    - [ ] example"},
+		{"after a thematic break", "- item\n---\n\n    - [ ] example"},
+		{"after a blockquote", "- item\n> quoted\n\n    - [ ] example"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != 0 {
+				t.Errorf("countUncheckedBoxes() = %d, want 0", got)
+			}
+		})
+	}
+}
