@@ -3329,3 +3329,15 @@ func TestRunListWithDeps_StateAllNonPositiveLimitSearchesOpenAndClosed(t *testin
 		})
 	}
 }
+
+func TestOutputListJSON_WriteFailureIsReturned(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	cmd := &cobra.Command{}
+	cmd.SetOut(brokenPipeWriter{err: writeErr})
+
+	err := outputListJSON(cmd, nil, &listOptions{jsonFields: "number"})
+
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected the write failure to be returned, got: %v", err)
+	}
+}

@@ -2404,6 +2404,18 @@ func TestRunViewMulti_JSONWriteFailureIsReturned(t *testing.T) {
 	}
 }
 
+func TestOutputViewJSON_WriteFailureIsReturned(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	cmd := &cobra.Command{}
+	cmd.SetOut(brokenPipeWriter{err: writeErr})
+
+	err := outputViewJSON(cmd, &viewOptions{jsonFields: "number"}, &api.Issue{Number: 42}, nil, nil, nil, nil)
+
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected the write failure to be returned, got: %v", err)
+	}
+}
+
 func TestRunViewMulti_TableWithSeparator(t *testing.T) {
 	mock := newMultiMockViewClient()
 

@@ -1367,6 +1367,20 @@ func TestRunBranchCurrentWithDeps_JSONFullOutput(t *testing.T) {
 }
 
 // AC: --json=<fields> selects specific fields
+func TestBranchCurrentOutputJSON_WriteFailureIsReturned(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	cmd := &cobra.Command{}
+	cmd.SetOut(brokenPipeWriter{err: writeErr})
+	tracker := &api.Issue{Number: 100, Title: "Branch: v1.2.0"}
+
+	err := branchCurrentOutputJSON(cmd, &branchCurrentOptions{jsonFlag: "*", jsonSet: true},
+		"testowner", "testrepo", tracker, "v1.2.0", 0, setupMockForBranch())
+
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected the write failure to be returned, got: %v", err)
+	}
+}
+
 func TestRunBranchCurrentWithDeps_JSONFieldSelection(t *testing.T) {
 	// ARRANGE
 	mock := setupMockForBranch()

@@ -637,7 +637,9 @@ func outputViewJSON(cmd *cobra.Command, opts *viewOptions, issue *api.Issue, fie
 	}
 
 	// Output JSON
-	_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(jsonBytes))
+	if _, err := fmt.Fprintln(cmd.OutOrStdout(), string(jsonBytes)); err != nil {
+		return fmt.Errorf("failed to write JSON: %w", err)
+	}
 	return nil
 }
 

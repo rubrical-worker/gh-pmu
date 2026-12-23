@@ -1027,6 +1027,8 @@ func outputListJSON(cmd *cobra.Command, items []api.ProjectItem, opts *listOptio
 		}
 	}
 
-	_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(data))
+	if _, err := fmt.Fprintln(cmd.OutOrStdout(), string(data)); err != nil {
+		return fmt.Errorf("failed to write JSON: %w", err)
+	}
 	return nil
 }
