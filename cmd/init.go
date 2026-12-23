@@ -946,10 +946,10 @@ func carryOverConfigEdits(next *ConfigFileWithMetadata, previous []byte, metadat
 		return
 	}
 	var old struct {
-		Repositories []string                `json:"repositories"`
-		Defaults     *DefaultsConfig         `json:"defaults"`
-		Fields       map[string]FieldMapping `json:"fields"`
-		Triage       map[string]TriageRule   `json:"triage"`
+		Repositories []string                   `json:"repositories"`
+		Defaults     *DefaultsConfig            `json:"defaults"`
+		Fields       map[string]json.RawMessage `json:"fields"`
+		Triage       map[string]json.RawMessage `json:"triage"`
 	}
 	// encoding/json skips a value of the wrong type and decodes the others, so
 	// old is used even when this reports an error.
@@ -976,16 +976,33 @@ func carryOverConfigEdits(next *ConfigFileWithMetadata, previous []byte, metadat
 		next.Defaults = *old.Defaults
 	}
 	if old.Triage != nil {
-		next.Triage = old.Triage
+		next.Triage = decodeEntries[TriageRule]("triage", old.Triage, warn)
 	}
-	for _, alias := range slices.Sorted(maps.Keys(old.Fields)) {
-		mapping := old.Fields[alias]
+	fields := decodeEntries[FieldMapping]("fields", old.Fields, warn)
+	for _, alias := range slices.Sorted(maps.Keys(fields)) {
+		mapping := fields[alias]
 		if generated, ok := next.Fields[alias]; ok {
 			mapping = mergeFieldMapping(alias, generated, mapping, metadata, warn)
 		}
 		next.Fields[alias] = mapping
 		warnUnresolvableAlias(alias, mapping, metadata, warn)
 	}
+}
+
+// decodeEntries decodes each entry of a config section on its own, leaving out,
+// with a warning, one that cannot be read: a partly decoded entry would be
+// written back with the unread members empty (#1086).
+func decodeEntries[T any](section string, raw map[string]json.RawMessage, warn io.Writer) map[string]T {
+	entries := make(map[string]T, len(raw))
+	for _, name := range slices.Sorted(maps.Keys(raw)) {
+		var entry T
+		if err := json.Unmarshal(raw[name], &entry); err != nil {
+			fmt.Fprintf(warn, "Warning: %s.%s in the existing %s could not be read and was not carried over: %v\n", section, name, config.ConfigFileName, err)
+			continue
+		}
+		entries[name] = entry
+	}
+	return entries
 }
 
 // warnUnresolvableAlias reports what the carried-over field alias key names that

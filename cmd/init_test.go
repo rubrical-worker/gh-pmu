@@ -4301,3 +4301,29 @@ func TestWriteConfigWithMetadata_ReinitWarnsOnUnresolvableAliases(t *testing.T) 
 		})
 	}
 }
+
+// A triage rule or field alias that cannot be read is reported and left out
+// whole: written back partly decoded, a rule would carry an empty query, which
+// selects every open issue (#1086).
+func TestWriteConfigWithMetadata_ReinitDropsUnreadableEntries(t *testing.T) {
+	existing := `{
+  "triage": {"stale": {"query": 5, "apply": {"labels": ["old"]}}, "ok": {"query": "is:open"}},
+  "fields": {"area": "Area", "priority": {"field": "Severity", "values": "x"}}
+}`
+	got, warn := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x"})
+
+	if _, ok := got.Triage["stale"]; ok || got.Triage["ok"].Query != "is:open" {
+		t.Errorf("triage = %+v, want only the readable rule", got.Triage)
+	}
+	if area, ok := got.Fields["area"]; ok {
+		t.Errorf("Expected the unreadable alias area left out, got %+v", area)
+	}
+	if priority := got.Fields["priority"]; priority.Field != "Priority" || priority.Values["p0"] != "P0" {
+		t.Errorf("priority = %+v, want the generated alias", priority)
+	}
+	for _, name := range []string{"triage.stale", "fields.area", "fields.priority"} {
+		if !strings.Contains(warn, name) {
+			t.Errorf("Expected a warning naming %s, got: %q", name, warn)
+		}
+	}
+}
