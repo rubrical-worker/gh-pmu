@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -92,12 +93,14 @@ func (m *mockListClient) SearchRepositoryIssues(owner, repo string, filters api.
 		return nil, m.searchRepositoryIssuesErr
 	}
 	// Support state-based results for dual-call tests
-	if m.searchResultsByState != nil {
-		if results, ok := m.searchResultsByState[filters.State]; ok {
-			return results, nil
-		}
+	results := m.searchResults
+	if byState, ok := m.searchResultsByState[filters.State]; ok {
+		results = byState
 	}
-	return m.searchResults, nil
+	if limit > 0 && len(results) > limit {
+		results = results[:limit]
+	}
+	return results, nil
 }
 
 func (m *mockListClient) GetProjectFieldsForIssues(projectID string, issueIDs []string) (map[string][]api.FieldValue, error) {
@@ -3014,6 +3017,64 @@ func TestRunListWithDeps_UnknownMembershipIsKeptAndWarned(t *testing.T) {
 			}
 			if !strings.Contains(errOut.String(), "could not determine project membership for #7;") {
 				t.Errorf("expected a warning naming #7, got: %q", errOut.String())
+			}
+		})
+	}
+}
+
+func TestRunListWithDeps_OmitsIssuesNotOnTheProject(t *testing.T) {
+	tests := []struct {
+		name  string
+		state string
+		limit int
+		want  []int
+	}{
+		{"no limit", "", 0, []int{2, 4, 5}},
+		{"limit counts project members", "", 2, []int{2, 4}},
+		{"limit across open and closed", "all", 3, []int{2, 4, 6}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockListClient()
+			open := []api.Issue{
+				membershipIssue("issue-1", 1, "Not on board"),
+				membershipIssue("issue-2", 2, "Member"),
+				membershipIssue("issue-3", 3, "Not on board"),
+				membershipIssue("issue-4", 4, "Member"),
+			}
+			if tt.state != "all" {
+				open = append(open, membershipIssue("issue-5", 5, "Member"))
+			}
+			mock.searchResultsByState = map[string][]api.Issue{
+				"":       open,
+				"open":   open,
+				"closed": {membershipIssue("issue-6", 6, "Member")},
+			}
+			mock.nonMemberIDs = map[string]bool{"issue-1": true, "issue-3": true}
+
+			cmd := newListCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			opts := &listOptions{state: tt.state, limit: tt.limit, jsonFields: "number"}
+			if err := runListWithDeps(cmd, opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var result struct {
+				Items []struct {
+					Number int `json:"number"`
+				} `json:"items"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+				t.Fatalf("invalid JSON %q: %v", out.String(), err)
+			}
+			var got []int
+			for _, item := range result.Items {
+				got = append(got, item.Number)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("listed issues = %v, want %v", got, tt.want)
 			}
 		})
 	}

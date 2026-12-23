@@ -189,7 +189,8 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 	// status, then filters to done and can yield 0. In that case fetch without a cap
 	// and apply --limit after filtering (below). Server-side filters (assignee/label/
 	// search/state in the search path) are already applied during the fetch and do
-	// not require over-fetching.
+	// not require over-fetching. The search path's project-membership filter is
+	// handled by searchListItems, which widens a capped search as needed.
 	clientSideFilterActive := opts.status != "" || opts.priority != "" ||
 		opts.branch != "" || opts.noBranch || opts.hasSubIssues
 	if !useSearchAPI {
@@ -227,22 +228,18 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 				closedFilters.Labels = []string{opts.label}
 			}
 
-			openIssues, err := client.SearchRepositoryIssues(repoParts[0], repoParts[1], openFilters, fetchLimit)
+			openItems, openUnknown, err := searchListItems(client, project.ID, repoParts[0], repoParts[1], openFilters, fetchLimit, "open issues")
 			if err != nil {
-				return fmt.Errorf("failed to search open issues: %w", err)
+				return err
 			}
-			closedIssues, err := client.SearchRepositoryIssues(repoParts[0], repoParts[1], closedFilters, fetchLimit)
+			closedItems, closedUnknown, err := searchListItems(client, project.ID, repoParts[0], repoParts[1], closedFilters, fetchLimit, "closed issues")
 			if err != nil {
-				return fmt.Errorf("failed to search closed issues: %w", err)
+				return err
 			}
 
 			// Merge results
-			allIssues := append(openIssues, closedIssues...)
-
-			items, unknown, err = enrichIssuesWithProjectFields(client, project.ID, allIssues)
-			if err != nil {
-				return fmt.Errorf("failed to enrich issues with project fields: %w", err)
-			}
+			items = append(openItems, closedItems...)
+			unknown = append(openUnknown, closedUnknown...)
 		} else {
 			// Single-call strategy: Use GitHub Search API for filtered queries
 			searchFilters := api.SearchFilters{
@@ -254,14 +251,9 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 				searchFilters.Labels = []string{opts.label}
 			}
 
-			issues, err := client.SearchRepositoryIssues(repoParts[0], repoParts[1], searchFilters, fetchLimit)
+			items, unknown, err = searchListItems(client, project.ID, repoParts[0], repoParts[1], searchFilters, fetchLimit, "issues")
 			if err != nil {
-				return fmt.Errorf("failed to search issues: %w", err)
-			}
-
-			items, unknown, err = enrichIssuesWithProjectFields(client, project.ID, issues)
-			if err != nil {
-				return fmt.Errorf("failed to enrich issues with project fields: %w", err)
+				return err
 			}
 		}
 	} else {
@@ -714,9 +706,34 @@ func filterByState(items []api.ProjectItem, state string) []api.ProjectItem {
 	return filtered
 }
 
+// searchListItems searches the repository and returns the results that are
+// items on the project, with the numbers of those whose membership is unknown.
+// want is how many items the caller needs (0 for all of them). --limit counts
+// project members (#1091), so a capped search holding fewer than want of them is
+// repeated with a larger cap until it has enough or has returned every match.
+// what names the issues searched for in the error message.
+func searchListItems(client listClient, projectID, owner, repo string, filters api.SearchFilters, want int, what string) ([]api.ProjectItem, []int, error) {
+	fetch := want
+	for {
+		issues, err := client.SearchRepositoryIssues(owner, repo, filters, fetch)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to search %s: %w", what, err)
+		}
+		items, unknown, err := enrichIssuesWithProjectFields(client, projectID, issues)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to enrich issues with project fields: %w", err)
+		}
+		if fetch == 0 || len(items) >= want || len(issues) < fetch {
+			return items, unknown, nil
+		}
+		fetch = max(2*fetch, 100)
+	}
+}
+
 // enrichIssuesWithProjectFields converts issues to ProjectItems and enriches them with project field values.
 // This is used when fetching via SearchRepositoryIssues to add project-specific fields (Status, Priority, etc.).
-// It also returns the numbers of the issues whose membership is unknown.
+// An issue with no item on the project is left out (#1091). It also returns the
+// numbers of the issues whose membership is unknown, which are kept.
 func enrichIssuesWithProjectFields(client listClient, projectID string, issues []api.Issue) ([]api.ProjectItem, []int, error) {
 	if len(issues) == 0 {
 		return nil, nil, nil
@@ -730,17 +747,16 @@ func enrichIssuesWithProjectFields(client listClient, projectID string, issues [
 	// Convert to ProjectItems
 	items := make([]api.ProjectItem, 0, len(issues))
 	for _, issue := range issues {
-		item := api.ProjectItem{
-			ID:    issue.ID,
-			Issue: &issue,
+		fieldValues, onProject := fieldValuesByID[issue.ID]
+		if !onProject {
+			continue
 		}
 
-		// Add field values if available
-		if fieldValues, ok := fieldValuesByID[issue.ID]; ok {
-			item.FieldValues = fieldValues
-		}
-
-		items = append(items, item)
+		items = append(items, api.ProjectItem{
+			ID:          issue.ID,
+			Issue:       &issue,
+			FieldValues: fieldValues,
+		})
 	}
 
 	return items, unknown, nil
