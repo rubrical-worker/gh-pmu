@@ -3,6 +3,7 @@ package cmd
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -1656,5 +1657,45 @@ func TestBlockquoteRuleDoesNotChangeAnyCount(t *testing.T) {
 	// document, so anything reading that output sees the exclusion.
 	if got := stripCodeBlocks(body); got != "- [ ] real unchecked\n- [x] real checked" {
 		t.Errorf("stripCodeBlocks() = %q, want the quoted lines removed", got)
+	}
+}
+
+// A line that merely starts with a backtick run is not always a fence (#1090).
+// Reading it as one opens a block that may never close, dropping every later
+// unchecked box, or closes an open block early and inverts the block state.
+func TestGetUncheckedItems_FenceInfoStrings(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     string
+		expected []string
+	}{
+		{
+			name:     "backtick run with a backtick in its info string opens no block",
+			body:     "```x``` is the syntax\n- [ ] real",
+			expected: []string{"  [ ] real"},
+		},
+		{
+			name:     "fence line with an info string does not close an open block",
+			body:     "```\n```go\n- [ ] example\n```\n- [ ] real",
+			expected: []string{"  [ ] real"},
+		},
+		{
+			name:     "closer followed by whitespace and a carriage return still closes",
+			body:     "```\r\n- [ ] example\r\n``` \t\r\n- [ ] real\r",
+			expected: []string{"  [ ] real"},
+		},
+		{
+			name:     "tilde opener may carry a backtick in its info string",
+			body:     "~~~ a`b\n- [ ] example\n~~~\n- [ ] real",
+			expected: []string{"  [ ] real"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := getUncheckedItems(tt.body); !reflect.DeepEqual(got, tt.expected) {
+				t.Errorf("getUncheckedItems() = %q, want %q", got, tt.expected)
+			}
+		})
 	}
 }

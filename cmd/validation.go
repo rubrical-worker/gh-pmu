@@ -194,6 +194,7 @@ func isBodyEmpty(body string) bool {
 type fenceDelimiter struct {
 	char   byte // '`' or '~'
 	length int  // how many fence characters the run holds
+	bare   bool // only whitespace follows the run, as a closing fence requires
 }
 
 // stripBlockquotePrefix removes a leading blockquote marker run and returns the
@@ -228,6 +229,10 @@ func stripBlockquotePrefix(line string) string {
 // prefix, then at most three spaces of indent, then a run of at least three
 // backticks or tildes. A run indented four or more is content, and a leading
 // tab counts as indented code for the same reason.
+//
+// Text after the run matters too (#1090). A backtick fence whose info string
+// holds a backtick is not a fence, so a line starting with an inline code span
+// opens nothing; and only a bare run can close a block.
 func parseFenceDelimiter(line string) (fenceDelimiter, bool) {
 	rest := stripBlockquotePrefix(line)
 
@@ -255,7 +260,12 @@ func parseFenceDelimiter(line string) (fenceDelimiter, bool) {
 		return fenceDelimiter{}, false
 	}
 
-	return fenceDelimiter{char: char, length: length}, true
+	info := rest[length:]
+	if char == '`' && strings.ContainsRune(info, '`') {
+		return fenceDelimiter{}, false
+	}
+
+	return fenceDelimiter{char: char, length: length, bare: strings.Trim(info, " \t\r") == ""}, true
 }
 
 // listItemIndent returns the visual indent of a markdown list item line and
@@ -351,14 +361,16 @@ func stripCodeBlocks(body string) string {
 				openFence = fence
 				continue // Skip the opening fence line
 			}
-			// A closer must use the same character and be at least as long as
-			// its opener, so a longer outer fence encloses a shorter quoted one.
-			if fence.char == openFence.char && fence.length >= openFence.length {
+			// A closer must use the same character, be at least as long as its
+			// opener, so a longer outer fence encloses a shorter quoted one, and
+			// carry no info string.
+			if fence.char == openFence.char && fence.length >= openFence.length && fence.bare {
 				inFencedCodeBlock = false
 				openFence = fenceDelimiter{}
 				continue // Skip the closing fence line
 			}
-			// Too short, or the other fence character: content, not a delimiter.
+			// Too short, the other fence character, or followed by text: content,
+			// not a delimiter.
 			continue
 		}
 
