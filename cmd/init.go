@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -951,8 +952,9 @@ func carryOverConfigEdits(next *ConfigFileWithMetadata, previous []byte, metadat
 	}
 	// encoding/json skips a value of the wrong type and decodes the others, so
 	// old is used even when this reports an error.
-	if err := json.Unmarshal(previous, &old); err != nil {
-		fmt.Fprintf(warn, "Warning: the existing %s could not be fully read; settings that could not be read were not carried over: %v\n", config.ConfigFileName, err)
+	readErr := json.Unmarshal(previous, &old)
+	if readErr != nil {
+		fmt.Fprintf(warn, "Warning: the existing %s could not be fully read; settings that could not be read were not carried over: %v\n", config.ConfigFileName, readErr)
 	}
 
 	// An entry config loading rejects would make the rewritten file unusable.
@@ -965,6 +967,11 @@ func carryOverConfigEdits(next *ConfigFileWithMetadata, previous []byte, metadat
 	})
 	next.Repositories = mergeRepositories(next.Repositories, old.Repositories)
 	if old.Defaults != nil {
+		// A default that could not be read keeps the generated value.
+		if readErr != nil {
+			old.Defaults.Priority = cmp.Or(old.Defaults.Priority, next.Defaults.Priority)
+			old.Defaults.Status = cmp.Or(old.Defaults.Status, next.Defaults.Status)
+		}
 		next.Defaults = *old.Defaults
 	}
 	if old.Triage != nil {

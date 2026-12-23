@@ -4207,3 +4207,23 @@ func TestWriteConfigWithMetadata_ReinitDropsInvalidRepositories(t *testing.T) {
 		t.Errorf("Expected a warning naming the dropped entry, got: %q", warn)
 	}
 }
+
+// A default that cannot be read takes the generated value rather than being
+// written empty, and the readable ones are kept (#1086).
+func TestWriteConfigWithMetadata_ReinitUnreadableDefaults(t *testing.T) {
+	cases := map[string]struct {
+		defaults string
+		want     config.Defaults
+	}{
+		"not an object":      {`"p1"`, config.Defaults{Priority: "p2", Status: "backlog"}},
+		"one mistyped value": {`{"priority":1,"status":"ready"}`, config.Defaults{Priority: "p2", Status: "ready"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, _ := reinitOver(t, `{"defaults":`+tc.defaults+`}`, &ProjectMetadata{ProjectID: "PVT_x"})
+			if !reflect.DeepEqual(got.Defaults, tc.want) {
+				t.Errorf("defaults = %+v, want %+v", got.Defaults, tc.want)
+			}
+		})
+	}
+}
