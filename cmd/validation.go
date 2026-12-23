@@ -427,8 +427,10 @@ func (c *blockContext) addLine(line string) (isCode bool, itemText string) {
 			itemText = content
 			c.emptyItem = empty
 		}
-		// An empty item holds no paragraph for a later line to continue.
-		c.paragraph = !c.emptyItem
+		// Nothing, code or a heading on the item line leaves no paragraph for a
+		// later line to continue, and a quote there leaves a quoted one.
+		c.paragraph = itemText != "" && !headingOrBreakRegex.MatchString(itemText)
+		c.quoted = isBlockquoted(itemText)
 	case !isBlock:
 		c.paragraph = true
 	}

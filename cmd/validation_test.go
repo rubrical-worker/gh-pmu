@@ -1875,6 +1875,8 @@ func TestCountUncheckedBoxes_LoneMarkerOpensItem(t *testing.T) {
 		{"each of two nested markers", "- -\n    Step description\n\n       - [ ] sub"},
 		{"ordered marker after a quoted paragraph", "> note\n1.\n   Step description\n\n    - [ ] sub"},
 		{"dash after a quoted paragraph is no underline", "> note\n-\n  Step description\n\n    - [ ] sub"},
+		{"after a heading on the item line", "- ## Title\n  1.\n     more\n\n       - [ ] sub"},
+		{"after a quote on the item line", "- > note\n  1.\n     more\n\n       - [ ] sub"},
 	}
 
 	for _, tt := range tests {
@@ -1908,6 +1910,8 @@ func TestCountUncheckedBoxes_EmptyItemBoundaries(t *testing.T) {
 		{"a fence on the next line fills the item", "-\n  ```\n  ```\n\n    - [ ] x", 1},
 		{"a quote on the next line fills the item", "-\n  > note\n\n    - [ ] x", 1},
 		{"a spaced dash break opens no items", "- - -\n\n    - [ ] x", 0},
+		{"=== after a quoted paragraph is no underline", "> note\n===\n    - [ ] x", 1},
+		{"code on the item line leaves no paragraph", "-      code\n      - [ ] x", 0},
 	}
 
 	for _, tt := range tests {
