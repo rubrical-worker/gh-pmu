@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
@@ -2866,5 +2868,150 @@ func TestApplyJQFilter_NormalFilterRuns(t *testing.T) {
 	}
 	if got := strings.TrimSpace(buf.String()); got != "3" {
 		t.Errorf("Expected jq to evaluate length to 3, got %q", got)
+	}
+}
+
+// ============================================================================
+// Terminal control character stripping (#1089)
+// ============================================================================
+
+// hostileText is remote text as another GitHub user could author it: a CSI
+// colour sequence (ESC), an OSC 52 clipboard write, the C1 CSI, OSC and ST code
+// points, a bare C1 byte that is not valid UTF-8, a carriage return, DEL and a
+// backspace.
+const hostileText = "a\x1b[31mb\x1b]52;c;ZXZpbA==\x07c\u009b2Jd\u009d0;t\u009ce\x9b1mf\rg\x7fh\b"
+
+// assertNoControlChars fails when output holds a control character other than
+// newline or tab, or a byte that is not valid UTF-8 (a bare C1 byte is one).
+func assertNoControlChars(t *testing.T, output string) {
+	t.Helper()
+	if !utf8.ValidString(output) {
+		t.Errorf("output holds bytes that are not valid UTF-8: %q", output)
+	}
+	for _, r := range output {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			t.Errorf("output holds control character %U: %q", r, output)
+			return
+		}
+	}
+}
+
+// hostileViewClient returns a mock whose every remote string view prints holds
+// hostileText, each behind its own marker.
+func hostileViewClient() *mockViewClient {
+	mock := newMockViewClient()
+	mock.issue = &api.Issue{
+		Number:     42,
+		Title:      "title-" + hostileText,
+		State:      "state-" + hostileText,
+		URL:        "url-" + hostileText,
+		Body:       "body-" + hostileText + "\nsecond\tline",
+		Repository: api.Repository{Owner: "owner", Name: "repo"},
+		Author:     api.Actor{Login: "author-" + hostileText},
+		Assignees:  []api.Actor{{Login: "assignee-" + hostileText}},
+		Labels:     []api.Label{{Name: "label-" + hostileText}},
+		Milestone:  &api.Milestone{Title: "milestone-" + hostileText},
+	}
+	mock.fieldValues = []api.FieldValue{{Field: "field-" + hostileText, Value: "value-" + hostileText}}
+	mock.parentIssue = &api.Issue{Number: 1, Title: "parent-" + hostileText}
+	mock.subIssues = []api.SubIssue{
+		{Number: 43, Title: "sub-" + hostileText},
+		{Number: 44, Title: "cross", Repository: api.Repository{Owner: "subowner-" + hostileText, Name: "other"}},
+	}
+	mock.comments = []api.Comment{{
+		Author:    "commenter-" + hostileText,
+		CreatedAt: "created-" + hostileText,
+		Body:      "comment-" + hostileText + "\nreply\tline",
+	}}
+	return mock
+}
+
+func TestViewTable_StripsControlCharactersFromRemoteText(t *testing.T) {
+	cmd := &cobra.Command{}
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	err := runViewWithDeps(cmd, &viewOptions{comments: true}, hostileViewClient(), "owner", "repo", 42)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	output := buf.String()
+
+	assertNoControlChars(t, output)
+	for _, marker := range []string{
+		"title-", "state-", "url-", "body-", "author-", "assignee-", "label-", "milestone-",
+		"field-", "value-", "parent-", "sub-", "subowner-", "commenter-", "created-", "comment-",
+	} {
+		// The text around a removed control character is kept.
+		if !strings.Contains(output, marker+"a[31mb]52;c;ZXZpbA==c2Jd0;te") {
+			t.Errorf("%s text is missing from the output: %q", marker, output)
+		}
+	}
+	for _, kept := range []string{"\nsecond\tline\n", "\nreply\tline\n"} {
+		if !strings.Contains(output, kept) {
+			t.Errorf("newlines and tabs should be kept, missing %q in: %q", kept, output)
+		}
+	}
+}
+
+func TestViewBodyStdout_LeavesControlCharactersRaw(t *testing.T) {
+	mock := hostileViewClient()
+	cmd := &cobra.Command{}
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	if err := runViewWithDeps(cmd, &viewOptions{bodyStdout: true}, mock, "owner", "repo", 42); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if buf.String() != mock.issue.Body {
+		t.Errorf("--body-stdout should write the body as is, got %q, want %q", buf.String(), mock.issue.Body)
+	}
+}
+
+func TestViewBodyFile_LeavesControlCharactersRaw(t *testing.T) {
+	mock := hostileViewClient()
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatalf("failed to chdir: %v", err)
+	}
+	defer func() { _ = os.Chdir(origDir) }()
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+
+	if err := runViewWithDeps(cmd, &viewOptions{bodyFile: true}, mock, "owner", "repo", 42); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	written, err := os.ReadFile(filepath.Join("tmp", "issue-42.md"))
+	if err != nil {
+		t.Fatalf("failed to read body file: %v", err)
+	}
+	if string(written) != mock.issue.Body {
+		t.Errorf("--body-file should write the body as is, got %q, want %q", written, mock.issue.Body)
+	}
+}
+
+func TestViewJSON_LeavesControlCharactersRaw(t *testing.T) {
+	mock := hostileViewClient()
+	// JSON cannot carry the byte that is not valid UTF-8, so leave it out.
+	mock.issue.Title = "\x1b]0;t\x07\u009b2J"
+	cmd := &cobra.Command{}
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	if err := runViewWithDeps(cmd, &viewOptions{jsonFields: "title"}, mock, "owner", "repo", 42); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got map[string]string
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if got["title"] != mock.issue.Title {
+		t.Errorf("--json should keep the title as is, got %q, want %q", got["title"], mock.issue.Title)
 	}
 }
