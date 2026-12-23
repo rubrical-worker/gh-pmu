@@ -497,8 +497,8 @@ func runCreateFromFileWithDeps(cmd *cobra.Command, opts *createOptions, cfg *con
 	}
 
 	// IDPF validation on the merged values — same gate as the normal create path,
-	// so from-file cannot bypass the IDPF rules (done needs body + checked boxes,
-	// ready/in_progress/... need a branch).
+	// so from-file cannot bypass the IDPF rules (in_review/done need body +
+	// checked boxes, ready/in_progress/... need a branch).
 	if err := checkIDPFCreate(cfg, status, body, opts.release); err != nil {
 		return err
 	}
@@ -539,11 +539,11 @@ func checkIDPFCreate(cfg *config.Config, status, body, release string) error {
 	if !cfg.IsIDPF() || status == "" {
 		return nil
 	}
-	return validateCreateOptions(cfg.ResolveFieldValue("status", status), body, release)
+	return validateCreateOptions(cfg.ResolveFieldValue("status", status), body, release, cfg.CheckboxGateMarkers)
 }
 
 // validateCreateOptions validates IDPF rules for issue creation
-func validateCreateOptions(status, body, release string) error {
+func validateCreateOptions(status, body, release string, gateMarkers []string) error {
 	statusLower := strings.ToLower(status)
 
 	// Rule 1: Body required for in_review/done
@@ -553,11 +553,12 @@ func validateCreateOptions(status, body, release string) error {
 		}
 	}
 
-	// Rule 2: All checkboxes must be checked for done
-	if statusLower == "done" {
-		unchecked := countUncheckedBoxes(body)
-		if unchecked > 0 {
-			return fmt.Errorf("cannot create issue as 'done' with %d unchecked checkbox(es)", unchecked)
+	// Rule 2: All checkboxes must be checked for in_review/done. A line ending
+	// in a configured gate marker is unchecked by design, as for move.
+	if checksCheckboxes(status) {
+		blocking, _ := partitionUncheckedItems(body, gateMarkers)
+		if len(blocking) > 0 {
+			return fmt.Errorf("cannot create issue as '%s' with %d unchecked checkbox(es)", status, len(blocking))
 		}
 	}
 
