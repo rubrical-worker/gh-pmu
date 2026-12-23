@@ -2,6 +2,7 @@
 // @subject .golangci.yml
 // @subject framework-config.json
 // @subject Project/Test-Strategy.md
+// @subject docs/development.md
 //
 // Contract test for the golangci-lint setup CI and the local gate share (#1105):
 // the pinned version, the committed config, the command both run and the
@@ -215,5 +216,16 @@ func TestTestStrategy_StatesPinnedVersionAndSharedConfig(t *testing.T) {
 	}
 	if want := "`.golangci.yml` is the config shared by CI and the local gate"; !strings.Contains(section, want) {
 		t.Errorf("Lint section does not say %q:\n%s", want, section)
+	}
+}
+
+func TestDevelopmentDoc_StatesPinnedVersionBesideLintInstructions(t *testing.T) {
+	section := markdownSection(t, "docs/development.md", "Code Style")
+
+	if !strings.Contains(section, "golangci-lint run") {
+		t.Fatalf("Code Style section has no golangci-lint run instructions:\n%s", section)
+	}
+	if want := "golangci-lint " + loadCILintStep(t).With["version"]; !strings.Contains(section, want) {
+		t.Errorf("Code Style section does not state %q, the version ci.yml pins:\n%s", want, section)
 	}
 }

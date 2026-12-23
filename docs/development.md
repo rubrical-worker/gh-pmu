@@ -168,6 +168,8 @@ gofmt -w .
 golangci-lint run
 ```
 
+CI runs golangci-lint v2.16.0 with the config in `.golangci.yml`. Install that version, so a local run matches CI; `golangci-lint --version` shows the one you have.
+
 ## Debugging
 
 ### Verbose Output
