@@ -2870,3 +2870,66 @@ func TestReadBodyFile_EmptyInput(t *testing.T) {
 		t.Errorf("expected empty content, got %q", content)
 	}
 }
+
+// ============================================================================
+// #1095: IDPF validation applies to a status taken from defaults.status
+// ============================================================================
+
+func idpfDefaultStatusCfg(defaultStatus string) *config.Config {
+	return &config.Config{
+		Project:   config.Project{Owner: "o", Number: 1},
+		Framework: "IDPF",
+		Defaults:  config.Defaults{Status: defaultStatus},
+		Fields: map[string]config.Field{
+			"status": {Field: "Status", Values: map[string]string{
+				"backlog":     "Backlog",
+				"ready":       "Ready",
+				"in_progress": "In progress",
+				"in_review":   "In review",
+				"done":        "Done",
+			}},
+		},
+	}
+}
+
+// idpfDefaultStatusRefusals are creates that break a rule of their default
+// status. Shared by the flag path and the --from-file path.
+var idpfDefaultStatusRefusals = []struct {
+	name          string
+	defaultStatus string
+	body          string
+	branch        string
+	wantErr       string
+}{
+	{"ready without branch", "ready", "b", "", "without --branch"},
+	{"in_progress without branch", "in_progress", "b", "", "without --branch"},
+	{"in_review without body", "in_review", "", "release/v1.0.0", "without body content"},
+	{"done with unchecked box", "done", "- [ ] unchecked", "release/v1.0.0", "unchecked checkbox"},
+}
+
+func TestRunCreateWithDeps_IDPFValidatesDefaultStatus(t *testing.T) {
+	for _, tc := range idpfDefaultStatusRefusals {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newMockCreateClient()
+			opts := &createOptions{title: "T", body: tc.body, release: tc.branch}
+
+			err := runCreateWithDeps(newCreateCommand(), opts, idpfDefaultStatusCfg(tc.defaultStatus), mock, "o", "r")
+
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+			if mock.createCalls != 0 {
+				t.Errorf("expected no issue to be created, got %d create call(s)", mock.createCalls)
+			}
+		})
+	}
+}
+
+func TestRunCreateWithDeps_IDPFExplicitStatusOverridesDefault(t *testing.T) {
+	mock := newMockCreateClient()
+	opts := &createOptions{title: "T", status: "backlog"}
+
+	if err := runCreateWithDeps(newCreateCommand(), opts, idpfDefaultStatusCfg("done"), mock, "o", "r"); err != nil {
+		t.Fatalf("expected the --status value to be validated instead of the default, got: %v", err)
+	}
+}

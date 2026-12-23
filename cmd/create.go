@@ -301,9 +301,14 @@ func runCreateWithDeps(cmd *cobra.Command, opts *createOptions, cfg *config.Conf
 		return fmt.Errorf("--title is required")
 	}
 
-	// IDPF validation for create
-	if cfg.IsIDPF() && opts.status != "" {
-		statusValue := cfg.ResolveFieldValue("status", opts.status)
+	// IDPF validation for create, on the status the new item will get: --status,
+	// else defaults.status, as setCreateFields writes it (#1095).
+	effectiveStatus := opts.status
+	if effectiveStatus == "" {
+		effectiveStatus = cfg.Defaults.Status
+	}
+	if cfg.IsIDPF() && effectiveStatus != "" {
+		statusValue := cfg.ResolveFieldValue("status", effectiveStatus)
 		if err := validateCreateOptions(statusValue, body, opts.release); err != nil {
 			return err
 		}
