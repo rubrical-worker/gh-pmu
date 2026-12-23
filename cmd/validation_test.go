@@ -1699,3 +1699,20 @@ func TestGetUncheckedItems_FenceInfoStrings(t *testing.T) {
 		})
 	}
 }
+
+// GitHub renders ordered task-list items too, so a criterion written in a
+// numbered list has to be counted like a bulleted one (#1090).
+func TestCheckboxCounts_OrderedMarkers(t *testing.T) {
+	body := "1. [ ] dot\n2) [ ] paren\n  10. [ ] indented\n3. [x] done dot\n4) [X] done paren\n1.[ ] no space\nv1. [ ] not a marker"
+
+	if got := countUncheckedBoxes(body); got != 3 {
+		t.Errorf("countUncheckedBoxes() = %d, want 3", got)
+	}
+	if got := countCheckedBoxes(body); got != 2 {
+		t.Errorf("countCheckedBoxes() = %d, want 2", got)
+	}
+	want := []string{"  [ ] dot", "  [ ] paren", "  [ ] indented"}
+	if got := getUncheckedItems(body); !reflect.DeepEqual(got, want) {
+		t.Errorf("getUncheckedItems() = %q, want %q", got, want)
+	}
+}
