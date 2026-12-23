@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 )
@@ -1995,5 +1996,151 @@ func TestParseCommitLog_ValidDate(t *testing.T) {
 	}
 	if commits[0].Date.IsZero() {
 		t.Error("expected non-zero date for valid date string")
+	}
+}
+
+// ============================================================================
+// Terminal control character stripping (#1089)
+// ============================================================================
+
+// captureScreen returns what render writes to os.Stdout, with lipgloss set to
+// add no styling, so that every control character found came from the data.
+func captureScreen(t *testing.T, render func()) string {
+	t.Helper()
+	profile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(3) // termenv.Ascii
+	t.Cleanup(func() { lipgloss.SetColorProfile(profile) })
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("failed to create stdout pipe: %v", err)
+	}
+	oldStdout := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = oldStdout }()
+
+	var buf bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		_, copyErr := io.Copy(&buf, r)
+		done <- copyErr
+	}()
+	render()
+	_ = w.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("failed to read stdout: %v", err)
+	}
+	return buf.String()
+}
+
+// hostileCommit returns a commit whose every string the screen renderers print
+// from git or GitHub holds hostileText, each behind its own marker.
+func hostileCommit() CommitInfo {
+	return CommitInfo{
+		Hash:       "abc1234",
+		Author:     "au-" + hostileText,
+		Date:       time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		Subject:    "subj-" + hostileText + "\tend",
+		Body:       "body-" + hostileText + "\nsecond\tline",
+		ChangeType: "Change",
+		Files:      []string{"file-" + hostileText},
+		FileCount:  1,
+		Comments: []CommitComment{{
+			Author: "commenter-" + hostileText,
+			Body:   "comment-" + hostileText + "\nreply\tline",
+			Date:   time.Date(2026, 1, 3, 3, 4, 5, 0, time.UTC),
+		}},
+	}
+}
+
+// strippedHostileText is what is left of hostileText once its control
+// characters are removed and its stray byte is replaced.
+const strippedHostileText = "a[31mb]52;c;ZXZpbA==c2Jd0;te\ufffd1mfgh"
+
+func TestRenderDetailedHistoryScreen_StripsControlCharacters(t *testing.T) {
+	output := captureScreen(t, func() {
+		renderDetailedHistoryScreen([]CommitInfo{hostileCommit()}, "path-"+hostileText)
+	})
+
+	assertNoControlChars(t, output)
+	for _, marker := range []string{"path-", "au-", "subj-", "body-", "commenter-", "comment-"} {
+		if !strings.Contains(output, marker+strippedHostileText) {
+			t.Errorf("%s text is missing from the output: %q", marker, output)
+		}
+	}
+	for _, kept := range []string{strippedHostileText + "\tend\n", "\nsecond\tline", "\n    reply\tline\n"} {
+		if !strings.Contains(output, kept) {
+			t.Errorf("newlines and tabs should be kept, missing %q in: %q", kept, output)
+		}
+	}
+}
+
+func TestRenderHistoryScreen_StripsControlCharacters(t *testing.T) {
+	commit := hostileCommit()
+	// Short enough that the compact view's truncation keeps every value whole.
+	commit.Author = "au\x1b\u009bthor"
+	commit.Subject = "sub\x1b]0;\x07\u009c\tject"
+
+	output := captureScreen(t, func() {
+		renderHistoryScreen([]CommitInfo{commit}, "path-"+hostileText, true)
+	})
+
+	assertNoControlChars(t, output)
+	for _, want := range []string{"path-" + strippedHostileText, "author", "sub]0;\tject", "file-" + strippedHostileText} {
+		if !strings.Contains(output, want) {
+			t.Errorf("expected %q in the output: %q", want, output)
+		}
+	}
+}
+
+// Truncation counts what is shown: control characters are removed first, so
+// they cannot push the text out of its column.
+func TestRenderHistoryScreen_StripsBeforeTruncating(t *testing.T) {
+	commit := hostileCommit()
+	commit.Author = strings.Repeat("\x1b", 20) + "alice"
+	commit.Subject = strings.Repeat("\x07", 60) + "real subject"
+
+	output := captureScreen(t, func() {
+		renderHistoryScreen([]CommitInfo{commit}, "notes.txt", false)
+	})
+
+	for _, want := range []string{"alice", "real subject"} {
+		if !strings.Contains(output, want) {
+			t.Errorf("expected %q in the output: %q", want, output)
+		}
+	}
+}
+
+// lipgloss measures a tab it keeps as no width, so a body rendered as one block
+// would be padded past its widest line and could wrap in a narrow terminal.
+func TestRenderDetailedHistoryScreen_DoesNotPadBodyLines(t *testing.T) {
+	commit := hostileCommit()
+	commit.Body = "the longest line of this commit body\n\t\tindented\n\nend"
+
+	output := captureScreen(t, func() {
+		renderDetailedHistoryScreen([]CommitInfo{commit}, "notes.txt")
+	})
+
+	want := "\n\n" + commit.Body + "\n\n"
+	if !strings.Contains(output, want) {
+		t.Errorf("expected the body lines without added padding, missing %q in: %q", want, output)
+	}
+}
+
+func TestRenderHistoryScreen_TruncatesOnACharacterBoundary(t *testing.T) {
+	commit := hostileCommit()
+	// Two bytes a letter, so each cut point falls inside one.
+	commit.Author = strings.Repeat("é", 9)
+	commit.Subject = "x" + strings.Repeat("é", 30)
+
+	output := captureScreen(t, func() {
+		renderHistoryScreen([]CommitInfo{commit}, "notes.txt", false)
+	})
+
+	assertNoControlChars(t, output) // also fails on invalid UTF-8
+	for _, want := range []string{strings.Repeat("é", 4) + "...", "x" + strings.Repeat("é", 20) + "..."} {
+		if !strings.Contains(output, want) {
+			t.Errorf("expected %q in the output: %q", want, output)
+		}
 	}
 }

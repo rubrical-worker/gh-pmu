@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
@@ -819,8 +820,34 @@ func filterViewJSONFields(output ViewJSONOutput, fields []string, statusField, p
 	return result
 }
 
+// stripControlChars removes the C0 and C1 control characters, and DEL, from
+// remote text before it reaches a terminal, so that it cannot carry ANSI or OSC
+// sequences. Newline and tab are kept. A byte that is not valid UTF-8, which a
+// terminal may read as a C1 control, becomes U+FFFD.
+func stripControlChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// controlStripper passes what is written to it through stripControlChars. Each
+// write must hold whole characters, as each fmt.Fprint call does.
+type controlStripper struct{ w io.Writer }
+
+func (c controlStripper) Write(p []byte) (int, error) {
+	if _, err := io.WriteString(c.w, stripControlChars(string(p))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
 func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.FieldValue, subIssues []api.SubIssue, parentIssue *api.Issue, comments []api.Comment) error {
-	w := cmd.OutOrStdout()
+	// Everything the table holds but its own layout is text from GitHub, which
+	// other users can write, and the table adds no control sequences itself.
+	w := controlStripper{cmd.OutOrStdout()}
 
 	// Title and state
 	fmt.Fprintf(w, "%s #%d\n", issue.Title, issue.Number)

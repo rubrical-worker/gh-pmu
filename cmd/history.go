@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/rubrical-works/gh-pmu/internal/api"
@@ -489,7 +490,7 @@ func parseRepoFromConfig(cfg *config.Config) (string, string) {
 // renderHistoryScreen outputs styled history to terminal
 func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool) {
 	// Header
-	header := historyHeaderStyle.Render(fmt.Sprintf(" %s ", targetPath))
+	header := historyHeaderStyle.Render(fmt.Sprintf(" %s ", stripControlChars(targetPath)))
 	commitCount := fmt.Sprintf("%d commits", len(commits))
 
 	fmt.Printf("\n%s  %s\n\n", header, summaryStyle.Render(commitCount))
@@ -504,7 +505,7 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 		// Hash and date
 		hashStr := hashStyle.Render(commit.Hash)
 		dateStr := dateStyle.Render(commit.Date.Format("2006-01-02"))
-		authorStr := authorStyle.Render(truncate(commit.Author, 12))
+		authorStr := authorStyle.Render(truncate(stripControlChars(commit.Author), 12))
 
 		// Change type badge
 		typeStyle, ok := changeTypeStyles[commit.ChangeType]
@@ -514,7 +515,7 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 		typeStr := typeStyle.Render(fmt.Sprintf("[%s]", commit.ChangeType))
 
 		// Subject (truncated)
-		subjectStr := truncate(commit.Subject, 45)
+		subjectStr := truncate(stripControlChars(commit.Subject), 45)
 
 		// Issue references
 		var refStrs []string
@@ -538,7 +539,7 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 		// Show file list if --files flag is used
 		if showFiles && len(commit.Files) > 0 {
 			for _, file := range commit.Files {
-				fmt.Printf("      %s\n", filePathStyle.Render(file))
+				fmt.Printf("      %s\n", filePathStyle.Render(stripControlChars(file)))
 			}
 			fmt.Println()
 		}
@@ -690,12 +691,17 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 	return nil
 }
 
-// truncate shortens a string to maxLen, adding "..." if truncated
+// truncate shortens a string to maxLen bytes, adding "..." if truncated. The cut
+// falls on a character boundary, so the result can be a few bytes shorter.
 func truncate(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	cut := maxLen - 3
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 // isDirectory checks if a path is a directory
@@ -1005,10 +1011,12 @@ var (
 			Italic(true)
 
 	bodyStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("252"))
+			Foreground(lipgloss.Color("252")).
+			TabWidth(lipgloss.NoTabConversion)
 
 	commentStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("229"))
+			Foreground(lipgloss.Color("229")).
+			TabWidth(lipgloss.NoTabConversion)
 
 	commentAuthorStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.Color("117")).
@@ -1024,6 +1032,10 @@ var (
 
 // renderDetailedHistoryScreen outputs detailed history for single file
 func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
+	// Text from git and GitHub, which others can write, goes through
+	// stripControlChars before the styles add their own sequences.
+	targetPath = stripControlChars(targetPath)
+
 	// Header box
 	headerContent := fmt.Sprintf("%s\n%d commits", targetPath, len(commits))
 	if len(commits) > 0 {
@@ -1041,18 +1053,23 @@ func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
 		// Header line: hash | date | author
 		hashStr := hashStyle.Render(commit.Hash)
 		dateStr := dateStyle.Render(commit.Date.Format("2006-01-02"))
-		authorStr := authorStyle.Render(commit.Author)
+		authorStr := authorStyle.Render(stripControlChars(commit.Author))
 		relTime := relTimeStyle.Render(fmt.Sprintf("(%s)", relativeTime(commit.Date)))
 
 		fmt.Printf("%s | %s | %s %s\n", hashStr, dateStr, authorStr, relTime)
 		fmt.Println(separator)
 
 		// Full subject (not truncated)
-		fmt.Printf("%s\n", commit.Subject)
+		fmt.Printf("%s\n", stripControlChars(commit.Subject))
 
 		// Commit body (if present)
 		if commit.Body != "" {
-			fmt.Printf("\n%s\n", bodyStyle.Render(commit.Body))
+			fmt.Println()
+			// A line at a time: rendered as one block, every line is padded to
+			// the widest, with a kept tab measured as no width.
+			for _, line := range strings.Split(stripControlChars(commit.Body), "\n") {
+				fmt.Println(bodyStyle.Render(line))
+			}
 		}
 		fmt.Println()
 
@@ -1083,11 +1100,11 @@ func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
 		if len(commit.Comments) > 0 {
 			fmt.Printf("\n💬 Comments (%d):\n", len(commit.Comments))
 			for _, comment := range commit.Comments {
-				authorStr := commentAuthorStyle.Render("@" + comment.Author)
+				authorStr := commentAuthorStyle.Render("@" + stripControlChars(comment.Author))
 				dateStr := relTimeStyle.Render(fmt.Sprintf("(%s)", relativeTime(comment.Date)))
 				fmt.Printf("  %s %s:\n", authorStr, dateStr)
 				// Indent comment body
-				for _, line := range strings.Split(comment.Body, "\n") {
+				for _, line := range strings.Split(stripControlChars(comment.Body), "\n") {
 					fmt.Printf("    %s\n", commentStyle.Render(line))
 				}
 			}
