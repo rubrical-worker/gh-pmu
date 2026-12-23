@@ -1940,17 +1940,55 @@ func TestCountUncheckedBoxes_LoneMarkerAfterNonParagraph(t *testing.T) {
 		{"after a comment holding a blank line", "<!--\n\nhint\n-->\n1. " + nested},
 		{"after a comment closed before more text", "<!--\n\nhint --> done\n1. " + nested},
 		{"after a pre block holding a blank line", "<pre>\n\ncode</pre>\n1. " + nested},
+		{"after a comment flush left below an item", "- item\n<!--\nhint\n-->\n1. " + nested},
 		{"after a comment on the item line", "- <!-- hint -->\n  1. \n     d\n\n       - [ ] x"},
 		{"after a table", "| a |\n|---|\n| 1 |\n1. " + nested},
 		{"after a table row without pipes", "| a |\n|---|\nb\n1. " + nested},
 		{"after a footnote definition", "[^1]: note\n1. " + nested},
 		{"after a quote indented into an item", "10. item\n\n    > note\n    1. \n       d\n\n        - [ ] x"},
+		{"after a single-column table without pipes", "a\n:-\n1. " + nested},
+		{"after a table whose header holds an escaped pipe", "a \\| b\n|---|\n1. " + nested},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := countUncheckedBoxes(tt.body); got != 1 {
 				t.Errorf("countUncheckedBoxes() = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// Punctuation that also appears in HTML and tables leaves prose a paragraph: a
+// lone marker continues it and an underline makes it a heading (#1100).
+func TestCountUncheckedBoxes_ProseStaysAParagraph(t *testing.T) {
+	const marker = "\n1.\n   more\n\n    - [ ] x"
+	const underline = "\n===\n    - [ ] example"
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"a pipe", "use a | b" + marker, 0},
+		{"an arrow", "a --> b" + marker, 0},
+		{"inline HTML", "<b>bold</b> text" + marker, 0},
+		{"a footnote reference", "[^1] says" + marker, 0},
+		{"a > indented as code", "Prose\n    > x" + marker, 0},
+		{"a delimiter row with the wrong cell count", "a | b\n|---|" + marker, 0},
+		{"prose after a closed comment", "<!-- hint -->\nProse" + marker, 0},
+		{"prose after a comment a quoted line closed", "<!--\n> -->\n\nProse -->" + marker, 0},
+		{"prose after a comment its item ended", "- <!--\nProse -->" + marker, 0},
+		{"a fence after a refused marker keeps its closer", "a | b\n1.\n   ```\n- [x] example\n```\n\n- [ ] real", 1},
+		{"a heading holding inline HTML", "<b>Usage</b>" + underline, 0},
+		{"a heading holding a pipe", "a | b" + underline, 0},
+		{"a heading holding an arrow", "a --> b" + underline, 0},
+		{"a heading that is an autolink", "<https://example.com>" + underline, 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != tt.want {
+				t.Errorf("countUncheckedBoxes() = %d, want %d", got, tt.want)
 			}
 		})
 	}

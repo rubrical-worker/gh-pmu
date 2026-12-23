@@ -285,11 +285,32 @@ var headingOrBreakRegex = regexp.MustCompile(`^(?:#{1,6}(?:\s|$)|(?:(?:-[ \t]*){
 // is gone.
 var setextUnderlineRegex = regexp.MustCompile(`^(?:=+|-+)\s*$`)
 
-// nonParagraphRegex matches a line that may belong to something other than a
-// paragraph: a quote, an HTML block or comment, a table or a footnote
-// definition. It errs toward matching, since a lone marker then opens an item
-// and a box under it is counted rather than dropped as code (#1100).
-var nonParagraphRegex = regexp.MustCompile(`^(?:[<>]|\[\^)|\||-->|\?>|\]\]>|</(?i:pre|script|style|textarea)>`)
+// quoteOrFootnoteRegex matches the start of a quote or a footnote definition
+// once its indent is gone. Lazy lines continue either, but neither is a
+// paragraph that a lone marker has to continue (#1100).
+var quoteOrFootnoteRegex = regexp.MustCompile(`^(?:>|\[\^[^\]\s]+\]:)`)
+
+// tableDelimiterRegex matches the row that makes the line above it the header of
+// a table, once its indent is gone.
+var tableDelimiterRegex = regexp.MustCompile(`^\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?\s*$`)
+
+// tableCells counts the cells of a table row, where an escaped pipe is text.
+func tableCells(row string) int {
+	row = strings.ReplaceAll(strings.TrimSpace(row), `\|`, "")
+	row = strings.TrimSuffix(strings.TrimPrefix(row, "|"), "|")
+	return strings.Count(row, "|") + 1
+}
+
+// htmlBlocks pairs the start of each HTML block that a line can end, CommonMark
+// kinds 1 to 5, with that end. The other kinds end at a blank line, as a
+// paragraph does.
+var htmlBlocks = []struct{ start, end *regexp.Regexp }{
+	{regexp.MustCompile(`^<(?i:pre|script|style|textarea)(?:\s|>|$)`), regexp.MustCompile(`</(?i:pre|script|style|textarea)>`)},
+	{regexp.MustCompile(`^<!--`), regexp.MustCompile(`-->`)},
+	{regexp.MustCompile(`^<\?`), regexp.MustCompile(`\?>`)},
+	{regexp.MustCompile(`^<![A-Za-z]`), regexp.MustCompile(`>`)},
+	{regexp.MustCompile(`^<!\[CDATA\[`), regexp.MustCompile(`\]\]>`)},
+}
 
 // advanceColumn returns the column reached by writing the spaces and tabs in ws
 // from column. A tab moves to the next multiple of four.
@@ -357,10 +378,13 @@ func parseListItem(indent int, rest string) (width int, content string, empty, i
 type blockContext struct {
 	items     []int // content column of each open item, outermost first
 	paragraph bool  // a paragraph is open, which indented and lazy lines continue
-	// notProse marks an open block that may be no paragraph, so an underline
-	// or an empty item does not treat it as one. It lasts as long as the block.
-	notProse  bool
-	emptyItem bool // the innermost item has no content yet
+	// notProse marks an open block that is a quote, a table or a footnote, so
+	// an underline or an empty item does not treat it as a paragraph.
+	notProse   bool
+	lastText   string         // the last line of the open block, a table's header
+	emptyItem  bool           // the innermost item has no content yet
+	htmlEnd    *regexp.Regexp // what ends the open HTML block, or nil
+	htmlColumn int            // content column of the item holding that block
 }
 
 // reach returns how many open items hold a line at indent, and the content
@@ -394,11 +418,42 @@ func (c *blockContext) blank() {
 	c.paragraph, c.emptyItem = false, false
 }
 
+// trackHTML follows the HTML blocks that a line can end through line, whose
+// item content, if it opens an item, is itemText. One that ends here is no
+// paragraph, so it leaves none open: a lone marker on the next line opens an
+// item (#1100). A quoted or code line may end a block but opens none.
+func (c *blockContext) trackHTML(line, itemText string, canOpen bool) {
+	indent, text := splitIndent(line)
+	// The items holding the block are those that hold its first line, which a
+	// line lazily continuing an item's paragraph is not inside.
+	_, column := c.reach(indent)
+	if itemText != "" {
+		text, column = itemText, c.items[len(c.items)-1]
+	}
+
+	for _, block := range htmlBlocks {
+		if c.htmlEnd != nil || !canOpen {
+			break
+		}
+		if block.start.MatchString(text) {
+			c.htmlEnd, c.htmlColumn = block.end, column
+		}
+	}
+
+	if c.htmlEnd != nil && c.htmlEnd.MatchString(text) {
+		c.htmlEnd, c.paragraph = nil, false
+	}
+}
+
 // addLine records a non-blank line outside any fence or blockquote. It reports
 // whether the line is indented code and, when the line opens a list item, the
 // content written after its markers.
 func (c *blockContext) addLine(line string) (isCode bool, itemText string) {
 	indent, rest := splitIndent(line)
+	// An HTML block ends with the item holding it, and takes no lazy line.
+	if c.htmlEnd != nil && indent < c.htmlColumn {
+		c.htmlEnd, c.paragraph = nil, false
+	}
 	depth, column := c.reach(indent)
 	isCode = indent >= column+4
 	// The line is in the same block as an open paragraph, not outside its item.
@@ -418,7 +473,12 @@ func (c *blockContext) addLine(line string) (isCode bool, itemText string) {
 	isItem = isItem && !isCode && !isBlock && interrupts
 
 	if c.paragraph && !isBlock && !isItem {
-		c.notProse = c.notProse || nonParagraphRegex.MatchString(rest)
+		if !isCode {
+			startsTable := besideParagraph && tableDelimiterRegex.MatchString(rest) &&
+				tableCells(rest) == tableCells(c.lastText)
+			c.notProse = c.notProse || startsTable || quoteOrFootnoteRegex.MatchString(rest)
+		}
+		c.lastText = rest
 		return false, "" // an indented or lazy line continuing the paragraph
 	}
 
@@ -438,10 +498,12 @@ func (c *blockContext) addLine(line string) (isCode bool, itemText string) {
 		// Nothing, code or a heading on the item line leaves no paragraph for a
 		// later line to continue.
 		c.paragraph = itemText != "" && !headingOrBreakRegex.MatchString(itemText)
-		c.notProse = nonParagraphRegex.MatchString(itemText)
+		c.notProse = quoteOrFootnoteRegex.MatchString(itemText)
+		c.lastText = itemText
 	case !isBlock:
 		c.paragraph = true
-		c.notProse = nonParagraphRegex.MatchString(rest)
+		c.notProse = quoteOrFootnoteRegex.MatchString(rest)
+		c.lastText = rest
 	}
 
 	return false, itemText
@@ -519,6 +581,7 @@ func stripCodeBlocks(body string) string {
 		// delimiter (#907), and consuming it here would leave its block unclosed.
 		if isBlockquoted(line) {
 			blocks.interrupt(indent)
+			blocks.trackHTML(line, "", false)
 			// A lazy line may continue a quoted paragraph, which a blank quoted
 			// line or a quoted heading does not leave open.
 			quoted := strings.TrimSpace(stripBlockquotePrefix(line))
@@ -537,6 +600,7 @@ func stripCodeBlocks(body string) string {
 		}
 
 		isCode, itemText := blocks.addLine(line)
+		blocks.trackHTML(line, itemText, !isCode)
 		inIndentedCodeBlock = isCode
 
 		// A fence may open on the item line itself ("- ```"). Missing it would
