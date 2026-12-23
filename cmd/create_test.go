@@ -3020,7 +3020,7 @@ func TestRunCreateWithDeps_IDPFRefusesExplicitInReviewWithUncheckedBox(t *testin
 	}
 }
 
-func TestRunCreate_IDPFAcceptsUncheckedGateMarkerLines(t *testing.T) {
+func TestRunCreate_IDPFAcceptsAndReportsUncheckedGateMarkerLines(t *testing.T) {
 	const body = "- [x] built\n- [ ] manual check → QA: #12"
 	paths := map[string]func(status string) *createOptions{
 		"flag path": func(status string) *createOptions {
@@ -3042,13 +3042,37 @@ func TestRunCreate_IDPFAcceptsUncheckedGateMarkerLines(t *testing.T) {
 				cfg := idpfDefaultStatusCfg("")
 				cfg.CheckboxGateMarkers = []string{"→ QA: #N"}
 
-				if err := runCreateWithDeps(newCreateCommand(), newOpts(status), cfg, mock, "o", "r"); err != nil {
+				cmd := newCreateCommand()
+				out := new(bytes.Buffer)
+				cmd.SetOut(out)
+
+				if err := runCreateWithDeps(cmd, newOpts(status), cfg, mock, "o", "r"); err != nil {
 					t.Fatalf("expected the gate marker line to be waived, got: %v", err)
 				}
 				if mock.createCalls != 1 {
 					t.Errorf("expected one create call, got %d", mock.createCalls)
 				}
+				want := "1 unchecked AC line(s) accepted as gates:\n    manual check → QA: #12\n"
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("expected %q in output, got: %q", want, out.String())
+				}
 			})
 		}
+	}
+}
+
+func TestRunCreate_IDPFReportsNoGatesForUncheckedStatus(t *testing.T) {
+	cfg := idpfDefaultStatusCfg("")
+	cfg.CheckboxGateMarkers = []string{"→ QA: #N"}
+	cmd := newCreateCommand()
+	out := new(bytes.Buffer)
+	cmd.SetOut(out)
+	opts := &createOptions{title: "T", status: "backlog", body: "- [ ] manual check → QA: #12"}
+
+	if err := runCreateWithDeps(cmd, opts, cfg, newMockCreateClient(), "o", "r"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(out.String(), "accepted as gates") {
+		t.Errorf("backlog does not check boxes, so nothing is waived; got: %q", out.String())
 	}
 }

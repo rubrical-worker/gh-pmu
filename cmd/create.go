@@ -302,7 +302,7 @@ func runCreateWithDeps(cmd *cobra.Command, opts *createOptions, cfg *config.Conf
 	}
 
 	// IDPF validation for create
-	if err := checkIDPFCreate(cfg, opts.status, body, opts.release); err != nil {
+	if err := checkIDPFCreate(cmd.OutOrStdout(), cfg, opts.status, body, opts.release); err != nil {
 		return err
 	}
 
@@ -499,7 +499,7 @@ func runCreateFromFileWithDeps(cmd *cobra.Command, opts *createOptions, cfg *con
 	// IDPF validation on the merged values — same gate as the normal create path,
 	// so from-file cannot bypass the IDPF rules (in_review/done need body +
 	// checked boxes, ready/in_progress/... need a branch).
-	if err := checkIDPFCreate(cfg, status, body, opts.release); err != nil {
+	if err := checkIDPFCreate(cmd.OutOrStdout(), cfg, status, body, opts.release); err != nil {
 		return err
 	}
 
@@ -531,15 +531,24 @@ func runCreateFromFileWithDeps(cmd *cobra.Command, opts *createOptions, cfg *con
 
 // checkIDPFCreate applies the IDPF rules to the status the new item will get:
 // the flag or file value, else defaults.status, as setCreateFields writes it
-// (#1095). It is a no-op without IDPF or when there is no status at all.
-func checkIDPFCreate(cfg *config.Config, status, body, release string) error {
+// (#1095). It is a no-op without IDPF or when there is no status at all. Gate
+// marker lines it accepts are listed on w, as move and close list them.
+func checkIDPFCreate(w io.Writer, cfg *config.Config, status, body, release string) error {
 	if status == "" {
 		status = cfg.Defaults.Status
 	}
 	if !cfg.IsIDPF() || status == "" {
 		return nil
 	}
-	return validateCreateOptions(cfg.ResolveFieldValue("status", status), body, release, cfg.CheckboxGateMarkers)
+	resolved := cfg.ResolveFieldValue("status", status)
+	if err := validateCreateOptions(resolved, body, release, cfg.CheckboxGateMarkers); err != nil {
+		return err
+	}
+	if _, waived := partitionUncheckedItems(body, cfg.CheckboxGateMarkers); checksCheckboxes(resolved) && len(waived) > 0 {
+		printGateWaivers(w, []string{fmt.Sprintf("%d unchecked AC line(s) accepted as gates:\n    %s",
+			len(waived), strings.Join(trimItemPrefixes(waived), "\n    "))})
+	}
+	return nil
 }
 
 // validateCreateOptions validates IDPF rules for issue creation
