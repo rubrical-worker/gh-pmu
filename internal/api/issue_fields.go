@@ -88,6 +88,9 @@ func SetIssueFieldOverridesLoaderForTesting(fn func() (map[string]string, error)
 // a server whose schema has no organization issue fields, the project fields are
 // returned unclassified (#1092).
 func (c *Client) classifyIssueFields(projectID, orgLogin string, fields []ProjectField) ([]ProjectField, error) {
+	if c.issueFieldsUnsupported {
+		return fields, nil
+	}
 	issueFields, err := c.fetchOrgIssueFields(orgLogin)
 	if err != nil {
 		if c.issueFieldsRejected(err) {

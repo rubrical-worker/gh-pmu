@@ -493,6 +493,52 @@ func TestGetProjectFields_OrgIssueFieldsSchemaRejected_ReturnsProjectFields(t *t
 	}
 }
 
+// #1092: once the client knows the server has no organization issue fields —
+// from this lookup or from a read query's rejection (#935) — the lookup is not
+// sent, and nothing more is warned.
+func TestGetProjectFields_IssueFieldsUnsupported_SkipsLookup(t *testing.T) {
+	const rejection = `{"errors":[{"message":"Field 'issueFields' doesn't exist on type 'Organization'"}]}`
+
+	t.Run("marked by the lookup itself", func(t *testing.T) {
+		c, transport := newScriptedClient(t, orgLookupHandler(rejection))
+		var warnings bytes.Buffer
+		c.warnOut = &warnings
+
+		for i := 0; i < 2; i++ {
+			if _, err := c.GetProjectFields("PVT_org"); err != nil {
+				t.Fatalf("GetProjectFields call %d: %v", i+1, err)
+			}
+		}
+		if got := len(transport.requestsFor("GetOrganizationIssueFields")); got != 1 {
+			t.Errorf("issueFields lookups = %d, want 1", got)
+		}
+		if n := strings.Count(warnings.String(), "\n"); n != 1 {
+			t.Errorf("warning lines = %d, want 1: %q", n, warnings.String())
+		}
+	})
+
+	t.Run("already marked", func(t *testing.T) {
+		c, transport := newScriptedClient(t, orgLookupHandler(rejection))
+		var warnings bytes.Buffer
+		c.warnOut = &warnings
+		c.issueFieldsUnsupported = true
+
+		fields, err := c.GetProjectFields("PVT_org")
+		if err != nil {
+			t.Fatalf("GetProjectFields: %v", err)
+		}
+		if len(fields) != 2 {
+			t.Errorf("fields = %d, want the 2 project fields", len(fields))
+		}
+		if got := len(transport.requestsFor("GetOrganizationIssueFields")); got != 0 {
+			t.Errorf("issueFields lookups = %d, want 0", got)
+		}
+		if warnings.Len() != 0 {
+			t.Errorf("unexpected warning: %q", warnings.String())
+		}
+	})
+}
+
 // #1092: an access or transport failure of the same lookup is not a schema
 // rejection and stays an error.
 func TestGetProjectFields_OrgIssueFieldsOtherFailures_StayErrors(t *testing.T) {
