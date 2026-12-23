@@ -233,12 +233,11 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 		}
 	}
 
-	warnUnknownMembership(cmd.ErrOrStderr(), unknown)
-
-	// Apply priority filter if specified
+	// Apply priority filter if specified. An issue whose membership is unknown
+	// has no priority to test, so it is kept.
 	if opts.priority != "" {
 		targetPriority := cfg.ResolveFieldValue("priority", opts.priority)
-		items = filterBoardItemsByPriority(items, targetPriority)
+		items = withUnknown(items, filterBoardItemsByPriority(items, targetPriority), unknown, boardItemNumber)
 	}
 
 	// Get status columns from config
@@ -270,6 +269,9 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 	// where excluding other statuses is the requested behavior.
 	if opts.status == "" {
 		columns = appendUnrecognizedColumns(columns, grouped)
+	} else {
+		// An issue of unknown membership has no status to test either.
+		columns = appendUnknownColumn(columns, grouped, unknown)
 	}
 
 	// Apply limit per column
@@ -278,6 +280,12 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 			grouped[status] = columnItems[:opts.limit]
 		}
 	}
+
+	var shown []api.BoardItem
+	for _, col := range columns {
+		shown = append(shown, grouped[col.value]...)
+	}
+	warnUnknownMembership(cmd.ErrOrStderr(), unknown, shown, boardItemNumber)
 
 	// Output
 	if opts.json {
@@ -471,6 +479,28 @@ func appendUnrecognizedColumns(columns []statusColumn, grouped map[string][]api.
 		columns = append(columns, statusColumn{alias: status, value: status})
 	}
 	return columns
+}
+
+// boardItemNumber returns the item's issue number.
+func boardItemNumber(item api.BoardItem) int {
+	return item.Number
+}
+
+// appendUnknownColumn appends a "(none)" column holding only the issues of
+// unknown membership, which a --status board would otherwise drop. A board
+// already showing "(none)" is left as it is.
+func appendUnknownColumn(columns []statusColumn, grouped map[string][]api.BoardItem, unknown []int) []statusColumn {
+	for _, col := range columns {
+		if col.value == "(none)" {
+			return columns
+		}
+	}
+	kept := withUnknown(grouped["(none)"], nil, unknown, boardItemNumber)
+	if len(kept) == 0 {
+		return columns
+	}
+	grouped["(none)"] = kept
+	return append(columns, statusColumn{alias: "(none)", value: "(none)"})
 }
 
 // safeFdToInt converts a uintptr file descriptor to int safely.

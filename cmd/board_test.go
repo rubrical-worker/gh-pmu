@@ -1380,3 +1380,71 @@ func TestRunBoardWithDeps_OmitsIssuesNotOnTheProject(t *testing.T) {
 		})
 	}
 }
+
+func TestRunBoardWithDeps_UnknownMembershipSurvivesFilters(t *testing.T) {
+	tests := []struct {
+		name string
+		opts boardOptions
+	}{
+		{"status", boardOptions{status: "backlog"}},
+		{"priority", boardOptions{priority: "p1"}},
+		{"status and priority", boardOptions{status: "backlog", priority: "p1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.issues = []api.Issue{
+				membershipIssue("issue-1", 1, "No status"),
+				membershipIssue("issue-7", 7, "Unsure"),
+			}
+			mock.unknownIDs = map[string]bool{"issue-7": true}
+
+			cmd := newBoardCommand()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			opts := tt.opts
+			opts.state, opts.noBorder = "open", true
+			if err := runBoardWithDeps(cmd, &opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if !strings.Contains(out.String(), "## (none) (1)\n  #7 Unsure") {
+				t.Errorf("expected only the unknown-membership issue under (none), got: %s", out.String())
+			}
+			if strings.Contains(out.String(), "#1 No status") {
+				t.Errorf("expected the filters to still drop the member, got: %s", out.String())
+			}
+			if !strings.Contains(errOut.String(), "could not determine project membership for #7;") {
+				t.Errorf("expected a warning naming #7, got: %q", errOut.String())
+			}
+		})
+	}
+}
+
+// The warning names only issues that are in the output.
+func TestRunBoardWithDeps_UnknownMembershipBeyondTheLimitIsNotNamed(t *testing.T) {
+	mock := newMockBoardClient()
+	mock.issues = []api.Issue{
+		membershipIssue("issue-1", 1, "No status"),
+		membershipIssue("issue-7", 7, "Unsure"),
+	}
+	mock.unknownIDs = map[string]bool{"issue-7": true}
+
+	cmd := newBoardCommand()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+
+	if err := runBoardWithDeps(cmd, &boardOptions{state: "open", noBorder: true, limit: 1}, membershipConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if strings.Contains(out.String(), "#7") {
+		t.Fatalf("expected #7 to be cut by the column limit, got: %s", out.String())
+	}
+	if errOut.Len() != 0 {
+		t.Errorf("expected no warning for an issue cut by --limit, got: %q", errOut.String())
+	}
+}

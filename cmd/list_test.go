@@ -3162,6 +3162,77 @@ func TestRunListWithDeps_LimitKeepsMembersFoundWithinTheSearchCap(t *testing.T) 
 	}
 }
 
+// An unknown-membership issue has no field values to filter on, so the project
+// field filters keep it.
+func TestRunListWithDeps_UnknownMembershipSurvivesFieldFilters(t *testing.T) {
+	tests := []struct {
+		name string
+		opts listOptions
+	}{
+		{"status", listOptions{status: "backlog"}},
+		{"priority", listOptions{priority: "p1"}},
+		{"branch", listOptions{branch: "release/v1"}},
+		{"status with limit", listOptions{status: "backlog", limit: 5}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.searchResults = []api.Issue{
+				membershipIssue("issue-1", 1, "Filtered out"),
+				membershipIssue("issue-7", 7, "Unsure"),
+			}
+			mock.unknownIDs = map[string]bool{"issue-7": true}
+
+			cmd := newListCommand()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			opts := tt.opts
+			opts.jsonFields = "number"
+			if err := runListWithDeps(cmd, &opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, []int{7}) {
+				t.Errorf("listed issues = %v, want [7]", got)
+			}
+			if !strings.Contains(errOut.String(), "could not determine project membership for #7;") {
+				t.Errorf("expected a warning naming #7, got: %q", errOut.String())
+			}
+		})
+	}
+}
+
+// The warning names only issues that are in the output.
+func TestRunListWithDeps_UnknownMembershipBeyondTheLimitIsNotNamed(t *testing.T) {
+	mock := newMockListClient()
+	mock.searchResults = []api.Issue{
+		membershipIssue("issue-1", 1, "Not on board"),
+		membershipIssue("issue-2", 2, "Member"),
+		membershipIssue("issue-3", 3, "Member"),
+		membershipIssue("issue-7", 7, "Unsure"),
+	}
+	mock.nonMemberIDs = map[string]bool{"issue-1": true}
+	mock.unknownIDs = map[string]bool{"issue-7": true}
+
+	cmd := newListCommand()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+
+	if err := runListWithDeps(cmd, &listOptions{limit: 2, jsonFields: "number"}, membershipConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, []int{2, 3}) {
+		t.Errorf("listed issues = %v, want [2 3]", got)
+	}
+	if errOut.Len() != 0 {
+		t.Errorf("expected no warning for an issue cut by --limit, got: %q", errOut.String())
+	}
+}
+
 // listedNumbers returns the issue numbers in list's JSON output.
 func listedNumbers(t *testing.T, output []byte) []int {
 	t.Helper()

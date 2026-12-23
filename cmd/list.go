@@ -276,12 +276,14 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 		}
 	}
 
-	warnUnknownMembership(cmd.ErrOrStderr(), unknown)
-
 	// The board fields holding status and priority, as the config maps them
 	// (#1027); the filters and the table columns read the same two fields.
 	statusFieldName := cfg.GetFieldNameOr("status", "Status")
 	priorityFieldName := cfg.GetFieldNameOr("priority", "Priority")
+
+	// The project field filters below cannot test an issue whose membership is
+	// unknown, so withUnknown restores those they drop.
+	unfiltered := items
 
 	// Apply status filter (always client-side since it's a project field)
 	if opts.status != "" {
@@ -332,6 +334,8 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 		items = filterByEmptyBranchField(items)
 	}
 
+	items = withUnknown(unfiltered, items, unknown, projectItemNumber)
+
 	// Apply state filter (skip if search API was used - already filtered server-side)
 	// For "all" state with GetProjectItems, no filtering needed
 	if opts.state != "" && !useSearchAPI && stateLower != "all" {
@@ -348,6 +352,8 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 	if opts.limit > 0 && len(items) > opts.limit {
 		items = items[:opts.limit]
 	}
+
+	warnUnknownMembership(cmd.ErrOrStderr(), unknown, items, projectItemNumber)
 
 	// Handle --json flag
 	if opts.jsonFields != "" {
@@ -816,17 +822,57 @@ func lookupProjectFields(client projectFieldLookup, projectID string, issues []a
 	return values, unknown, nil
 }
 
-// warnUnknownMembership names the issues kept in the output although their
-// project membership could not be determined.
-func warnUnknownMembership(w io.Writer, numbers []int) {
-	if len(numbers) == 0 {
+// projectItemNumber returns the item's issue number, or 0 without an issue.
+func projectItemNumber(item api.ProjectItem) int {
+	if item.Issue == nil {
+		return 0
+	}
+	return item.Issue.Number
+}
+
+// withUnknown returns the items of all that are in matched or whose membership
+// is unknown, in the order of all. Unknown numbers come only from the search of
+// one repository, so a number names one item whenever there are any.
+func withUnknown[T any](all, matched []T, unknown []int, number func(T) int) []T {
+	if len(unknown) == 0 {
+		return matched
+	}
+	keep := make(map[int]bool, len(matched)+len(unknown))
+	for _, item := range matched {
+		keep[number(item)] = true
+	}
+	for _, n := range unknown {
+		keep[n] = true
+	}
+	var result []T
+	for _, item := range all {
+		if keep[number(item)] {
+			result = append(result, item)
+		}
+	}
+	return result
+}
+
+// warnUnknownMembership names those of the unknown issues that are in shown,
+// the items being output.
+func warnUnknownMembership[T any](w io.Writer, unknown []int, shown []T, number func(T) int) {
+	if len(unknown) == 0 {
 		return
 	}
-	refs := make([]string, 0, len(numbers))
-	for _, number := range numbers {
-		refs = append(refs, fmt.Sprintf("#%d", number))
+	isShown := make(map[int]bool, len(shown))
+	for _, item := range shown {
+		isShown[number(item)] = true
 	}
-	_, _ = fmt.Fprintf(w, "warning: could not determine project membership for %s; treated as project items with no field values\n", strings.Join(refs, ", "))
+	var refs []string
+	for _, n := range unknown {
+		if isShown[n] {
+			refs = append(refs, fmt.Sprintf("#%d", n))
+		}
+	}
+	if len(refs) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "warning: could not determine project membership for %s; shown without project fields and not excluded by field filters\n", strings.Join(refs, ", "))
 }
 
 // listListAvailableFields prints available JSON fields for the list command
