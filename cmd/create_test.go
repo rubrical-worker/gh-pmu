@@ -3076,3 +3076,44 @@ func TestRunCreate_IDPFReportsNoGatesForUncheckedStatus(t *testing.T) {
 		t.Errorf("backlog does not check boxes, so nothing is waived; got: %q", out.String())
 	}
 }
+
+// As for move (#951): a dry run lists accepted gates after its banner, once.
+func TestRunCreate_IDPFDryRunListsGateWaiversAfterBanner(t *testing.T) {
+	const body = "- [ ] manual check → QA: #12"
+	paths := map[string]*createOptions{
+		"flag path": {title: "T", status: "done", body: body, release: "release/v1.0.0", dryRun: true},
+		"from-file path": {
+			fromFile:   "unused.yaml",
+			parsedFile: &issueFromFile{Title: "T", Status: "done", Body: body},
+			release:    "release/v1.0.0",
+			dryRun:     true,
+		},
+	}
+
+	for name, opts := range paths {
+		t.Run(name, func(t *testing.T) {
+			cfg := idpfDefaultStatusCfg("")
+			cfg.CheckboxGateMarkers = []string{"→ QA: #N"}
+			cmd := newCreateCommand()
+			out := new(bytes.Buffer)
+			cmd.SetOut(out)
+
+			if err := runCreateWithDeps(cmd, opts, cfg, newMockCreateClient(), "o", "r"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			output := out.String()
+			banner := strings.Index(output, "Dry run: no issue will be created.")
+			waiver := strings.Index(output, "1 unchecked AC line(s) accepted as gates:")
+			if banner < 0 || waiver < 0 {
+				t.Fatalf("expected both the banner and the waiver report, got: %q", output)
+			}
+			if waiver < banner {
+				t.Errorf("expected the waiver report after the dry-run banner, got: %q", output)
+			}
+			if n := strings.Count(output, "accepted as gates"); n != 1 {
+				t.Errorf("expected the waiver report exactly once, got %d in: %q", n, output)
+			}
+		})
+	}
+}
