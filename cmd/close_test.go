@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -21,6 +22,7 @@ type mockCloseClient struct {
 	getProjectItemIDErr    error
 	setProjectItemFieldErr error
 	getIssueErr            error
+	getIssueErrOnce        error // fails the first GetIssue only
 	closeIssueErr          error
 	addIssueCommentErr     error
 
@@ -73,6 +75,10 @@ func (m *mockCloseClient) SetProjectItemField(projectID, itemID, fieldName, valu
 }
 
 func (m *mockCloseClient) GetIssue(owner, repo string, number int) (*api.Issue, error) {
+	if err := m.getIssueErrOnce; err != nil {
+		m.getIssueErrOnce = nil
+		return nil, err
+	}
 	if m.getIssueErr != nil {
 		return nil, m.getIssueErr
 	}
@@ -936,23 +942,88 @@ func TestUpdateStatusToDoneWithDeps_RefusesUnderRenamedDoneValue(t *testing.T) {
 	}
 }
 
-// An issue whose body cannot be read is not validated, so its status is not
-// written either.
-func TestUpdateStatusToDoneWithDeps_UnreadableBodyWritesNoStatus(t *testing.T) {
-	mock := newMockCloseClient()
-	mock.getIssueErr = errors.New("api unavailable")
-	stdout, err := os.CreateTemp(t.TempDir(), "stdout")
-	if err != nil {
-		t.Fatalf("failed to create temp file: %v", err)
+// assertCloseStopped checks that close neither wrote anything nor reported a
+// partial success.
+func assertCloseStopped(t *testing.T, mock *mockCloseClient, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected the close to be stopped, got nil error")
 	}
-	defer func() { _ = stdout.Close() }()
-
-	err = updateStatusToDoneWithDeps(42, "", idpfCloseConfig(), mock, stdout)
-
-	if !errors.Is(err, mock.getIssueErr) {
-		t.Errorf("expected the fetch error to be returned, got: %v", err)
+	if api.IsPartialSuccess(err) {
+		t.Errorf("a stopped close must not be a partial success: %v", err)
 	}
 	if len(mock.setFieldCalls) != 0 {
 		t.Errorf("status must not be written, got %+v", mock.setFieldCalls)
+	}
+	if mock.closedIssueID != "" {
+		t.Errorf("issue must stay open, closed %q", mock.closedIssueID)
+	}
+	if mock.commentIssueID != "" {
+		t.Errorf("no comment must be posted, got %q", mock.commentBody)
+	}
+}
+
+// A body that cannot be read cannot be validated, so the issue is not closed
+// even when the next fetch would have succeeded.
+func TestRunCloseWithDeps_UnreadableBodyLeavesIssueOpen(t *testing.T) {
+	mock := newMockCloseClient()
+	fetchErr := errors.New("api unavailable")
+	mock.getIssueErrOnce = fetchErr
+
+	_, err := runCloseUpdateStatus(t, idpfCloseConfig(), mock, "closing comment")
+
+	assertCloseStopped(t, mock, err)
+	if !errors.Is(err, fetchErr) {
+		t.Errorf("expected the fetch error to be wrapped, got: %v", err)
+	}
+}
+
+// A project lookup that fails must not let an issue close unchecked.
+func TestRunCloseWithDeps_ProjectLookupFailureStillValidates(t *testing.T) {
+	cases := map[string]func(*mockCloseClient){
+		"project":      func(m *mockCloseClient) { m.getProjectErr = errors.New("project unavailable") },
+		"project item": func(m *mockCloseClient) { m.getProjectItemIDErr = errors.New("lookup failed") },
+	}
+	for name, inject := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockCloseClient()
+			inject(mock)
+
+			_, err := runCloseUpdateStatus(t, idpfCloseConfig(), mock, "")
+
+			assertCloseStopped(t, mock, err)
+		})
+	}
+}
+
+// An IDPF configuration that does not validate stops before the rules can be
+// checked, so it stops the close too.
+func TestRunCloseWithDeps_InvalidIDPFConfigLeavesIssueOpen(t *testing.T) {
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	dir := t.TempDir()
+	// No project.number, so Validate fails.
+	data := `{"framework":"IDPF","project":{"owner":"test-org"},"repositories":["test-org/test-repo"]}`
+	if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), []byte(data), 0o600); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("failed to chdir to temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+	mock := newMockCloseClient()
+	cmd := newCloseCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	err = runCloseWithDeps(cmd, mock, "test-org", "test-repo", 42, "", "", func() error {
+		return updateStatusToDone(42, "")
+	})
+
+	assertCloseStopped(t, mock, err)
+	if !strings.Contains(err.Error(), "invalid configuration") {
+		t.Errorf("expected the configuration error, got: %v", err)
 	}
 }

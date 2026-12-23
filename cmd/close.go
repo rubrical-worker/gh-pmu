@@ -49,8 +49,8 @@ Both underscore and space versions are accepted and normalized.
 
 In an IDPF project, --update-status applies the same checks as moving to
 done with 'gh pmu move': the body must not be empty and every checkbox must
-be checked. When a check fails, the status is unchanged and the issue stays
-open.
+be checked. When a check fails, or cannot be run, the status is unchanged and
+the issue stays open.
 
 Examples:
   # Close as not planned (using underscore alias)
@@ -128,20 +128,25 @@ func runClose(cmd *cobra.Command, args []string, opts *closeOptions) error {
 	return runCloseWithDeps(cmd, client, owner, repo, issueNum, normalizedReason, opts.comment, updateStatus)
 }
 
+// errDoneUnverified marks a status move that failed before the done transition
+// rules could be checked. Like a refusal, it stops the close: going ahead would
+// close an issue nothing had validated (#1093).
+var errDoneUnverified = errors.New("could not verify the done transition rules")
+
 // runCloseWithDeps moves the issue to done when updateStatus is non-nil, then
-// closes it. A move the transition rules refuse (#1093) stops the command: the
-// issue stays open and nothing is written. Any other failed status move warns
-// and the close goes ahead, but the command returns a partial-success error so
-// the exit code shows the issue was closed without reaching done (#980). A
-// failed close is a plain failure, and says so when the move had already
-// succeeded, leaving the issue done but open.
+// closes it. A move the transition rules refuse, or one that fails before they
+// are checked (#1093), stops the command: the issue stays open and nothing is
+// written. Any other failed status move warns and the close goes ahead, but the
+// command returns a partial-success error so the exit code shows the issue was
+// closed without reaching done (#980). A failed close is a plain failure, and
+// says so when the move had already succeeded, leaving the issue done but open.
 func runCloseWithDeps(cmd *cobra.Command, client closeClient, owner, repo string, issueNum int, normalizedReason, comment string, updateStatus func() error) error {
 	var failures partialFailures
 	moved := false
 	if updateStatus != nil {
 		if err := updateStatus(); err != nil {
 			var refusal *ValidationError
-			if errors.As(err, &refusal) {
+			if errors.As(err, &refusal) || errors.Is(err, errDoneUnverified) {
 				return fmt.Errorf("issue #%d not closed and its status not changed: %w", issueNum, err)
 			}
 			fmt.Fprintf(os.Stderr, "Warning: failed to update status: %v\n", err)
@@ -240,6 +245,9 @@ func updateStatusToDone(issueNum int, repoOverride string) error {
 	}
 
 	if err := cfg.Validate(); err != nil {
+		if cfg.IsIDPF() {
+			return fmt.Errorf("%w: invalid configuration: %w", errDoneUnverified, err)
+		}
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
@@ -272,25 +280,14 @@ func updateStatusToDoneWithDeps(issueNum int, repoOverride string, cfg *config.C
 		return fmt.Errorf("no repository specified and none configured (use --repo or configure in .gh-pmu.json)")
 	}
 
-	// Get project
-	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
-	if err != nil {
-		return fmt.Errorf("failed to get project: %w", err)
-	}
-
-	// Get the project item ID for this issue (efficient single query)
-	itemID, err := client.GetProjectItemIDForIssue(project.ID, owner, repo, issueNum)
-	if err != nil {
-		return fmt.Errorf("failed to find issue in project: %w", err)
-	}
-
 	// Moving to done is subject to the same IDPF rules as move (#1093). The
 	// rules for done read only the body, so no field values or branch trackers
-	// are fetched.
+	// are fetched. They are checked before the project lookups, so a lookup that
+	// fails, which lets the close go ahead, cannot skip them.
 	if cfg.IsIDPF() {
 		issue, err := client.GetIssue(owner, repo, issueNum)
 		if err != nil {
-			return fmt.Errorf("failed to get issue #%d for validation: %w", issueNum, err)
+			return fmt.Errorf("%w: failed to get issue #%d: %w", errDoneUnverified, issueNum, err)
 		}
 		ctx := &issueValidationContext{Number: issueNum, Body: issue.Body}
 		if refusal := validateStatusTransition(cfg, ctx, "done", "", false); refusal != nil {
@@ -304,6 +301,18 @@ func updateStatusToDoneWithDeps(issueNum int, repoOverride string, cfg *config.C
 			printGateWaivers(stdout, []string{fmt.Sprintf("#%d: %d unchecked AC line(s) accepted as gates:\n    %s",
 				issueNum, len(waived), strings.Join(trimItemPrefixes(waived), "\n    "))})
 		}
+	}
+
+	// Get project
+	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
+	if err != nil {
+		return fmt.Errorf("failed to get project: %w", err)
+	}
+
+	// Get the project item ID for this issue (efficient single query)
+	itemID, err := client.GetProjectItemIDForIssue(project.ID, owner, repo, issueNum)
+	if err != nil {
+		return fmt.Errorf("failed to find issue in project: %w", err)
 	}
 
 	// Resolve "done" status value and the configured status field name (falling
