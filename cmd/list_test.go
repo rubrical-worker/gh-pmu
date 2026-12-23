@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -23,6 +25,9 @@ type mockListClient struct {
 	searchResults         []api.Issue
 	searchResultsByState  map[string][]api.Issue // state -> results (for dual-call tests)
 	projectFieldsForIssue map[string][]api.FieldValue
+	unknownIDs            map[string]bool // issues whose membership cannot be determined
+	nonMemberIDs          map[string]bool // issues with no item in the project
+	searchCap             int             // most results a search returns (0 for no cap)
 
 	// Call tracking
 	searchCalls           []api.SearchFilters
@@ -90,19 +95,47 @@ func (m *mockListClient) SearchRepositoryIssues(owner, repo string, filters api.
 		return nil, m.searchRepositoryIssuesErr
 	}
 	// Support state-based results for dual-call tests
-	if m.searchResultsByState != nil {
-		if results, ok := m.searchResultsByState[filters.State]; ok {
-			return results, nil
-		}
+	results := m.searchResults
+	if byState, ok := m.searchResultsByState[filters.State]; ok {
+		results = byState
 	}
-	return m.searchResults, nil
+	// Like the real client: a limit reached within the cap returns quietly,
+	// and running out of results short of the matches is an error.
+	if m.searchCap > 0 && len(results) > m.searchCap && (limit <= 0 || limit > m.searchCap) {
+		return nil, &api.SearchTruncatedError{IssueCount: len(results), Collected: m.searchCap}
+	}
+	if limit > 0 && len(results) > limit {
+		results = results[:limit]
+	}
+	return results, nil
 }
 
 func (m *mockListClient) GetProjectFieldsForIssues(projectID string, issueIDs []string) (map[string][]api.FieldValue, error) {
 	if m.getProjectFieldsForIssueErr != nil {
 		return nil, m.getProjectFieldsForIssueErr
 	}
-	return m.projectFieldsForIssue, nil
+	return mockFieldLookup(m.projectFieldsForIssue, m.nonMemberIDs, m.unknownIDs, issueIDs)
+}
+
+// mockFieldLookup answers as api.Client.GetProjectFieldsForIssues does: an
+// entry for every requested issue that is a member, none for those in
+// nonMembers, and a *api.MembershipUnknownError naming those in unknown.
+func mockFieldLookup(fields map[string][]api.FieldValue, nonMembers, unknown map[string]bool, issueIDs []string) (map[string][]api.FieldValue, error) {
+	result := make(map[string][]api.FieldValue)
+	var unknownIDs []string
+	for _, id := range issueIDs {
+		if unknown[id] {
+			unknownIDs = append(unknownIDs, id)
+			continue
+		}
+		if !nonMembers[id] {
+			result[id] = fields[id]
+		}
+	}
+	if len(unknownIDs) > 0 {
+		return result, &api.MembershipUnknownError{IssueIDs: unknownIDs}
+	}
+	return result, nil
 }
 
 // ============================================================================
@@ -2875,7 +2908,7 @@ func TestRunListWithDeps_EnrichError(t *testing.T) {
 
 func TestEnrichIssuesWithProjectFields_EmptyInput(t *testing.T) {
 	mock := newMockListClient()
-	items, err := enrichIssuesWithProjectFields(mock, "proj-id", []api.Issue{})
+	items, _, err := enrichIssuesWithProjectFields(mock, "proj-id", []api.Issue{})
 
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
@@ -2898,7 +2931,7 @@ func TestEnrichIssuesWithProjectFields_WithFieldValues(t *testing.T) {
 		{ID: "issue-1", Number: 1, Title: "Test Issue"},
 	}
 
-	items, err := enrichIssuesWithProjectFields(mock, "proj-id", issues)
+	items, _, err := enrichIssuesWithProjectFields(mock, "proj-id", issues)
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
@@ -2918,7 +2951,7 @@ func TestEnrichIssuesWithProjectFields_NoFieldValues(t *testing.T) {
 		{ID: "issue-1", Number: 1, Title: "Test Issue"},
 	}
 
-	items, err := enrichIssuesWithProjectFields(mock, "proj-id", issues)
+	items, _, err := enrichIssuesWithProjectFields(mock, "proj-id", issues)
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
@@ -2960,5 +2993,286 @@ func TestApplyListJQFilter_NormalFilterRuns(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(out)); got != "3" {
 		t.Errorf("Expected jq to evaluate length to 3, got %q", got)
+	}
+}
+
+// ============================================================================
+// Project membership (#1091)
+// ============================================================================
+
+func TestRunListWithDeps_UnknownMembershipIsKeptAndWarned(t *testing.T) {
+	for _, state := range []string{"", "all"} {
+		t.Run("state "+state, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.searchResultsByState = map[string][]api.Issue{
+				"open": {membershipIssue("issue-7", 7, "Unsure")},
+				"":     {membershipIssue("issue-7", 7, "Unsure")},
+			}
+			mock.unknownIDs = map[string]bool{"issue-7": true}
+
+			cmd := newListCommand()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			err := runListWithDeps(cmd, &listOptions{state: state, jsonFields: "number"}, membershipConfig(), mock)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(out.String(), `"number": 7`) {
+				t.Errorf("expected the unknown-membership issue to stay listed, got: %s", out.String())
+			}
+			if !strings.Contains(errOut.String(), "could not determine project membership for #7;") {
+				t.Errorf("expected a warning naming #7, got: %q", errOut.String())
+			}
+		})
+	}
+}
+
+func TestRunListWithDeps_OmitsIssuesNotOnTheProject(t *testing.T) {
+	tests := []struct {
+		name  string
+		state string
+		limit int
+		want  []int
+	}{
+		{"no limit", "", 0, []int{2, 4, 5}},
+		{"limit counts project members", "", 2, []int{2, 4}},
+		{"limit across open and closed", "all", 3, []int{2, 4, 6}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockListClient()
+			open := []api.Issue{
+				membershipIssue("issue-1", 1, "Not on board"),
+				membershipIssue("issue-2", 2, "Member"),
+				membershipIssue("issue-3", 3, "Not on board"),
+				membershipIssue("issue-4", 4, "Member"),
+			}
+			if tt.state != "all" {
+				open = append(open, membershipIssue("issue-5", 5, "Member"))
+			}
+			mock.searchResultsByState = map[string][]api.Issue{
+				"":       open,
+				"open":   open,
+				"closed": {membershipIssue("issue-6", 6, "Member")},
+			}
+			mock.nonMemberIDs = map[string]bool{"issue-1": true, "issue-3": true}
+
+			cmd := newListCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			opts := &listOptions{state: tt.state, limit: tt.limit, jsonFields: "number"}
+			if err := runListWithDeps(cmd, opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var result struct {
+				Items []struct {
+					Number int `json:"number"`
+				} `json:"items"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+				t.Fatalf("invalid JSON %q: %v", out.String(), err)
+			}
+			var got []int
+			for _, item := range result.Items {
+				got = append(got, item.Number)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("listed issues = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// Open matches that already fill --limit leave no room for closed ones, so the
+// closed search is not widened through every closed issue looking for members.
+func TestRunListWithDeps_StateAllStopsWhenOpenIssuesFillTheLimit(t *testing.T) {
+	mock := newMockListClient()
+	mock.searchResultsByState = map[string][]api.Issue{
+		"open":   {membershipIssue("issue-1", 1, "Member"), membershipIssue("issue-2", 2, "Member")},
+		"closed": {membershipIssue("issue-3", 3, "Not on board"), membershipIssue("issue-4", 4, "Not on board"), membershipIssue("issue-5", 5, "Not on board")},
+	}
+	mock.nonMemberIDs = map[string]bool{"issue-3": true, "issue-4": true, "issue-5": true}
+
+	cmd := newListCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+
+	if err := runListWithDeps(cmd, &listOptions{state: "all", limit: 2, jsonFields: "number"}, membershipConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(mock.searchCalls) != 1 {
+		t.Errorf("expected only the open search, got %d searches with limits %v", len(mock.searchCalls), mock.searchLimits)
+	}
+}
+
+// GitHub search returns at most 1000 matches, so a capped list stops there and
+// shows the project items it found rather than failing.
+func TestRunListWithDeps_LimitKeepsMembersFoundWithinTheSearchCap(t *testing.T) {
+	tests := []struct {
+		name  string
+		state string
+		limit int
+		want  []int
+	}{
+		{"widened search", "", 3, []int{2, 5}},
+		{"limit above the cap", "", 1500, []int{2, 5}},
+		{"widened closed search keeps open items", "all", 3, []int{2001}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.searchCap = 1000
+			mock.nonMemberIDs = map[string]bool{}
+			var many []api.Issue
+			for n := 1; n <= 1200; n++ {
+				id := fmt.Sprintf("issue-%d", n)
+				many = append(many, membershipIssue(id, n, "Issue"))
+				mock.nonMemberIDs[id] = tt.state == "all" || (n != 2 && n != 5)
+			}
+			mock.searchResultsByState = map[string][]api.Issue{"": many}
+			if tt.state == "all" {
+				mock.searchResultsByState = map[string][]api.Issue{
+					"open":   {membershipIssue("issue-2001", 2001, "Member")},
+					"closed": many,
+				}
+			}
+
+			cmd := newListCommand()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			opts := &listOptions{state: tt.state, limit: tt.limit, jsonFields: "number"}
+			if err := runListWithDeps(cmd, opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("listed issues = %v, want %v", got, tt.want)
+			}
+			if !strings.Contains(errOut.String(), "stopped at the first 1000 matching") {
+				t.Errorf("expected a warning that the search stopped at 1000, got: %q", errOut.String())
+			}
+		})
+	}
+}
+
+// An unknown-membership issue has no field values to filter on, so the project
+// field filters keep it.
+func TestRunListWithDeps_UnknownMembershipSurvivesFieldFilters(t *testing.T) {
+	tests := []struct {
+		name string
+		opts listOptions
+	}{
+		{"status", listOptions{status: "backlog"}},
+		{"priority", listOptions{priority: "p1"}},
+		{"branch", listOptions{branch: "release/v1"}},
+		{"status with limit", listOptions{status: "backlog", limit: 5}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.searchResults = []api.Issue{
+				membershipIssue("issue-1", 1, "Filtered out"),
+				membershipIssue("issue-7", 7, "Unsure"),
+			}
+			mock.unknownIDs = map[string]bool{"issue-7": true}
+
+			cmd := newListCommand()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			opts := tt.opts
+			opts.jsonFields = "number"
+			if err := runListWithDeps(cmd, &opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, []int{7}) {
+				t.Errorf("listed issues = %v, want [7]", got)
+			}
+			if !strings.Contains(errOut.String(), "could not determine project membership for #7;") {
+				t.Errorf("expected a warning naming #7, got: %q", errOut.String())
+			}
+		})
+	}
+}
+
+// The warning names only issues that are in the output.
+func TestRunListWithDeps_UnknownMembershipBeyondTheLimitIsNotNamed(t *testing.T) {
+	mock := newMockListClient()
+	mock.searchResults = []api.Issue{
+		membershipIssue("issue-1", 1, "Not on board"),
+		membershipIssue("issue-2", 2, "Member"),
+		membershipIssue("issue-3", 3, "Member"),
+		membershipIssue("issue-7", 7, "Unsure"),
+	}
+	mock.nonMemberIDs = map[string]bool{"issue-1": true}
+	mock.unknownIDs = map[string]bool{"issue-7": true}
+
+	cmd := newListCommand()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+
+	if err := runListWithDeps(cmd, &listOptions{limit: 2, jsonFields: "number"}, membershipConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, []int{2, 3}) {
+		t.Errorf("listed issues = %v, want [2 3]", got)
+	}
+	if errOut.Len() != 0 {
+		t.Errorf("expected no warning for an issue cut by --limit, got: %q", errOut.String())
+	}
+}
+
+// listedNumbers returns the issue numbers in list's JSON output.
+func listedNumbers(t *testing.T, output []byte) []int {
+	t.Helper()
+	var result struct {
+		Items []struct {
+			Number int `json:"number"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(output, &result); err != nil {
+		t.Fatalf("invalid JSON %q: %v", output, err)
+	}
+	var numbers []int
+	for _, item := range result.Items {
+		numbers = append(numbers, item.Number)
+	}
+	return numbers
+}
+
+// --limit takes any integer, and zero or less means no limit.
+func TestRunListWithDeps_StateAllNonPositiveLimitSearchesOpenAndClosed(t *testing.T) {
+	for _, limit := range []int{0, -1} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			mock := newMockListClient()
+			mock.searchResultsByState = map[string][]api.Issue{
+				"open":   {membershipIssue("issue-1", 1, "Open")},
+				"closed": {membershipIssue("issue-2", 2, "Closed")},
+			}
+
+			cmd := newListCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			opts := &listOptions{state: "all", limit: limit, jsonFields: "number"}
+			if err := runListWithDeps(cmd, opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, []int{1, 2}) {
+				t.Errorf("listed issues = %v, want [1 2]", got)
+			}
+		})
 	}
 }

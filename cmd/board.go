@@ -164,6 +164,7 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 	}
 
 	var items []api.BoardItem
+	var unknown []int // issues shown without a determined project membership
 
 	// The board fields holding status and priority, as the config maps them
 	// (#1027); both query strategies below read the same two fields.
@@ -195,7 +196,7 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 			}
 
 			allIssues := append(openIssues, closedIssues...)
-			items, err = enrichIssuesToBoardItems(client, project.ID, allIssues, repoFilter, statusFieldName, priorityFieldName)
+			items, unknown, err = enrichIssuesToBoardItems(client, project.ID, allIssues, repoFilter, statusFieldName, priorityFieldName)
 			if err != nil {
 				return fmt.Errorf("failed to enrich issues: %w", err)
 			}
@@ -210,7 +211,7 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 				return fmt.Errorf("failed to search issues: %w", err)
 			}
 
-			items, err = enrichIssuesToBoardItems(client, project.ID, issues, repoFilter, statusFieldName, priorityFieldName)
+			items, unknown, err = enrichIssuesToBoardItems(client, project.ID, issues, repoFilter, statusFieldName, priorityFieldName)
 			if err != nil {
 				return fmt.Errorf("failed to enrich issues: %w", err)
 			}
@@ -232,10 +233,11 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 		}
 	}
 
-	// Apply priority filter if specified
+	// Apply priority filter if specified. An issue whose membership is unknown
+	// has no priority to test, so it is kept.
 	if opts.priority != "" {
 		targetPriority := cfg.ResolveFieldValue("priority", opts.priority)
-		items = filterBoardItemsByPriority(items, targetPriority)
+		items = withUnknown(items, filterBoardItemsByPriority(items, targetPriority), unknown, boardItemNumber)
 	}
 
 	// Get status columns from config
@@ -267,6 +269,9 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 	// where excluding other statuses is the requested behavior.
 	if opts.status == "" {
 		columns = appendUnrecognizedColumns(columns, grouped)
+	} else {
+		// An issue of unknown membership has no status to test either.
+		columns = appendUnknownColumn(columns, grouped, unknown)
 	}
 
 	// Apply limit per column
@@ -275,6 +280,12 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 			grouped[status] = columnItems[:opts.limit]
 		}
 	}
+
+	var shown []api.BoardItem
+	for _, col := range columns {
+		shown = append(shown, grouped[col.value]...)
+	}
+	warnUnknownMembership(cmd.ErrOrStderr(), unknown, shown, boardItemNumber)
 
 	// Output
 	if opts.json {
@@ -381,28 +392,27 @@ func warnTruncatedBoardItems(w io.Writer, items []api.BoardItem) {
 // This is used when fetching via SearchRepositoryIssues to add project-specific fields (Status, Priority, etc.).
 // Status and Priority come from the board fields named statusFieldName and
 // priorityFieldName, matched ignoring case as before (#1027).
-func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api.Issue, repository, statusFieldName, priorityFieldName string) ([]api.BoardItem, error) {
+// An issue with no item on the project is not on the board and is left out
+// (#1091). It also returns the numbers of the issues whose membership is
+// unknown, which are kept.
+func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api.Issue, repository, statusFieldName, priorityFieldName string) ([]api.BoardItem, []int, error) {
 	if len(issues) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	// Collect issue IDs for batch enrichment
-	issueIDs := make([]string, 0, len(issues))
-	issueByID := make(map[string]*api.Issue)
-	for i := range issues {
-		issueIDs = append(issueIDs, issues[i].ID)
-		issueByID[issues[i].ID] = &issues[i]
-	}
-
-	// Fetch project field values for all issues
-	fieldValuesByID, err := client.GetProjectFieldsForIssues(projectID, issueIDs)
+	fieldValuesByID, unknown, err := lookupProjectFields(client, projectID, issues)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get project fields: %w", err)
+		return nil, nil, err
 	}
 
 	// Convert to BoardItems
 	items := make([]api.BoardItem, 0, len(issues))
 	for _, issue := range issues {
+		fieldValues, onBoard := fieldValuesByID[issue.ID]
+		if !onBoard {
+			continue
+		}
+
 		item := api.BoardItem{
 			Number:     issue.Number,
 			Title:      issue.Title,
@@ -410,22 +420,19 @@ func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api
 			Repository: repository,
 		}
 
-		// Add field values if available
-		if fieldValues, ok := fieldValuesByID[issue.ID]; ok {
-			for _, fv := range fieldValues {
-				switch {
-				case strings.EqualFold(fv.Field, statusFieldName):
-					item.Status = fv.Value
-				case strings.EqualFold(fv.Field, priorityFieldName):
-					item.Priority = fv.Value
-				}
+		for _, fv := range fieldValues {
+			switch {
+			case strings.EqualFold(fv.Field, statusFieldName):
+				item.Status = fv.Value
+			case strings.EqualFold(fv.Field, priorityFieldName):
+				item.Priority = fv.Value
 			}
 		}
 
 		items = append(items, item)
 	}
 
-	return items, nil
+	return items, unknown, nil
 }
 
 // groupBoardItemsByStatus groups board items by their status field value
@@ -472,6 +479,28 @@ func appendUnrecognizedColumns(columns []statusColumn, grouped map[string][]api.
 		columns = append(columns, statusColumn{alias: status, value: status})
 	}
 	return columns
+}
+
+// boardItemNumber returns the item's issue number.
+func boardItemNumber(item api.BoardItem) int {
+	return item.Number
+}
+
+// appendUnknownColumn appends a "(none)" column holding only the issues of
+// unknown membership, which a --status board would otherwise drop. A board
+// already showing "(none)" is left as it is.
+func appendUnknownColumn(columns []statusColumn, grouped map[string][]api.BoardItem, unknown []int) []statusColumn {
+	for _, col := range columns {
+		if col.value == "(none)" {
+			return columns
+		}
+	}
+	kept := withUnknown(grouped["(none)"], nil, unknown, boardItemNumber)
+	if len(kept) == 0 {
+		return columns
+	}
+	grouped["(none)"] = kept
+	return append(columns, statusColumn{alias: "(none)", value: "(none)"})
 }
 
 // safeFdToInt converts a uintptr file descriptor to int safely.

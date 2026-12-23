@@ -2064,8 +2064,26 @@ func (c *Client) SearchRepositoryIssues(owner, repo string, filters SearchFilter
 	return allIssues, nil
 }
 
+// MembershipUnknownError lists the issues for which a field lookup could not
+// tell whether they are items on the project (#1091): the issue belongs to more
+// projects than one projectItems page returns and the project was not among
+// them, or its own lookup failed.
+type MembershipUnknownError struct {
+	IssueIDs []string
+}
+
+func (e *MembershipUnknownError) Error() string {
+	return fmt.Sprintf("project membership unknown for %d issue(s): %s", len(e.IssueIDs), strings.Join(e.IssueIDs, ", "))
+}
+
 // GetProjectFieldsForIssues fetches project field values for multiple issues in batched queries.
-// Returns a map from issue node ID to its field values. Uses batching to avoid query size limits.
+// Uses batching to avoid query size limits.
+//
+// The returned map is keyed by issue node ID and has an entry, possibly with no
+// field values, for every issue that is an item on the project; an issue that is
+// not on it has none (#1091). When some memberships cannot be determined, the
+// map is returned together with a *MembershipUnknownError naming those issues,
+// which have no entry either.
 func (c *Client) GetProjectFieldsForIssues(projectID string, issueIDs []string) (map[string][]FieldValue, error) {
 	if len(issueIDs) == 0 {
 		return make(map[string][]FieldValue), nil
@@ -2074,6 +2092,7 @@ func (c *Client) GetProjectFieldsForIssues(projectID string, issueIDs []string) 
 	// Batch issues to avoid GraphQL query limits (max ~100 aliases per query)
 	const batchSize = 50
 	result := make(map[string][]FieldValue)
+	var unknown []string
 
 	for i := 0; i < len(issueIDs); i += batchSize {
 		end := i + batchSize
@@ -2083,7 +2102,10 @@ func (c *Client) GetProjectFieldsForIssues(projectID string, issueIDs []string) 
 		batch := issueIDs[i:end]
 
 		batchResult, err := c.getProjectFieldsForIssuesBatch(projectID, batch)
-		if err != nil {
+		var batchUnknown *MembershipUnknownError
+		if errors.As(err, &batchUnknown) {
+			unknown = append(unknown, batchUnknown.IssueIDs...)
+		} else if err != nil {
 			return nil, err
 		}
 
@@ -2092,10 +2114,14 @@ func (c *Client) GetProjectFieldsForIssues(projectID string, issueIDs []string) 
 		}
 	}
 
+	if len(unknown) > 0 {
+		return result, &MembershipUnknownError{IssueIDs: unknown}
+	}
 	return result, nil
 }
 
-// getProjectFieldsForIssuesBatch fetches project fields for a batch of issues using aliases
+// getProjectFieldsForIssuesBatch fetches project fields for a batch of issues
+// using aliases. It reports membership as GetProjectFieldsForIssues does.
 func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []string) (map[string][]FieldValue, error) {
 	for i, id := range issueIDs {
 		if err := validateNodeID(id); err != nil {
@@ -2119,6 +2145,7 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 							}
 						}
 					}
+					pageInfo { hasNextPage }
 				}
 			}
 		}`, i, id))
@@ -2145,6 +2172,9 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 						Nodes []rawFieldValueNode `json:"nodes"`
 					} `json:"fieldValues"`
 				} `json:"nodes"`
+				PageInfo struct {
+					HasNextPage bool `json:"hasNextPage"`
+				} `json:"pageInfo"`
 			} `json:"projectItems"`
 		} `json:"data"`
 		Errors []rawGraphQLError `json:"errors"`
@@ -2154,21 +2184,35 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 		return nil, fmt.Errorf("failed to parse batch project fields response: %w", err)
 	}
 	// Node aliases sit at the root ("n0"), so an alias-scoped error has the
-	// alias at path[0]; that issue is simply absent from the result.
+	// alias at path[0]; only that issue is affected.
 	if err := documentLevelError(response.Errors, 0); err != nil {
 		if c.issueFieldsRejected(err) {
 			return c.getProjectFieldsForIssuesBatch(projectID, issueIDs)
 		}
 		return nil, err
 	}
+	errored := make(map[string]bool, len(response.Errors))
+	for _, e := range response.Errors {
+		if len(e.Path) > 0 {
+			if alias, ok := e.Path[0].(string); ok {
+				errored[alias] = true
+			}
+		}
+	}
 
-	// Build result map
+	// Classify every requested issue, so that one the response leaves out is
+	// reported as unknown rather than read as a non-member.
 	result := make(map[string][]FieldValue)
-	for _, nodeData := range response.Data {
+	var unknown []string
+	for i, id := range issueIDs {
+		alias := fmt.Sprintf("n%d", i)
+		nodeData := response.Data[alias]
 		if nodeData.ID == "" {
+			unknown = append(unknown, id)
 			continue
 		}
 
+		member := false
 		var fieldValues []FieldValue
 		for _, projectItem := range nodeData.ProjectItems.Nodes {
 			// Only include field values from the target project
@@ -2176,12 +2220,21 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 				continue
 			}
 
+			member = true
 			fieldValues = appendRawFieldValues(fieldValues, projectItem.FieldValues.Nodes)
 		}
 
-		result[nodeData.ID] = fieldValues
+		switch {
+		case member:
+			result[id] = fieldValues
+		case errored[alias] || nodeData.ProjectItems.PageInfo.HasNextPage:
+			unknown = append(unknown, id)
+		}
 	}
 
+	if len(unknown) > 0 {
+		return result, &MembershipUnknownError{IssueIDs: unknown}
+	}
 	return result, nil
 }
 
