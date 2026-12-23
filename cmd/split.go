@@ -218,8 +218,9 @@ func parseChecklist(text string) []string {
 	var tasks []string
 
 	// Match unchecked checklist items: - [ ] Task text
-	// Regex: starts with - [ ] followed by whitespace and task text
-	re := regexp.MustCompile(`(?m)^[\s]*-\s*\[\s*\]\s*(.+)$`)
+	// Only spaces and tabs may separate the parts: \s also matches newlines,
+	// which let an empty checkbox take the next line as its task text.
+	re := regexp.MustCompile(`(?m)^[ \t]*-[ \t]*\[[ \t]*\][ \t]*(\S.*)$`)
 
 	matches := re.FindAllStringSubmatch(text, -1)
 	for _, match := range matches {
