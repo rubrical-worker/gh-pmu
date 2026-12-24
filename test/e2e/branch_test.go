@@ -260,7 +260,7 @@ func waitForBoardBranch(t *testing.T, issueNum int, field, want string) string {
 }
 
 // TestBranchMembership adds an issue to the active branch with branch add and
-// reads the Branch field back.
+// takes it off with branch remove, reading the Branch field back after each.
 func TestBranchMembership(t *testing.T) {
 	cfg, branchField := setupBranchFieldConfig(t)
 
@@ -285,9 +285,20 @@ func TestBranchMembership(t *testing.T) {
 			t.Errorf("Expected %s of #%d to be %q, got %q", branchField, issueNum, info.Name, got)
 		}
 	})
+	// remove needs the field set: on an unset field it only warns.
 	if !added {
 		t.FailNow()
 	}
+
+	t.Run("remove", func(t *testing.T) {
+		result := runPMU(t, cfg.Dir, "branch", "remove", strconv.Itoa(issueNum))
+		assertExitCode(t, result, 0)
+		assertResultContains(t, result, fmt.Sprintf("Removed #%d", issueNum))
+
+		if got := waitForBoardBranch(t, issueNum, branchField, ""); got != "" {
+			t.Errorf("Expected %s of #%d to be cleared, got %q", branchField, issueNum, got)
+		}
+	})
 }
 
 func TestBoardBranchFieldName(t *testing.T) {
