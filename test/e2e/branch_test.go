@@ -368,10 +368,15 @@ func TestBranchReopen(t *testing.T) {
 }
 
 func TestBoardBranchFieldName(t *testing.T) {
+	// Recorded stdout of gh project field-list <user fixture template> --owner
+	// <user fixture owner> --format json --limit 100 on 2026-12-24, trimmed to
+	// four of its fields. The board has both Release and Branch.
+	recorded := `{"fields":[{"id":"PVTF_lAHOAATLPs4BM2I6zg8AyQs","name":"Title","type":"ProjectV2Field"},{"id":"PVTSSF_lAHOAATLPs4BM2I6zg8AyQ0","name":"Status","options":[{"id":"f75ad846","name":"Backlog"},{"id":"61e4505c","name":"Ready"},{"id":"47fc9ee4","name":"In progress"},{"id":"df73e18b","name":"In review"},{"id":"98236657","name":"Done"}],"type":"ProjectV2SingleSelectField"},{"id":"PVTF_lAHOAATLPs4BM2I6zg8DYxI","name":"Release","type":"ProjectV2Field"},{"id":"PVTF_lAHOAATLPs4BM2I6zg8PvdI","name":"Branch","type":"ProjectV2Field"}],"totalCount":20}`
 	for name, c := range map[string]struct{ stdout, want string }{
-		"Branch":                {`{"fields":[{"name":"Status"},{"name":"Branch"}],"totalCount":2}`, "Branch"},
-		"legacy Release":        {`{"fields":[{"name":"Release"}],"totalCount":1}`, "Release"},
-		"Branch before Release": {`{"fields":[{"name":"Release"},{"name":"Branch"}],"totalCount":2}`, "Branch"},
+		"Branch":                  {`{"fields":[{"name":"Status"},{"name":"Branch"}],"totalCount":2}`, "Branch"},
+		"legacy Release":          {`{"fields":[{"name":"Release"}],"totalCount":1}`, "Release"},
+		"Branch before Release":   {`{"fields":[{"name":"Release"},{"name":"Branch"}],"totalCount":2}`, "Branch"},
+		"recorded from the board": {recorded, "Branch"},
 	} {
 		if got, err := boardBranchFieldName([]byte(c.stdout)); err != nil || got != c.want {
 			t.Errorf("%s: want %q, got %q (error %v)", name, c.want, got, err)
@@ -411,7 +416,8 @@ func TestWithBranchField_AddsTheAliasAndKeepsTheRest(t *testing.T) {
 
 func TestParseBoardBranch(t *testing.T) {
 	// Hand-written in the shape boardBranchQuery asks for: another board's
-	// item first, then the item on project 7.
+	// item first, then the item on project 7. No response is recorded: the live
+	// TestBranchMembership run is what confirms this shape.
 	response := func(item string) []byte {
 		return []byte(`{"data":{"repository":{"issue":{"projectItems":{"nodes":[` +
 			`{"project":{"number":3},"branch":{"text":"other/board"},"status":{"name":"Done"}},` +
