@@ -472,6 +472,16 @@ func TestControlCharacterSweep_ColumnsLineUp(t *testing.T) {
 				return nil
 			}
 		}},
+		{name: "missing default options alert", columns: []string{"priorityfield"}, run: func(value func(string) string) sweepRun {
+			return func(t *testing.T, cmd *cobra.Command) error {
+				// The field name, from .gh-pmu.json, is in two rows.
+				writeMissingDefaultOptionsAlert(controlStripper{cmd.OutOrStdout()}, []defaultOptionAdvisory{
+					{Field: value("priorityfield"), Missing: []string{"P3"}, Repairable: true, Remedy: remedyConfigVerifyFix},
+					{Field: value("priorityfield"), Missing: []string{"P3"}, Remedy: remedyOrgSettings},
+				})
+				return nil
+			}
+		}},
 		{name: "filter", columns: []string{"title"}, run: func(value func(string) string) sweepRun {
 			return sweepFilter(filterOptions{}, value)
 		}},

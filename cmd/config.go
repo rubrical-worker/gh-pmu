@@ -906,6 +906,9 @@ func writeMissingDefaultOptionsAlert(w io.Writer, advisories []defaultOptionAdvi
 	const width = 63
 	border := strings.Repeat("─", width)
 	row := func(text string) {
+		// The field name comes from .gh-pmu.json: stripped before padding, so
+		// the box keeps its right edge.
+		text = stripControlChars(text)
 		padding := width + 2 - len([]rune(text))
 		if padding < 1 {
 			padding = 1
