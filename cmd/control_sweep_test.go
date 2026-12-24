@@ -1280,8 +1280,8 @@ func sweepSubRemove(client sweepSubClient, args ...string) sweepRun {
 }
 
 func subSweepCases() []sweepCase {
-	labelled := subCreateOptions{title: hostile("title"), inheritLabels: true, inheritAssign: true, inheritMilestone: true, project: "7"}
-	preview := labelled
+	inheriting := subCreateOptions{title: hostile("title"), inheritLabels: true, inheritAssign: true, inheritMilestone: true, project: "7"}
+	preview := inheriting
 	preview.dryRun = true
 
 	return []sweepCase{
@@ -1308,7 +1308,7 @@ func subSweepCases() []sweepCase {
 		{
 			command: "sub create", variant: "created",
 			want: []string{"title-", "parent-", "default-", "inherited-", "assignee-", "milestone-", "url-"},
-			run:  sweepSubCreate(labelled, sweepSubClient{}),
+			run:  sweepSubCreate(inheriting, sweepSubClient{}),
 		},
 		{
 			command: "sub create", variant: "dry run",
@@ -1318,17 +1318,17 @@ func subSweepCases() []sweepCase {
 		{
 			command: "sub create", variant: "failed link", fails: true,
 			want: []string{"title-", "url-"},
-			run:  sweepSubCreate(labelled, sweepSubClient{addErr: errors.New(hostile("link"))}),
+			run:  sweepSubCreate(inheriting, sweepSubClient{addErr: errors.New(hostile("link"))}),
 		},
 		{
 			command: "sub create", variant: "failed project lookup", fails: true,
 			want: []string{"lookup-"},
-			run:  sweepSubCreate(labelled, sweepSubClient{projectErr: errors.New(hostile("lookup"))}),
+			run:  sweepSubCreate(inheriting, sweepSubClient{projectErr: errors.New(hostile("lookup"))}),
 		},
 		{
 			command: "sub create", variant: "failed project add", fails: true,
 			want: []string{"item-"},
-			run:  sweepSubCreate(labelled, sweepSubClient{itemErr: errors.New(hostile("item"))}),
+			run:  sweepSubCreate(inheriting, sweepSubClient{itemErr: errors.New(hostile("item"))}),
 		},
 		{
 			command: "sub list", variant: "all relations",
@@ -1894,4 +1894,19 @@ func moveSweepCases() []sweepCase {
 			}),
 		},
 	}
+}
+
+// git formats the dates itself, so no sweep case reaches this warning.
+func TestControlCharacterSweep_UnparsedCommitDateWarning(t *testing.T) {
+	streams, err := captureSweep(t, func(*testing.T, *cobra.Command) error {
+		parseCommitLog("abc1234\x00Author\x00" + hostile("date") + "\x00subject")
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(streams["os.Stderr"], "date-") {
+		t.Fatalf("expected the warning naming the date, got: %q", streams["os.Stderr"])
+	}
+	assertNoControlChars(t, streams["os.Stderr"])
 }
