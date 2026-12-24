@@ -505,3 +505,37 @@ func TestRunFieldList_ShowsOrgIssueFieldKindAndOptions(t *testing.T) {
 		}
 	}
 }
+
+// #1115: field and option names are text project admins can write, so field
+// list must not carry their control characters.
+func TestRunFieldList_StripsControlCharsFromFieldAndOptionNames(t *testing.T) {
+	cmd, buf := newTestFieldCmd()
+	mock := &mockFieldClient{
+		project: &api.Project{ID: "PVT_test", Title: "Test Project"},
+		fields: []api.ProjectField{
+			{ID: "F1", Name: "field-" + hostileText, DataType: "SINGLE_SELECT", Options: []api.FieldOption{
+				{ID: "O1", Name: "option-" + hostileText},
+				{ID: "O2", Name: "second-" + hostileText},
+			}},
+			{ID: "F2", Name: "orgfield-" + hostileText, DataType: "DATE",
+				IssueField: &api.IssueFieldInfo{ID: "IFD_1", DataType: "DATE"}},
+		},
+	}
+	cfg := &config.Config{Project: config.Project{Owner: "test-owner", Number: 1}}
+
+	if err := runFieldListWithDeps(cmd, cfg, mock); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	output := buf.String()
+	assertNoControlChars(t, output)
+	for _, want := range []string{
+		"  field-" + strippedHostileText + " (SINGLE_SELECT)\n",
+		"  orgfield-" + strippedHostileText + " (DATE, org issue field)\n",
+		"    Options: option-" + strippedHostileText + ", second-" + strippedHostileText + "\n",
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("expected %q in output: %q", want, output)
+		}
+	}
+}

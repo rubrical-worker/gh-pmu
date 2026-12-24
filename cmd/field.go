@@ -247,26 +247,30 @@ func runFieldListWithDeps(cmd *cobra.Command, cfg *config.Config, client fieldCl
 		return fmt.Errorf("failed to get project fields: %w", err)
 	}
 
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Fields in project %q:\n\n", project.Title)
+	// Field and option names are text project admins can write, and the list
+	// adds no control sequences itself.
+	out := controlStripper{cmd.OutOrStdout()}
+
+	_, _ = fmt.Fprintf(out, "Fields in project %q:\n\n", project.Title)
 
 	for _, f := range fields {
 		if f.IssueField != nil {
 			// Options of an org issue field are the issue field's own (#932);
 			// the project's view of the field has none.
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  %s (%s, org issue field)\n", f.Name, f.IssueField.DataType)
+			_, _ = fmt.Fprintf(out, "  %s (%s, org issue field)\n", f.Name, f.IssueField.DataType)
 		} else {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  %s (%s)\n", f.Name, f.DataType)
+			_, _ = fmt.Fprintf(out, "  %s (%s)\n", f.Name, f.DataType)
 		}
 		if len(f.Options) > 0 {
 			var optNames []string
 			for _, opt := range f.Options {
 				optNames = append(optNames, opt.Name)
 			}
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "    Options: %s\n", strings.Join(optNames, ", "))
+			_, _ = fmt.Fprintf(out, "    Options: %s\n", strings.Join(optNames, ", "))
 		}
 	}
 
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "\nTotal: %d fields\n", len(fields))
+	_, _ = fmt.Fprintf(out, "\nTotal: %d fields\n", len(fields))
 
 	return nil
 }
