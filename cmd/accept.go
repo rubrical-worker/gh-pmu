@@ -102,7 +102,8 @@ func runAccept(cmd *cobra.Command, opts *acceptOptions) error {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
 	}
 
-	_, _ = fmt.Fprintf(out, "Terms accepted by %s (v%s).\n", user, getVersion())
+	// The name comes from git config, which a repository can set.
+	_, _ = fmt.Fprintf(out, "Terms accepted by %s (v%s).\n", stripControlChars(user), getVersion())
 	return nil
 }
 

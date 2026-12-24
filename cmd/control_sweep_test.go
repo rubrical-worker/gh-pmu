@@ -8,8 +8,11 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,8 +22,12 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
+	"github.com/rubrical-works/gh-pmu/internal/defaults"
 	"github.com/spf13/cobra"
 )
+
+// sweepRun runs a command with cmd's writers.
+type sweepRun func(t *testing.T, cmd *cobra.Command) error
 
 // sweepCase is one run of one command.
 type sweepCase struct {
@@ -28,7 +35,11 @@ type sweepCase struct {
 	variant string
 	fails   bool     // the run returns an error
 	want    []string // markers that must be printed, so that a case cannot pass by printing nothing
-	run     func(t *testing.T, cmd *cobra.Command) error
+	// leaksIn names a file outside #1118's declared scope whose print sites
+	// still let control characters through. The case then asserts that they
+	// do, so the entry has to go when the file is fixed.
+	leaksIn string
+	run     sweepRun
 }
 
 // hostile marks a value so that a case can see it was printed.
@@ -36,7 +47,7 @@ func hostile(marker string) string { return marker + "-" + hostileText }
 
 // captureSweep runs one case and returns what reached the command's writers and
 // the process's os.Stdout and os.Stderr.
-func captureSweep(t *testing.T, run func(t *testing.T, cmd *cobra.Command) error) (map[string]string, error) {
+func captureSweep(t *testing.T, run sweepRun) (map[string]string, error) {
 	t.Helper()
 	t.Setenv("NO_COLOR", "1")
 	profile := lipgloss.ColorProfile()
@@ -87,14 +98,23 @@ func TestControlCharacterSweep(t *testing.T) {
 				t.Fatalf("want error %v, got: %v", c.fails, err)
 			}
 			var all strings.Builder
+			var leaks []string
 			for name, text := range streams {
 				all.WriteString(text)
 				for _, line := range strings.SplitAfter(text, "\n") {
 					if controls := controlRunes(line); controls != "" {
-						t.Errorf("control characters %q reached %s in line %q", controls, name, line)
+						leaks = append(leaks, fmt.Sprintf("control characters %q reached %s in line %q", controls, name, line))
 						break
 					}
 				}
+			}
+			switch {
+			case c.leaksIn == "":
+				for _, leak := range leaks {
+					t.Error(leak)
+				}
+			case len(leaks) == 0:
+				t.Errorf("no control character was printed: remove leaksIn %q from this case", c.leaksIn)
 			}
 			for _, marker := range c.want {
 				if !strings.Contains(all.String(), marker) {
@@ -123,9 +143,829 @@ func controlRunes(s string) string {
 // sweepCases lists every case of the sweep.
 func sweepCases() []sweepCase {
 	var cases []sweepCase
-	cases = append(cases, moveSweepCases()...)
-	cases = append(cases, createSweepCases()...)
+	for _, group := range [][]sweepCase{
+		acceptSweepCases(),
+		boardSweepCases(),
+		branchSweepCases(),
+		closeSweepCases(),
+		commentAndEditSweepCases(),
+		createSweepCases(),
+		fieldSweepCases(),
+		filterSweepCases(),
+		intakeSweepCases(),
+		labelSweepCases(),
+		listSweepCases(),
+		moveSweepCases(),
+		splitSweepCases(),
+		statusSweepCases(),
+		triageSweepCases(),
+		viewSweepCases(),
+	} {
+		cases = append(cases, group...)
+	}
 	return cases
+}
+
+// sweepChdirConfig makes the working directory a new one holding cfg, for a
+// command that reads or writes .gh-pmu.json there.
+func sweepChdirConfig(t *testing.T, cfg *config.Config) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeTestConfig(t, dir, cfg)
+	chdirTemp(t, dir)
+	return dir
+}
+
+// sweepRepoConfig holds hostileText in the project owner and the repository.
+func sweepRepoConfig() *config.Config {
+	return &config.Config{
+		Project:      config.Project{Owner: hostile("projectowner"), Number: 1},
+		Repositories: []string{hostile("owner") + "/" + hostile("repo")},
+		Fields: map[string]config.Field{
+			"status": {Field: "Status", Values: map[string]string{
+				"backlog": hostile("backlog"), "in_progress": hostile("inprogress"),
+				"done": hostile("done"), "x": hostile("aliased"),
+			}},
+		},
+	}
+}
+
+// sweepOn attaches cmd's writers to command, which carries the flags the
+// command's function reads.
+func sweepOn(command, cmd *cobra.Command) *cobra.Command {
+	command.SetOut(cmd.OutOrStdout())
+	command.SetErr(cmd.ErrOrStderr())
+	return command
+}
+
+// ----------------------------------------------------------------------------
+// accept
+// ----------------------------------------------------------------------------
+
+func acceptSweepCases() []sweepCase {
+	return []sweepCase{{
+		command: "accept", variant: "git user name",
+		want: []string{"user-"},
+		run: func(t *testing.T, cmd *cobra.Command) error {
+			dir := sweepChdirConfig(t, baseConfig())
+			gitConfig := filepath.Join(dir, "gitconfig")
+			if out, err := exec.Command("git", "config", "--file", gitConfig, "user.name", hostile("user")).CombinedOutput(); err != nil {
+				t.Fatalf("git config failed: %v: %s", err, out)
+			}
+			t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
+			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+			return runAccept(cmd, &acceptOptions{yes: true, dir: dir})
+		},
+	}}
+}
+
+// ----------------------------------------------------------------------------
+// board
+// ----------------------------------------------------------------------------
+
+func boardSweepCases() []sweepCase {
+	board := func(opts boardOptions) sweepRun {
+		return func(t *testing.T, cmd *cobra.Command) error {
+			cfg := sweepRepoConfig()
+			cfg.Repositories = nil
+			mock := newMockBoardClient()
+			mock.boardItems = []api.BoardItem{
+				{Number: 1, Title: hostile("title"), Status: hostile("backlog"), Priority: hostile("priority"), FieldValuesTruncated: true},
+			}
+			return runBoardWithDeps(cmd, &opts, cfg, mock)
+		}
+	}
+	return []sweepCase{
+		{command: "board", variant: "box", want: []string{"title-"}, run: board(boardOptions{limit: 10})},
+		{command: "board", variant: "simple", want: []string{"title-"}, run: board(boardOptions{limit: 10, noBorder: true})},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// branch
+// ----------------------------------------------------------------------------
+
+func sweepBranchConfig() *config.Config {
+	cfg := sweepRepoConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Branch"}
+	cfg.Fields["status"].Values["parking_lot"] = "Parking Lot"
+	return cfg
+}
+
+// sweepBranchClient has one active and one closed tracker, and an issue with a
+// sub-issue in the active branch.
+func sweepBranchClient() *mockBranchClient {
+	mock := setupMockForBranch()
+	mock.project.Title = hostile("project")
+	mock.openIssues = []api.Issue{{ID: "TRACKER_1", Number: 9, Title: "Branch: " + hostile("version")}}
+	mock.closedIssues = []api.Issue{
+		{ID: "TRACKER_2", Number: 8, Title: "Branch: v1 (" + hostile("codename") + ")"},
+		{ID: "TRACKER_3", Number: 7, Title: "Branch: " + hostile("reopened")},
+	}
+	mock.issueByNumber = &api.Issue{ID: "ISSUE_5", Number: 5, Title: hostile("issue"), State: "OPEN"}
+	mock.subIssues = []api.SubIssue{{ID: "ISSUE_5", Number: 5, Title: hostile("child"), State: "OPEN"}}
+	mock.projectItemID = "ITEM_5"
+	mock.projectItemFieldValue = hostile("version")
+	return mock
+}
+
+func branchSweepCases() []sweepCase {
+	branch := func(setup func(*mockBranchClient), run func(*cobra.Command, *config.Config, *mockBranchClient) error) sweepRun {
+		return func(t *testing.T, cmd *cobra.Command) error {
+			mock := sweepBranchClient()
+			if setup != nil {
+				setup(mock)
+			}
+			return run(cmd, sweepBranchConfig(), mock)
+		}
+	}
+	start := func(opts branchStartOptions) func(*cobra.Command, *config.Config, *mockBranchClient) error {
+		return func(cmd *cobra.Command, cfg *config.Config, mock *mockBranchClient) error {
+			return runBranchStartWithDeps(cmd, &opts, cfg, mock)
+		}
+	}
+	add := func(cmd *cobra.Command, cfg *config.Config, mock *mockBranchClient) error {
+		return runBranchAddWithDeps(cmd, &branchAddOptions{issueNumber: 5}, cfg, mock)
+	}
+	remove := func(cmd *cobra.Command, cfg *config.Config, mock *mockBranchClient) error {
+		return runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 5}, cfg, mock)
+	}
+	closeBranch := func(opts branchCloseOptions) func(*cobra.Command, *config.Config, *mockBranchClient) error {
+		return func(cmd *cobra.Command, cfg *config.Config, mock *mockBranchClient) error {
+			opts.branchName = hostile("version")
+			return runBranchCloseWithDeps(cmd, &opts, cfg, mock)
+		}
+	}
+	noActive := func(m *mockBranchClient) { m.openIssues = nil }
+
+	return []sweepCase{
+		{
+			command: "branch start", variant: "dry run", leaksIn: "cmd/branch.go",
+			want: []string{"project-", "owner-", "inprogress-"},
+			run:  branch(noActive, start(branchStartOptions{branchName: "next", dryRun: true})),
+		},
+		{
+			command: "branch start", variant: "started",
+			want: []string{"Created branch"},
+			run:  branch(noActive, start(branchStartOptions{branchName: "next"})),
+		},
+		{
+			command: "branch add", variant: "added",
+			want: []string{"version-"},
+			run:  branch(nil, add),
+		},
+		{
+			command: "branch remove", variant: "removed",
+			want: []string{"version-"},
+			run:  branch(nil, remove),
+		},
+		{
+			command: "branch remove", variant: "failed unlink and label", leaksIn: "cmd/branch.go",
+			want: []string{"unlink-", "label-"},
+			run: branch(func(m *mockBranchClient) {
+				m.removeSubIssueErr = errors.New(hostile("unlink"))
+				m.removeLabelErr = errors.New(hostile("label"))
+			}, remove),
+		},
+		{
+			command: "branch current", variant: "text",
+			want: []string{"version-"},
+			run: branch(nil, func(cmd *cobra.Command, cfg *config.Config, mock *mockBranchClient) error {
+				return runBranchCurrentWithDeps(cmd, &branchCurrentOptions{}, cfg, mock)
+			}),
+		},
+		{
+			command: "branch close", variant: "dry run",
+			want: []string{"version-", "child-"},
+			run:  branch(nil, closeBranch(branchCloseOptions{dryRun: true, tag: true})),
+		},
+		{
+			command: "branch close", variant: "closed",
+			want: []string{"version-", "child-"},
+			run:  branch(nil, closeBranch(branchCloseOptions{yes: true, tag: true})),
+		},
+		{
+			command: "branch close", variant: "failed writes", fails: true, leaksIn: "cmd/branch.go",
+			want: []string{"read-", "write-", "label-"},
+			run: branch(func(m *mockBranchClient) {
+				m.getProjectItemFieldErr = errors.New(hostile("read"))
+				m.setFieldErr = errors.New(hostile("write"))
+				m.removeLabelErr = errors.New(hostile("label"))
+			}, closeBranch(branchCloseOptions{yes: true})),
+		},
+		{
+			command: "branch reopen", variant: "reopened",
+			want: []string{"reopened-"},
+			run: branch(noActive, func(cmd *cobra.Command, cfg *config.Config, mock *mockBranchClient) error {
+				return runBranchReopenWithDeps(cmd, hostile("reopened"), cfg, mock)
+			}),
+		},
+		{
+			command: "branch list", variant: "table",
+			want: []string{"version-", "codename-"},
+			run: branch(nil, func(cmd *cobra.Command, cfg *config.Config, mock *mockBranchClient) error {
+				return runBranchListWithDeps(cmd, &branchListOptions{}, cfg, mock)
+			}),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// close
+// ----------------------------------------------------------------------------
+
+func closeSweepCases() []sweepCase {
+	closeIssue := func(setup func(*mockCloseClient)) sweepRun {
+		return func(t *testing.T, cmd *cobra.Command) error {
+			cfg := sweepRepoConfig()
+			cfg.Framework = "IDPF"
+			cfg.CheckboxGateMarkers = []string{"→ QA: #N"}
+			mock := newMockCloseClient()
+			mock.issue.Body = "- [ ] " + hostile("gate") + " → QA: #11"
+			if setup != nil {
+				setup(mock)
+			}
+			updateStatus := func() error {
+				return updateStatusToDoneWithDeps(42, "owner/repo", cfg, mock, os.Stdout)
+			}
+			return runCloseWithDeps(cmd, mock, "owner", "repo", 42, "completed", "", updateStatus)
+		}
+	}
+	return []sweepCase{
+		{
+			command: "close", variant: "status updated", leaksIn: "cmd/close.go",
+			want: []string{"done-", "gate-"},
+			run:  closeIssue(nil),
+		},
+		{
+			command: "close", variant: "failed status update", fails: true, leaksIn: "cmd/close.go",
+			want: []string{"write-"},
+			run: closeIssue(func(m *mockCloseClient) {
+				m.setProjectItemFieldErr = errors.New(hostile("write"))
+			}),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// comment and edit
+// ----------------------------------------------------------------------------
+
+func commentAndEditSweepCases() []sweepCase {
+	return []sweepCase{
+		{
+			command: "comment", variant: "added", leaksIn: "cmd/comment.go",
+			want: []string{"url-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				mock := newMockCommentClient()
+				mock.issue.URL = hostile("url")
+				return runCommentWithDeps(cmd, &commentOptions{issueNumber: 42, body: "Text"}, mock, "owner", "repo", strings.NewReader(""))
+			},
+		},
+		{
+			command: "edit", variant: "updated", leaksIn: "cmd/edit.go",
+			want: []string{"url-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				mock := setupMockForEdit()
+				mock.issue.URL = hostile("url")
+				return runEditWithDeps(cmd, &editOptions{issueNumber: 123, title: "New"}, testEditConfig(), mock, "owner", "repo")
+			},
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// create
+// ----------------------------------------------------------------------------
+
+// sweepCreateConfig holds hostileText in the values create takes from
+// .gh-pmu.json.
+func sweepCreateConfig() *config.Config {
+	return &config.Config{
+		Project:  config.Project{Owner: hostile("owner"), Number: 1},
+		Defaults: config.Defaults{Status: "ready", Priority: "p1", Labels: []string{hostile("label")}},
+		Fields: map[string]config.Field{
+			"status":   {Field: "Status", Values: map[string]string{"ready": hostile("status")}},
+			"priority": {Field: "Priority", Values: map[string]string{"p1": hostile("priority")}},
+		},
+	}
+}
+
+func sweepCreateClient() *mockCreateClient {
+	mock := newMockCreateClient()
+	mock.project.Title = hostile("project")
+	mock.createdIssue.URL = hostile("url")
+	mock.issuesByLabel = []api.Issue{{Number: 9, Title: "Branch: " + hostile("branch")}}
+	return mock
+}
+
+func createSweepCases() []sweepCase {
+	create := func(opts createOptions, setup func(*mockCreateClient)) sweepRun {
+		return func(t *testing.T, cmd *cobra.Command) error {
+			mock := sweepCreateClient()
+			if setup != nil {
+				setup(mock)
+			}
+			return runCreateWithDeps(sweepOn(newCreateCommand(), cmd), &opts, sweepCreateConfig(), mock, "owner", "repo")
+		}
+	}
+	return []sweepCase{
+		{
+			command: "create", variant: "dry run",
+			want: []string{"owner-", "project-", "title-", "label-", "status-", "priority-", "branch-"},
+			run:  create(createOptions{title: hostile("title"), release: "current", dryRun: true}, nil),
+		},
+		{
+			command: "create", variant: "dry run on another project",
+			want: []string{"left unset", "owner-"},
+			run:  create(createOptions{title: "Test", project: "7", dryRun: true}, nil),
+		},
+		{
+			command: "create", variant: "created on another project",
+			want: []string{"left unset", "owner-"},
+			run:  create(createOptions{title: "Test", project: "7"}, nil),
+		},
+		{
+			command: "create", variant: "dry run from a file",
+			want: []string{"owner-", "label-", "status-", "priority-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				path := filepath.Join(t.TempDir(), "issue.json")
+				if err := os.WriteFile(path, []byte(`{"title":"From file"}`), 0o600); err != nil {
+					t.Fatalf("failed to write the issue file: %v", err)
+				}
+				return create(createOptions{fromFile: path, dryRun: true}, nil)(t, cmd)
+			},
+		},
+		{
+			command: "create", variant: "created",
+			want: []string{"title-", "url-"},
+			run:  create(createOptions{title: hostile("title")}, nil),
+		},
+		{
+			command: "create", variant: "failed field writes", fails: true,
+			want: []string{"write-"},
+			run: create(createOptions{title: "Test"}, func(m *mockCreateClient) {
+				m.setProjectItemFieldErr = errors.New(hostile("write"))
+			}),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// field
+// ----------------------------------------------------------------------------
+
+func sweepFieldClient() *mockFieldClient {
+	return &mockFieldClient{
+		project: &api.Project{ID: "PVT_1", Number: 1, Title: hostile("project")},
+		fields: []api.ProjectField{{ID: "F1", Name: hostile("field"), DataType: hostile("type"),
+			Options: []api.FieldOption{{ID: "O1", Name: hostile("option")}}}},
+		createdField: &api.ProjectField{ID: "F2", Name: hostile("created"), DataType: hostile("datatype")},
+	}
+}
+
+func fieldSweepCases() []sweepCase {
+	createField := func(opts fieldCreateOptions) sweepRun {
+		return func(t *testing.T, cmd *cobra.Command) error {
+			sweepChdirConfig(t, baseConfig())
+			return runFieldCreateWithDeps(cmd, "Estimate", &opts, baseConfig(), sweepFieldClient())
+		}
+	}
+	return []sweepCase{
+		{
+			command: "field create", variant: "preview", fails: true,
+			want: []string{"project-"},
+			run:  createField(fieldCreateOptions{fieldType: "text"}),
+		},
+		{
+			command: "field create", variant: "created", leaksIn: "cmd/field.go",
+			want: []string{"created-", "datatype-"},
+			run:  createField(fieldCreateOptions{fieldType: "text", yes: true}),
+		},
+		{
+			command: "field list", variant: "table",
+			want: []string{"field-", "option-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				return runFieldListWithDeps(cmd, baseConfig(), sweepFieldClient())
+			},
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// filter
+// ----------------------------------------------------------------------------
+
+// sweepFilter runs filter over one piped issue whose text is value.
+func sweepFilter(opts filterOptions, value func(marker string) string) sweepRun {
+	return func(t *testing.T, cmd *cobra.Command) error {
+		input, err := json.Marshal([]FilterInput{{
+			Number: 1, Title: value("title"), State: value("state"), URL: value("url"),
+			Labels: []Label{{Name: value("label")}}, Assignees: []User{{Login: value("assignee")}},
+		}})
+		if err != nil {
+			t.Fatalf("failed to marshal the input: %v", err)
+		}
+		path := filepath.Join(t.TempDir(), "input.json")
+		if err := os.WriteFile(path, input, 0o600); err != nil {
+			t.Fatalf("failed to write the input: %v", err)
+		}
+		stdin, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("failed to open the input: %v", err)
+		}
+		defer func() { _ = stdin.Close() }()
+
+		mock := newMockFilterClient()
+		mock.projectItems = []api.ProjectItem{{ID: "item-1", Issue: &api.Issue{
+			Number: 1, Repository: api.Repository{Owner: "test-owner", Name: "test-repo"}}}}
+		return runFilterWithDeps(sweepOn(newFilterCommand(), cmd), &opts, baseConfig(), mock, stdin)
+	}
+}
+
+func filterSweepCases() []sweepCase {
+	return []sweepCase{{
+		command: "filter", variant: "table", leaksIn: "cmd/filter.go",
+		want: []string{"title-", "state-"},
+		run:  sweepFilter(filterOptions{}, hostile),
+	}}
+}
+
+// ----------------------------------------------------------------------------
+// intake
+// ----------------------------------------------------------------------------
+
+func sweepIntakeClient(value func(marker string) string) *mockIntakeClient {
+	mock := newMockIntakeClient()
+	mock.repositoryIssues = []api.Issue{{ID: "I1", Number: 1, Title: value("title"), State: value("state"), URL: value("url"),
+		Repository: api.Repository{Owner: value("owner"), Name: value("repo")},
+		Labels:     []api.Label{{Name: value("label")}}}}
+	return mock
+}
+
+// sweepIntake runs intake; apply, when not empty, is the --apply value.
+func sweepIntake(opts intakeOptions, apply string, value func(marker string) string, setup func(*mockIntakeClient)) sweepRun {
+	return func(t *testing.T, cmd *cobra.Command) error {
+		mock := sweepIntakeClient(value)
+		if setup != nil {
+			setup(mock)
+		}
+		command := sweepOn(newIntakeCommand(), cmd)
+		if apply != "" {
+			if err := command.Flags().Set("apply", apply); err != nil {
+				t.Fatalf("failed to set --apply: %v", err)
+			}
+			opts.apply = apply
+		}
+		return runIntakeWithDeps(command, &opts, sweepRepoConfig(), mock)
+	}
+}
+
+func intakeSweepCases() []sweepCase {
+	return []sweepCase{
+		{
+			command: "intake", variant: "list", leaksIn: "cmd/intake.go",
+			want: []string{"title-", "state-"},
+			run:  sweepIntake(intakeOptions{list: true}, "", hostile, nil),
+		},
+		{
+			command: "intake", variant: "dry run", leaksIn: "cmd/intake.go",
+			want: []string{"title-", "state-"},
+			run:  sweepIntake(intakeOptions{dryRun: true}, "", hostile, nil),
+		},
+		{
+			command: "intake", variant: "failed search", fails: true, leaksIn: "cmd/intake.go",
+			want: []string{"search-"},
+			run: sweepIntake(intakeOptions{list: true}, "", hostile, func(m *mockIntakeClient) {
+				m.searchRepositoryIssuesErr = errors.New(hostile("search"))
+			}),
+		},
+		{
+			command: "intake", variant: "failed add", fails: true, leaksIn: "cmd/intake.go",
+			want: []string{"add-"},
+			run: sweepIntake(intakeOptions{}, "status:x", hostile, func(m *mockIntakeClient) {
+				m.addFailures = map[string]string{"I1": hostile("add")}
+			}),
+		},
+		{
+			command: "intake", variant: "failed batch update", fails: true, leaksIn: "cmd/intake.go",
+			want: []string{"batch-"},
+			run: sweepIntake(intakeOptions{}, "status:x", hostile, func(m *mockIntakeClient) {
+				m.batchFailure = hostile("batch")
+			}),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// label
+// ----------------------------------------------------------------------------
+
+// sweepLabelClient holds every standard label with a hostile color and
+// description, so that sync --update finds each one changed.
+func sweepLabelClient(t *testing.T) *mockLabelClient {
+	t.Helper()
+	defs, err := defaults.Load()
+	if err != nil {
+		t.Fatalf("failed to load defaults: %v", err)
+	}
+	mock := newMockLabelClient()
+	for _, def := range defs.Labels {
+		mock.labels[def.Name] = &api.RepoLabel{Name: def.Name, Color: hostile("color"), Description: hostile("description")}
+	}
+	mock.labels["mine"] = &api.RepoLabel{Name: "mine", Color: hostile("color"), Description: hostile("description")}
+	mock.allLabels = []api.RepoLabel{{Name: hostile("name"), Color: hostile("color"), Description: hostile("description")}}
+	return mock
+}
+
+func labelSweepCases() []sweepCase {
+	label := func(run func(*cobra.Command, *mockLabelClient) error, setup func(*mockLabelClient)) sweepRun {
+		return func(t *testing.T, cmd *cobra.Command) error {
+			mock := sweepLabelClient(t)
+			if setup != nil {
+				setup(mock)
+			}
+			return run(cmd, mock)
+		}
+	}
+	sync := func(opts labelSyncOptions) func(*cobra.Command, *mockLabelClient) error {
+		return func(cmd *cobra.Command, mock *mockLabelClient) error {
+			opts.repo = "owner/repo"
+			return runLabelSyncWithDeps(cmd, &opts, mock)
+		}
+	}
+	return []sweepCase{
+		{
+			command: "label sync", variant: "dry run of updates", leaksIn: "cmd/label.go",
+			want: []string{"color-"},
+			run:  label(sync(labelSyncOptions{dryRun: true, update: true}), nil),
+		},
+		{
+			command: "label sync", variant: "failed checks", fails: true, leaksIn: "cmd/label.go",
+			want: []string{"check-"},
+			run: label(sync(labelSyncOptions{update: true}), func(m *mockLabelClient) {
+				m.getLabelErr = errors.New(hostile("check"))
+			}),
+		},
+		{
+			command: "label list", variant: "table",
+			want: []string{"name-", "color-", "description-"},
+			run: label(func(cmd *cobra.Command, mock *mockLabelClient) error {
+				return runLabelListWithDeps(cmd, &labelListOptions{repo: "owner/repo"}, mock)
+			}, nil),
+		},
+		{
+			command: "label add", variant: "created",
+			want: []string{"Created label"},
+			run: label(func(cmd *cobra.Command, mock *mockLabelClient) error {
+				return runLabelAddWithDeps(cmd, []string{"mine"}, &labelAddOptions{repo: "owner/repo", color: "ff0000"}, mock)
+			}, nil),
+		},
+		{
+			command: "label update", variant: "updated",
+			want: []string{"Updated label"},
+			run: label(func(cmd *cobra.Command, mock *mockLabelClient) error {
+				return runLabelUpdateWithDeps(sweepOn(newLabelUpdateCommand(), cmd), []string{"mine"}, &labelUpdateOptions{repo: "owner/repo"}, mock)
+			}, nil),
+		},
+		{
+			command: "label delete", variant: "deleted",
+			want: []string{"Deleted label"},
+			run: label(func(cmd *cobra.Command, mock *mockLabelClient) error {
+				return runLabelDeleteWithDeps(cmd, []string{"mine"}, &labelDeleteOptions{repo: "owner/repo"}, mock)
+			}, nil),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// list
+// ----------------------------------------------------------------------------
+
+// sweepList runs list over one project item whose text is value.
+func sweepList(opts listOptions, value func(marker string) string, setup func(*mockListClient)) sweepRun {
+	return func(t *testing.T, cmd *cobra.Command) error {
+		mock := newMockListClient()
+		mock.projectItems = []api.ProjectItem{{
+			ID: "item-1",
+			Issue: &api.Issue{Number: 1, Title: value("title"), State: "OPEN", URL: value("url"),
+				Repository: api.Repository{Owner: value("owner"), Name: value("repo")},
+				Assignees:  []api.Actor{{Login: value("assignee")}}},
+			FieldValues: []api.FieldValue{{Field: "Status", Value: value("status")}, {Field: "Priority", Value: value("priority")}},
+		}}
+		if setup != nil {
+			setup(mock)
+		}
+		cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
+		return runListWithDeps(sweepOn(newListCommand(), cmd), &opts, cfg, mock)
+	}
+}
+
+func listSweepCases() []sweepCase {
+	return []sweepCase{
+		{
+			command: "list", variant: "table", leaksIn: "cmd/list.go",
+			want: []string{"title-", "status-", "priority-", "assignee-"},
+			run:  sweepList(listOptions{}, hostile, nil),
+		},
+		{
+			command: "list", variant: "failed sub-issue counts", leaksIn: "cmd/list.go",
+			want: []string{"counts-", "owner-"},
+			run: sweepList(listOptions{hasSubIssues: true}, hostile, func(m *mockListClient) {
+				m.getSubIssueCountsErr = errors.New(hostile("counts"))
+			}),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// split
+// ----------------------------------------------------------------------------
+
+func sweepSplit(opts splitOptions, value func(marker string) string, setup func(*mockSplitClient)) sweepRun {
+	return func(t *testing.T, cmd *cobra.Command) error {
+		mock := newMockSplitClient()
+		mock.issue = &api.Issue{ID: "P", Number: 1, Title: value("parent"), Body: "- [ ] " + value("task"), URL: value("url")}
+		mock.createdIssues = []*api.Issue{{ID: "C", Number: 2, Title: value("child"), URL: value("childurl")}}
+		if setup != nil {
+			setup(mock)
+		}
+		return runSplitWithDeps(sweepOn(newSplitCommand(), cmd), []string{"1"}, &opts, mock, "owner", "repo", 1)
+	}
+}
+
+func splitSweepCases() []sweepCase {
+	return []sweepCase{
+		{
+			command: "split", variant: "dry run",
+			want: []string{"parent-", "task-"},
+			run:  sweepSplit(splitOptions{from: "body", dryRun: true}, hostile, nil),
+		},
+		{
+			command: "split", variant: "created",
+			want: []string{"child-"},
+			run:  sweepSplit(splitOptions{from: "body"}, hostile, nil),
+		},
+		{
+			command: "split", variant: "failed create", fails: true, leaksIn: "cmd/split.go",
+			want: []string{"create-"},
+			run: sweepSplit(splitOptions{from: "body"}, hostile, func(m *mockSplitClient) {
+				m.createIssueErr = errors.New(hostile("create"))
+			}),
+		},
+		{
+			command: "split", variant: "failed link", fails: true, leaksIn: "cmd/split.go",
+			want: []string{"link-"},
+			run: sweepSplit(splitOptions{from: "body"}, hostile, func(m *mockSplitClient) {
+				m.addSubIssueErr = errors.New(hostile("link"))
+			}),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// status
+// ----------------------------------------------------------------------------
+
+func statusSweepCases() []sweepCase {
+	return []sweepCase{{
+		command: "status", variant: "update", leaksIn: "cmd/status.go",
+		want: []string{"field-", "option-"},
+		run: func(t *testing.T, cmd *cobra.Command) error {
+			cfg := baseConfig()
+			cfg.Fields = map[string]config.Field{"status": {Field: hostile("field")}}
+			dir := sweepChdirConfig(t, cfg)
+			mock := &mockStatusClient{fields: []api.ProjectField{{ID: "F1", Name: hostile("field"), DataType: "SINGLE_SELECT",
+				Options: []api.FieldOption{{ID: "O1", Name: hostile("option"), Color: "GRAY"}}}}}
+			return runStatusUpdateWithDeps(cmd, cfg, dir, mock)
+		},
+	}}
+}
+
+// ----------------------------------------------------------------------------
+// triage
+// ----------------------------------------------------------------------------
+
+// sweepTriageConfig names a triage config "mine" whose query and actions hold
+// value. The query's repo: qualifier is not applied, and triage says so.
+func sweepTriageConfig(value func(marker string) string) *config.Config {
+	cfg := sweepRepoConfig()
+	cfg.Triage = map[string]config.Triage{"mine": {
+		Query: "repo:" + value("queried") + "/x",
+		Apply: config.TriageApply{Labels: []string{value("applied")}, Fields: map[string]string{"status": "x"}},
+	}}
+	return cfg
+}
+
+func sweepTriage(opts triageOptions, args []string, value func(marker string) string, setup func(*mockTriageClient)) sweepRun {
+	return func(t *testing.T, cmd *cobra.Command) error {
+		mock := &mockTriageClient{
+			project: &api.Project{ID: "PVT_1", Title: value("project")},
+			issues: []api.Issue{{ID: "I1", Number: 1, Title: value("title"), State: value("state"), URL: value("url"),
+				Labels: []api.Label{{Name: value("label")}}}},
+			addToProjectItemID: "item-1",
+		}
+		if setup != nil {
+			setup(mock)
+		}
+		return runTriageWithDeps(sweepOn(newTriageCommand(), cmd), args, &opts, sweepTriageConfig(value), mock)
+	}
+}
+
+func triageSweepCases() []sweepCase {
+	mine := []string{"mine"}
+	return []sweepCase{
+		{
+			command: "triage", variant: "list of configs", leaksIn: "cmd/triage.go",
+			want: []string{"queried-", "applied-"},
+			run:  sweepTriage(triageOptions{list: true}, nil, hostile, nil),
+		},
+		{
+			command: "triage", variant: "dry run", leaksIn: "cmd/triage.go",
+			want: []string{"title-", "applied-", "aliased-"},
+			run:  sweepTriage(triageOptions{dryRun: true}, mine, hostile, nil),
+		},
+		{
+			command: "triage", variant: "ad-hoc dry run", leaksIn: "cmd/triage.go",
+			want: []string{"title-", "aliased-"},
+			run:  sweepTriage(triageOptions{query: "repo:other/other", apply: "status:x", dryRun: true}, nil, hostile, nil),
+		},
+		{
+			command: "triage", variant: "failed writes", fails: true, leaksIn: "cmd/triage.go",
+			want: []string{"write-"},
+			run: sweepTriage(triageOptions{}, mine, hostile, func(m *mockTriageClient) {
+				m.setFieldError = errors.New(hostile("write"))
+				m.addLabelError = errors.New(hostile("labelling"))
+			}),
+		},
+		{
+			command: "triage", variant: "failed search", fails: true, leaksIn: "cmd/triage.go",
+			want: []string{"search-"},
+			run: sweepTriage(triageOptions{}, mine, hostile, func(m *mockTriageClient) {
+				m.searchIssuesError = errors.New(hostile("search"))
+				m.issuesError = errors.New(hostile("search"))
+			}),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// view
+// ----------------------------------------------------------------------------
+
+// sweepViewClient is a mockViewClient that also answers the project lookup.
+type sweepViewClient struct {
+	*mockViewClient
+	projectErr error
+}
+
+func (c sweepViewClient) GetProject(owner string, number int) (*api.Project, error) {
+	if c.projectErr != nil {
+		return nil, c.projectErr
+	}
+	return &api.Project{ID: "PVT_1"}, nil
+}
+
+func viewSweepCases() []sweepCase {
+	view := func(opts viewOptions, args []string, client func() sweepViewClient) sweepRun {
+		return func(t *testing.T, cmd *cobra.Command) error {
+			return runViewWithConfig(cmd, args, &opts, baseConfig(), func() (viewProjectClient, error) {
+				return client(), nil
+			})
+		}
+	}
+	return []sweepCase{
+		{
+			command: "view", variant: "table", want: []string{"title-", "comment-"},
+			run: view(viewOptions{comments: true}, []string{"42"}, func() sweepViewClient {
+				return sweepViewClient{mockViewClient: hostileViewClient()}
+			}),
+		},
+		{
+			command: "view", variant: "failed project lookup", want: []string{"lookup-"},
+			run: view(viewOptions{}, []string{"42"}, func() sweepViewClient {
+				return sweepViewClient{mockViewClient: hostileViewClient(), projectErr: errors.New(hostile("lookup"))}
+			}),
+		},
+		{
+			// jq's error message quotes the value it could not work with.
+			command: "view", variant: "failed jq filter", fails: true, want: []string{"cannot be added"},
+			run: view(viewOptions{jsonFields: "title", jq: ".title + 1"}, []string{"42"}, func() sweepViewClient {
+				mock := hostileViewClient()
+				mock.issue.Title = "\u009b2J\x7f"
+				return sweepViewClient{mockViewClient: mock}
+			}),
+		},
+		{
+			command: "view", variant: "several issues, one failing", fails: true, want: []string{"title-", "load-"},
+			run: view(viewOptions{}, []string{"42", "43", "not-a-number"}, func() sweepViewClient {
+				mock := hostileViewClient()
+				mock.issues = map[int]*api.Issue{42: mock.issue}
+				mock.issueErrors = map[int]error{43: errors.New(hostile("load"))}
+				return sweepViewClient{mockViewClient: mock}
+			}),
+		},
+	}
 }
 
 // ----------------------------------------------------------------------------
@@ -153,7 +993,7 @@ func sweepMoveClient() *mockMoveClient {
 }
 
 func moveSweepCases() []sweepCase {
-	move := func(opts moveOptions, args []string, setup func(*mockMoveClient)) func(*testing.T, *cobra.Command) error {
+	move := func(opts moveOptions, args []string, setup func(*mockMoveClient)) sweepRun {
 		return func(t *testing.T, cmd *cobra.Command) error {
 			mock := sweepMoveClient()
 			if setup != nil {
@@ -218,86 +1058,6 @@ func moveSweepCases() []sweepCase {
 			run: move(moveOptions{status: "in_progress", recursive: true, yes: true, depth: 3}, []string{"42"}, func(m *mockMoveClient) {
 				m.getSubIssuesErr = errors.New(hostile("subissues"))
 				m.getSubIssuesBatchErr = errors.New(hostile("subissues"))
-			}),
-		},
-	}
-}
-
-// ----------------------------------------------------------------------------
-// create
-// ----------------------------------------------------------------------------
-
-// sweepCreateConfig holds hostileText in the values create takes from
-// .gh-pmu.json.
-func sweepCreateConfig() *config.Config {
-	return &config.Config{
-		Project:  config.Project{Owner: hostile("owner"), Number: 1},
-		Defaults: config.Defaults{Status: "ready", Priority: "p1", Labels: []string{hostile("label")}},
-		Fields: map[string]config.Field{
-			"status":   {Field: "Status", Values: map[string]string{"ready": hostile("status")}},
-			"priority": {Field: "Priority", Values: map[string]string{"p1": hostile("priority")}},
-		},
-	}
-}
-
-func sweepCreateClient() *mockCreateClient {
-	mock := newMockCreateClient()
-	mock.project.Title = hostile("project")
-	mock.createdIssue.URL = hostile("url")
-	mock.issuesByLabel = []api.Issue{{Number: 9, Title: "Branch: " + hostile("branch")}}
-	return mock
-}
-
-func createSweepCases() []sweepCase {
-	create := func(opts createOptions, setup func(*mockCreateClient)) func(*testing.T, *cobra.Command) error {
-		return func(t *testing.T, cmd *cobra.Command) error {
-			mock := sweepCreateClient()
-			if setup != nil {
-				setup(mock)
-			}
-			command := newCreateCommand()
-			command.SetOut(cmd.OutOrStdout())
-			command.SetErr(cmd.ErrOrStderr())
-			return runCreateWithDeps(command, &opts, sweepCreateConfig(), mock, "owner", "repo")
-		}
-	}
-	return []sweepCase{
-		{
-			command: "create", variant: "dry run",
-			want: []string{"owner-", "project-", "title-", "label-", "status-", "priority-", "branch-"},
-			run:  create(createOptions{title: hostile("title"), release: "current", dryRun: true}, nil),
-		},
-		{
-			command: "create", variant: "dry run on another project",
-			want: []string{"left unset", "owner-"},
-			run:  create(createOptions{title: "Test", project: "7", dryRun: true}, nil),
-		},
-		{
-			command: "create", variant: "created on another project",
-			want: []string{"left unset", "owner-"},
-			run:  create(createOptions{title: "Test", project: "7"}, nil),
-		},
-		{
-			command: "create", variant: "dry run from a file",
-			want: []string{"owner-", "label-", "status-", "priority-"},
-			run: func(t *testing.T, cmd *cobra.Command) error {
-				path := filepath.Join(t.TempDir(), "issue.json")
-				if err := os.WriteFile(path, []byte(`{"title":"From file"}`), 0o600); err != nil {
-					t.Fatalf("failed to write the issue file: %v", err)
-				}
-				return create(createOptions{fromFile: path, dryRun: true}, nil)(t, cmd)
-			},
-		},
-		{
-			command: "create", variant: "created",
-			want: []string{"title-", "url-"},
-			run:  create(createOptions{title: hostile("title")}, nil),
-		},
-		{
-			command: "create", variant: "failed field writes", fails: true,
-			want: []string{"write-"},
-			run: create(createOptions{title: "Test"}, func(m *mockCreateClient) {
-				m.setProjectItemFieldErr = errors.New(hostile("write"))
 			}),
 		},
 	}
