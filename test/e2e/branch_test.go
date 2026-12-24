@@ -415,9 +415,20 @@ func TestWithBranchField_AddsTheAliasAndKeepsTheRest(t *testing.T) {
 }
 
 func TestParseBoardBranch(t *testing.T) {
-	// Hand-written in the shape boardBranchQuery asks for: another board's
-	// item first, then the item on project 7. No response is recorded: the live
-	// TestBranchMembership run is what confirms this shape.
+	// Recorded stdout of boardBranchQuery through gh api graphql on 2026-12-24,
+	// for one issue on this repository's own board (project 11): field Branch,
+	// which was set, then field Release, which was not.
+	for name, c := range map[string]struct{ stdout, want string }{
+		"recorded set field":   {`{"data":{"repository":{"issue":{"projectItems":{"nodes":[{"project":{"number":11},"branch":{"text":"pmu/1.9.0"},"status":{"name":"In progress"}}]}}}}}`, "pmu/1.9.0"},
+		"recorded unset field": {`{"data":{"repository":{"issue":{"projectItems":{"nodes":[{"project":{"number":11},"branch":null,"status":{"name":"In progress"}}]}}}}}`, ""},
+	} {
+		if got, err := parseBoardBranch([]byte(c.stdout), 11); err != nil || got != c.want {
+			t.Errorf("%s: want %q, got %q (error %v)", name, c.want, got, err)
+		}
+	}
+
+	// Every input below is hand-written in that shape: another board's item
+	// first, then the item on project 7.
 	response := func(item string) []byte {
 		return []byte(`{"data":{"repository":{"issue":{"projectItems":{"nodes":[` +
 			`{"project":{"number":3},"branch":{"text":"other/board"},"status":{"name":"Done"}},` +
