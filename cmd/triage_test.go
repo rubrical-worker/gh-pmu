@@ -2574,3 +2574,65 @@ func TestRunTriageWithDeps_JSONWithMatchesWritesOnlyJSONToStdout(t *testing.T) {
 		})
 	}
 }
+
+// #1111: issue titles are text other users can write.
+func runTriageTableFor(t *testing.T, title string) string {
+	t.Helper()
+	cmd := newTriageCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputTriageTable(cmd, []api.Issue{{Number: 1, Title: title, State: "OPEN"}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return buf.String()
+}
+
+func TestOutputTriageTable_StripsControlCharsFromTitle(t *testing.T) {
+	out := runTriageTableFor(t, hostileTitle)
+
+	assertStrippedOutput(t, out, hostileTitleStripped+"  ")
+}
+
+// The title is stripped before it is truncated, so what is removed does not
+// count toward the width, and truncation leaves no part of a rune behind:
+// U+26DB is E2 9B 9B, and a lone 9B is the C1 control sequence introducer.
+func TestOutputTriageTable_TruncatesTheStrippedTitle(t *testing.T) {
+	out := runTriageTableFor(t, "\x1b\u009b\x7f"+strings.Repeat("x", 43))
+	assertStrippedOutput(t, out, strings.Repeat("x", 43)+"  ")
+
+	out = runTriageTableFor(t, strings.Repeat("x", 40)+"\u26db"+strings.Repeat("y", 10))
+	assertStrippedOutput(t, out, strings.Repeat("x", 40)+"...")
+}
+
+func TestProcessTriageIssues_StripsControlCharsFromTitle(t *testing.T) {
+	mock := &mockTriageClient{addToProjectItemID: "item-1"}
+	cmd := newTriageCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+
+	err := processTriageIssues(cmd, &triageOptions{}, &config.Config{}, mock, &api.Project{ID: "proj-1"},
+		[]api.Issue{{ID: "i1", Number: 1, Title: hostileTitle}}, "ad-hoc", &config.Triage{})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertStrippedOutput(t, buf.String(), "Processed #1: "+hostileTitleStripped+"\n")
+}
+
+func TestOutputTriageJSON_KeepsTitleAsReceived(t *testing.T) {
+	cmd := newTriageCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputTriageJSON(cmd, []api.Issue{{Number: 1, Title: hostileTitle}}, "dry-run", "ad-hoc"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got triageJSONOutput
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON: %v: %q", err, buf.String())
+	}
+	if len(got.Issues) != 1 || got.Issues[0].Title != hostileTitle {
+		t.Errorf("JSON title changed: %q", buf.String())
+	}
+}

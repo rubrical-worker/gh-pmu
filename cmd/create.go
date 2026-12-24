@@ -437,7 +437,7 @@ func createBodySource(opts *createOptions) string {
 }
 
 func printCreatedIssue(issue *api.Issue) {
-	fmt.Printf("Created issue #%d: %s\n", issue.Number, issue.Title)
+	fmt.Printf("Created issue #%d: %s\n", issue.Number, stripControlChars(issue.Title))
 	fmt.Printf("%s\n", issue.URL)
 }
 

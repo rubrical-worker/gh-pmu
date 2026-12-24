@@ -181,7 +181,7 @@ func processTriageIssues(cmd *cobra.Command, opts *triageOptions, cfg *config.Co
 		processedIssues = append(processedIssues, issue)
 		// --json writes only the JSON document to stdout (#963).
 		if !opts.json {
-			cmd.Printf("Processed #%d: %s\n", issue.Number, issue.Title)
+			cmd.Printf("Processed #%d: %s\n", issue.Number, stripControlChars(issue.Title))
 		}
 	}
 
@@ -640,9 +640,9 @@ func outputTriageTable(cmd *cobra.Command, issues []api.Issue) error {
 	_, _ = fmt.Fprintln(w, "NUMBER\tTITLE\tSTATE\tLABELS")
 
 	for _, issue := range issues {
-		title := issue.Title
+		title := stripControlChars(issue.Title)
 		if len(title) > 45 {
-			title = title[:42] + "..."
+			title = strings.ToValidUTF8(title[:42], "") + "..."
 		}
 
 		var labels []string

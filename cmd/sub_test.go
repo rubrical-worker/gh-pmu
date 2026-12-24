@@ -2410,3 +2410,80 @@ func TestSubRemove_StripsControlCharsFromTitles(t *testing.T) {
 		})
 	}
 }
+
+// #1111: sub create prints titles and a project title other users can write.
+
+// hostileSubCreateHandler answers sub create's calls with a hostile parent
+// title, new issue title and project title, each behind its own marker.
+func hostileSubCreateHandler() *mockGraphQLHandler {
+	handler := newMockGraphQLHandler()
+	handler.respondToFunc("GetIssue", issueByNumberFixture(map[int]string{10: "P10 " + hostileTitle}))
+	handler.respondTo("GetUserProject", userProjectFixture("proj-x", "Board "+hostileTitle))
+	handler.respondTo("GetRepositoryID", gqlData(map[string]interface{}{
+		"repository": map[string]interface{}{"id": "repo-node-1"},
+	}))
+	handler.respondTo("CreateIssue", gqlData(map[string]interface{}{
+		"createIssue": map[string]interface{}{
+			"issue": map[string]interface{}{
+				"id": "issue-node-new", "number": 21, "title": "C21 " + hostileTitle, "body": "", "state": "OPEN",
+				"url": "https://github.com/test-org/test-repo/issues/21",
+			},
+		},
+	}))
+	return handler
+}
+
+func runSubCreateWithRawTitles(t *testing.T, handler *mockGraphQLHandler, opts *subCreateOptions) (string, error) {
+	t.Helper()
+	setupRawTitleEnvironment(t, handler)
+	cmd := newSubCreateCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	err := runSubCreate(cmd, opts)
+	return buf.String(), err
+}
+
+func TestSubCreate_StripsControlCharsFromTitles(t *testing.T) {
+	handler := hostileSubCreateHandler()
+	handler.respondTo("AddSubIssue", gqlData(map[string]interface{}{
+		"addSubIssue": map[string]interface{}{
+			"issue":    map[string]interface{}{"id": "issue-10"},
+			"subIssue": map[string]interface{}{"id": "issue-node-new"},
+		},
+	}))
+
+	out, err := runSubCreateWithRawTitles(t, handler, &subCreateOptions{parent: "10", title: "Child"})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v\n%q", err, out)
+	}
+	assertStrippedOutput(t, out,
+		"  Title:  C21 "+hostileTitleStripped+"\n",
+		"  Parent: P10 "+hostileTitleStripped+"\n")
+}
+
+func TestSubCreate_LinkFailureStripsControlCharsFromTitle(t *testing.T) {
+	handler := hostileSubCreateHandler()
+	handler.respondTo("AddSubIssue", map[string]interface{}{
+		"errors": []interface{}{map[string]interface{}{"message": "refused"}},
+	})
+
+	out, err := runSubCreateWithRawTitles(t, handler, &subCreateOptions{parent: "10", title: "Child"})
+
+	if err == nil {
+		t.Fatalf("expected the link failure to be returned: %q", out)
+	}
+	assertStrippedOutput(t, out, "Created issue #21: C21 "+hostileTitleStripped+"\n")
+}
+
+func TestSubCreate_DryRunStripsControlCharsFromParentAndProjectTitles(t *testing.T) {
+	out, err := runSubCreateWithRawTitles(t, hostileSubCreateHandler(),
+		&subCreateOptions{parent: "10", title: "Child", project: "5", dryRun: true})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v\n%q", err, out)
+	}
+	assertStrippedOutput(t, out,
+		"#10: P10 "+hostileTitleStripped+"\n",
+		"  Project:    Board "+hostileTitleStripped+" (")
+}

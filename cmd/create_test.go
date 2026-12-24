@@ -3251,3 +3251,30 @@ func TestRunCreateWithDeps_DryRunStripsControlCharsFromBranch(t *testing.T) {
 
 	assertStrippedOutput(t, buf.String(), "  Branch:     "+hostileTitleStripped+" (Branch field)\n")
 }
+
+// create reports the new issue with fmt.Printf, so its output is read from
+// os.Stdout.
+func TestRunCreateWithDeps_CreatedLineStripsControlCharsFromTitle(t *testing.T) {
+	mock := newMockCreateClient()
+	cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
+	file, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
+	if err != nil {
+		t.Fatalf("failed to create capture file: %v", err)
+	}
+	defer func() { _ = file.Close() }()
+	oldStdout := os.Stdout
+	os.Stdout = file
+	defer func() { os.Stdout = oldStdout }()
+
+	runErr := runCreateWithDeps(newCreateCommand(), &createOptions{title: hostileTitle}, cfg, mock, "owner", "repo")
+
+	os.Stdout = oldStdout
+	if runErr != nil {
+		t.Fatalf("unexpected error: %v", runErr)
+	}
+	out, err := os.ReadFile(file.Name())
+	if err != nil {
+		t.Fatalf("failed to read capture file: %v", err)
+	}
+	assertStrippedOutput(t, string(out), "Created issue #42: "+hostileTitleStripped+"\n")
+}

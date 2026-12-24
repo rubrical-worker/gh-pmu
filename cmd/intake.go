@@ -445,9 +445,9 @@ func outputIntakeTable(cmd *cobra.Command, issues []api.Issue) error {
 	_, _ = fmt.Fprintln(w, "NUMBER\tTITLE\tREPOSITORY\tSTATE")
 
 	for _, issue := range issues {
-		title := issue.Title
+		title := stripControlChars(issue.Title)
 		if len(title) > 50 {
-			title = title[:47] + "..."
+			title = strings.ToValidUTF8(title[:47], "") + "..."
 		}
 		repoName := fmt.Sprintf("%s/%s", issue.Repository.Owner, issue.Repository.Name)
 		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", issue.Number, title, repoName, issue.State)
