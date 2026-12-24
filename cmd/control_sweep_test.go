@@ -451,13 +451,20 @@ func TestControlCharacterSweep_ColumnsLineUp(t *testing.T) {
 				})
 			}
 		}},
-		{name: "intake", columns: []string{"title"}, run: func(value func(string) string) sweepRun {
-			return sweepIntake(intakeOptions{list: true}, "", value, nil)
+		{name: "intake", columns: []string{"title", "owner", "repo", "state"}, run: func(value func(string) string) sweepRun {
+			return func(t *testing.T, cmd *cobra.Command) error {
+				// The repository column is the configured one.
+				cfg := sweepRepoConfig()
+				cfg.Repositories = []string{value("owner") + "/" + value("repo")}
+				mock := sweepIntakeClient(value)
+				mock.repositoryIssues = append(mock.repositoryIssues, api.Issue{ID: "I2", Number: 2, Title: "a-longer-plain-title", State: "OPEN"})
+				return runIntakeWithDeps(sweepOn(newIntakeCommand(), cmd), &intakeOptions{list: true}, cfg, mock)
+			}
 		}},
-		{name: "label list", columns: []string{"name"}, run: func(value func(string) string) sweepRun {
+		{name: "label list", columns: []string{"name", "color"}, run: func(value func(string) string) sweepRun {
 			return func(t *testing.T, cmd *cobra.Command) error {
 				mock := newMockLabelClient()
-				mock.allLabels = []api.RepoLabel{{Name: value("name"), Color: "ff0000"}, {Name: "a-longer-plain-name", Color: "00ff00"}}
+				mock.allLabels = []api.RepoLabel{{Name: value("name"), Color: value("color")}, {Name: "a-longer-plain-name", Color: "00ff00"}}
 				return runLabelListWithDeps(cmd, &labelListOptions{repo: "owner/repo"}, mock)
 			}
 		}},
@@ -474,10 +481,16 @@ func TestControlCharacterSweep_ColumnsLineUp(t *testing.T) {
 				return runStatusUpdateWithDeps(cmd, cfg, dir, mock)
 			}
 		}},
-		{name: "triage", columns: []string{"title", "label"}, run: func(value func(string) string) sweepRun {
-			return sweepTriage(triageOptions{query: "repo:other/other", dryRun: true}, nil, value, func(m *mockTriageClient) {
-				m.issues[0].State = "OPEN"
-			})
+		{name: "triage", columns: []string{"title", "state", "label"}, run: func(value func(string) string) sweepRun {
+			return sweepTriage(triageOptions{query: "state:all", dryRun: true}, nil, value, nil)
+		}},
+		{name: "triage list", columns: []string{"name", "query"}, run: func(value func(string) string) sweepRun {
+			return func(t *testing.T, cmd *cobra.Command) error {
+				cfg := sweepRepoConfig()
+				// One config: the table lists a map, in no fixed order.
+				cfg.Triage = map[string]config.Triage{value("name"): {Query: value("query")}}
+				return runTriageWithDeps(sweepOn(newTriageCommand(), cmd), nil, &triageOptions{list: true}, cfg, &mockTriageClient{})
+			}
 		}},
 	}
 
@@ -1952,4 +1965,25 @@ func TestControlCharacterSweep_UnparsedCommitDateWarning(t *testing.T) {
 		t.Fatalf("expected the warning naming the date, got: %q", streams["os.Stderr"])
 	}
 	assertNoControlChars(t, streams["os.Stderr"])
+}
+
+// The triage config table cuts a long query short, and must not cut a rune in
+// two: the byte left over can be a C1 control to a terminal.
+func TestControlCharacterSweep_TriageQueryCutKeepsRunesWhole(t *testing.T) {
+	cfg := sweepRepoConfig()
+	// U+00DB is the bytes C3 9B, and the cut after 37 bytes falls between them.
+	cfg.Triage = map[string]config.Triage{"mine": {Query: strings.Repeat("a", 36) + "\u00db" + strings.Repeat("b", 10)}}
+	streams, err := captureSweep(t, func(t *testing.T, cmd *cobra.Command) error {
+		return runTriageWithDeps(sweepOn(newTriageCommand(), cmd), nil, &triageOptions{list: true}, cfg, &mockTriageClient{})
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	table := streams["the command's writer"]
+	if !strings.Contains(table, "aaaa") {
+		t.Fatalf("expected the query in the table, got: %q", table)
+	}
+	if !utf8.ValidString(table) {
+		t.Errorf("the table holds part of a rune: %q", table)
+	}
 }

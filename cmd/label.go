@@ -291,8 +291,9 @@ func runLabelListWithDeps(cmd *cobra.Command, opts *labelListOptions, client lab
 		if defs.IsStandardLabel(l.Name) {
 			kind = "standard"
 		}
-		// The name is stripped here too, so that its padding counts what is printed.
-		_, _ = fmt.Fprintf(out, "  %-*s  #%-6s  %-8s  %s\n", maxName, stripControlChars(l.Name), l.Color, kind, l.Description)
+		// The padded values are stripped here too, so that the padding counts
+		// what is printed.
+		_, _ = fmt.Fprintf(out, "  %-*s  #%-6s  %-8s  %s\n", maxName, stripControlChars(l.Name), stripControlChars(l.Color), kind, l.Description)
 	}
 
 	_, _ = fmt.Fprintf(out, "\n%d labels (%d standard, %d custom)\n",

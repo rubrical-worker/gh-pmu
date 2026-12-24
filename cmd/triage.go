@@ -246,7 +246,7 @@ func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) 
 		actions := stripControlChars(describeActions(&tc))
 		query := stripControlChars(tc.Query)
 		if len(query) > 40 {
-			query = query[:37] + "..."
+			query = strings.ToValidUTF8(query[:37], "") + "..."
 		}
 		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\n", stripControlChars(name), query, actions)
 	}
