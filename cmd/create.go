@@ -594,8 +594,8 @@ func validateCreateOptions(cfg *config.Config, status, body, release string) err
 
 // suggestedStatusArg returns the --status value a refusal suggests for a board
 // option name: the workflow status it stands for, which the config resolves back
-// to an option. A name that no mapping covers is lowercased, and quoted when it
-// holds a space.
+// to an option. A name that no mapping covers and that holds a space is quoted
+// as given, because the board write matches case.
 func suggestedStatusArg(cfg *config.Config, status string) string {
 	suggested := strings.ToLower(workflowStatus(cfg, status))
 	if !checksCheckboxes(suggested) {
@@ -606,7 +606,7 @@ func suggestedStatusArg(cfg *config.Config, status string) string {
 		}
 	}
 	if strings.Contains(suggested, " ") {
-		return `"` + suggested + `"`
+		return `"` + status + `"`
 	}
 	return suggested
 }

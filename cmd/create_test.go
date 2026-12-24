@@ -3314,14 +3314,14 @@ func TestValidateCreateOptions_SharedReviewOptionSuggestsInReview(t *testing.T) 
 	}
 }
 
-// With no mapping the suggestion keeps the name, which the shell has to read as
-// one argument.
+// With no mapping the suggestion keeps the name as given, because the board
+// write matches case, and quotes it so the shell reads one argument.
 func TestValidateCreateOptions_SuggestedStatusWithSpaceIsQuoted(t *testing.T) {
 	for _, status := range []string{"In Progress", "In Review"} {
 		t.Run(status, func(t *testing.T) {
 			err := validateCreateOptions(&config.Config{}, status, "body", "")
 
-			want := `--status "` + strings.ToLower(status) + `" --branch`
+			want := `--status "` + status + `" --branch`
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Errorf("expected error containing %q, got: %v", want, err)
 			}
