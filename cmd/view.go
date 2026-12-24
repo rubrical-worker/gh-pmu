@@ -404,7 +404,7 @@ func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs
 		}
 		issue, ok := allIssues[k]
 		if !ok {
-			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: issue #%d not found\n", k.number)
+			fmt.Fprintf(os.Stderr, "Warning: issue #%d not found\n", k.number)
 			loadFailures.add(fmt.Sprintf("load #%d", k.number), fmt.Errorf("issue #%d not found", k.number))
 			continue
 		}
