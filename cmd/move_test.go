@@ -4244,3 +4244,74 @@ func TestRunMoveWithDeps_RemappedDoneRefusesWhatCloseRefuses(t *testing.T) {
 		t.Errorf("a refused close must write nothing, got %+v, closed %q", closeMock.setFieldCalls, closeMock.closedIssueID)
 	}
 }
+
+// #1106: move prints titles other users can write, so their control characters
+// must not reach the terminal.
+
+// The dry-run preview prints a title on four different lines, chosen by the
+// issue's membership and validation result.
+func TestPreviewMove_StripsControlCharsFromEveryTitleLine(t *testing.T) {
+	issues := []issueInfo{
+		{Number: 1, Title: hostileTitle},
+		{Number: 2, Title: hostileTitle, ItemID: "item-2"},
+		{Number: 3, Title: hostileTitle, ItemID: "item-3"},
+		{Number: 4, Title: hostileTitle, ItemID: "item-4"},
+	}
+	validation := &moveValidation{results: map[int]string{2: "no branch", 3: "pass (--force)", 4: "pass"}}
+
+	var buf bytes.Buffer
+	if _, err := previewMove(&buf, &moveOptions{dryRun: true}, issues, &movePlan{}, validation); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	out := buf.String()
+	assertNoControlChars(t, out)
+	for _, want := range []string{
+		"#1 - " + hostileTitleStripped + " (not in project, will skip)",
+		"#2 - " + hostileTitleStripped + " [FAIL: no branch]",
+		"#3 - " + hostileTitleStripped + " [PASS with --force]",
+		"#4 - " + hostileTitleStripped + "\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in output: %q", want, out)
+		}
+	}
+}
+
+func runMoveForOutput(t *testing.T, mock *mockMoveClient, opts *moveOptions) string {
+	t.Helper()
+	cmd := &cobra.Command{}
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := runMoveWithDeps(cmd, []string{"1"}, opts, testMoveConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return buf.String()
+}
+
+func TestRunMoveWithDeps_SingleUpdateStripsControlCharsFromTitle(t *testing.T) {
+	mock := setupMockWithIssue(1, hostileTitle, "item-1")
+	// move reads the title from the batch-fetched project item.
+	mock.projectItems[0].Issue.Title = hostileTitle
+
+	out := runMoveForOutput(t, mock, &moveOptions{status: "in_progress"})
+
+	assertNoControlChars(t, out)
+	if want := "Updated issue #1: " + hostileTitleStripped + "\n"; !strings.Contains(out, want) {
+		t.Errorf("expected %q in output: %q", want, out)
+	}
+}
+
+// --branch current names the branch after the tracker issue's title, so the
+// change line that reports it carries that title's text.
+func TestRunMoveWithDeps_CurrentBranchChangeLineStripsControlChars(t *testing.T) {
+	mock := setupMockWithIssue(1, "Plain", "item-1")
+	mock.openIssuesByLabel["branch"] = []api.Issue{{Number: 9, Title: "Branch: " + hostileTitle}}
+
+	out := runMoveForOutput(t, mock, &moveOptions{branch: "current"})
+
+	assertNoControlChars(t, out)
+	if want := "Branch -> " + hostileTitleStripped + "\n"; !strings.Contains(out, want) {
+		t.Errorf("expected %q in output: %q", want, out)
+	}
+}

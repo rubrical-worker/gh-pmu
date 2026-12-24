@@ -507,7 +507,8 @@ func planMoveChanges(opts *moveOptions, cfg *config.Config, client moveClient, p
 			}
 			plan.releaseValue = current
 		}
-		plan.describe("Branch -> %s", plan.releaseValue)
+		// --branch current takes the value from the tracker issue's title.
+		plan.describe("Branch -> %s", stripControlChars(plan.releaseValue))
 	}
 
 	plan.statusFieldName = cfg.GetFieldNameOr("status", "Status")
@@ -654,15 +655,16 @@ func previewMove(w io.Writer, opts *moveOptions, issuesToUpdate []issueInfo, pla
 	for _, info := range issuesToUpdate {
 		indent := strings.Repeat("  ", info.Depth)
 		status := validation.results[info.Number]
+		title := stripControlChars(info.Title)
 		if info.ItemID == "" {
-			_, _ = fmt.Fprintf(w, "%s* #%d - %s (not in project, will skip)\n", indent, info.Number, info.Title)
+			_, _ = fmt.Fprintf(w, "%s* #%d - %s (not in project, will skip)\n", indent, info.Number, title)
 		} else if opts.dryRun && status != "" && status != "pass" && status != "pass (--force)" && status != "skip" {
 			// Show validation failure in dry-run mode
-			_, _ = fmt.Fprintf(w, "%s* #%d - %s [FAIL: %s]\n", indent, info.Number, info.Title, status)
+			_, _ = fmt.Fprintf(w, "%s* #%d - %s [FAIL: %s]\n", indent, info.Number, title, status)
 		} else if opts.dryRun && status == "pass (--force)" {
-			_, _ = fmt.Fprintf(w, "%s* #%d - %s [PASS with --force]\n", indent, info.Number, info.Title)
+			_, _ = fmt.Fprintf(w, "%s* #%d - %s [PASS with --force]\n", indent, info.Number, title)
 		} else {
-			_, _ = fmt.Fprintf(w, "%s* #%d - %s\n", indent, info.Number, info.Title)
+			_, _ = fmt.Fprintf(w, "%s* #%d - %s\n", indent, info.Number, title)
 		}
 	}
 
@@ -794,7 +796,7 @@ func executeMove(w io.Writer, cfg *config.Config, client moveClient, projectID s
 		if multiIssueMode {
 			_, _ = fmt.Fprintln(w, "done")
 		} else {
-			_, _ = fmt.Fprintf(w, "Updated issue #%d: %s\n", info.Number, info.Title)
+			_, _ = fmt.Fprintf(w, "Updated issue #%d: %s\n", info.Number, stripControlChars(info.Title))
 			for _, desc := range plan.changeDescriptions {
 				_, _ = fmt.Fprintf(w, "  * %s\n", desc)
 			}
