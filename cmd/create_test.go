@@ -1314,7 +1314,7 @@ func TestRunCreate_BodyFileReadsContent(t *testing.T) {
 // ============================================================================
 
 func TestValidateCreateOptions_ReadyWithoutRelease(t *testing.T) {
-	err := validateCreateOptions("Ready", "Issue body content", "", nil)
+	err := validateCreateOptions(&config.Config{}, "Ready", "Issue body content", "")
 	if err == nil {
 		t.Fatal("Expected error for Ready status without release")
 	}
@@ -1325,21 +1325,21 @@ func TestValidateCreateOptions_ReadyWithoutRelease(t *testing.T) {
 }
 
 func TestValidateCreateOptions_InProgressWithoutRelease(t *testing.T) {
-	err := validateCreateOptions("In Progress", "Issue body content", "", nil)
+	err := validateCreateOptions(&config.Config{}, "In Progress", "Issue body content", "")
 	if err == nil {
 		t.Fatal("Expected error for In Progress status without release")
 	}
 }
 
 func TestValidateCreateOptions_ReadyWithRelease(t *testing.T) {
-	err := validateCreateOptions("Ready", "Issue body content", "v1.0.0", nil)
+	err := validateCreateOptions(&config.Config{}, "Ready", "Issue body content", "v1.0.0")
 	if err != nil {
 		t.Errorf("Expected no error for Ready with release, got: %v", err)
 	}
 }
 
 func TestValidateCreateOptions_InReviewWithoutBody(t *testing.T) {
-	err := validateCreateOptions("In Review", "", "", nil)
+	err := validateCreateOptions(&config.Config{}, "In Review", "", "")
 	if err == nil {
 		t.Fatal("Expected error for In Review without body")
 	}
@@ -1350,14 +1350,14 @@ func TestValidateCreateOptions_InReviewWithoutBody(t *testing.T) {
 }
 
 func TestValidateCreateOptions_DoneWithoutBody(t *testing.T) {
-	err := validateCreateOptions("Done", "", "", nil)
+	err := validateCreateOptions(&config.Config{}, "Done", "", "")
 	if err == nil {
 		t.Fatal("Expected error for Done without body")
 	}
 }
 
 func TestValidateCreateOptions_DoneWithBodyWithoutBranch(t *testing.T) {
-	err := validateCreateOptions("Done", "Issue completed", "", nil)
+	err := validateCreateOptions(&config.Config{}, "Done", "Issue completed", "")
 	if err == nil {
 		t.Fatal("Expected error for Done without branch")
 	}
@@ -1368,7 +1368,7 @@ func TestValidateCreateOptions_DoneWithBodyWithoutBranch(t *testing.T) {
 }
 
 func TestValidateCreateOptions_DoneWithBodyWithBranch(t *testing.T) {
-	err := validateCreateOptions("Done", "Issue completed", "v1.0.0", nil)
+	err := validateCreateOptions(&config.Config{}, "Done", "Issue completed", "v1.0.0")
 	if err != nil {
 		t.Errorf("Expected no error for Done with body and branch, got: %v", err)
 	}
@@ -1379,7 +1379,7 @@ func TestValidateCreateOptions_DoneWithUncheckedBoxes(t *testing.T) {
 - [x] First task
 - [ ] Unchecked task`
 
-	err := validateCreateOptions("Done", body, "", nil)
+	err := validateCreateOptions(&config.Config{}, "Done", body, "")
 	if err == nil {
 		t.Fatal("Expected error for Done with unchecked boxes")
 	}
@@ -1394,14 +1394,14 @@ func TestValidateCreateOptions_DoneWithAllChecked(t *testing.T) {
 - [x] First task
 - [x] Second task`
 
-	err := validateCreateOptions("Done", body, "v1.0.0", nil)
+	err := validateCreateOptions(&config.Config{}, "Done", body, "v1.0.0")
 	if err != nil {
 		t.Errorf("Expected no error for Done with all checked and branch, got: %v", err)
 	}
 }
 
 func TestValidateCreateOptions_InReviewWithoutBranch(t *testing.T) {
-	err := validateCreateOptions("In Review", "Issue body", "", nil)
+	err := validateCreateOptions(&config.Config{}, "In Review", "Issue body", "")
 	if err == nil {
 		t.Fatal("Expected error for In Review without branch")
 	}
@@ -1412,7 +1412,7 @@ func TestValidateCreateOptions_InReviewWithoutBranch(t *testing.T) {
 }
 
 func TestValidateCreateOptions_InReviewWithBranch(t *testing.T) {
-	err := validateCreateOptions("In Review", "Issue body", "v1.0.0", nil)
+	err := validateCreateOptions(&config.Config{}, "In Review", "Issue body", "v1.0.0")
 	if err != nil {
 		t.Errorf("Expected no error for In Review with body and branch, got: %v", err)
 	}
@@ -1420,7 +1420,7 @@ func TestValidateCreateOptions_InReviewWithBranch(t *testing.T) {
 
 func TestValidateCreateOptions_BacklogNoRequirements(t *testing.T) {
 	// Backlog has no validation requirements
-	err := validateCreateOptions("Backlog", "", "", nil)
+	err := validateCreateOptions(&config.Config{}, "Backlog", "", "")
 	if err != nil {
 		t.Errorf("Expected no error for Backlog, got: %v", err)
 	}
@@ -1428,17 +1428,17 @@ func TestValidateCreateOptions_BacklogNoRequirements(t *testing.T) {
 
 func TestValidateCreateOptions_CaseInsensitive(t *testing.T) {
 	// Test various case combinations
-	err := validateCreateOptions("READY", "body", "", nil)
+	err := validateCreateOptions(&config.Config{}, "READY", "body", "")
 	if err == nil {
 		t.Error("Expected error for READY without release")
 	}
 
-	err = validateCreateOptions("ready", "body", "v1.0", nil)
+	err = validateCreateOptions(&config.Config{}, "ready", "body", "v1.0")
 	if err != nil {
 		t.Errorf("Expected no error for ready with release, got: %v", err)
 	}
 
-	err = validateCreateOptions("in_progress", "body", "", nil)
+	err = validateCreateOptions(&config.Config{}, "in_progress", "body", "")
 	if err == nil {
 		t.Error("Expected error for in_progress without release")
 	}
@@ -3116,4 +3116,120 @@ func TestRunCreate_IDPFDryRunListsGateWaiversAfterBanner(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ============================================================================
+// #1107: create applies the done and in_review rules when they are renamed
+// ============================================================================
+
+// idpfRemappedStatusCfg maps done and in_review to board option names the rules
+// do not know by themselves.
+func idpfRemappedStatusCfg() *config.Config {
+	cfg := idpfDefaultStatusCfg("")
+	cfg.Fields["status"].Values["done"] = "Shipped"
+	cfg.Fields["status"].Values["in_review"] = "Under test"
+	cfg.CheckboxGateMarkers = []string{"→ QA: #N"}
+	return cfg
+}
+
+// remappedCreatePaths builds the same create for the flag and --from-file paths.
+var remappedCreatePaths = map[string]func(status, body, branch string) *createOptions{
+	"flag path": func(status, body, branch string) *createOptions {
+		return &createOptions{title: "T", status: status, body: body, release: branch}
+	},
+	"from-file path": func(status, body, branch string) *createOptions {
+		return &createOptions{
+			fromFile:   "unused.yaml",
+			parsedFile: &issueFromFile{Title: "T", Status: status, Body: body},
+			release:    branch,
+		}
+	},
+}
+
+// assertRemappedCreateRefused runs one create on both paths and expects a
+// refusal containing wantErr, with no issue created.
+func assertRemappedCreateRefused(t *testing.T, status, body, branch, wantErr string) {
+	t.Helper()
+	for pathName, newOpts := range remappedCreatePaths {
+		t.Run(pathName, func(t *testing.T) {
+			mock := newMockCreateClient()
+
+			err := runCreateWithDeps(newCreateCommand(), newOpts(status, body, branch), idpfRemappedStatusCfg(), mock, "o", "r")
+
+			if err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Errorf("expected error containing %q, got: %v", wantErr, err)
+			}
+			if mock.createCalls != 0 {
+				t.Errorf("expected no issue to be created, got %d create call(s)", mock.createCalls)
+			}
+		})
+	}
+}
+
+// assertRemappedCreateReportsGates runs one create on both paths and expects the
+// gate marker line to be accepted and reported.
+func assertRemappedCreateReportsGates(t *testing.T, status string) {
+	t.Helper()
+	const body = "- [x] built\n- [ ] manual check → QA: #12"
+	for pathName, newOpts := range remappedCreatePaths {
+		t.Run(pathName, func(t *testing.T) {
+			mock := newMockCreateClient()
+			cmd := newCreateCommand()
+			out := new(bytes.Buffer)
+			cmd.SetOut(out)
+
+			err := runCreateWithDeps(cmd, newOpts(status, body, "release/v1.0.0"), idpfRemappedStatusCfg(), mock, "o", "r")
+
+			if err != nil {
+				t.Fatalf("expected the gate marker line to be waived, got: %v", err)
+			}
+			if mock.createCalls != 1 {
+				t.Errorf("expected one create call, got %d", mock.createCalls)
+			}
+			want := "1 unchecked AC line(s) accepted as gates:\n    manual check → QA: #12\n"
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("expected %q in output, got: %q", want, out.String())
+			}
+		})
+	}
+}
+
+func TestRunCreate_IDPFRemappedDoneRefusesEmptyBody(t *testing.T) {
+	assertRemappedCreateRefused(t, "done", "  \n", "release/v1.0.0",
+		"cannot create issue with status 'Shipped' without body content")
+}
+
+func TestRunCreate_IDPFRemappedDoneRefusesUncheckedBox(t *testing.T) {
+	assertRemappedCreateRefused(t, "done", "- [ ] two\n- [ ] ok → QA: #12", "release/v1.0.0",
+		"cannot create issue as 'Shipped' with 1 unchecked checkbox(es)")
+}
+
+// The suggested command names the workflow status, which the config resolves; a
+// board option name can hold spaces.
+func TestRunCreate_IDPFRemappedDoneRefusesMissingBranch(t *testing.T) {
+	assertRemappedCreateRefused(t, "done", "b", "",
+		"cannot create issue with status 'Shipped' without --branch flag\nUse: gh pmu create --status done --branch")
+}
+
+func TestRunCreate_IDPFRemappedDoneReportsGateMarkerLines(t *testing.T) {
+	assertRemappedCreateReportsGates(t, "done")
+}
+
+func TestRunCreate_IDPFRemappedInReviewRefusesEmptyBody(t *testing.T) {
+	assertRemappedCreateRefused(t, "in_review", "  \n", "release/v1.0.0",
+		"cannot create issue with status 'Under test' without body content")
+}
+
+func TestRunCreate_IDPFRemappedInReviewRefusesUncheckedBox(t *testing.T) {
+	assertRemappedCreateRefused(t, "in_review", "- [ ] two\n- [ ] ok → QA: #12", "release/v1.0.0",
+		"cannot create issue as 'Under test' with 1 unchecked checkbox(es)")
+}
+
+func TestRunCreate_IDPFRemappedInReviewRefusesMissingBranch(t *testing.T) {
+	assertRemappedCreateRefused(t, "in_review", "b", "",
+		"cannot create issue with status 'Under test' without --branch flag\nUse: gh pmu create --status in_review --branch")
+}
+
+func TestRunCreate_IDPFRemappedInReviewReportsGateMarkerLines(t *testing.T) {
+	assertRemappedCreateReportsGates(t, "in_review")
 }

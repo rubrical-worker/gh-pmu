@@ -547,19 +547,21 @@ func checkIDPFCreate(cfg *config.Config, status, body, release string) (gateWaiv
 		return nil, nil
 	}
 	resolved := cfg.ResolveFieldValue("status", status)
-	if err := validateCreateOptions(resolved, body, release, cfg.CheckboxGateMarkers); err != nil {
+	if err := validateCreateOptions(cfg, resolved, body, release); err != nil {
 		return nil, err
 	}
-	if _, waived := partitionUncheckedItems(body, cfg.CheckboxGateMarkers); checksCheckboxes(resolved) && len(waived) > 0 {
+	if _, waived := partitionUncheckedItems(body, cfg.CheckboxGateMarkers); checksCheckboxes(workflowStatus(cfg, resolved)) && len(waived) > 0 {
 		gateWaivers = []string{fmt.Sprintf("%d unchecked AC line(s) accepted as gates:\n    %s",
 			len(waived), strings.Join(trimItemPrefixes(waived), "\n    "))}
 	}
 	return gateWaivers, nil
 }
 
-// validateCreateOptions validates IDPF rules for issue creation
-func validateCreateOptions(status, body, release string, gateMarkers []string) error {
-	statusLower := strings.ToLower(status)
+// validateCreateOptions validates IDPF rules for issue creation. status is the
+// board option name, which the messages show; the rules apply to the workflow
+// status it stands for, as for move (#1107).
+func validateCreateOptions(cfg *config.Config, status, body, release string) error {
+	statusLower := strings.ToLower(workflowStatus(cfg, status))
 
 	// Rule 1: Body required for in_review/done
 	if statusLower == "in_review" || statusLower == "in review" || statusLower == "done" {
@@ -570,8 +572,8 @@ func validateCreateOptions(status, body, release string, gateMarkers []string) e
 
 	// Rule 2: All checkboxes must be checked for in_review/done. A line ending
 	// in a configured gate marker is unchecked by design, as for move.
-	if checksCheckboxes(status) {
-		blocking, _ := partitionUncheckedItems(body, gateMarkers)
+	if checksCheckboxes(statusLower) {
+		blocking, _ := partitionUncheckedItems(body, cfg.CheckboxGateMarkers)
 		if len(blocking) > 0 {
 			return fmt.Errorf("cannot create issue as '%s' with %d unchecked checkbox(es)", status, len(blocking))
 		}
@@ -583,7 +585,7 @@ func validateCreateOptions(status, body, release string, gateMarkers []string) e
 		statusLower == "in_review" || statusLower == "in review" ||
 		statusLower == "done"
 	if requiresRelease && release == "" {
-		return fmt.Errorf("cannot create issue with status '%s' without --branch flag\nUse: gh pmu create --status %s --branch \"release/vX.Y.Z\"", status, strings.ToLower(status))
+		return fmt.Errorf("cannot create issue with status '%s' without --branch flag\nUse: gh pmu create --status %s --branch \"release/vX.Y.Z\"", status, statusLower)
 	}
 
 	return nil
