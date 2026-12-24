@@ -19,6 +19,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/cli/go-gh/v2/pkg/asciisanitizer"
 )
 
 // githubAPIURL is the REST API of the host the fixtures live on.
@@ -152,9 +154,52 @@ func assertPlainText(t testing.TB, result *CommandResult, marker string, keptDEL
 	}
 }
 
+// caretText is the form go-gh's response sanitizer gives s: each C0 control
+// character but tab, newline, vertical tab and carriage return, and each C1
+// one, becomes ^ and the character 0x40 above its place in its block. DEL is in
+// neither block and stays as it is.
+func caretText(s string) string {
+	var out strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '\t' || r == '\n' || r == '\v' || r == '\r':
+			out.WriteRune(r)
+		case r < 0x20:
+			out.WriteString("^" + string(r+'@'))
+		case r >= 0x80 && r <= 0x9f:
+			out.WriteString("^" + string(r-0x80+'@'))
+		default:
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
+// assertViewJSONTitle fails unless the view --json run succeeded and printed
+// the stored title as go-gh returns it.
+func assertViewJSONTitle(t testing.TB, result *CommandResult, stored string) {
+	t.Helper()
+
+	command := "gh pmu " + strings.Join(result.Args, " ")
+	if result.ExitCode != 0 {
+		t.Errorf("%s: exit code %d\nStderr: %q", command, result.ExitCode, result.Stderr)
+		return
+	}
+	var output struct {
+		Title string `json:"title"`
+	}
+	if err := json.Unmarshal([]byte(result.Stdout), &output); err != nil {
+		t.Errorf("%s: parse output: %v\nStdout: %q", command, err, result.Stdout)
+		return
+	}
+	if want := caretText(stored); output.Title != want {
+		t.Errorf("%s: title is %q, want %q for the stored title %q", command, output.Title, want, stored)
+	}
+}
+
 // TestLiveControlCharacters stores a title holding control characters through
-// the GitHub API, reads back which of them GitHub kept, and checks what view
-// and list print for it.
+// the GitHub API, reads back which of them GitHub kept, and checks what view,
+// list and view --json print for it.
 func TestLiveControlCharacters(t *testing.T) {
 	cfg := setupTestConfig(t)
 
@@ -179,6 +224,9 @@ func TestLiveControlCharacters(t *testing.T) {
 
 	list := waitForProjectSync(t, cfg, 5, []string{"list", "--status", "backlog"}, marker)
 	assertPlainText(t, list, marker, keptDEL)
+
+	viewJSON := runPMU(t, cfg.Dir, "view", itoa(number), "--json", "title")
+	assertViewJSONTitle(t, viewJSON, stored)
 }
 
 func TestControlTitle_HoldsEveryControlWithinWhatListPrints(t *testing.T) {
@@ -303,6 +351,68 @@ func TestAssertPlainText_FailsWithoutTheMarkerOrOnAFailedRun(t *testing.T) {
 		rec := &recordingTB{TB: t}
 
 		assertPlainText(rec, result, "MARK", false)
+
+		if len(rec.errors) != 1 {
+			t.Errorf("%s: want one failure, got %q", name, rec.errors)
+		}
+	}
+}
+
+func TestCaretText_RewritesC0AndC1AndLeavesDELAndWhitespace(t *testing.T) {
+	got := caretText("a\x1bb\x07c\u009bd\x7fe\tf\ng\rh")
+
+	if want := "a^[b^Gc^[d\x7fe\tf\ng\rh"; got != want {
+		t.Errorf("want %q, got %q", want, got)
+	}
+}
+
+// The expected --json title rests on go-gh, so it is compared with the
+// sanitizer go-gh puts on every response body, run here over the stored title
+// as JSON: C0 characters escaped, C1 and DEL as they are.
+func TestCaretText_MatchesGoGhResponseSanitizer(t *testing.T) {
+	stored := controlCharTitle("MARK")
+	body, err := json.Marshal(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sanitized := make([]byte, 2*len(body))
+	n, _, err := (&asciisanitizer.Sanitizer{JSON: true}).Transform(sanitized, body, true)
+	if err != nil {
+		t.Fatalf("sanitize %q: %v", body, err)
+	}
+	var printed string
+	if err := json.Unmarshal(sanitized[:n], &printed); err != nil {
+		t.Fatalf("parse %q: %v", sanitized[:n], err)
+	}
+
+	if got := caretText(stored); got != printed {
+		t.Errorf("go-gh returns %q, caretText gives %q", printed, got)
+	}
+}
+
+func TestAssertViewJSONTitle_PassesOnCaretTextWithDELUnchanged(t *testing.T) {
+	rec := &recordingTB{TB: t}
+
+	assertViewJSONTitle(rec, textResult("{\n  \"title\": \"a^[b\x7f\"\n}\n", ""), "a\x1bb\x7f")
+
+	if len(rec.errors) != 0 {
+		t.Errorf("want no failure, got %q", rec.errors)
+	}
+}
+
+func TestAssertViewJSONTitle_FailsOnAnyOtherTitleOrUnreadableOutput(t *testing.T) {
+	failed := textResult(`{"title":"a^[b\u007f"}`, "")
+	failed.ExitCode = 1
+	for name, result := range map[string]*CommandResult{
+		"control not rewritten": textResult(`{"title":"a\u001bb\u007f"}`, ""),
+		"control stripped":      textResult(`{"title":"ab\u007f"}`, ""),
+		"DEL stripped":          textResult(`{"title":"a^[b"}`, ""),
+		"not JSON":              textResult("HTTP 502", ""),
+		"failed run":            failed,
+	} {
+		rec := &recordingTB{TB: t}
+
+		assertViewJSONTitle(rec, result, "a\x1bb\x7f")
 
 		if len(rec.errors) != 1 {
 			t.Errorf("%s: want one failure, got %q", name, rec.errors)
