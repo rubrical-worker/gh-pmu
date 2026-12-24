@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -4328,4 +4329,30 @@ func TestRunBranchStartWithDeps_DryRunStripsControlCharsFromProjectTitle(t *test
 	}
 
 	assertStrippedOutput(t, buf.String(), "  Project:    Board "+hostileTitleStripped+" (testowner #1)\n")
+}
+
+// Only text output is stripped: --json carries names and titles as received.
+func TestRunBranchCurrentWithDeps_JSONKeepsNameAndTitlesAsReceived(t *testing.T) {
+	mock := hostileBranchMock()
+	mock.subIssues = []api.SubIssue{{Number: 5, Title: "child " + hostileTitle, State: "OPEN"}}
+	cmd, buf := newTestBranchCmd()
+
+	opts := &branchCurrentOptions{jsonSet: true, jsonFlag: "name,issues"}
+	if err := runBranchCurrentWithDeps(cmd, opts, hostileBranchConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got struct {
+		Name   string                   `json:"name"`
+		Issues []branchCurrentIssueJSON `json:"issues"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON: %v: %q", err, buf.String())
+	}
+	if got.Name != hostileTitle {
+		t.Errorf("JSON name changed: %q", got.Name)
+	}
+	if len(got.Issues) != 1 || got.Issues[0].Title != "child "+hostileTitle {
+		t.Errorf("JSON title changed: %+v", got.Issues)
+	}
 }
