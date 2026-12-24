@@ -92,6 +92,7 @@ Text from the GitHub API, git or `.gh-pmu.json` can hold terminal control sequen
 | Plain reports and warnings | `controlStripper` around the writer (`cmd/view.go`) |
 | Errors printed by the root command | `stripErrorText` (`cmd/root.go`) wraps each command's functions; the error still unwraps to its cause |
 | `--json`, `--jq` and `view --body-stdout` | Not stripped: the bytes are data for another program |
+| Values printed with `%q` | Left to Go's quoting, which escapes every control character |
 
 The root command's writers are not wrapped: that would remove the tool's own color codes and the spinner's carriage return, hide the terminal from `isTerminal`, and miss `fmt.Print`, `os.Stdout` and `os.Stderr` sites. Warnings `internal/api` writes itself are not covered.
 
