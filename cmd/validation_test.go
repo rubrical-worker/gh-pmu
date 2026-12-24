@@ -1903,6 +1903,7 @@ func TestCountUncheckedBoxes_LoneMarkerBoundaries(t *testing.T) {
 		{"a blank line ends an empty bullet item", "-\r\n\r\n    - [ ] x\r", 0},
 		{"a blank line keeps the parent of an empty item", "- -\n\n    - [ ] x", 1},
 		{"text left of the content column does not fill it", "1.\ntext\n\n    - [ ] x", 0},
+		{"nor does it leave the item open for later lines", "-\ntext\n  more\n\n    - [ ] x", 0},
 		{"a spaced dash break opens no items", "- - -\n\n    - [ ] x", 0},
 	}
 
@@ -1927,6 +1928,8 @@ func TestCountUncheckedBoxes_LoneMarkerKeepsEarlierCounts(t *testing.T) {
 		{"a marker and spaces after prose", "Prose\n1.  \n   more\n\n    - [ ] x"},
 		{"a box indented as code under a bare marker", "-\n      - [ ] x"},
 		{"a bare sibling under a tight item", "- a\n-\n\n    - [ ] x"},
+		{"a fence after text left of a bare item", "-\nSample output:\n    ```\n\n  - [ ] real"},
+		{"a fence after text left of a bare item with CRLF", "1.\r\nSample output:\r\n    ```\r\n\r\n   - [ ] real\r"},
 	}
 
 	for _, tt := range tests {

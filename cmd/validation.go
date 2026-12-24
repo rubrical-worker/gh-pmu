@@ -390,10 +390,13 @@ func (c *blockContext) addLine(line string) (isCode bool, itemText string) {
 	indent, rest := splitIndent(line)
 	depth, column := c.reach(indent)
 	isCode = indent >= column+4
-	// A line inside the innermost item is its content.
-	if depth == len(c.items) {
-		c.bareItem = false
+	// The first line after a bare marker fills its item, or, left of the item's
+	// content column, ends it: an empty item has no paragraph to continue
+	// lazily (#1100).
+	if c.bareItem && depth < len(c.items) {
+		c.items = c.items[:len(c.items)-1]
 	}
+	c.bareItem = false
 
 	// An underline makes the open paragraph a heading, which ends it. It cannot
 	// be a lazy line, so it has to reach the innermost item.
