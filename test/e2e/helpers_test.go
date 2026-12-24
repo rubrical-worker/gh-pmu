@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"github.com/rubrical-works/gh-pmu/internal/testutil/ratelimit"
+	"github.com/vektah/gqlparser/v2"
+	"github.com/vektah/gqlparser/v2/ast"
 )
 
 // CommandResult holds the result of running a command
@@ -1573,5 +1576,33 @@ func TestPreflight_UnreadableTemplateFailsRequireFixture(t *testing.T) {
 				t.Errorf("failure message missing %q: %s", want, msg)
 			}
 		})
+	}
+}
+
+func TestPreflight_TestMainSetsTheConfiguredQuotaFloor(t *testing.T) {
+	cfg, err := ratelimit.ConfigFromEnv(os.Getenv)
+	if err != nil {
+		t.Fatalf("ConfigFromEnv: %v", err)
+	}
+
+	if minRemainingQuota != cfg.MinRemainingQuota {
+		t.Errorf("quota floor = %d, want %d from %s", minRemainingQuota, cfg.MinRemainingQuota, ratelimit.EnvMinRemainingQuota)
+	}
+}
+
+// The other preflight tests answer templateFieldsQuery with a fake gh, which
+// accepts any query, so the query is checked against the vendored schema here.
+func TestPreflight_TemplateFieldsQueryMatchesTheVendoredSchema(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(getProjectRoot(), "testdata", "graphql", "schema.docs.graphql"))
+	if err != nil {
+		t.Fatalf("read the vendored schema: %v", err)
+	}
+	schema, err := gqlparser.LoadSchema(&ast.Source{Name: "github.docs", Input: string(raw)})
+	if err != nil {
+		t.Fatalf("load the vendored schema: %v", err)
+	}
+
+	if _, errs := gqlparser.LoadQueryWithRules(schema, templateFieldsQuery, nil); len(errs) > 0 {
+		t.Errorf("templateFieldsQuery does not match the schema: %v", errs)
 	}
 }
