@@ -8,6 +8,7 @@ package e2e
 // @covers #1120
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -83,8 +84,12 @@ type issueReadback struct {
 // issueReadbackQuery asks for what close and comment write.
 const issueReadbackQuery = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){state stateReason comments(last:20){nodes{body}} projectItems(first:20){nodes{project{number} fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}`
 
-// readIssue reads issue number of repo (owner/name) from the API.
-func readIssue(repo string, number int) (issueReadback, error) {
+// readIssue reads issue number of repo (owner/name) from the API. It logs the
+// response: the issue is deleted when the test ends, so a -v run is where a
+// real response can be recorded from.
+func readIssue(t *testing.T, repo string, number int) (issueReadback, error) {
+	t.Helper()
+
 	owner, name, _ := strings.Cut(repo, "/")
 	stdout, stderr, err := runGH("api", "graphql",
 		"-f", "query="+issueReadbackQuery,
@@ -95,6 +100,7 @@ func readIssue(repo string, number int) (issueReadback, error) {
 	if err != nil {
 		return issueReadback{}, fmt.Errorf("gh api graphql: %w\nOutput: %s%s", err, stdout, stderr)
 	}
+	t.Logf("gh api graphql: %s", bytes.TrimSpace(stdout))
 	return parseIssueReadback(stdout)
 }
 
@@ -105,7 +111,7 @@ func readIssueUntil(t *testing.T, repo string, number int, done func(issueReadba
 	t.Helper()
 
 	for attempt := 1; ; attempt++ {
-		issue, err := readIssue(repo, number)
+		issue, err := readIssue(t, repo, number)
 		if err != nil {
 			t.Fatalf("Failed to read issue #%d: %v", number, err)
 		}
