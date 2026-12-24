@@ -579,16 +579,36 @@ func validateCreateOptions(cfg *config.Config, status, body, release string) err
 		}
 	}
 
-	// Rule 3: Release required for ready/in_progress/in_review/done
-	requiresRelease := statusLower == "ready" ||
-		statusLower == "in progress" || statusLower == "in_progress" ||
+	// Rule 3: Release required for ready/in_progress/in_review/done. A new
+	// issue starts from backlog, so ready and in_progress are read as move
+	// reads them, through the config mapping (#1109).
+	requiresRelease := startsWorkFromBacklog(cfg, "backlog", status) ||
 		statusLower == "in_review" || statusLower == "in review" ||
 		statusLower == "done"
 	if requiresRelease && release == "" {
-		return fmt.Errorf("cannot create issue with status '%s' without --branch flag\nUse: gh pmu create --status %s --branch \"release/vX.Y.Z\"", status, statusLower)
+		return fmt.Errorf("cannot create issue with status '%s' without --branch flag\nUse: gh pmu create --status %s --branch \"release/vX.Y.Z\"", status, suggestedStatusArg(cfg, status))
 	}
 
 	return nil
+}
+
+// suggestedStatusArg returns the --status value a refusal suggests for a board
+// option name: the workflow status it stands for, which the config resolves back
+// to an option. A name that no mapping covers and that holds a space is quoted
+// as given, because the board write matches case.
+func suggestedStatusArg(cfg *config.Config, status string) string {
+	suggested := strings.ToLower(workflowStatus(cfg, status))
+	if !checksCheckboxes(suggested) {
+		for _, key := range []string{"ready", "in_progress"} {
+			if standsFor(cfg, status, key) {
+				return key
+			}
+		}
+	}
+	if strings.Contains(suggested, " ") {
+		return `"` + status + `"`
+	}
+	return suggested
 }
 
 // stripBranchPrefix removes a single branch tracker prefix ("Branch: " or "Release: ") from a title.
