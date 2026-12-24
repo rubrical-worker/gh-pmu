@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -2634,5 +2635,41 @@ func TestOutputTriageJSON_KeepsTitleAsReceived(t *testing.T) {
 	}
 	if len(got.Issues) != 1 || got.Issues[0].Title != hostileTitle {
 		t.Errorf("JSON title changed: %q", buf.String())
+	}
+}
+
+// #1113: label names are text other users can write.
+func hostileLabelIssue() []api.Issue {
+	return []api.Issue{{Number: 1, Title: "T", State: "OPEN",
+		Labels: []api.Label{{Name: "a" + hostileTitle}, {Name: "b" + hostileTitle}}}}
+}
+
+func TestOutputTriageTable_StripsControlCharsFromLabels(t *testing.T) {
+	cmd := newTriageCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	if err := outputTriageTable(cmd, hostileLabelIssue()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertStrippedOutput(t, buf.String(), "a"+hostileTitleStripped+", b"+hostileTitleStripped+"\n")
+}
+
+func TestOutputTriageJSON_KeepsLabelNamesAsReceived(t *testing.T) {
+	cmd := newTriageCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputTriageJSON(cmd, hostileLabelIssue(), "dry-run", "ad-hoc"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got triageJSONOutput
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON: %v: %q", err, buf.String())
+	}
+	want := []string{"a" + hostileTitle, "b" + hostileTitle}
+	if len(got.Issues) != 1 || !reflect.DeepEqual(got.Issues[0].Labels, want) {
+		t.Errorf("JSON labels changed: %q", buf.String())
 	}
 }
