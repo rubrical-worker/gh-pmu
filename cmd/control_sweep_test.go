@@ -29,6 +29,7 @@ import (
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
+	"github.com/rubrical-works/gh-pmu/internal/integrity"
 	"github.com/spf13/cobra"
 )
 
@@ -42,7 +43,10 @@ type sweepCase struct {
 	fails   bool     // the run returns an error
 	want    []string // markers that must be printed, so that a case cannot pass by printing nothing
 	needsJQ bool     // the run starts the jq program
-	run     sweepRun
+	// checksError also checks the returned error's own text, for an error
+	// whose values the command strips before the root command does.
+	checksError bool
+	run         sweepRun
 }
 
 // skipWithoutJQ skips a case that needs jq on a machine that has none.
@@ -116,6 +120,9 @@ func TestControlCharacterSweep(t *testing.T) {
 			streams, err := captureSweep(t, c.run)
 			if c.fails != (err != nil) {
 				t.Fatalf("want error %v, got: %v", c.fails, err)
+			}
+			if c.checksError {
+				streams["the returned error"] = err.Error()
 			}
 			var all strings.Builder
 			for name, text := range streams {
@@ -622,6 +629,11 @@ func sweepBranchClient() *mockBranchClient {
 	return mock
 }
 
+// sweepTagFailure is a branch client whose git refuses to tag.
+type sweepTagFailure struct{ *mockBranchClient }
+
+func (sweepTagFailure) GitTag(tag, message string) error { return errors.New(hostile("tag")) }
+
 func branchSweepCases() []sweepCase {
 	branch := func(setup func(*mockBranchClient), run func(*cobra.Command, *config.Config, *mockBranchClient) error) sweepRun {
 		return func(t *testing.T, cmd *cobra.Command) error {
@@ -650,8 +662,45 @@ func branchSweepCases() []sweepCase {
 		}
 	}
 	noActive := func(m *mockBranchClient) { m.openIssues = nil }
+	twoActive := func(m *mockBranchClient) {
+		m.openIssues = append(m.openIssues, api.Issue{ID: "TRACKER_4", Number: 10, Title: "Branch: " + hostile("second")})
+	}
 
 	return []sweepCase{
+		{
+			command: "branch start", variant: "already active", fails: true, checksError: true,
+			want: []string{"version-"},
+			run:  branch(nil, start(branchStartOptions{branchName: "next"})),
+		},
+		{
+			command: "branch current", variant: "several active", fails: true, checksError: true,
+			want: []string{"version-", "second-"},
+			run: branch(twoActive, func(cmd *cobra.Command, cfg *config.Config, mock *mockBranchClient) error {
+				return runBranchCurrentWithDeps(cmd, &branchCurrentOptions{}, cfg, mock)
+			}),
+		},
+		{
+			command: "branch close", variant: "no such branch", fails: true, checksError: true,
+			want: []string{"missing-"},
+			run: branch(nil, func(cmd *cobra.Command, cfg *config.Config, mock *mockBranchClient) error {
+				return runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: hostile("missing"), yes: true}, cfg, mock)
+			}),
+		},
+		{
+			command: "branch close", variant: "failed tag", fails: true, checksError: true,
+			want: []string{"tag-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				return runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: hostile("version"), yes: true, tag: true},
+					sweepBranchConfig(), sweepTagFailure{sweepBranchClient()})
+			},
+		},
+		{
+			command: "branch close", variant: "failed label only", fails: true, checksError: true,
+			want: []string{"closed branch version-"},
+			run: branch(func(m *mockBranchClient) {
+				m.removeLabelErr = errors.New("refused")
+			}, closeBranch(branchCloseOptions{yes: true})),
+		},
 		{
 			command: "branch start", variant: "dry run",
 			want: []string{"project-", "owner-", "inprogress-"},
@@ -847,10 +896,15 @@ func createSweepCases() []sweepCase {
 		},
 		{
 			command: "create", variant: "dry run from a file",
-			want: []string{"owner-", "label-", "status-", "priority-"},
+			want: []string{"owner-", "label-", "status-", "priority-", "assignee-", "milestone-"},
 			run: func(t *testing.T, cmd *cobra.Command) error {
 				path := filepath.Join(t.TempDir(), "issue.json")
-				if err := os.WriteFile(path, []byte(`{"title":"From file"}`), 0o600); err != nil {
+				data, err := json.Marshal(map[string]any{"title": "From file",
+					"assignees": []string{hostile("assignee")}, "milestone": hostile("milestone")})
+				if err != nil {
+					t.Fatalf("failed to marshal the issue file: %v", err)
+				}
+				if err := os.WriteFile(path, data, 0o600); err != nil {
 					t.Fatalf("failed to write the issue file: %v", err)
 				}
 				return create(createOptions{fromFile: path, dryRun: true}, nil)(t, cmd)
@@ -907,6 +961,16 @@ func fieldSweepCases() []sweepCase {
 			want: []string{"field-", "option-"},
 			run: func(t *testing.T, cmd *cobra.Command) error {
 				return runFieldListWithDeps(cmd, baseConfig(), sweepFieldClient())
+			},
+		},
+		{
+			command: "field list", variant: "organization issue field",
+			want: []string{"orgfield-", "orgtype-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				client := sweepFieldClient()
+				client.fields = []api.ProjectField{{ID: "F3", Name: hostile("orgfield"),
+					IssueField: &api.IssueFieldInfo{ID: "IF_1", DataType: hostile("orgtype")}}}
+				return runFieldListWithDeps(cmd, baseConfig(), client)
 			},
 		},
 	}
@@ -1254,6 +1318,7 @@ type sweepSubClient struct {
 	projectErr error
 	itemErr    error
 	batchErr   string // the error of every link in a batch
+	sameRepo   bool   // the sub-issues are in the repository of their parent
 }
 
 func (c sweepSubClient) issue(owner, repo string, number int) *api.Issue {
@@ -1286,7 +1351,13 @@ func (c sweepSubClient) GetSubIssues(owner, repo string, number int) ([]api.SubI
 		return api.SubIssue{ID: fmt.Sprintf("I%d", n), Number: n, Title: hostile("sub"), State: state, URL: hostile("url"),
 			Repository: api.Repository{Owner: hostile("subowner"), Name: hostile("subrepo")}}
 	}
-	return []api.SubIssue{sub(11, "OPEN"), sub(12, "CLOSED")}, nil
+	subs := []api.SubIssue{sub(11, "OPEN"), sub(12, "CLOSED")}
+	if c.sameRepo {
+		for i := range subs {
+			subs[i].Repository = api.Repository{Owner: owner, Name: repo}
+		}
+	}
+	return subs, nil
 }
 
 func (c sweepSubClient) AddSubIssue(parentID, childID string) error { return c.addErr }
@@ -1415,6 +1486,32 @@ func subSweepCases() []sweepCase {
 			run:  sweepSubList(subListOptions{relation: "children"}, "10"),
 		},
 		{
+			command: "sub create", variant: "created in another repository",
+			want: []string{"owner-", "repo-"},
+			run:  sweepSubCreate(subCreateOptions{title: "Test", repo: "other/repo"}, sweepSubClient{}),
+		},
+		{
+			command: "sub list", variant: "one repository",
+			want: []string{"sub-", "parent-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				return runSubListWithDeps(cmd, []string{"10"}, &subListOptions{relation: "children", state: "all"}, sweepSubConfig(),
+					func() (subListClient, error) { return sweepSubClient{sameRepo: true}, nil })
+			},
+		},
+		{
+			// No command calls this table now, so it is run directly.
+			command: "sub list", variant: "table without relations",
+			want: []string{"sub-", "parent-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				client := sweepSubClient{}
+				subs, err := client.GetSubIssues("owner", "repo", 10)
+				if err != nil {
+					return err
+				}
+				return outputSubListTable(cmd.OutOrStdout(), subs, client.issue("owner", "repo", 10))
+			},
+		},
+		{
 			command: "sub remove", variant: "removed",
 			want: []string{"parent-"},
 			run:  sweepSubRemove(sweepSubClient{}, "10", "15"),
@@ -1489,6 +1586,11 @@ func sweepHistory(opts historyOptions, path string, err error) sweepRun {
 	}
 }
 
+// sweepNoComments is a comment client that finds none.
+func sweepNoComments() (commitCommentFetcher, error) {
+	return &fakeCommentClient{respond: func(string) ([]commitCommentAPI, error) { return nil, nil }}, nil
+}
+
 func historySweepCases() []sweepCase {
 	return []sweepCase{
 		{
@@ -1507,6 +1609,50 @@ func historySweepCases() []sweepCase {
 			run:  sweepHistory(historyOptions{}, "src/file.txt", errors.New(hostile("comments"))),
 		},
 		{
+			// An excluding pathspec is a path that names every other file.
+			command: "history", variant: "one excluded path",
+			want: []string{"path-", "subject-"},
+			run:  sweepHistory(historyOptions{}, ":!"+hostile("path"), nil),
+		},
+		{
+			command: "history", variant: "a directory and an excluded path",
+			want: []string{"path-", "subject-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				sweepHistoryRepo(t, hostile)
+				return runHistoryWithDeps(cmd, []string{"src", ":!" + hostile("path")}, &historyOptions{limit: 10}, sweepRepoConfig(), sweepNoComments)
+			},
+		},
+		{
+			// With core.quotepath off, git prints a C1 control as it is.
+			command: "history", variant: "a file name holding a control character",
+			want: []string{"c1name-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				sweepHistoryRepo(t, hostile)
+				if err := os.WriteFile(filepath.Join("src", "c1name-\u009b2J.txt"), []byte("two\n"), 0o600); err != nil {
+					t.Fatalf("failed to write the source file: %v", err)
+				}
+				for _, args := range [][]string{
+					{"config", "core.quotepath", "false"},
+					{"add", "."},
+					{"commit", "-q", "-m", "add: a file"},
+				} {
+					if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+						t.Fatalf("git %s failed: %v: %s", args[0], err, out)
+					}
+				}
+				return runHistoryWithDeps(cmd, []string{"src"}, &historyOptions{limit: 10, files: true}, sweepRepoConfig(), sweepNoComments)
+			},
+		},
+		{
+			command: "history", variant: "failed comment client", fails: true,
+			want: []string{"client-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				sweepHistoryRepo(t, hostile)
+				return runHistoryWithDeps(cmd, []string{"src/file.txt"}, &historyOptions{limit: 10}, sweepRepoConfig(),
+					func() (commitCommentFetcher, error) { return nil, errors.New(hostile("client")) })
+			},
+		},
+		{
 			command: "history", variant: "markdown report",
 			want: []string{"History written to"},
 			run:  sweepHistory(historyOptions{output: true}, "src", nil),
@@ -1522,8 +1668,16 @@ func historySweepCases() []sweepCase {
 // and after the project is set up.
 type sweepInitClient struct {
 	*fakeInitClient
-	repoErr error
-	linkErr error
+	repoErr  error
+	linkErr  error
+	noLabels bool // the repository has none of the labels
+}
+
+func (c sweepInitClient) LabelExists(owner, repo, name string) (bool, error) {
+	if c.noLabels {
+		return false, nil
+	}
+	return c.fakeInitClient.LabelExists(owner, repo, name)
 }
 
 func (c sweepInitClient) GetOwnerID(owner string) (string, error) { return "O_1", nil }
@@ -1608,6 +1762,33 @@ func sweepInit(opts initOptions, setup func(*testing.T, *sweepInitClient)) sweep
 	}
 }
 
+// sweepInitFieldsComplete are sweepInitFields with every required Status value
+// present and a Priority field lacking P3, which init then adds.
+func sweepInitFieldsComplete(t *testing.T) []api.ProjectField {
+	t.Helper()
+	defs, err := defaults.Load()
+	if err != nil {
+		t.Fatalf("failed to load defaults: %v", err)
+	}
+	fields := sweepInitFields(t)
+	for i := range fields {
+		if fields[i].Name != "Status" {
+			continue
+		}
+		for _, required := range defs.Fields.Required {
+			if required.Name == "Status" {
+				fields[i].Options = append(fields[i].Options,
+					api.FieldOption{ID: "O_first", Name: required.OptionDefs[0].Name, Color: "GRAY"})
+			}
+		}
+	}
+	priority := api.ProjectField{ID: "F_priority", Name: "Priority", DataType: "SINGLE_SELECT"}
+	for _, name := range []string{"P0", "P1", "P2"} {
+		priority.Options = append(priority.Options, api.FieldOption{ID: "O_" + name, Name: name, Color: "GRAY"})
+	}
+	return append(fields, priority)
+}
+
 func initSweepCases() []sweepCase {
 	failingWrites := func(t *testing.T, c *sweepInitClient) {
 		c.getFieldsResult = sweepInitFields(t)
@@ -1638,6 +1819,33 @@ func initSweepCases() []sweepCase {
 				c.getFieldsResult = sweepInitFields(t)
 				c.labelExistsErr = errors.New(hostile("labels"))
 				c.repoErr = errors.New(hostile("repository"))
+			}),
+		},
+		{
+			command: "init", variant: "existing project, aliases without options",
+			want: []string{"gone-", "exists-"},
+			run: sweepInit(initOptions{project: 7}, func(t *testing.T, c *sweepInitClient) {
+				c.getFieldsResult = sweepInitFields(t)
+				c.fieldExistsErr = errors.New(hostile("exists"))
+			}),
+		},
+		{
+			command: "init", variant: "new project, failed link and labels", fails: true,
+			want: []string{"link-", "createlabel-", "refetch-"},
+			run: sweepInit(initOptions{sourceProject: 5}, func(t *testing.T, c *sweepInitClient) {
+				c.getFieldsResult = sweepInitFields(t)
+				c.noLabels = true
+				c.createLabelErr = errors.New(hostile("createlabel"))
+				c.refetchFieldsErr = errors.New(hostile("refetch"))
+				c.linkErr = errors.New(hostile("link"))
+			}),
+		},
+		{
+			command: "init", variant: "new project, failed priority update",
+			want: []string{"Priority", "update-"},
+			run: sweepInit(initOptions{sourceProject: 5}, func(t *testing.T, c *sweepInitClient) {
+				c.getFieldsResult = sweepInitFieldsComplete(t)
+				c.updateOptionsErr = errors.New(hostile("update"))
 			}),
 		},
 		{
@@ -1718,8 +1926,84 @@ func sweepVerify(opts configVerifyOptions, value func(marker string) string, res
 	}
 }
 
+// sweepVerifyKeys makes origin/main hold the committed config with a hostile
+// key, and the local file add another to it.
+func sweepVerifyKeys(t *testing.T, cmd *cobra.Command) error {
+	dir := sweepVerifyDir(t, hostileInFile)
+	path := filepath.Join(dir, config.ConfigFileName)
+	addKey := func(key string) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("failed to read the config: %v", err)
+		}
+		var settings map[string]any
+		if err := json.Unmarshal(data, &settings); err != nil {
+			t.Fatalf("failed to unmarshal the config: %v", err)
+		}
+		settings[key] = true
+		if data, err = json.Marshal(settings); err != nil {
+			t.Fatalf("failed to marshal the config: %v", err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatalf("failed to write the config: %v", err)
+		}
+	}
+	addKey(hostileInFile("samekey"))
+	for _, args := range [][]string{
+		{"add", "."},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "keys"},
+		{"update-ref", "refs/remotes/origin/main", "HEAD"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", args, err, out)
+		}
+	}
+	addKey(hostileInFile("addedkey"))
+	return runConfigVerifyWithDeps(cmd, &configVerifyOptions{remote: true}, nil, nil)
+}
+
 func configSweepCases() []sweepCase {
 	return []sweepCase{
+		{
+			command: "config verify", variant: "drift in keys, local and remote",
+			want: []string{"addedkey-", "samekey-", "Remote: local config differs"},
+			run:  sweepVerifyKeys,
+		},
+		{
+			command: "config verify", variant: "stored checksum",
+			want: []string{"checksum-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				dir := sweepVerifyDir(t, hostileInFile)
+				path := filepath.Join(dir, integrity.ChecksumFileName)
+				if err := os.WriteFile(path, []byte(hostile("checksum")), 0o600); err != nil {
+					t.Fatalf("failed to write the checksum: %v", err)
+				}
+				return runConfigVerifyWithDeps(cmd, &configVerifyOptions{}, nil, nil)
+			},
+		},
+		{
+			command: "config verify", variant: "no view client",
+			want: []string{"resolver-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				sweepVerifyDir(t, hostileInFile)
+				return runConfigVerifyWithDeps(cmd, &configVerifyOptions{resolveView: true},
+					func() (backlogViewResolver, error) { return nil, errors.New(hostile("resolver")) }, nil)
+			},
+		},
+		{
+			command: "config verify", variant: "fix without a priority field",
+			want: []string{"Nothing to fix", "priorityfield-"},
+			run: sweepVerify(configVerifyOptions{fix: true}, hostileInFile, nil, func(c *fakeConfigFixClient) {
+				c.fields = nil
+			}),
+		},
+		{
+			command: "config verify", variant: "fix of an organization issue field",
+			want: []string{"skipped", "priorityfield-"},
+			run: sweepVerify(configVerifyOptions{fix: true}, hostileInFile, nil, func(c *fakeConfigFixClient) {
+				c.fields[0].IssueField = &api.IssueFieldInfo{ID: "IF_1", DataType: "SINGLE_SELECT"}
+			}),
+		},
 		{
 			command: "config verify", variant: "drift",
 			want: []string{"owner-", "repo-", "priorityfield-"},
@@ -1816,6 +2100,15 @@ func triageSweepCases() []sweepCase {
 			}),
 		},
 		{
+			// A query of state alone falls back to listing the repository.
+			command: "triage", variant: "failed search and listing", fails: true,
+			want: []string{"listing-"},
+			run: sweepTriage(triageOptions{query: "state:open", apply: "status:x"}, nil, hostile, func(m *mockTriageClient) {
+				m.searchIssuesError = errors.New("refused")
+				m.issuesError = errors.New(hostile("listing"))
+			}),
+		},
+		{
 			command: "triage", variant: "failed search", fails: true,
 			want: []string{"search-"},
 			run: sweepTriage(triageOptions{}, mine, hostile, func(m *mockTriageClient) {
@@ -1874,8 +2167,8 @@ func viewSweepCases() []sweepCase {
 			}),
 		},
 		{
-			command: "view", variant: "several issues, one failing", fails: true, want: []string{"title-", "load-"},
-			run: view(viewOptions{}, []string{"42", "43", "not-a-number"}, func() sweepViewClient {
+			command: "view", variant: "several issues, one failing", fails: true, want: []string{"title-", "load-", "badref-"},
+			run: view(viewOptions{}, []string{"42", "43", hostile("badref")}, func() sweepViewClient {
 				mock := hostileViewClient()
 				mock.issues = map[int]*api.Issue{42: mock.issue}
 				mock.issueErrors = map[int]error{43: errors.New(hostile("load"))}
@@ -1918,6 +2211,10 @@ func moveSweepCases() []sweepCase {
 			}
 			return runMoveWithDeps(cmd, args, &opts, sweepMoveConfig(), mock)
 		}
+	}
+	// Only work started from the backlog needs an active branch.
+	backlog := func(m *mockMoveClient) {
+		m.projectItems[0].FieldValues = []api.FieldValue{{Field: "Status", Value: "Backlog"}}
 	}
 	return []sweepCase{
 		{
@@ -1968,6 +2265,21 @@ func moveSweepCases() []sweepCase {
 			run: move(moveOptions{branch: "current"}, []string{"42"}, func(m *mockMoveClient) {
 				m.addLabelErr = errors.New(hostile("label"))
 			}),
+		},
+		{
+			command: "move", variant: "unparsed argument", fails: true,
+			want: []string{"badref-"},
+			run:  move(moveOptions{priority: "high"}, []string{"42", hostile("badref")}, nil),
+		},
+		{
+			command: "move", variant: "unknown branch", fails: true, checksError: true,
+			want: []string{"nobranch-", "Available branches: branch-"},
+			run:  move(moveOptions{branch: hostile("nobranch"), status: "in_progress"}, []string{"42"}, backlog),
+		},
+		{
+			command: "move", variant: "dry run with an unknown branch",
+			want: []string{"Validation would FAIL", "nobranch-"},
+			run:  move(moveOptions{branch: hostile("nobranch"), status: "in_progress", dryRun: true}, []string{"42"}, backlog),
 		},
 		{
 			command: "move", variant: "failed label removal", fails: true,
