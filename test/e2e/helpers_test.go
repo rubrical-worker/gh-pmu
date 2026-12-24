@@ -104,9 +104,9 @@ func runGH(args ...string) (stdout, stderr []byte, err error) {
 }
 
 // runGHBounded runs gh as runGH does, with each attempt given at most limit to
-// answer, when limit is positive: a gh still running then is killed, and the error says it
-// gave no answer. The limit is per attempt, so pacing and backoff waits do not
-// count against it.
+// answer, when limit is positive: a gh still running then is killed, and the
+// error says it gave no answer. The limit is per attempt, so pacing and backoff
+// waits do not count against it.
 func runGHBounded(limit time.Duration, args ...string) (stdout, stderr []byte, err error) {
 	o := limiter.Do(ratelimit.IsMutating(args), true, func() (string, error) {
 		ctx, cancel := context.Background(), context.CancelFunc(func() {})
