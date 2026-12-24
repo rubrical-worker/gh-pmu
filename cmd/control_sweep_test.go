@@ -5,6 +5,10 @@ package cmd
 // command reads from the API, git or .gh-pmu.json, and with color off. The
 // tool then adds no control sequences of its own, so any control character but
 // newline and tab in captured output came from a value.
+//
+// A command added to the root command needs a case here, or an entry in
+// sweepExemptions: TestControlCharacterSweep_ListsEveryCommand fails without
+// one.
 
 import (
 	"bytes"
@@ -41,6 +45,11 @@ type sweepCase struct {
 	leaksIn string
 	run     sweepRun
 }
+
+// sweepExemptions names the commands the sweep does not run, each with the
+// reason: a command is exempt only when it prints no API, git or .gh-pmu.json
+// value.
+var sweepExemptions = map[string]string{}
 
 // hostile marks a value so that a case can see it was printed.
 func hostile(marker string) string { return marker + "-" + hostileText }
@@ -125,6 +134,50 @@ func TestControlCharacterSweep(t *testing.T) {
 	}
 }
 
+func TestControlCharacterSweep_ListsEveryCommand(t *testing.T) {
+	swept := make(map[string]bool)
+	for _, c := range sweepCases() {
+		swept[c.command] = true
+	}
+	var missing []string
+	known := make(map[string]bool)
+	var walk func(c *cobra.Command)
+	walk = func(c *cobra.Command) {
+		for _, sub := range c.Commands() {
+			walk(sub)
+			// A command that only groups others prints nothing but its help.
+			if !sub.Runnable() {
+				continue
+			}
+			path := strings.TrimPrefix(sub.CommandPath(), c.Root().CommandPath()+" ")
+			known[path] = true
+			if !swept[path] && sweepExemptions[path] == "" {
+				missing = append(missing, path)
+			}
+		}
+	}
+	walk(NewRootCommand())
+
+	if len(missing) > 0 {
+		t.Errorf("no sweep case and no exemption for: %s", strings.Join(missing, ", "))
+	}
+	for path := range swept {
+		if !known[path] {
+			t.Errorf("the sweep has a case for %q, which is not a command", path)
+		}
+	}
+	for path, reason := range sweepExemptions {
+		switch {
+		case !known[path]:
+			t.Errorf("the sweep exempts %q, which is not a command", path)
+		case swept[path]:
+			t.Errorf("%q has both a case and an exemption", path)
+		case reason == "":
+			t.Errorf("the exemption of %q states no reason", path)
+		}
+	}
+}
+
 // controlRunes returns the control characters in s other than newline and tab,
 // and U+FFFD for a byte that is not valid UTF-8, which a terminal may read as a
 // C1 control.
@@ -159,6 +212,9 @@ func sweepCases() []sweepCase {
 		splitSweepCases(),
 		statusSweepCases(),
 		subSweepCases(),
+		historySweepCases(),
+		initSweepCases(),
+		configSweepCases(),
 		triageSweepCases(),
 		viewSweepCases(),
 	} {
@@ -197,6 +253,163 @@ func sweepOn(command, cmd *cobra.Command) *cobra.Command {
 	command.SetOut(cmd.OutOrStdout())
 	command.SetErr(cmd.ErrOrStderr())
 	return command
+}
+
+// ----------------------------------------------------------------------------
+// Output that keeps its bytes: --json, --jq and view --body-stdout
+// ----------------------------------------------------------------------------
+
+// jsonCase is one run of one command that writes JSON.
+type jsonCase struct {
+	command string
+	variant string
+	keeps   []string // values the decoded output must hold unchanged
+	run     sweepRun
+}
+
+// jsonStrings decodes every JSON value in output and returns the strings they
+// hold.
+func jsonStrings(t *testing.T, output string) []string {
+	t.Helper()
+	var found []string
+	var walk func(v any)
+	walk = func(v any) {
+		switch value := v.(type) {
+		case string:
+			found = append(found, value)
+		case []any:
+			for _, item := range value {
+				walk(item)
+			}
+		case map[string]any:
+			for _, item := range value {
+				walk(item)
+			}
+		}
+	}
+	decoder := json.NewDecoder(strings.NewReader(output))
+	for decoder.More() {
+		var v any
+		if err := decoder.Decode(&v); err != nil {
+			t.Fatalf("output is not JSON: %v: %q", err, output)
+		}
+		walk(v)
+	}
+	return found
+}
+
+func jsonCases() []jsonCase {
+	in := hostileInFile
+	view := func(opts viewOptions, args ...string) sweepRun {
+		return func(t *testing.T, cmd *cobra.Command) error {
+			mock := hostileViewClient()
+			mock.issue.Title = in("title")
+			mock.issues = map[int]*api.Issue{42: mock.issue, 43: {Number: 43, Title: in("second")}}
+			run := opts
+			return runViewWithConfig(cmd, args, &run, baseConfig(), func() (viewProjectClient, error) {
+				return sweepViewClient{mockViewClient: mock}, nil
+			})
+		}
+	}
+	board := func(t *testing.T, cmd *cobra.Command) error {
+		mock := newMockBoardClient()
+		mock.boardItems = []api.BoardItem{{Number: 1, Title: in("title"), Status: in("backlog")}}
+		cfg := sweepRepoConfig()
+		cfg.Repositories = nil
+		cfg.Fields["status"].Values["backlog"] = in("backlog")
+		return runBoardWithDeps(cmd, &boardOptions{limit: 10, json: true}, cfg, mock)
+	}
+	branchCurrent := func(t *testing.T, cmd *cobra.Command) error {
+		mock := sweepBranchClient()
+		mock.openIssues[0].Title = "Branch: " + in("version")
+		mock.subIssues[0].Title = in("child")
+		return runBranchCurrentWithDeps(cmd, &branchCurrentOptions{jsonSet: true, jsonFlag: "name,issues"}, sweepBranchConfig(), mock)
+	}
+
+	return []jsonCase{
+		{command: "board", variant: "json", keeps: []string{in("title")}, run: board},
+		{command: "branch current", variant: "json", keeps: []string{in("version"), in("child")}, run: branchCurrent},
+		{command: "config verify", variant: "json", keeps: []string{in("priorityfield")},
+			run: sweepVerify(configVerifyOptions{json: true}, hostileInFile, nil, nil)},
+		{command: "filter", variant: "json", keeps: []string{in("title"), in("state"), in("label"), in("assignee")},
+			run: sweepFilter(filterOptions{json: true}, in)},
+		{command: "history", variant: "json", keeps: []string{in("comment"), in("commenter")},
+			run: sweepHistory(historyOptions{json: true}, "src/file.txt", nil)},
+		{command: "intake", variant: "json", keeps: []string{in("title"), in("state")},
+			run: sweepIntake(intakeOptions{list: true, json: true}, "", in, nil)},
+		{command: "list", variant: "json", keeps: []string{in("title"), in("assignee"), in("status")},
+			run: sweepList(listOptions{jsonFields: "title,assignees,fieldValues"}, in, nil)},
+		{command: "list", variant: "jq", keeps: []string{in("title")},
+			run: sweepList(listOptions{jsonFields: "title", jq: ".items[].title"}, in, nil)},
+		{command: "split", variant: "json", keeps: []string{in("parent"), in("child")},
+			run: sweepSplit(splitOptions{from: "body", json: true}, in, nil)},
+		{command: "sub list", variant: "json", keeps: []string{hostileInFile("sub")},
+			run: sweepSubList(subListOptions{relation: "all", json: true}, "15")},
+		{command: "triage", variant: "json", keeps: []string{in("title")},
+			run: sweepTriage(triageOptions{query: "repo:other/other", json: true, dryRun: true}, nil, in, func(m *mockTriageClient) {
+				m.issues[0].State = "OPEN"
+			})},
+		{command: "triage", variant: "list json", keeps: []string{in("applied")},
+			run: sweepTriage(triageOptions{list: true, json: true}, nil, in, nil)},
+		{command: "view", variant: "json", keeps: []string{in("title")},
+			run: view(viewOptions{jsonFields: "title,author,comments"}, "42")},
+		{command: "view", variant: "several as json", keeps: []string{in("title"), in("second")},
+			run: view(viewOptions{jsonFields: "title"}, "42", "43")},
+		{command: "view", variant: "jq", keeps: []string{in("title")},
+			run: view(viewOptions{jsonFields: "title", jq: ".title"}, "42")},
+	}
+}
+
+func TestControlCharacterSweep_JSONKeepsValues(t *testing.T) {
+	covered := make(map[string]bool)
+	for _, c := range jsonCases() {
+		covered[c.command] = true
+		t.Run(c.command+"/"+c.variant, func(t *testing.T) {
+			streams, err := captureSweep(t, c.run)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			values := jsonStrings(t, streams["the command's writer"])
+			values = append(values, jsonStrings(t, streams["os.Stdout"])...)
+			for _, want := range c.keeps {
+				found := false
+				for _, value := range values {
+					found = found || strings.Contains(value, want)
+				}
+				if !found {
+					t.Errorf("JSON output must keep %q unchanged; strings: %q", want, values)
+				}
+			}
+		})
+	}
+
+	// Every command with --json has a case above.
+	var walk func(c *cobra.Command)
+	walk = func(c *cobra.Command) {
+		for _, sub := range c.Commands() {
+			walk(sub)
+			path := strings.TrimPrefix(sub.CommandPath(), c.Root().CommandPath()+" ")
+			if sub.Flags().Lookup("json") != nil && !covered[path] {
+				t.Errorf("%q has --json and no JSON case", path)
+			}
+		}
+	}
+	walk(NewRootCommand())
+}
+
+func TestControlCharacterSweep_ViewBodyStdoutKeepsBody(t *testing.T) {
+	mock := hostileViewClient()
+	streams, err := captureSweep(t, func(t *testing.T, cmd *cobra.Command) error {
+		return runViewWithConfig(cmd, []string{"42"}, &viewOptions{bodyStdout: true}, baseConfig(), func() (viewProjectClient, error) {
+			return sweepViewClient{mockViewClient: mock}, nil
+		})
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := streams["the command's writer"]; got != mock.issue.Body {
+		t.Errorf("--body-stdout must write the body as is, got %q, want %q", got, mock.issue.Body)
+	}
 }
 
 // ----------------------------------------------------------------------------
@@ -1030,6 +1243,323 @@ func subSweepCases() []sweepCase {
 			command: "sub remove", variant: "several, one unresolved", fails: true,
 			want: []string{"parent-", "child-", "lookup-"},
 			run:  sweepSubRemove(sweepSubClient{getErr: map[int]error{16: errors.New(hostile("lookup"))}}, "10", "15", "16"),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// history
+// ----------------------------------------------------------------------------
+
+// sweepHistoryRepo makes the working directory a git repository whose one
+// commit, of src/file.txt, has a hostile author, subject and body.
+func sweepHistoryRepo(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "src"), 0o750); err != nil {
+		t.Fatalf("failed to make the source directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "src", "file.txt"), []byte("one\n"), 0o600); err != nil {
+		t.Fatalf("failed to write the source file: %v", err)
+	}
+	// The user's own git settings must not sign, hook or rewrite the commit.
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_NAME", hostile("author"))
+	t.Setenv("GIT_AUTHOR_EMAIL", "author@example.com")
+	t.Setenv("GIT_COMMITTER_NAME", "Committer")
+	t.Setenv("GIT_COMMITTER_EMAIL", "committer@example.com")
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "."},
+		{"commit", "-q", "-m", "fix: " + hostile("subject") + " #1", "-m", hostile("body")},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %s failed: %v: %s", args[0], err, out)
+		}
+	}
+	chdirTemp(t, dir)
+}
+
+// sweepHistory runs history over path. err, when not nil, fails every comments
+// request.
+func sweepHistory(opts historyOptions, path string, err error) sweepRun {
+	return func(t *testing.T, cmd *cobra.Command) error {
+		sweepHistoryRepo(t)
+		comments := &fakeCommentClient{respond: func(request string) ([]commitCommentAPI, error) {
+			if err != nil {
+				return nil, err
+			}
+			if !strings.HasSuffix(request, "&page=1") {
+				return nil, nil
+			}
+			comment := commitCommentAPI{ID: 1, Body: hostile("comment"), CreatedAt: hostile("created")}
+			comment.User.Login = hostile("commenter")
+			return []commitCommentAPI{comment}, nil
+		}}
+		cfg := sweepRepoConfig()
+		run := opts
+		run.limit = 10
+		return runHistoryWithDeps(cmd, []string{path}, &run, cfg, func() (commitCommentFetcher, error) { return comments, nil })
+	}
+}
+
+func historySweepCases() []sweepCase {
+	return []sweepCase{
+		{
+			command: "history", variant: "one file",
+			want: []string{"author-", "subject-", "body-", "comment-", "commenter-", "created-", "owner-"},
+			run:  sweepHistory(historyOptions{}, "src/file.txt", nil),
+		},
+		{
+			command: "history", variant: "a directory",
+			want: []string{"author-", "subject-"},
+			run:  sweepHistory(historyOptions{files: true}, "src", nil),
+		},
+		{
+			command: "history", variant: "failed comments", fails: true,
+			want: []string{"comments-"},
+			run:  sweepHistory(historyOptions{}, "src/file.txt", errors.New(hostile("comments"))),
+		},
+		{
+			command: "history", variant: "markdown report",
+			want: []string{"History written to"},
+			run:  sweepHistory(historyOptions{output: true}, "src", nil),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// init
+// ----------------------------------------------------------------------------
+
+// sweepInitClient is a fakeInitClient that also answers the calls made before
+// and after the project is set up.
+type sweepInitClient struct {
+	*fakeInitClient
+	repoErr error
+	linkErr error
+}
+
+func (c sweepInitClient) GetOwnerID(owner string) (string, error) { return "O_1", nil }
+
+func (c sweepInitClient) GetProject(owner string, number int) (*api.Project, error) {
+	return &api.Project{ID: "PVT_1", Number: number, Title: hostile("project")}, nil
+}
+
+func (c sweepInitClient) CopyProjectFromTemplate(ownerID, sourceProjectID, title string) (*api.Project, error) {
+	return &api.Project{ID: "PVT_2", Number: 9, Title: hostile("project")}, nil
+}
+
+func (c sweepInitClient) GetRepositoryID(owner, repo string) (string, error) { return "R_1", c.repoErr }
+
+func (c sweepInitClient) LinkProjectToRepository(projectID, repositoryID string) error {
+	return c.linkErr
+}
+
+func (c sweepInitClient) FetchFieldsByNames(projectID string, names []string) ([]api.ProjectField, []string) {
+	return nil, names
+}
+
+// sweepInitFields are the fields the IDPF framework requires, with a hostile
+// option added to Status and a hostile field beside them.
+func sweepInitFields(t *testing.T) []api.ProjectField {
+	t.Helper()
+	defs, err := defaults.Load()
+	if err != nil {
+		t.Fatalf("failed to load defaults: %v", err)
+	}
+	fields := []api.ProjectField{{ID: "F_x", Name: hostile("extra"), DataType: "TEXT"}}
+	for i, required := range defs.Fields.Required {
+		field := api.ProjectField{ID: fmt.Sprintf("F%d", i), Name: required.Name, DataType: required.Type}
+		for j, name := range required.Options {
+			field.Options = append(field.Options, api.FieldOption{ID: fmt.Sprintf("O%d", j), Name: name, Color: "GRAY"})
+		}
+		if required.Name == "Status" {
+			field.Options = []api.FieldOption{{ID: "O_x", Name: hostile("option"), Color: "GRAY"}}
+			for j, option := range required.OptionDefs[1:] {
+				field.Options = append(field.Options, api.FieldOption{ID: fmt.Sprintf("O%d", j), Name: option.Name, Color: "GRAY"})
+			}
+		}
+		fields = append(fields, field)
+	}
+	return fields
+}
+
+// sweepInitConfig makes the working directory one holding a config that a
+// re-init replaces, with hostile settings to carry over and to drop.
+func sweepInitConfig(t *testing.T) {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{
+		"project":      map[string]any{"owner": "owner", "number": 46},
+		"repositories": []string{"owner/repo", hostile("badrepo")},
+		"fields": map[string]any{
+			hostile("alias"): map[string]any{"field": hostile("nofield")},
+			"status":         map[string]any{"field": "Status", "values": map[string]string{hostile("key"): hostile("gone")}},
+		},
+		"triage": map[string]any{hostile("badtriage"): 5},
+	})
+	if err != nil {
+		t.Fatalf("failed to marshal the config: %v", err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), data, 0o600); err != nil {
+		t.Fatalf("failed to write the config: %v", err)
+	}
+	chdirTemp(t, dir)
+}
+
+// sweepInit runs init; setup prepares the client.
+func sweepInit(opts initOptions, setup func(*testing.T, *sweepInitClient)) sweepRun {
+	return func(t *testing.T, cmd *cobra.Command) error {
+		sweepInitConfig(t)
+		client := &sweepInitClient{fakeInitClient: &fakeInitClient{}}
+		if setup != nil {
+			setup(t, client)
+		}
+		run := opts
+		run.repo, run.yes, run.force = "owner/repo", true, true
+		return runInitWithDeps(sweepOn(newInitCommand(), cmd), nil, &run, func() (initClient, error) { return client, nil })
+	}
+}
+
+func initSweepCases() []sweepCase {
+	failingWrites := func(t *testing.T, c *sweepInitClient) {
+		c.getFieldsResult = sweepInitFields(t)
+		c.missingFields = map[string]bool{"Priority": true, "Branch": true, "PR": true}
+		c.createFieldErr = errors.New(hostile("create"))
+		c.refetchFieldsErr = errors.New(hostile("refetch"))
+	}
+	return []sweepCase{
+		{
+			command: "init", variant: "existing project, carried-over settings",
+			want: []string{"project-", "badrepo-", "alias-", "nofield-", "badtriage-", "link-"},
+			run: sweepInit(initOptions{project: 7, framework: "none"}, func(t *testing.T, c *sweepInitClient) {
+				c.linkErr = errors.New(hostile("link"))
+			}),
+		},
+		{
+			command: "init", variant: "existing project, failed writes",
+			want: []string{"repository-", "create-", "refetch-"},
+			run: sweepInit(initOptions{project: 7}, func(t *testing.T, c *sweepInitClient) {
+				failingWrites(t, c)
+				c.repoErr = errors.New(hostile("repository"))
+			}),
+		},
+		{
+			command: "init", variant: "new project",
+			want: []string{"project-", "labels-"},
+			run: sweepInit(initOptions{sourceProject: 5}, func(t *testing.T, c *sweepInitClient) {
+				c.getFieldsResult = sweepInitFields(t)
+				c.labelExistsErr = errors.New(hostile("labels"))
+				c.repoErr = errors.New(hostile("repository"))
+			}),
+		},
+		{
+			command: "init", variant: "new project rolled back", fails: true,
+			want: []string{"delete-"},
+			run: sweepInit(initOptions{sourceProject: 5}, func(t *testing.T, c *sweepInitClient) {
+				c.getFieldsErr = errors.New(hostile("fields"))
+				c.deleteProjectErr = errors.New(hostile("delete"))
+			}),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// config verify
+// ----------------------------------------------------------------------------
+
+// sweepResolver answers --resolve-view.
+type sweepResolver struct{ err error }
+
+func (r sweepResolver) ResolveBacklogViewNumber(owner string, number int) (int, bool, error) {
+	return 0, false, r.err
+}
+
+// sweepVerifyConfig is a .gh-pmu.json whose owner, repository and Priority
+// field name are value's, mapping the alias p3 to another value of it.
+func sweepVerifyConfig(value func(marker string) string) *config.Config {
+	return &config.Config{
+		Project:      config.Project{Owner: value("owner"), Number: 1},
+		Repositories: []string{value("owner") + "/" + value("repo")},
+		Fields: map[string]config.Field{
+			"status":   {Field: "Status", Values: map[string]string{"done": "Done"}},
+			"priority": {Field: value("priorityfield"), Values: map[string]string{"p3": value("taken")}},
+		},
+	}
+}
+
+// sweepVerifyDir makes the working directory a git repository whose committed
+// config differs from the local one, sweepVerifyConfig(value).
+func sweepVerifyDir(t *testing.T, value func(marker string) string) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	writeTestConfig(t, dir, baseConfig())
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "."},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "config"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", args, err, out)
+		}
+	}
+	writeTestConfig(t, dir, sweepVerifyConfig(value))
+	chdirTemp(t, dir)
+	return dir
+}
+
+// hostileInFile is hostile as a JSON file holds it: a byte that is not valid
+// UTF-8 is read back as U+FFFD.
+func hostileInFile(marker string) string { return strings.ToValidUTF8(hostile(marker), "\uFFFD") }
+
+// sweepVerify runs config verify with a project whose Priority field, named as
+// the config names it, holds one option of value's.
+func sweepVerify(opts configVerifyOptions, value func(marker string) string, resolverErr error, setup func(*fakeConfigFixClient)) sweepRun {
+	return func(t *testing.T, cmd *cobra.Command) error {
+		sweepVerifyDir(t, value)
+		client := &fakeConfigFixClient{fields: []api.ProjectField{{ID: "F1", Name: value("priorityfield"), DataType: "SINGLE_SELECT",
+			Options: []api.FieldOption{{ID: "O1", Name: value("option"), Color: "GRAY"}}}}}
+		if setup != nil {
+			setup(client)
+		}
+		run := opts
+		return runConfigVerifyWithDeps(cmd, &run,
+			func() (backlogViewResolver, error) { return sweepResolver{err: resolverErr}, nil },
+			func() (configFixClient, error) { return client, nil })
+	}
+}
+
+func configSweepCases() []sweepCase {
+	return []sweepCase{
+		{
+			command: "config verify", variant: "drift",
+			want: []string{"owner-", "repo-", "priorityfield-"},
+			run:  sweepVerify(configVerifyOptions{remote: true}, hostileInFile, nil, nil),
+		},
+		{
+			command: "config verify", variant: "unresolved view",
+			want: []string{"view-"},
+			run:  sweepVerify(configVerifyOptions{resolveView: true}, hostileInFile, errors.New(hostile("view")), nil),
+		},
+		{
+			command: "config verify", variant: "no view",
+			want: []string{"no Backlog board view", "owner-"},
+			run:  sweepVerify(configVerifyOptions{resolveView: true}, hostileInFile, nil, nil),
+		},
+		{
+			command: "config verify", variant: "fix",
+			want: []string{"priorityfield-", "taken-"},
+			run:  sweepVerify(configVerifyOptions{fix: true}, hostileInFile, nil, nil),
+		},
+		{
+			command: "config verify", variant: "failed fix", fails: true,
+			run: sweepVerify(configVerifyOptions{fix: true}, hostileInFile, nil, func(c *fakeConfigFixClient) {
+				c.updateErr = errors.New(hostile("update"))
+			}),
 		},
 	}
 }

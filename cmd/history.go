@@ -160,6 +160,13 @@ func runHistory(cmd *cobra.Command, args []string, opts *historyOptions) error {
 		return fmt.Errorf("failed to load configuration: %w\nRun 'gh pmu init' to create a configuration file", err)
 	}
 
+	return runHistoryWithDeps(cmd, args, opts, cfg, newCommitCommentClient)
+}
+
+// runHistoryWithDeps is runHistory from the loaded configuration on. The
+// commits come from git in the working directory and their comments from the
+// client newClient builds.
+func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions, cfg *config.Config, newClient func() (commitCommentFetcher, error)) error {
 	// Default to current directory if no args
 	paths := args
 	if len(paths) == 0 {
@@ -209,7 +216,7 @@ func runHistory(cmd *cobra.Command, args []string, opts *historyOptions) error {
 	// the result once the history is shown, as view does for an issue's.
 	var commentFailures partialFailures
 	if isSingleFile || opts.json {
-		loadCommitComments(commits, repoOwner, repoName, os.Stderr, &commentFailures)
+		loadCommitCommentsWith(newClient, commits, repoOwner, repoName, os.Stderr, &commentFailures)
 	}
 
 	// Generate target path string for display
@@ -354,7 +361,7 @@ func parseCommitLog(output string) []CommitInfo {
 
 		date, err := time.Parse(time.RFC3339, parts[2])
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to parse commit date %q: %v\n", parts[2], err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to parse commit date %q: %v\n", parts[2], err)
 		}
 		commits = append(commits, CommitInfo{
 			Hash:    parts[0],
@@ -875,11 +882,18 @@ var newCommitCommentClient = func() (commitCommentFetcher, error) {
 // pins that response. Were GitHub to start answering it with an error, that
 // error would become a warning and a partial failure here.
 func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer, failures *partialFailures) {
+	loadCommitCommentsWith(newCommitCommentClient, commits, owner, repo, warn, failures)
+}
+
+// loadCommitCommentsWith is loadCommitComments with the client newClient builds.
+func loadCommitCommentsWith(newClient func() (commitCommentFetcher, error), commits []CommitInfo, owner, repo string, warn io.Writer, failures *partialFailures) {
+	// A warning quotes the API's error, which is remote text.
+	warn = controlStripper{warn}
 	if owner == "" || repo == "" || len(commits) == 0 {
 		return
 	}
 
-	client, err := newCommitCommentClient()
+	client, err := newClient()
 	if err != nil {
 		_, _ = fmt.Fprintf(warn, "Warning: failed to fetch commit comments: could not create REST client: %v\n", err)
 		failures.add("create REST client for commit comments", err)
@@ -939,7 +953,8 @@ func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) 
 		for _, c := range apiComments {
 			date, parseErr := time.Parse(time.RFC3339, c.CreatedAt)
 			if parseErr != nil {
-				fmt.Fprintf(os.Stderr, "Warning: failed to parse comment date %q: %v\n", c.CreatedAt, parseErr)
+				// The parse error quotes the date and keeps its DEL characters.
+				_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to parse comment date %q: %v\n", c.CreatedAt, parseErr)
 			}
 			comments = append(comments, CommitComment{
 				Author: c.User.Login,
