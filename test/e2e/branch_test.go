@@ -322,6 +322,16 @@ func TestBranchMembership(t *testing.T) {
 	})
 }
 
+// parseIssueState reads an issue's state from the stdout of gh issue view
+// --json state --jq .state. Anything but OPEN or CLOSED is an error.
+func parseIssueState(stdout []byte) (string, error) {
+	switch state := strings.TrimSpace(string(stdout)); state {
+	case "OPEN", "CLOSED":
+		return state, nil
+	}
+	return "", fmt.Errorf("gh printed an issue state that is neither OPEN nor CLOSED: %q", stdout)
+}
+
 // issueState returns an issue's state, OPEN or CLOSED, read with gh.
 func issueState(t *testing.T, issueNum int) string {
 	t.Helper()
@@ -335,7 +345,11 @@ func issueState(t *testing.T, issueNum int) string {
 	if err != nil {
 		t.Fatalf("Failed to read the state of #%d: %v\nOutput: %s%s", issueNum, err, stdout, stderr)
 	}
-	return strings.TrimSpace(string(stdout))
+	state, err := parseIssueState(stdout)
+	if err != nil {
+		t.Fatalf("Failed to read the state of #%d: %v", issueNum, err)
+	}
+	return state
 }
 
 // TestBranchReopen closes a branch and brings it back with branch reopen.
@@ -365,6 +379,32 @@ func TestBranchReopen(t *testing.T) {
 	assertExitCode(t, current, 0)
 	assertResultContains(t, current, info.Name)
 	assertResultContains(t, current, fmt.Sprintf("Tracker: #%d", info.TrackerIssue))
+}
+
+func TestParseIssueState(t *testing.T) {
+	// Recorded stdout of gh issue view <n> --json state --jq .state on
+	// 2026-12-24 with gh 2.45.0 on Linux, against this repository: #1124,
+	// which was open, and #1119, which was closed.
+	for name, c := range map[string]struct{ stdout, want string }{
+		"recorded open issue":   {"OPEN\n", "OPEN"},
+		"recorded closed issue": {"CLOSED\n", "CLOSED"},
+	} {
+		if got, err := parseIssueState([]byte(c.stdout)); err != nil || got != c.want {
+			t.Errorf("%s: want %q, got %q (error %v)", name, c.want, got, err)
+		}
+	}
+	// Every input below is hand-written, not recorded gh output.
+	for name, stdout := range map[string]string{
+		"lowercase":       "open\n",
+		"another state":   "MERGED\n",
+		"empty":           "",
+		"unfiltered JSON": `{"state":"OPEN"}`,
+		"two lines":       "OPEN\nCLOSED\n",
+	} {
+		if got, err := parseIssueState([]byte(stdout)); err == nil {
+			t.Errorf("%s: want an error, got %q", name, got)
+		}
+	}
 }
 
 func TestBoardBranchFieldName(t *testing.T) {
