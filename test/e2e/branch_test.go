@@ -301,6 +301,51 @@ func TestBranchMembership(t *testing.T) {
 	})
 }
 
+// issueState returns an issue's state, OPEN or CLOSED, read with gh.
+func issueState(t *testing.T, issueNum int) string {
+	t.Helper()
+
+	stdout, stderr, err := runGH("issue", "view",
+		"--repo", userFixture.Repo,
+		strconv.Itoa(issueNum),
+		"--json", "state",
+		"--jq", ".state",
+	)
+	if err != nil {
+		t.Fatalf("Failed to read the state of #%d: %v\nOutput: %s%s", issueNum, err, stdout, stderr)
+	}
+	return strings.TrimSpace(string(stdout))
+}
+
+// TestBranchReopen closes a branch and brings it back with branch reopen.
+func TestBranchReopen(t *testing.T) {
+	cfg := setupTestConfig(t)
+
+	info, branchCleanup := setupTestBranch(t, cfg)
+	defer branchCleanup()
+
+	// reopen acts on a closed tracker, so see it closed first.
+	closed := runPMU(t, cfg.Dir, "branch", "close", "--yes")
+	assertExitCode(t, closed, 0)
+	if state := issueState(t, info.TrackerIssue); state != "CLOSED" {
+		t.Fatalf("Expected tracker #%d to be CLOSED after branch close, got %q\n%s",
+			info.TrackerIssue, state, describeResult(closed))
+	}
+
+	result := runPMU(t, cfg.Dir, "branch", "reopen", info.Name)
+	assertExitCode(t, result, 0)
+	assertResultContains(t, result, fmt.Sprintf("Reopened branch %s (tracker #%d)", info.Name, info.TrackerIssue))
+
+	if state := issueState(t, info.TrackerIssue); state != "OPEN" {
+		t.Errorf("Expected tracker #%d to be OPEN after branch reopen, got %q", info.TrackerIssue, state)
+	}
+
+	current := waitForProjectSync(t, cfg, 5, []string{"branch", "current"}, info.Name)
+	assertExitCode(t, current, 0)
+	assertResultContains(t, current, info.Name)
+	assertResultContains(t, current, fmt.Sprintf("Tracker: #%d", info.TrackerIssue))
+}
+
 func TestBoardBranchFieldName(t *testing.T) {
 	for name, c := range map[string]struct{ stdout, want string }{
 		"Branch":                {`{"fields":[{"name":"Status"},{"name":"Branch"}],"totalCount":2}`, "Branch"},
