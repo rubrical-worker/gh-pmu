@@ -585,6 +585,103 @@ func parsePriorityOptions(stdout []byte) ([]boardOption, error) {
 	return field.Options, nil
 }
 
+// checkPreconditions returns why the fixture tests must not run: a selected
+// fixture's template project has drifted from what the tests assume.
+func checkPreconditions(selected map[string]bool, gh ghRunner) error {
+	for _, f := range allFixtures {
+		if !selected[f.Name] || f.Template == nil {
+			continue
+		}
+		fields, err := readTemplateFields(f, gh)
+		if err != nil {
+			return err
+		}
+		if err := compareTemplateFields(f, fields); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// projectField is one field of a project board, with its options when it is
+// single-select.
+type projectField struct {
+	Name    string        `json:"name"`
+	Options []boardOption `json:"options"`
+}
+
+// templateFieldsQuery reads the names of a project's fields, and the option
+// names of its single-select fields, in one query. A project holds at most 50
+// fields, so one page of 100 is all of them.
+const templateFieldsQuery = `query($owner:String!,$number:Int!){repositoryOwner(login:$owner){... on ProjectV2Owner{projectV2(number:$number){fields(first:100){nodes{... on ProjectV2FieldCommon{name} ... on ProjectV2SingleSelectField{options{name}}}}}}}}`
+
+// readTemplateFields reads the fields of f's template project from the API.
+func readTemplateFields(f Fixture, gh ghRunner) ([]projectField, error) {
+	stdout, stderr, err := gh("api", "graphql",
+		"-f", "query="+templateFieldsQuery,
+		"-f", "owner="+f.Owner,
+		"-F", "number="+strconv.Itoa(f.TemplateProject),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("gh api graphql: %w\nOutput: %s%s", err, stdout, stderr)
+	}
+	return parseTemplateFields(stdout)
+}
+
+// parseTemplateFields reads the fields from a templateFieldsQuery response. A
+// response without the project's field list is an error, never an empty list.
+func parseTemplateFields(stdout []byte) ([]projectField, error) {
+	var resp struct {
+		Data struct {
+			RepositoryOwner *struct {
+				ProjectV2 *struct {
+					Fields *struct {
+						Nodes []projectField `json:"nodes"`
+					} `json:"fields"`
+				} `json:"projectV2"`
+			} `json:"repositoryOwner"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout, &resp); err != nil {
+		return nil, fmt.Errorf("parse project fields: %w\n%s", err, stdout)
+	}
+	owner := resp.Data.RepositoryOwner
+	if owner == nil || owner.ProjectV2 == nil || owner.ProjectV2.Fields == nil {
+		return nil, fmt.Errorf("response has no project fields: %s", stdout)
+	}
+	return owner.ProjectV2.Fields.Nodes, nil
+}
+
+// compareTemplateFields reports how fields, read from f's template project,
+// differ from what f.Template declares: each Priority option that is
+// unexpected or missing. The order of the options does not matter.
+func compareTemplateFields(f Fixture, fields []projectField) error {
+	var problems []string
+	for _, field := range fields {
+		if field.Name != "Priority" {
+			continue
+		}
+		have := optionIDs(field.Options)
+		want := map[string]bool{}
+		for _, name := range f.Template.PriorityOptions {
+			want[name] = true
+			if _, ok := have[name]; !ok {
+				problems = append(problems, fmt.Sprintf("field %q has missing option %q", field.Name, name))
+			}
+		}
+		for _, o := range field.Options {
+			if !want[o.Name] {
+				problems = append(problems, fmt.Sprintf("field %q has unexpected option %q", field.Name, o.Name))
+			}
+		}
+	}
+	if len(problems) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s fixture: template project #%d has drifted: %s (want exactly the Priority options %s)",
+		f.Name, f.TemplateProject, strings.Join(problems, "; "), strings.Join(f.Template.PriorityOptions, ", "))
+}
+
 // initFailureTrailerHeader opens the structured trailer init writes to stderr
 // when it fails (cmd/init_failure.go printInitFailureTrailer).
 const initFailureTrailerHeader = "gh-pmu init failed:"
@@ -765,6 +862,11 @@ type recordingTB struct {
 func (r *recordingTB) Helper() {}
 
 func (r *recordingTB) Errorf(format string, args ...any) {
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+
+// Fatalf records the failure and, unlike testing.T, returns to the caller.
+func (r *recordingTB) Fatalf(format string, args ...any) {
 	r.errors = append(r.errors, fmt.Sprintf(format, args...))
 }
 
@@ -1178,5 +1280,115 @@ func TestClassifyProjectView_OtherFailureIsAnError(t *testing.T) {
 	exists, err := classifyProjectView(nil, []byte("HTTP 502: Bad Gateway\n"), errors.New("exit status 1"))
 	if exists || err == nil || !strings.Contains(err.Error(), "Bad Gateway") {
 		t.Errorf("want (false, error naming the output), got (%v, %v)", exists, err)
+	}
+}
+
+// fakePreflightGH answers the reads checkPreconditions makes: the template
+// project's fields with template and templateErr. It records every command.
+// The responses are written by hand in the shape of the vendored schema, not
+// recorded from the API.
+type fakePreflightGH struct {
+	template    string
+	templateErr error
+	calls       []string
+}
+
+func (g *fakePreflightGH) run(args ...string) (stdout, stderr []byte, err error) {
+	call := strings.Join(args, " ")
+	g.calls = append(g.calls, call)
+	if strings.HasPrefix(call, "api graphql ") {
+		if g.templateErr != nil {
+			return nil, []byte("HTTP 502: Bad Gateway"), g.templateErr
+		}
+		return []byte(g.template), nil, nil
+	}
+	return nil, nil, fmt.Errorf("unexpected gh command %v", args)
+}
+
+// templateResponse is a templateFieldsQuery response holding the given field
+// nodes.
+func templateResponse(nodes ...string) string {
+	return `{"data":{"repositoryOwner":{"projectV2":{"fields":{"nodes":[` + strings.Join(nodes, ",") + `]}}}}}`
+}
+
+// singleSelectNode is one single-select field of a templateResponse.
+func singleSelectNode(name string, options ...string) string {
+	quoted := make([]string, len(options))
+	for i, o := range options {
+		quoted[i] = fmt.Sprintf(`{"name":%q}`, o)
+	}
+	return fmt.Sprintf(`{"name":%q,"options":[%s]}`, name, strings.Join(quoted, ","))
+}
+
+// stubPreflight makes requireFixture check its preconditions against gh, with
+// only the user fixture selected, until the test ends.
+func stubPreflight(t *testing.T, gh ghRunner) {
+	t.Helper()
+	selected, preflight := selectedFixtures, fixturePreflight
+	t.Cleanup(func() { selectedFixtures, fixturePreflight = selected, preflight })
+	selectedFixtures = map[string]bool{userFixture.Name: true}
+	fixturePreflight = newFixturePreflight(gh)
+}
+
+// requireUserFixtureTwice calls requireFixture as two tests would and returns
+// the failure both got. It fails t unless both failed with one message and the
+// second call sent nothing.
+func requireUserFixtureTwice(t *testing.T, g *fakePreflightGH) string {
+	t.Helper()
+	first, second := &recordingTB{TB: t}, &recordingTB{TB: t}
+
+	requireFixture(first, userFixture)
+	sent := len(g.calls)
+	requireFixture(second, userFixture)
+
+	if len(first.errors) != 1 || len(second.errors) != 1 {
+		t.Fatalf("want requireFixture to fail both tests once, got %q and %q", first.errors, second.errors)
+	}
+	if first.errors[0] != second.errors[0] {
+		t.Errorf("want one message for every test, got %q and %q", first.errors[0], second.errors[0])
+	}
+	if len(g.calls) != sent {
+		t.Errorf("want no further gh command after the first test, got %q", g.calls[sent:])
+	}
+	return first.errors[0]
+}
+
+func TestPreflight_DriftedPriorityOptionsFailRequireFixture(t *testing.T) {
+	status := singleSelectNode("Status", "Backlog", "Done")
+	for name, c := range map[string]struct {
+		options []string
+		want    string
+	}{
+		"unexpected option": {[]string{"P0", "P1", "P2", "P3"}, `unexpected option "P3"`},
+		"missing option":    {[]string{"P0", "P2"}, `missing option "P1"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := &fakePreflightGH{template: templateResponse(status, singleSelectNode("Priority", c.options...))}
+			stubPreflight(t, g.run)
+
+			msg := requireUserFixtureTwice(t, g)
+
+			for _, want := range []string{"user fixture", `"Priority"`, c.want} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("failure message missing %q: %s", want, msg)
+				}
+			}
+		})
+	}
+}
+
+func TestPreflight_TemplateMatchingTheDeclaredOptionsPasses(t *testing.T) {
+	g := &fakePreflightGH{template: templateResponse(
+		`{"name":"Title"}`,
+		singleSelectNode("Status", "Backlog", "Done"),
+		singleSelectNode("Priority", "P2", "P0", "P1"),
+	)}
+	stubPreflight(t, g.run)
+	rec := &recordingTB{TB: t}
+
+	requireFixture(rec, userFixture)
+
+	if len(rec.errors) != 0 || len(g.calls) == 0 {
+		t.Errorf("want the template read and no failure, got calls %q errors %q", g.calls, rec.errors)
 	}
 }
