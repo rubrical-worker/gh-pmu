@@ -1858,3 +1858,85 @@ func TestGetUncheckedItems_FenceInsideListItem(t *testing.T) {
 		})
 	}
 }
+
+// A marker alone on its line, with nothing after it, opens an empty item, so a
+// box nested under it is a criterion and not indented code (#1100).
+func TestCountUncheckedBoxes_LoneMarkerOpensItem(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"ordered marker", "1.\n   Step description\n\n    - [ ] sub"},
+		{"ordered marker with CRLF", "1.\r\n   Step description\r\n\r\n    - [ ] sub\r"},
+		{"parenthesis marker", "1)\n   Step description\n\n    - [ ] sub"},
+		{"bullet marker", "-\n  Step description\n\n    - [ ] sub"},
+		{"bullet marker with CRLF", "-\r\n  Step description\r\n\r\n    - [ ] sub\r"},
+		{"after a heading", "## Steps\n1.\n   Step description\n\n    - [ ] sub"},
+		{"after an earlier item and a blank line", "- a\n\n100.\n     Step description\n\n        - [ ] sub"},
+		{"each of two nested markers", "- -\n    Step description\n\n       - [ ] sub"},
+		{"filled by a fence on the next line", "-\n  ```\n  ```\n\n    - [ ] sub"},
+		{"filled by a quote on the next line", "-\n  > note\n\n    - [ ] sub"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != 1 {
+				t.Errorf("countUncheckedBoxes() = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// An empty item cannot interrupt a paragraph, and a blank line directly after
+// its marker ends it (#1100). 0 means the box is example text, 1 that it is a
+// nested criterion.
+func TestCountUncheckedBoxes_LoneMarkerBoundaries(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"an ordered marker does not interrupt a paragraph", "Prose\n1.\n   more\n\n    - [ ] x", 0},
+		{"an asterisk does not interrupt a paragraph", "Prose\n*\n  more\n\n    - [ ] x", 0},
+		{"nor inside an item", "- text\n  1.\n     more\n\n       - [ ] x", 0},
+		{"a blank line ends an empty ordered item", "1.\n\n    - [ ] x", 0},
+		{"a blank line ends an empty bullet item", "-\r\n\r\n    - [ ] x\r", 0},
+		{"a blank line keeps the parent of an empty item", "- -\n\n    - [ ] x", 1},
+		{"text left of the content column does not fill it", "1.\ntext\n\n    - [ ] x", 0},
+		{"nor does it leave the item open for later lines", "-\ntext\n  more\n\n    - [ ] x", 0},
+		{"a spaced dash break opens no items", "- - -\n\n    - [ ] x", 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != tt.want {
+				t.Errorf("countUncheckedBoxes() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// Recognizing a bare marker must not lower a count. A marker followed by
+// whitespace was already an item and may interrupt anything, and a bare one
+// leaves open the paragraph that later lines continue (#1100).
+func TestCountUncheckedBoxes_LoneMarkerKeepsEarlierCounts(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"a marker and a space after a multi-line comment", "<!--\nhint\n-->\n1. \n   d\n\n    - [ ] x"},
+		{"a marker and spaces after prose", "Prose\n1.  \n   more\n\n    - [ ] x"},
+		{"a box indented as code under a bare marker", "-\n      - [ ] x"},
+		{"a bare sibling under a tight item", "- a\n-\n\n    - [ ] x"},
+		{"a fence after text left of a bare item", "-\nSample output:\n    ```\n\n  - [ ] real"},
+		{"a fence after text left of a bare item with CRLF", "1.\r\nSample output:\r\n    ```\r\n\r\n   - [ ] real\r"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != 1 {
+				t.Errorf("countUncheckedBoxes() = %d, want 1", got)
+			}
+		})
+	}
+}
