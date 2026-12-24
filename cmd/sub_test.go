@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
@@ -2255,5 +2257,156 @@ func TestOutputSubListJSONExtended_LeavesControlCharactersInTitles(t *testing.T)
 		if want := marker + jsonHostileText; title != want {
 			t.Errorf("--json should keep the title as is, got %q, want %q", title, want)
 		}
+	}
+}
+
+// #1106: sub add and sub remove print titles other users can write, so their
+// control characters must not reach the terminal.
+
+// hostileSubTitles answers GetIssue with a parent (#10) and two children whose
+// titles hold control characters, each behind its own marker.
+func hostileSubTitles() func(graphQLRequest) interface{} {
+	return issueByNumberFixture(map[int]string{
+		10: "P10 " + hostileTitle,
+		15: "C15 " + hostileTitle,
+		16: "C16 " + hostileTitle,
+	})
+}
+
+// rawResponseTransport relabels responses so go-gh does not sanitize them.
+// go-gh rewrites C0 and C1 controls, though not DEL, in a response whose content
+// type is JSON; without this a title would reach the command already rewritten,
+// and only its DEL would test the command's own stripping.
+type rawResponseTransport struct{ next http.RoundTripper }
+
+func (t rawResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(req)
+	if err == nil {
+		resp.Header.Set("Content-Type", "text/plain")
+	}
+	return resp, err
+}
+
+// setupRawTitleEnvironment is setupTestEnvironment with titles delivered to the
+// command exactly as the handler answers them.
+func setupRawTitleEnvironment(t *testing.T, handler *mockGraphQLHandler) {
+	t.Helper()
+	_, cleanup := setupTestEnvironment(t, handler)
+	t.Cleanup(cleanup)
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	api.SetTestTransport(rawResponseTransport{&redirectTransport{server: server}})
+}
+
+func runSubAddWithRawTitles(t *testing.T, handler *mockGraphQLHandler, args ...string) (string, error) {
+	t.Helper()
+	setupRawTitleEnvironment(t, handler)
+	cmd := newSubAddCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	err := runSubAdd(cmd, args, &subAddOptions{})
+	return buf.String(), err
+}
+
+func assertStrippedOutput(t *testing.T, out string, wants ...string) {
+	t.Helper()
+	assertNoControlChars(t, out)
+	for _, want := range wants {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in output: %q", want, out)
+		}
+	}
+}
+
+func TestSubAdd_SingleChildStripsControlCharsFromTitles(t *testing.T) {
+	cases := []struct {
+		name  string
+		child string
+		wants []string
+	}{
+		{"same repo", "15", []string{
+			"Parent: P10 " + hostileTitleStripped + "\n",
+			"Child:  C15 " + hostileTitleStripped + "\n",
+		}},
+		{"cross repo", "other-org/elsewhere#15", []string{
+			"Parent: P10 " + hostileTitleStripped + " (",
+			"Child:  C15 " + hostileTitleStripped + " (other-org/elsewhere)",
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := newMockGraphQLHandler()
+			handler.respondToFunc("GetIssue", hostileSubTitles())
+			handler.respondTo("AddSubIssue", gqlData(map[string]interface{}{
+				"addSubIssue": map[string]interface{}{
+					"issue":    map[string]interface{}{"id": "issue-10"},
+					"subIssue": map[string]interface{}{"id": "issue-15"},
+				},
+			}))
+
+			out, err := runSubAddWithRawTitles(t, handler, "10", tc.child)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v\n%q", err, out)
+			}
+			assertStrippedOutput(t, out, tc.wants...)
+		})
+	}
+}
+
+func TestSubAdd_MultiChildStripsControlCharsFromTitles(t *testing.T) {
+	handler := newMockGraphQLHandler()
+	handler.respondToFunc("GetIssue", hostileSubTitles())
+	handler.respondTo("BatchAddSubIssues", batchSubIssueResponse(nil, 2))
+
+	out, err := runSubAddWithRawTitles(t, handler, "10", "15", "16")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v\n%q", err, out)
+	}
+	assertStrippedOutput(t, out,
+		"parent #10: P10 "+hostileTitleStripped+"\n",
+		"#15: C15 "+hostileTitleStripped+"\n",
+		"#16: C16 "+hostileTitleStripped+"\n",
+	)
+}
+
+func TestSubRemove_StripsControlCharsFromTitles(t *testing.T) {
+	cases := []struct {
+		name     string
+		children []string
+		wants    []string
+	}{
+		{"one child", []string{"15"}, []string{
+			"Former parent: P10 " + hostileTitleStripped + "\n",
+		}},
+		{"several children", []string{"15", "16"}, []string{
+			"parent #10: P10 " + hostileTitleStripped + "\n",
+			"#15: C15 " + hostileTitleStripped + "\n",
+			"#16: C16 " + hostileTitleStripped + "\n",
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := newMockGraphQLHandler()
+			handler.respondToFunc("GetIssue", hostileSubTitles())
+			handler.respondTo("RemoveSubIssue", gqlData(map[string]interface{}{
+				"removeSubIssue": map[string]interface{}{
+					"issue":    map[string]interface{}{"id": "issue-10"},
+					"subIssue": map[string]interface{}{"id": "issue-15"},
+				},
+			}))
+			setupRawTitleEnvironment(t, handler)
+			cmd := newSubRemoveCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			err := runSubRemove(cmd, append([]string{"10"}, tc.children...), &subRemoveOptions{})
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v\n%q", err, buf.String())
+			}
+			assertStrippedOutput(t, buf.String(), tc.wants...)
+		})
 	}
 }

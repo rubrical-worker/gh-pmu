@@ -3341,3 +3341,65 @@ func TestOutputListJSON_WriteFailureIsReturned(t *testing.T) {
 		t.Fatalf("expected the write failure to be returned, got: %v", err)
 	}
 }
+
+// #1106: issue titles are text other users can write, so the text output of
+// list, move, sub add and sub remove must not carry their control characters.
+
+// hostileTitle holds ESC (CSI and OSC sequences), BEL, U+009B (C1) and DEL.
+const hostileTitle = "a\x1b[31mred\x1b]0;t\x07 \u009b2J\x7f"
+
+// hostileTitleStripped is hostileTitle without its control characters.
+const hostileTitleStripped = "a[31mred]0;t 2J"
+
+func runListWithTitle(t *testing.T, title string, opts *listOptions) string {
+	t.Helper()
+	mock := newMockListClient()
+	mock.projectItems = []api.ProjectItem{
+		{ID: "item-1", Issue: &api.Issue{Number: 1, Title: title, State: "OPEN"}},
+	}
+	cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
+
+	cmd := newListCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := runListWithDeps(cmd, opts, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return buf.String()
+}
+
+func TestList_TableStripsControlCharsFromTitle(t *testing.T) {
+	out := runListWithTitle(t, hostileTitle, &listOptions{})
+
+	assertNoControlChars(t, out)
+	if !strings.Contains(out, hostileTitleStripped) {
+		t.Errorf("expected %q in output: %q", hostileTitleStripped, out)
+	}
+}
+
+// Truncation cuts bytes, so it must not leave part of a rune behind: U+26DB is
+// E2 9B 9B, and a lone 9B is the C1 control sequence introducer.
+func TestList_TableTruncationLeavesNoPartialRune(t *testing.T) {
+	out := runListWithTitle(t, strings.Repeat("x", 45)+"\u26db"+strings.Repeat("y", 10), &listOptions{})
+
+	assertNoControlChars(t, out)
+	if want := strings.Repeat("x", 45) + "..."; !strings.Contains(out, want) {
+		t.Errorf("expected %q in output: %q", want, out)
+	}
+}
+
+func TestList_JSONKeepsTitleAsReceived(t *testing.T) {
+	out := runListWithTitle(t, hostileTitle, &listOptions{jsonFields: "title"})
+
+	var got struct {
+		Items []struct {
+			Title string `json:"title"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("invalid JSON: %v: %q", err, out)
+	}
+	if len(got.Items) != 1 || got.Items[0].Title != hostileTitle {
+		t.Errorf("JSON title changed: %q", out)
+	}
+}
