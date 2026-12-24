@@ -1,6 +1,6 @@
 # Architecture: gh-pmu
 
-**Last Updated:** 2026-12-23
+**Last Updated:** 2026-12-24
 
 ---
 
@@ -82,6 +82,23 @@ User Input → Cobra Parsing → Config Load → API Call → Format Output
 
 ---
 
+## Remote Text Output
+
+Text from the GitHub API, git or `.gh-pmu.json` can hold terminal control sequences, so it is stripped before it reaches a terminal.
+
+| Output | How it is stripped |
+|--------|--------------------|
+| Styled output (the tool's own color) | `stripControlChars` on each value, before padding or truncation |
+| Plain reports and warnings | `controlStripper` around the writer (`cmd/view.go`) |
+| Errors printed by the root command | `stripErrorText` (`cmd/root.go`) wraps each command's functions; the error still unwraps to its cause |
+| `--json`, `--jq` and `view --body-stdout` | Not stripped: the bytes are data for another program |
+
+The root command's writers are not wrapped: that would remove the tool's own color codes and the spinner's carriage return, hide the terminal from `isTerminal`, and miss `fmt.Print`, `os.Stdout` and `os.Stderr` sites. Warnings `internal/api` writes itself are not covered.
+
+**Enforcement.** `cmd/control_sweep_test.go` runs every command through the function that takes its dependencies, with hostile text and color off, and fails when a control character other than newline or tab reaches non-JSON output. It also fails for a command with neither a sweep case nor an exemption stating that the command prints no API, git or `.gh-pmu.json` value, and for a `--json` command with no case checking that its values are unchanged.
+
+---
+
 ## External Integrations
 
 | System | Type | Purpose |
@@ -100,6 +117,7 @@ User Input → Cobra Parsing → Config Load → API Call → Format Output
 | Config format | JSON | YAML, TOML | `.gh-pmu.json` — YAML support removed in v1.4.x |
 | CLI framework | Cobra | urfave/cli | Standard for Go CLI, better completion |
 | Distribution | gh extension | Standalone binary | Leverage existing auth, ecosystem |
+| Control-character stripping | At the print site, enforced by a sweep test | Wrap the root command's writers | Keeps the tool's own styling and terminal detection (`Construction/Design-Decisions/2026-12-24-strip-control-characters-by-default.md`) |
 
 ---
 
