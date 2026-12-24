@@ -3377,6 +3377,33 @@ func TestList_TableStripsControlCharsFromTitle(t *testing.T) {
 	}
 }
 
+// #1115: Status and Priority values are option names project admins can write.
+func TestList_TableStripsControlCharsFromStatusAndPriority(t *testing.T) {
+	cmd := newListCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	items := []api.ProjectItem{{
+		ID:    "item-1",
+		Issue: &api.Issue{Number: 1, Title: "title", State: "OPEN"},
+		FieldValues: []api.FieldValue{
+			{Field: "Status", Value: "status-" + hostileTitle},
+			{Field: "Priority", Value: "priority-" + hostileTitle},
+		},
+	}}
+
+	if err := outputTable(cmd, items, "Status", "Priority"); err != nil {
+		t.Fatalf("outputTable() error = %v", err)
+	}
+
+	out := buf.String()
+	assertNoControlChars(t, out)
+	for _, want := range []string{"status-" + hostileTitleStripped, "priority-" + hostileTitleStripped} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in output: %q", want, out)
+		}
+	}
+}
+
 // Truncation cuts bytes, so it must not leave part of a rune behind: U+26DB is
 // E2 9B 9B, and a lone 9B is the C1 control sequence introducer.
 func TestList_TableTruncationLeavesNoPartialRune(t *testing.T) {

@@ -554,9 +554,10 @@ func outputTable(cmd *cobra.Command, items []api.ProjectItem, statusFieldName, p
 			continue
 		}
 
-		// Get field values
-		status := getFieldValue(item, statusFieldName)
-		priority := getFieldValue(item, priorityFieldName)
+		// Get field values, stripped: they are option names project admins can
+		// write.
+		status := stripControlChars(getFieldValue(item, statusFieldName))
+		priority := stripControlChars(getFieldValue(item, priorityFieldName))
 
 		// Format assignees
 		var assignees []string
