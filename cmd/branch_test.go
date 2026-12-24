@@ -4356,3 +4356,25 @@ func TestRunBranchCurrentWithDeps_JSONKeepsNameAndTitlesAsReceived(t *testing.T)
 		t.Errorf("JSON title changed: %+v", got.Issues)
 	}
 }
+
+// realTagClient tags through the real client, which refuses a hostile name
+// before it runs git and quotes that name in its error.
+type realTagClient struct{ *mockBranchClient }
+
+func (realTagClient) GitTag(tag, message string) error {
+	return (&api.Client{}).GitTag(tag, message)
+}
+
+func TestRunBranchCloseWithDeps_TagErrorStripsControlChars(t *testing.T) {
+	mock := hostileBranchMock()
+	cmd, _ := newTestBranchCmd()
+
+	opts := &branchCloseOptions{branchName: hostileTitle, yes: true, tag: true}
+	err := runBranchCloseWithDeps(cmd, opts, hostileBranchConfig(), realTagClient{mock})
+
+	if err == nil {
+		t.Fatal("expected the tag name to be refused")
+	}
+	assertStrippedOutput(t, err.Error(),
+		"failed to create git tag: invalid tag name: git ref name contains invalid characters: "+hostileTitleStripped)
+}

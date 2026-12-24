@@ -1238,7 +1238,8 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		tagMessage := fmt.Sprintf("Release %s", releaseVersion)
 		err = client.GitTag(releaseVersion, tagMessage)
 		if err != nil {
-			return fmt.Errorf("failed to create git tag: %w", err)
+			// A refused tag name is quoted in the error as it was received.
+			return fmt.Errorf("failed to create git tag: %s", stripControlChars(err.Error()))
 		}
 	}
 
