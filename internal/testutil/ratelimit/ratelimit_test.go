@@ -488,6 +488,50 @@ func TestConfigFromEnv_RejectsInvalidMinRemainingQuota(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// CheckQuota
+// ---------------------------------------------------------------------------
+
+func TestCheckQuota_PassesAtOrAboveTheFloor(t *testing.T) {
+	for _, c := range []struct{ core, graphQL, floor int }{
+		{5000, 5000, 1000},
+		{1000, 1000, 1000},
+		{0, 0, 0},
+	} {
+		if err := CheckQuota(c.core, c.graphQL, c.floor); err != nil {
+			t.Errorf("CheckQuota(%d, %d, %d) = %v, want nil", c.core, c.graphQL, c.floor, err)
+		}
+	}
+}
+
+func TestCheckQuota_NamesEachResourceBelowTheFloor(t *testing.T) {
+	for name, c := range map[string]struct {
+		core, graphQL int
+		want, absent  []string
+	}{
+		"core":    {999, 5000, []string{"core has 999 remaining"}, []string{"GraphQL"}},
+		"GraphQL": {5000, 7, []string{"GraphQL has 7 remaining"}, []string{"core"}},
+		"both":    {0, 3, []string{"core has 0 remaining", "GraphQL has 3 remaining"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := CheckQuota(c.core, c.graphQL, 1000)
+			if err == nil {
+				t.Fatalf("CheckQuota(%d, %d, 1000) = nil, want an error", c.core, c.graphQL)
+			}
+			for _, want := range append(c.want, "1000", EnvMinRemainingQuota) {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error missing %q: %v", want, err)
+				}
+			}
+			for _, absent := range c.absent {
+				if strings.Contains(err.Error(), absent) {
+					t.Errorf("error names %q, which is not below the floor: %v", absent, err)
+				}
+			}
+		})
+	}
+}
+
 func containsDuration(ds []time.Duration, want time.Duration) bool {
 	for _, d := range ds {
 		if d == want {

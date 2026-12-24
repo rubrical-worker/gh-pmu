@@ -113,7 +113,7 @@ var fixturePreflight = newFixturePreflight(runGH)
 // -run selections of tests that need no network (#1122).
 func newFixturePreflight(gh ghRunner) func() error {
 	return sync.OnceValue(func() error {
-		return checkPreconditions(selectedFixtures, gh)
+		return checkPreconditions(selectedFixtures, minRemainingQuota, gh)
 	})
 }
 

@@ -209,6 +209,28 @@ func nonNegativeInt(getenv func(string) string, name string) (int, bool, error) 
 	return n, true, nil
 }
 
+// CheckQuota reports why a run must not start on the remaining API quota: the
+// core or the GraphQL count is below floor. The error names each such resource
+// with its remaining count. A count equal to the floor passes.
+func CheckQuota(coreRemaining, graphQLRemaining, floor int) error {
+	var low []string
+	for _, r := range []struct {
+		name      string
+		remaining int
+	}{
+		{"core", coreRemaining},
+		{"GraphQL", graphQLRemaining},
+	} {
+		if r.remaining < floor {
+			low = append(low, fmt.Sprintf("%s has %d remaining", r.name, r.remaining))
+		}
+	}
+	if len(low) == 0 {
+		return nil
+	}
+	return fmt.Errorf("API quota too low: %s, want at least %d (%s)", strings.Join(low, ", "), floor, EnvMinRemainingQuota)
+}
+
 // Clock abstracts time so pacing and backoff are testable without sleeping.
 type Clock interface {
 	Now() time.Time
