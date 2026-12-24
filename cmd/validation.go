@@ -614,8 +614,10 @@ func partitionUncheckedItems(body string, markers []string) (blocking, waived []
 // itself, so the rules read both as the same status (#1098). A target that no
 // mapping names is returned as given.
 func workflowStatus(cfg *config.Config, target string) string {
-	if strings.EqualFold(target, cfg.ResolveFieldValue("status", "done")) {
-		return "done"
+	for _, status := range []string{"done", "in_review"} {
+		if strings.EqualFold(target, cfg.ResolveFieldValue("status", status)) {
+			return status
+		}
 	}
 	return target
 }

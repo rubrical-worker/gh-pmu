@@ -4191,3 +4191,12 @@ func TestRunMoveWithDeps_RemappedDoneReportsGateWaivers(t *testing.T) {
 		t.Errorf("expected waiver report, got output: %s", buf.String())
 	}
 }
+
+func TestRunMoveWithDeps_RemappedInReviewRefusesEmptyBody(t *testing.T) {
+	assertRemappedMoveRefused(t, "in_review", "  \n", false, "Empty body")
+}
+
+func TestRunMoveWithDeps_RemappedInReviewRefusesUncheckedBox(t *testing.T) {
+	body := "## AC\n- [ ] Unfinished work\n- [ ] Approve → GATE: review"
+	assertRemappedMoveRefused(t, "in_review", body, false, "1 unchecked checkbox(es)")
+}

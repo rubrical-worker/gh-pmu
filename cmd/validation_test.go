@@ -2002,6 +2002,16 @@ func remappedStatusConfig() *config.Config {
 
 // move passes the board option name, so the rules have to apply to it (#1098).
 func TestValidateStatusTransition_RemappedDone(t *testing.T) {
+	assertRemappedTargetRefused(t, "Shipped")
+}
+
+func TestValidateStatusTransition_RemappedInReview(t *testing.T) {
+	assertRemappedTargetRefused(t, "QA")
+}
+
+// assertRemappedTargetRefused checks both refusals for one board option name.
+func assertRemappedTargetRefused(t *testing.T, target string) {
+	t.Helper()
 	cases := map[string]struct {
 		body        string
 		wantMessage string
@@ -2013,7 +2023,7 @@ func TestValidateStatusTransition_RemappedDone(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := &issueValidationContext{Number: 1, Body: tc.body}
 
-			err := validateStatusTransition(remappedStatusConfig(), ctx, "Shipped", "", false)
+			err := validateStatusTransition(remappedStatusConfig(), ctx, target, "", false)
 
 			if err == nil || !strings.Contains(err.Message, tc.wantMessage) {
 				t.Errorf("expected a refusal containing %q, got: %v", tc.wantMessage, err)
