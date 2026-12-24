@@ -268,18 +268,20 @@ func runLabelListWithDeps(cmd *cobra.Command, opts *labelListOptions, client lab
 		return fmt.Errorf("failed to list labels: %w", err)
 	}
 
-	out := cmd.OutOrStdout()
+	// Label names, colors and descriptions are text from GitHub, and the table
+	// adds no control sequences itself.
+	out := controlStripper{cmd.OutOrStdout()}
 
 	if len(labels) == 0 {
 		_, _ = fmt.Fprintln(out, "No labels found.")
 		return nil
 	}
 
-	// Find max name length for alignment
+	// Find max name length for alignment, measured as the name is printed
 	maxName := 0
 	for _, l := range labels {
-		if len(l.Name) > maxName {
-			maxName = len(l.Name)
+		if n := len(stripControlChars(l.Name)); n > maxName {
+			maxName = n
 		}
 	}
 
@@ -288,7 +290,8 @@ func runLabelListWithDeps(cmd *cobra.Command, opts *labelListOptions, client lab
 		if defs.IsStandardLabel(l.Name) {
 			kind = "standard"
 		}
-		_, _ = fmt.Fprintf(out, "  %-*s  #%-6s  %-8s  %s\n", maxName, l.Name, l.Color, kind, l.Description)
+		// The name is stripped here too, so that its padding counts what is printed.
+		_, _ = fmt.Fprintf(out, "  %-*s  #%-6s  %-8s  %s\n", maxName, stripControlChars(l.Name), l.Color, kind, l.Description)
 	}
 
 	_, _ = fmt.Fprintf(out, "\n%d labels (%d standard, %d custom)\n",
