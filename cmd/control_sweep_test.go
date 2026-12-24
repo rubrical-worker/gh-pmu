@@ -455,6 +455,9 @@ func TestControlCharacterSweep_ColumnsLineUp(t *testing.T) {
 				return runBranchListWithDeps(cmd, &branchListOptions{}, sweepBranchConfig(), mock)
 			}
 		}},
+		{name: "filter", columns: []string{"title"}, run: func(value func(string) string) sweepRun {
+			return sweepFilter(filterOptions{}, value)
+		}},
 		{name: "history", columns: []string{"author", "subject"}, run: func(value func(string) string) sweepRun {
 			return func(t *testing.T, cmd *cobra.Command) error {
 				t.Setenv("GIT_AUTHOR_DATE", "2026-01-02T03:04:05Z")
