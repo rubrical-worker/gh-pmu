@@ -11,6 +11,8 @@
 
 Both remove the C0 and C1 controls and DEL, keep newline and tab, and turn a byte that is not valid UTF-8 into U+FFFD.
 
+A value printed with `%q` needs neither: Go's quoting escapes every control character, so none reaches the output.
+
 **Output the root command prints.** `stripErrorText` (`cmd/root.go`) wraps every command's `PersistentPreRunE`, `PreRunE` and `RunE`, and sets the flag error function, so the text of an error that cobra prints holds no control characters. The wrapper unwraps to the original error, so `errors.Is`, `errors.As` and the exit code are unchanged. The pre-run hooks that print values from `.gh-pmu.json`, the missing-option hint and the drift warning, write through `controlStripper`.
 
 **What keeps its bytes.** `--json` output, with or without `--jq`, and the body `view --body-stdout` writes are data for another program and are not stripped.
