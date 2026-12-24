@@ -61,7 +61,7 @@ The first test that needs a fixture checks that the run can succeed before it se
 1. **Quota.** `gh api rate_limit`, which costs no quota, must report at least `E2E_MIN_REMAINING_QUOTA` (default `1000`) remaining for both core and GraphQL.
 2. **Template (user fixture only, when it is selected).** One GraphQL query reads the template project's fields. The template must have a Status field and a Priority field, and the Priority options must be exactly P0, P1 and P2, in any order. The expected fields are declared on `userFixture` in `fixture_test.go`.
 
-A read that fails, of either, fails the check: an unknown state is not a pass. When a check fails, that test and every later test needing a fixture, the org fixture's included, fails at `requireFixture` with the same message and makes no other live call. The message names what to fix: the resource and its remaining count, the template's field and option, or the read that failed. For low quota, wait for the reset (`gh api rate_limit` shows the time) and run again. For a drifted template, restore its fields by hand.
+A read that fails, of either, fails the check: an unknown state is not a pass. A read that gets no answer within 30 seconds counts as failed. When a check fails, that test and every later test needing a fixture, the org fixture's included, fails at `requireFixture` with the same message and makes no other live call. The message names what to fix: the resource and its remaining count, the template's field and option, or the read that failed. For low quota, wait for the reset (`gh api rate_limit` shows the time) and run again. For a drifted template, restore its fields by hand.
 
 Orphan cleanup (`E2E_CLEANUP=true`) does not go through `requireFixture`, so these checks do not gate it.
 

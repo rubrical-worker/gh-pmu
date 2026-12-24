@@ -105,7 +105,7 @@ func parseFixtureSelection(value string) (map[string]bool, error) {
 }
 
 // fixturePreflight is the precondition check every requireFixture call reads.
-var fixturePreflight = newFixturePreflight(runGH)
+var fixturePreflight = newFixturePreflight(runPreflightGH)
 
 // newFixturePreflight returns checkPreconditions, read through gh, behind a
 // sync.Once: the first call runs it and every later call gets the same result

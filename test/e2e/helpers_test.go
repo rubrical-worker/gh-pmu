@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -91,16 +93,49 @@ func runPMU(t *testing.T, workDir string, args ...string) *CommandResult {
 // out, wraps ratelimit.ErrCircuitOpen when the breaker blocked the call, and
 // is the command's own error otherwise.
 func runGH(args ...string) (stdout, stderr []byte, err error) {
+	return runGHBounded(0, args...)
+}
+
+// runGHBounded is runGH with each attempt given at most limit to answer, when
+// limit is positive: a gh still running then is killed, and the error says it
+// gave no answer. The limit is per attempt, so pacing and backoff waits do not
+// count against it.
+func runGHBounded(limit time.Duration, args ...string) (stdout, stderr []byte, err error) {
 	o := limiter.Do(ratelimit.IsMutating(args), true, func() (string, error) {
+		ctx, cancel := context.Background(), context.CancelFunc(func() {})
+		if limit > 0 {
+			ctx, cancel = context.WithTimeout(ctx, limit)
+		}
+		defer cancel()
+
 		var out, errOut bytes.Buffer
-		cmd := exec.Command("gh", args...)
+		cmd := exec.CommandContext(ctx, "gh", args...)
 		cmd.Stdout = &out
 		cmd.Stderr = &errOut
+		if limit > 0 {
+			// Whatever gh started keeps the output pipes open after gh is
+			// killed; do not wait for it.
+			cmd.WaitDelay = time.Second
+		}
 		runErr := cmd.Run()
 		stdout, stderr = out.Bytes(), errOut.Bytes()
+		if runErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			runErr = fmt.Errorf("no answer from gh within %s: %w", limit, runErr)
+		}
 		return errOut.String(), runErr
 	})
 	return stdout, stderr, o.Err
+}
+
+// preflightReadTimeout bounds each attempt of the two precondition reads
+// (#1122). It is a variable so that its test need not wait that long.
+var preflightReadTimeout = 30 * time.Second
+
+// runPreflightGH runs one precondition read, giving up on a gh that does not
+// answer, so a hung read fails the check rather than running into go test's
+// -timeout.
+func runPreflightGH(args ...string) (stdout, stderr []byte, err error) {
+	return runGHBounded(preflightReadTimeout, args...)
 }
 
 // assertContains checks that the output contains the expected substring.
@@ -1618,5 +1653,32 @@ func TestPreflight_ParseRateLimitReadsTheRecordedResponse(t *testing.T) {
 
 	if err != nil || core != 4981 || graphQL != 4289 {
 		t.Errorf("want core 4981 and graphql 4289, got %d and %d (error %v)", core, graphQL, err)
+	}
+}
+
+// The stand-in gh is alone on PATH, so nothing this test runs can reach GitHub.
+// It runs sleep as a child, which keeps the output pipes open after the
+// stand-in itself is killed.
+func TestPreflight_ReadGivesUpOnAGHThatDoesNotAnswer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in gh is a shell script")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte("#!/bin/sh\n/bin/sleep 10\n"), 0o700); err != nil {
+		t.Fatalf("write the stand-in gh: %v", err)
+	}
+	t.Setenv("PATH", dir)
+	timeout := preflightReadTimeout
+	t.Cleanup(func() { preflightReadTimeout = timeout })
+	preflightReadTimeout = 200 * time.Millisecond
+	start := time.Now()
+
+	_, _, err := readRemainingQuota(runPreflightGH)
+
+	if err == nil || !strings.Contains(err.Error(), "no answer from gh within 200ms") {
+		t.Errorf("want an error saying gh did not answer within 200ms, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("want the read to give up, it took %s", elapsed)
 	}
 }
