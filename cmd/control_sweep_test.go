@@ -455,6 +455,16 @@ func TestControlCharacterSweep_ColumnsLineUp(t *testing.T) {
 				return runBranchListWithDeps(cmd, &branchListOptions{}, sweepBranchConfig(), mock)
 			}
 		}},
+		{name: "critical config alert", columns: []string{"owner"}, run: func(value func(string) string) sweepRun {
+			return func(t *testing.T, cmd *cobra.Command) error {
+				// config verify passes a writer that strips, so the box must
+				// be measured from the stripped line.
+				writeCriticalAlert(controlStripper{cmd.OutOrStdout()}, []criticalFieldChange{
+					{Field: "project.owner", OldValue: value("owner"), NewValue: value("owner")},
+				})
+				return nil
+			}
+		}},
 		{name: "filter", columns: []string{"title"}, run: func(value func(string) string) sweepRun {
 			return sweepFilter(filterOptions{}, value)
 		}},

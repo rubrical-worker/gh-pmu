@@ -982,7 +982,8 @@ func writeCriticalAlert(w io.Writer, changes []criticalFieldChange) {
 	_, _ = fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
 
 	for _, c := range changes {
-		line := fmt.Sprintf("    %s:  %s  →  %s", c.Field, c.OldValue, c.NewValue)
+		// Stripped before padding, so the box keeps its right edge.
+		line := stripControlChars(fmt.Sprintf("    %s:  %s  →  %s", c.Field, c.OldValue, c.NewValue))
 		padding := width + 2 - len([]rune(line))
 		if padding < 1 {
 			padding = 1
