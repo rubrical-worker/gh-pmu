@@ -4143,3 +4143,104 @@ func TestRunMoveWithDeps_ClearOfConfiguredStatusFieldConflictsWithStatusFlag(t *
 		t.Errorf("a refused move must change nothing, got updates %v and clears %v", mock.fieldUpdates, mock.clearCalls)
 	}
 }
+
+// remappedStatusMoveConfig maps done and in_review to board option names the
+// rules do not know by themselves (#1098).
+func remappedStatusMoveConfig() *config.Config {
+	cfg := gateMarkerMoveConfig()
+	cfg.Fields["status"].Values["done"] = "Shipped"
+	cfg.Fields["status"].Values["in_review"] = "QA"
+	return cfg
+}
+
+// assertRemappedMoveRefused runs move --status on an issue with body and checks
+// that it is refused with wantMessage and writes nothing.
+func assertRemappedMoveRefused(t *testing.T, status, body string, force bool, wantMessage string) {
+	t.Helper()
+	mock, _, cmd := gateMarkerMoveSetup(body)
+
+	err := runMoveWithDeps(cmd, []string{"42"}, &moveOptions{status: status, force: force}, remappedStatusMoveConfig(), mock)
+
+	if err == nil || !strings.Contains(err.Error(), wantMessage) {
+		t.Errorf("expected a refusal containing %q, got: %v", wantMessage, err)
+	}
+	if len(mock.fieldUpdates) != 0 {
+		t.Errorf("a refused move must write nothing, got %+v", mock.fieldUpdates)
+	}
+}
+
+func TestRunMoveWithDeps_RemappedDoneRefusesEmptyBody(t *testing.T) {
+	assertRemappedMoveRefused(t, "done", "  \n", false, "Empty body")
+}
+
+func TestRunMoveWithDeps_RemappedDoneRefusesUncheckedBox(t *testing.T) {
+	body := "## AC\n- [ ] Unfinished work\n- [ ] Approve → GATE: review"
+	assertRemappedMoveRefused(t, "done", body, false, "1 unchecked checkbox(es)")
+}
+
+// The waivers a pass accepted are reported under a remapped name too (#923).
+func TestRunMoveWithDeps_RemappedDoneReportsGateWaivers(t *testing.T) {
+	mock, buf, cmd := gateMarkerMoveSetup("## AC\n- [ ] Approve → GATE: review")
+
+	err := runMoveWithDeps(cmd, []string{"42"}, &moveOptions{status: "done"}, remappedStatusMoveConfig(), mock)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(buf.String(), "#42: 1 unchecked AC line(s) accepted as gates") {
+		t.Errorf("expected waiver report, got output: %s", buf.String())
+	}
+}
+
+func TestRunMoveWithDeps_RemappedInReviewRefusesEmptyBody(t *testing.T) {
+	assertRemappedMoveRefused(t, "in_review", "  \n", false, "Empty body")
+}
+
+func TestRunMoveWithDeps_RemappedInReviewRefusesUncheckedBox(t *testing.T) {
+	body := "## AC\n- [ ] Unfinished work\n- [ ] Approve → GATE: review"
+	assertRemappedMoveRefused(t, "in_review", body, false, "1 unchecked checkbox(es)")
+}
+
+// --force bypasses the unchecked boxes and never the empty body, under a
+// remapped name as under the default one (#1098).
+func TestRunMoveWithDeps_RemappedStatusForce(t *testing.T) {
+	for status, option := range map[string]string{"done": "Shipped", "in_review": "QA"} {
+		t.Run(status+" bypasses unchecked boxes", func(t *testing.T) {
+			mock, buf, cmd := gateMarkerMoveSetup("## AC\n- [ ] Unfinished work")
+
+			err := runMoveWithDeps(cmd, []string{"42"}, &moveOptions{status: status, force: true}, remappedStatusMoveConfig(), mock)
+
+			if err != nil {
+				t.Fatalf("expected --force to move to %s, got: %v", option, err)
+			}
+			if !strings.Contains(buf.String(), "#42 has 1 unchecked checkbox(es)") {
+				t.Errorf("expected the bypass warning, got output: %s", buf.String())
+			}
+			if len(mock.fieldUpdates) != 1 || mock.fieldUpdates[0].value != option {
+				t.Errorf("expected the status set to %s, got %+v", option, mock.fieldUpdates)
+			}
+		})
+		t.Run(status+" does not bypass an empty body", func(t *testing.T) {
+			assertRemappedMoveRefused(t, status, "  \n", true, "Empty body")
+		})
+	}
+}
+
+// move --status done and close --update-status refuse the same issue (#1098).
+func TestRunMoveWithDeps_RemappedDoneRefusesWhatCloseRefuses(t *testing.T) {
+	const body = "## AC\n- [x] one\n- [ ] two"
+	const want = "1 unchecked checkbox(es)"
+	assertRemappedMoveRefused(t, "done", body, false, want)
+
+	closeMock := newMockCloseClient()
+	closeMock.issue.Body = body
+
+	_, err := runCloseUpdateStatus(t, remappedStatusMoveConfig(), closeMock, "")
+
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("expected close to refuse with %q, got: %v", want, err)
+	}
+	if len(closeMock.setFieldCalls) != 0 || closeMock.closedIssueID != "" {
+		t.Errorf("a refused close must write nothing, got %+v, closed %q", closeMock.setFieldCalls, closeMock.closedIssueID)
+	}
+}

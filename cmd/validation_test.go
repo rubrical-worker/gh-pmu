@@ -1987,3 +1987,47 @@ func TestCountUncheckedBoxes_CloserAtTheOpenersQuoteDepth(t *testing.T) {
 		})
 	}
 }
+
+// remappedStatusConfig maps done and in_review to board option names the rules
+// do not know by themselves (#1098).
+func remappedStatusConfig() *config.Config {
+	return &config.Config{
+		Framework: "IDPF",
+		Fields: map[string]config.Field{
+			"status": {Field: "Status", Values: map[string]string{"done": "Shipped", "in_review": "QA"}},
+		},
+		CheckboxGateMarkers: []string{"→ GATE: review"},
+	}
+}
+
+// move passes the board option name, so the rules have to apply to it (#1098).
+func TestValidateStatusTransition_RemappedDone(t *testing.T) {
+	assertRemappedTargetRefused(t, "Shipped")
+}
+
+func TestValidateStatusTransition_RemappedInReview(t *testing.T) {
+	assertRemappedTargetRefused(t, "QA")
+}
+
+// assertRemappedTargetRefused checks both refusals for one board option name.
+func assertRemappedTargetRefused(t *testing.T, target string) {
+	t.Helper()
+	cases := map[string]struct {
+		body        string
+		wantMessage string
+	}{
+		"empty body":    {body: "  \n", wantMessage: "Empty body"},
+		"unchecked box": {body: "- [x] one\n- [ ] two\n- [ ] ok → GATE: review\n", wantMessage: "1 unchecked checkbox(es)"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := &issueValidationContext{Number: 1, Body: tc.body}
+
+			err := validateStatusTransition(remappedStatusConfig(), ctx, target, "", false)
+
+			if err == nil || !strings.Contains(err.Message, tc.wantMessage) {
+				t.Errorf("expected a refusal containing %q, got: %v", tc.wantMessage, err)
+			}
+		})
+	}
+}

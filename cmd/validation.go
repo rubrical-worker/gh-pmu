@@ -88,9 +88,10 @@ func validateStatusTransition(cfg *config.Config, ctx *issueValidationContext, t
 	// Normalize status values for comparison
 	currentStatus := strings.ToLower(ctx.CurrentStatus)
 	targetStatusLower := strings.ToLower(targetStatus)
+	reviewOrDone := checksCheckboxes(workflowStatus(cfg, targetStatus))
 
 	// Rule 1: Body required for in_review/done (NOT bypassed by --force)
-	if targetStatusLower == "in_review" || targetStatusLower == "in review" || targetStatusLower == "done" {
+	if reviewOrDone {
 		if isBodyEmpty(ctx.Body) {
 			return &ValidationError{
 				IssueNumber: ctx.Number,
@@ -103,7 +104,7 @@ func validateStatusTransition(cfg *config.Config, ctx *issueValidationContext, t
 	// Rule 2: All checkboxes must be checked for in_review/done (bypassed by --force).
 	// A line ending in a configured gate marker is unchecked by design and
 	// does not count (#923).
-	if checksCheckboxes(targetStatus) {
+	if reviewOrDone {
 		blocking, _ := partitionUncheckedItems(ctx.Body, cfg.CheckboxGateMarkers)
 		if len(blocking) > 0 && !force {
 			itemList := "\n" + strings.Join(blocking, "\n")
@@ -606,6 +607,19 @@ func partitionUncheckedItems(body string, markers []string) (blocking, waived []
 		}
 	}
 	return blocking, waived
+}
+
+// workflowStatus returns the status a transition target stands for. move passes
+// the board option name the config maps a status to and close passes the status
+// itself, so the rules read both as the same status (#1098). A target that no
+// mapping names is returned as given.
+func workflowStatus(cfg *config.Config, target string) string {
+	for _, status := range []string{"done", "in_review"} {
+		if strings.EqualFold(target, cfg.ResolveFieldValue("status", status)) {
+			return status
+		}
+	}
+	return target
 }
 
 // checksCheckboxes reports whether a target status is one whose transition

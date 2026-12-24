@@ -601,7 +601,7 @@ func validateMove(w io.Writer, opts *moveOptions, cfg *config.Config, client mov
 		// Lines ending in a configured gate marker are unchecked by design:
 		// reported as accepted, never counted as a --force bypass (#923).
 		blocking, waived := partitionUncheckedItems(info.Body, cfg.CheckboxGateMarkers)
-		if checksCheckboxes(plan.statusValue) && len(waived) > 0 {
+		if checksCheckboxes(workflowStatus(cfg, plan.statusValue)) && len(waived) > 0 {
 			v.gateWaivers = append(v.gateWaivers, fmt.Sprintf("#%d: %d unchecked AC line(s) accepted as gates:\n    %s",
 				info.Number, len(waived), strings.Join(trimItemPrefixes(waived), "\n    ")))
 		}
