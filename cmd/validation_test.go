@@ -1950,6 +1950,7 @@ func TestCountUncheckedBoxes_FenceEndsWithItsBlockquote(t *testing.T) {
 		{"an unclosed fence with no blank line", "> ```\n> log\n- [ ] real", 1},
 		{"an unclosed fence with CRLF", "> ```\r\n> log\r\n\r\n- [ ] real\r", 1},
 		{"a fence in a nested quote", "> > ```\n> > log\n\n- [ ] real", 1},
+		{"a tab between nested markers keeps the depth", "> > ```\n>\t> log\n    - [ ] example", 0},
 		{"a quote inside a list item", "- item\n\n  > ```\n  > log\n\n  - [ ] real", 1},
 		{"a fence opened on the item line", "- > ```\n  > log\n\n  - [ ] real", 1},
 		{"indented code after the quote stays code", "> ```\n> log\n    - [ ] example", 0},

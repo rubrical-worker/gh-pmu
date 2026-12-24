@@ -205,12 +205,13 @@ type fenceDelimiter struct {
 // splitBlockquote returns how many markers the leading blockquote run of a line
 // holds, and the rest of the line. Nested markers ("> > ") are consumed
 // together, and the one optional space after the final marker belongs to the
-// marker rather than to the content.
+// marker rather than to the content. A tab may separate two markers; before the
+// first it is four columns of indent, which makes the line code.
 func splitBlockquote(line string) (int, string) {
 	i, depth := 0, 0
 	for {
 		j := i
-		for j < len(line) && line[j] == ' ' {
+		for j < len(line) && (line[j] == ' ' || depth > 0 && line[j] == '\t') {
 			j++
 		}
 		if j >= len(line) || line[j] != '>' {
