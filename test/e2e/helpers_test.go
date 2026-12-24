@@ -653,33 +653,41 @@ func parseTemplateFields(stdout []byte) ([]projectField, error) {
 }
 
 // compareTemplateFields reports how fields, read from f's template project,
-// differ from what f.Template declares: each Priority option that is
-// unexpected or missing. The order of the options does not matter.
+// differ from what f.Template declares: each field that is missing, and each
+// Priority option that is unexpected or missing. The order of the options does
+// not matter.
 func compareTemplateFields(f Fixture, fields []projectField) error {
-	var problems []string
+	byName := make(map[string]projectField, len(fields))
 	for _, field := range fields {
-		if field.Name != "Priority" {
-			continue
+		byName[field.Name] = field
+	}
+	var problems []string
+	for _, name := range f.Template.Fields {
+		if _, ok := byName[name]; !ok {
+			problems = append(problems, fmt.Sprintf("no %q field", name))
 		}
-		have := optionIDs(field.Options)
-		want := map[string]bool{}
+	}
+	if priority, ok := byName["Priority"]; ok {
+		have := optionIDs(priority.Options)
+		want := make(map[string]bool, len(f.Template.PriorityOptions))
 		for _, name := range f.Template.PriorityOptions {
 			want[name] = true
 			if _, ok := have[name]; !ok {
-				problems = append(problems, fmt.Sprintf("field %q has missing option %q", field.Name, name))
+				problems = append(problems, fmt.Sprintf("field %q has missing option %q", priority.Name, name))
 			}
 		}
-		for _, o := range field.Options {
+		for _, o := range priority.Options {
 			if !want[o.Name] {
-				problems = append(problems, fmt.Sprintf("field %q has unexpected option %q", field.Name, o.Name))
+				problems = append(problems, fmt.Sprintf("field %q has unexpected option %q", priority.Name, o.Name))
 			}
 		}
 	}
 	if len(problems) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%s fixture: template project #%d has drifted: %s (want exactly the Priority options %s)",
-		f.Name, f.TemplateProject, strings.Join(problems, "; "), strings.Join(f.Template.PriorityOptions, ", "))
+	return fmt.Errorf("%s fixture: template project #%d has drifted: %s (want the fields %s, and exactly the Priority options %s)",
+		f.Name, f.TemplateProject, strings.Join(problems, "; "),
+		strings.Join(f.Template.Fields, ", "), strings.Join(f.Template.PriorityOptions, ", "))
 }
 
 // initFailureTrailerHeader opens the structured trailer init writes to stderr
@@ -1390,5 +1398,30 @@ func TestPreflight_TemplateMatchingTheDeclaredOptionsPasses(t *testing.T) {
 
 	if len(rec.errors) != 0 || len(g.calls) == 0 {
 		t.Errorf("want the template read and no failure, got calls %q errors %q", g.calls, rec.errors)
+	}
+}
+
+func TestPreflight_MissingTemplateFieldFailsRequireFixture(t *testing.T) {
+	status := singleSelectNode("Status", "Backlog", "Done")
+	priority := singleSelectNode("Priority", "P0", "P1", "P2")
+	for missing, fields := range map[string][]string{
+		"Status":   {priority},
+		"Priority": {status},
+	} {
+		t.Run(missing, func(t *testing.T) {
+			g := &fakePreflightGH{template: templateResponse(fields...)}
+			stubPreflight(t, g.run)
+
+			msg := requireUserFixtureTwice(t, g)
+
+			for _, want := range []string{"user fixture", fmt.Sprintf("no %q field", missing)} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("failure message missing %q: %s", want, msg)
+				}
+			}
+			if strings.Contains(msg, "missing option") {
+				t.Errorf("a missing field must not be reported as missing options: %s", msg)
+			}
+		})
 	}
 }

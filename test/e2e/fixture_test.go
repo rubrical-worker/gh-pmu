@@ -39,6 +39,8 @@ type Fixture struct {
 
 // templateAssumptions are the template project's fields the tests rely on.
 type templateAssumptions struct {
+	// Fields names the fields the template must have.
+	Fields []string
 	// PriorityOptions are the Priority field's options: these and no others.
 	PriorityOptions []string
 }
@@ -59,6 +61,7 @@ var (
 		TemplateProject: 41,
 		ProjectName:     "IDPF-gh-pmu-testing",
 		Template: &templateAssumptions{
+			Fields:          []string{"Status", "Priority"},
 			PriorityOptions: []string{"P0", "P1", "P2"},
 		},
 	}
