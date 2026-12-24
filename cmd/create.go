@@ -408,7 +408,7 @@ func printCreateDryRun(cmd *cobra.Command, cfg *config.Config, targets *createTa
 	printGateWaivers(w, p.gateWaivers) // after the banner, as for move (#951)
 	_, _ = fmt.Fprintf(w, "  Repository: %s\n", p.repo)
 	_, _ = fmt.Fprintf(w, "  Project:    %s (%s #%d)\n", stripControlChars(targets.project.Title), targets.projectOwner, targets.projectNumber)
-	_, _ = fmt.Fprintf(w, "  Title:      %s\n", p.title)
+	_, _ = fmt.Fprintf(w, "  Title:      %s\n", stripControlChars(p.title))
 	_, _ = fmt.Fprintf(w, "  Body:       %s\n", p.bodySource)
 	_, _ = fmt.Fprintf(w, "  Labels:     %s\n", orNone(p.labels))
 	_, _ = fmt.Fprintf(w, "  Assignees:  %s\n", orNone(p.assignees))

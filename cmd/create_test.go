@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -3292,4 +3293,35 @@ func TestRunCreateWithDeps_DryRunStripsControlCharsFromProjectTitle(t *testing.T
 	}
 
 	assertStrippedOutput(t, buf.String(), "  Project:    Board "+hostileTitleStripped+" (test-org #1)\n")
+}
+
+// The dry run's Title line takes its text from --title or the --from-file
+// document.
+func TestRunCreateWithDeps_DryRunStripsControlCharsFromTitle(t *testing.T) {
+	data, err := json.Marshal(issueFromFile{Title: hostileTitle})
+	if err != nil {
+		t.Fatalf("failed to marshal the issue file: %v", err)
+	}
+	file := filepath.Join(t.TempDir(), "issue.json")
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatalf("failed to write the issue file: %v", err)
+	}
+	cases := map[string]*createOptions{
+		"--title":     {title: hostileTitle, dryRun: true},
+		"--from-file": {fromFile: file, dryRun: true},
+	}
+	for name, opts := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
+			cmd := newCreateCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			if err := runCreateWithDeps(cmd, opts, cfg, newMockCreateClient(), "owner", "repo"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			assertStrippedOutput(t, buf.String(), "  Title:      "+hostileTitleStripped+"\n")
+		})
+	}
 }
