@@ -24,15 +24,15 @@ const E2E_COVERAGE_MAP = {
     board: ['test/e2e/board_test.go'],
     branch: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/filter_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
     config: ['test/e2e/config_test.go'],
-    create: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/filter_test.go', 'test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
+    create: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/control_chars_test.go', 'test/e2e/filter_test.go', 'test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
     edit: ['test/e2e/board_test.go', 'test/e2e/workflow_test.go'],
     field: ['test/e2e/org_test.go'],
     init: ['test/e2e/init_test.go', 'test/e2e/org_test.go'],
     label: ['test/e2e/label_test.go'],
-    list: ['test/e2e/branch_test.go', 'test/e2e/filter_test.go'],
+    list: ['test/e2e/branch_test.go', 'test/e2e/control_chars_test.go', 'test/e2e/filter_test.go'],
     move: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/filter_test.go', 'test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
     sub: ['test/e2e/workflow_test.go'],
-    view: ['test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
+    view: ['test/e2e/control_chars_test.go', 'test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
 };
 
 // Shared cmd/ sources (#1015): flat cmd/<stem>.go files that define no command
