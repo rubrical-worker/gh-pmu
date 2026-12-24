@@ -41,7 +41,19 @@ type sweepCase struct {
 	variant string
 	fails   bool     // the run returns an error
 	want    []string // markers that must be printed, so that a case cannot pass by printing nothing
+	needsJQ bool     // the run starts the jq program
 	run     sweepRun
+}
+
+// skipWithoutJQ skips a case that needs jq on a machine that has none.
+func skipWithoutJQ(t *testing.T, needsJQ bool) {
+	t.Helper()
+	if !needsJQ {
+		return
+	}
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("Skipping: jq not on PATH")
+	}
 }
 
 // sweepExemptions names the commands the sweep does not run, each with the
@@ -100,6 +112,7 @@ func captureSweep(t *testing.T, run sweepRun) (map[string]string, error) {
 func TestControlCharacterSweep(t *testing.T) {
 	for _, c := range sweepCases() {
 		t.Run(c.command+"/"+c.variant, func(t *testing.T) {
+			skipWithoutJQ(t, c.needsJQ)
 			streams, err := captureSweep(t, c.run)
 			if c.fails != (err != nil) {
 				t.Fatalf("want error %v, got: %v", c.fails, err)
@@ -253,6 +266,7 @@ type jsonCase struct {
 	command string
 	variant string
 	keeps   []string // values the decoded output must hold unchanged
+	needsJQ bool     // the run starts the jq program
 	run     sweepRun
 }
 
@@ -328,7 +342,7 @@ func jsonCases() []jsonCase {
 			run: sweepIntake(intakeOptions{list: true, json: true}, "", in, nil)},
 		{command: "list", variant: "json", keeps: []string{in("title"), in("assignee"), in("status")},
 			run: sweepList(listOptions{jsonFields: "title,assignees,fieldValues"}, in, nil)},
-		{command: "list", variant: "jq", keeps: []string{in("title")},
+		{command: "list", variant: "jq", keeps: []string{in("title")}, needsJQ: true,
 			run: sweepList(listOptions{jsonFields: "title", jq: ".items[].title"}, in, nil)},
 		{command: "split", variant: "json", keeps: []string{in("parent"), in("child")},
 			run: sweepSplit(splitOptions{from: "body", json: true}, in, nil)},
@@ -344,7 +358,7 @@ func jsonCases() []jsonCase {
 			run: view(viewOptions{jsonFields: "title,author,comments"}, "42")},
 		{command: "view", variant: "several as json", keeps: []string{in("title"), in("second")},
 			run: view(viewOptions{jsonFields: "title"}, "42", "43")},
-		{command: "view", variant: "jq", keeps: []string{in("title")},
+		{command: "view", variant: "jq", keeps: []string{in("title")}, needsJQ: true,
 			run: view(viewOptions{jsonFields: "title", jq: ".title"}, "42")},
 	}
 }
@@ -354,6 +368,7 @@ func TestControlCharacterSweep_JSONKeepsValues(t *testing.T) {
 	for _, c := range jsonCases() {
 		covered[c.command] = true
 		t.Run(c.command+"/"+c.variant, func(t *testing.T) {
+			skipWithoutJQ(t, c.needsJQ)
 			streams, err := captureSweep(t, c.run)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
@@ -1838,7 +1853,7 @@ func viewSweepCases() []sweepCase {
 		},
 		{
 			// jq's error message quotes the value it could not work with.
-			command: "view", variant: "failed jq filter", fails: true, want: []string{"cannot be added"},
+			command: "view", variant: "failed jq filter", fails: true, want: []string{"cannot be added"}, needsJQ: true,
 			run: view(viewOptions{jsonFields: "title", jq: ".title + 1"}, []string{"42"}, func() sweepViewClient {
 				mock := hostileViewClient()
 				mock.issue.Title = "\u009b2J\x7f"
