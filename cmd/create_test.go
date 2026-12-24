@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -3441,5 +3442,27 @@ func TestRunCreate_GateWaiverReportStripsControlChars(t *testing.T) {
 				assertStrippedOutput(t, out.String(), "\n    "+hostileTitleStripped+" → QA: #12\n")
 			})
 		}
+	}
+}
+
+// #1113: with no mapping, the suggested --status value is used as given, and
+// the board write matches case.
+func TestRunCreate_IDPFUnmappedStatusSuggestionIsWritable(t *testing.T) {
+	suggestion := regexp.MustCompile(`--status (?:"([^"]*)"|(\S+)) --branch`)
+	for _, status := range []string{"Ready", "Done", "DONE", "In_review", "In progress", "In Review"} {
+		t.Run(status, func(t *testing.T) {
+			cfg := &config.Config{Framework: "IDPF", Project: config.Project{Owner: "o", Number: 1}}
+
+			err := runCreateWithDeps(newCreateCommand(), &createOptions{title: "T", body: "b", status: status}, cfg, newMockCreateClient(), "o", "r")
+
+			if err == nil {
+				t.Fatal("expected a missing branch to be refused")
+			}
+			m := suggestion.FindStringSubmatch(err.Error())
+			if m == nil {
+				t.Fatalf("no suggested --status value in: %v", err)
+			}
+			assertRemappedCreateAccepted(t, cfg, m[1]+m[2], "release/v1.0.0", status)
+		})
 	}
 }
