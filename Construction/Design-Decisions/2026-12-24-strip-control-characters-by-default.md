@@ -1,0 +1,51 @@
+# Design Decision: Stripping Control Characters Stays at the Print Site, Enforced by a Sweep Test
+**Date:** 2026-12-24
+**Status:** Accepted
+**Context:** Issue #1118 -- Enforce control-character stripping of remote text in every command with a hostile-fixture sweep test
+
+## Decision
+**Where text is stripped.** A value from the API, git or `.gh-pmu.json` is stripped where it is printed, with one of two helpers in `cmd/view.go`:
+
+- `stripControlChars(value)`, for output that carries the tool's own styling, such as `history`'s colored screen output. A column that is padded or truncated strips before it measures.
+- `controlStripper{writer}`, for a writer that receives no control sequence of the tool's own, such as a warning stream or a plain report. Each write must hold whole characters; a subprocess's output is therefore buffered before it goes through (`applyJQFilter` holds jq's stderr until jq exits).
+
+Both remove the C0 and C1 controls and DEL, keep newline and tab, and turn a byte that is not valid UTF-8 into U+FFFD.
+
+**Output the root command prints.** `stripErrorText` (`cmd/root.go`) wraps every command's `PersistentPreRunE`, `PreRunE` and `RunE`, and sets the flag error function, so the text of an error that cobra prints holds no control characters. The wrapper unwraps to the original error, so `errors.Is`, `errors.As` and the exit code are unchanged. The pre-run hooks that print values from `.gh-pmu.json`, the missing-option hint and the drift warning, write through `controlStripper`.
+
+**What keeps its bytes.** `--json` output, with or without `--jq`, and the body `view --body-stdout` writes are data for another program and are not stripped.
+
+**Enforcement.** `cmd/control_sweep_test.go` runs each command through the function that takes its dependencies, with hostile text (ESC, OSC, C1, DEL) in the values it reads and with color off. It captures the command's writers and the process's `os.Stdout` and `os.Stderr`. With color off and no terminal the tool adds no control sequences of its own, so any control character but newline and tab came from a value, and the test fails.
+
+- `TestControlCharacterSweep_ListsEveryCommand` walks the command tree and fails for a runnable command with neither a sweep case nor an entry in `sweepExemptions`. A command is exempt only when it prints no API, git or `.gh-pmu.json` value, and the entry states that.
+- `TestControlCharacterSweep_JSONKeepsValues` fails for a command with `--json` that has no JSON case.
+- `TestControlCharacterSweep_ColumnsLineUp` runs each table that pads or truncates a value twice, with hostile text and with that text already stripped, and fails when the outputs differ. A new such table needs a case there; nothing lists the tables for it.
+- A new print path in an existing command needs its own case: the sweep checks the paths its cases reach.
+
+The warnings `internal/api` writes itself are outside this decision.
+
+## Rationale
+**Why the root command's writers are not wrapped.** One wrapper on the root command's output would look like a smaller change, and would be wrong:
+
+- It would remove the tool's own color codes, and the carriage return the spinner in `internal/ui/ui.go` redraws with.
+- It would hide the file descriptor `isTerminal` reads, so color and the spinner would be off on a terminal too.
+- It would miss every site that prints with `fmt.Print`, `os.Stdout` or `os.Stderr`.
+
+**Why a sweep test.** The rule that each print of remote text strips it was kept by review, and print sites were missed one at a time (#1089, #1106, #1111, #1113, #1115, #1116, #1117). A test that runs every command turns a missed site into a failure, and the command listing turns a new command without a case into one.
+
+**Why `accept` is not exempt.** It prints the `git config user.name` value, which a repository's git config can set.
+
+## Alternatives Considered
+| Alternative | Why not |
+|-------------|---------|
+| Wrap the root command's writers | Removes the tool's own control sequences, hides the terminal, misses `fmt.Print` sites |
+| Strip when values are read from the API, git or the config | Changes the data: `--json` output, field values written back to GitHub and name matching would differ from what the source holds |
+| A lint rule on `Fprintf` calls | Cannot tell which arguments are remote text |
+
+## Consequences
+- A new command needs a sweep case before the tests pass.
+- A command's print logic must be reachable through a function that takes its dependencies; `sub add`, `sub create`, `sub list`, `sub remove`, `history`, `init` and `config verify` gained one.
+
+## Issues Encountered
+- A parse error from `time.Parse` quotes its input and keeps DEL, so printing an error needs stripping even when it looks escaped.
+- `jq` error messages quote the values they could not work with, and leave C1 characters raw.
