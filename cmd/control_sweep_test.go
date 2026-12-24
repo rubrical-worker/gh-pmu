@@ -18,6 +18,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"unicode"
@@ -409,6 +411,115 @@ func TestControlCharacterSweep_ViewBodyStdoutKeepsBody(t *testing.T) {
 	}
 	if got := streams["the command's writer"]; got != mock.issue.Body {
 		t.Errorf("--body-stdout must write the body as is, got %q, want %q", got, mock.issue.Body)
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Columns
+// ----------------------------------------------------------------------------
+
+// commitHash matches the short hash history prints, which differs between two
+// commits whose messages differ.
+var commitHash = regexp.MustCompile(`\b[0-9a-f]{7}\b`)
+
+// A table that pads or truncates a value must measure what it prints. Each
+// table is run with hostile text and again with the same text already stripped,
+// and the two outputs must be identical.
+func TestControlCharacterSweep_ColumnsLineUp(t *testing.T) {
+	// short is padded in every column; long is truncated.
+	short := "a\x1bb\u009bc\x7fd"
+	long := strings.Repeat(short, 20)
+
+	tables := []struct {
+		name    string
+		columns []string // the markers the table pads or truncates
+		run     func(value func(marker string) string) sweepRun
+	}{
+		{name: "board", columns: []string{"title", "backlog"}, run: func(value func(string) string) sweepRun {
+			return func(t *testing.T, cmd *cobra.Command) error {
+				mock := newMockBoardClient()
+				mock.boardItems = []api.BoardItem{{Number: 1, Title: value("title"), Status: value("backlog")}}
+				cfg := sweepRepoConfig()
+				cfg.Repositories = nil
+				cfg.Fields["status"].Values["backlog"] = value("backlog")
+				return runBoardWithDeps(cmd, &boardOptions{limit: 10}, cfg, mock)
+			}
+		}},
+		{name: "branch list", columns: []string{"version", "codename"}, run: func(value func(string) string) sweepRun {
+			return func(t *testing.T, cmd *cobra.Command) error {
+				mock := setupMockForBranch()
+				mock.openIssues = []api.Issue{{ID: "T1", Number: 9, Title: "Branch: " + value("version")}}
+				mock.closedIssues = []api.Issue{{ID: "T2", Number: 8, Title: "Branch: v1 (" + value("codename") + ")"}}
+				return runBranchListWithDeps(cmd, &branchListOptions{}, sweepBranchConfig(), mock)
+			}
+		}},
+		{name: "history", columns: []string{"author", "subject"}, run: func(value func(string) string) sweepRun {
+			return func(t *testing.T, cmd *cobra.Command) error {
+				t.Setenv("GIT_AUTHOR_DATE", "2026-01-02T03:04:05Z")
+				t.Setenv("GIT_COMMITTER_DATE", "2026-01-02T03:04:05Z")
+				sweepHistoryRepo(t, value)
+				// A directory gets the table; one file gets the detailed view.
+				return runHistoryWithDeps(cmd, []string{"src"}, &historyOptions{limit: 10}, sweepRepoConfig(), func() (commitCommentFetcher, error) {
+					return &fakeCommentClient{respond: func(string) ([]commitCommentAPI, error) { return nil, nil }}, nil
+				})
+			}
+		}},
+		{name: "intake", columns: []string{"title"}, run: func(value func(string) string) sweepRun {
+			return sweepIntake(intakeOptions{list: true}, "", value, nil)
+		}},
+		{name: "label list", columns: []string{"name"}, run: func(value func(string) string) sweepRun {
+			return func(t *testing.T, cmd *cobra.Command) error {
+				mock := newMockLabelClient()
+				mock.allLabels = []api.RepoLabel{{Name: value("name"), Color: "ff0000"}, {Name: "a-longer-plain-name", Color: "00ff00"}}
+				return runLabelListWithDeps(cmd, &labelListOptions{repo: "owner/repo"}, mock)
+			}
+		}},
+		{name: "list", columns: []string{"title", "status", "priority"}, run: func(value func(string) string) sweepRun {
+			return sweepList(listOptions{}, value, nil)
+		}},
+		{name: "status update", columns: []string{"option"}, run: func(value func(string) string) sweepRun {
+			return func(t *testing.T, cmd *cobra.Command) error {
+				cfg := baseConfig()
+				cfg.Fields = map[string]config.Field{"status": {Field: "Status"}}
+				dir := sweepChdirConfig(t, cfg)
+				mock := &mockStatusClient{fields: []api.ProjectField{{ID: "F1", Name: "Status", DataType: "SINGLE_SELECT",
+					Options: []api.FieldOption{{ID: "O1", Name: value("option"), Color: "GRAY"}}}}}
+				return runStatusUpdateWithDeps(cmd, cfg, dir, mock)
+			}
+		}},
+		{name: "triage", columns: []string{"title", "label"}, run: func(value func(string) string) sweepRun {
+			return sweepTriage(triageOptions{query: "repo:other/other", dryRun: true}, nil, value, func(m *mockTriageClient) {
+				m.issues[0].State = "OPEN"
+			})
+		}},
+	}
+
+	for _, table := range tables {
+		for length, text := range map[string]string{"padded": short, "truncated": long} {
+			t.Run(table.name+"/"+length, func(t *testing.T) {
+				output := func(cell string) string {
+					value := func(marker string) string {
+						if slices.Contains(table.columns, marker) {
+							return cell
+						}
+						return marker
+					}
+					streams, err := captureSweep(t, table.run(value))
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					return commitHash.ReplaceAllString(streams["the command's writer"]+streams["os.Stdout"], "HASH")
+				}
+				got := output(strings.ToValidUTF8(text, "\uFFFD"))
+				want := output(stripControlChars(text))
+				if !strings.Contains(want, "abcd") {
+					t.Fatalf("the table must print the values, got: %q", want)
+				}
+				if got != want {
+					t.Errorf("columns differ from those of stripped text:\n%q\nwant:\n%q", got, want)
+				}
+			})
+		}
 	}
 }
 
@@ -1253,7 +1364,7 @@ func subSweepCases() []sweepCase {
 
 // sweepHistoryRepo makes the working directory a git repository whose one
 // commit, of src/file.txt, has a hostile author, subject and body.
-func sweepHistoryRepo(t *testing.T) {
+func sweepHistoryRepo(t *testing.T, value func(marker string) string) {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "src"), 0o750); err != nil {
@@ -1265,14 +1376,14 @@ func sweepHistoryRepo(t *testing.T) {
 	// The user's own git settings must not sign, hook or rewrite the commit.
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	t.Setenv("GIT_AUTHOR_NAME", hostile("author"))
+	t.Setenv("GIT_AUTHOR_NAME", value("author"))
 	t.Setenv("GIT_AUTHOR_EMAIL", "author@example.com")
 	t.Setenv("GIT_COMMITTER_NAME", "Committer")
 	t.Setenv("GIT_COMMITTER_EMAIL", "committer@example.com")
 	for _, args := range [][]string{
 		{"init", "-q"},
 		{"add", "."},
-		{"commit", "-q", "-m", "fix: " + hostile("subject") + " #1", "-m", hostile("body")},
+		{"commit", "-q", "-m", "fix: " + value("subject") + " #1", "-m", value("body")},
 	} {
 		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
 			t.Fatalf("git %s failed: %v: %s", args[0], err, out)
@@ -1285,7 +1396,7 @@ func sweepHistoryRepo(t *testing.T) {
 // request.
 func sweepHistory(opts historyOptions, path string, err error) sweepRun {
 	return func(t *testing.T, cmd *cobra.Command) error {
-		sweepHistoryRepo(t)
+		sweepHistoryRepo(t, hostile)
 		comments := &fakeCommentClient{respond: func(request string) ([]commitCommentAPI, error) {
 			if err != nil {
 				return nil, err
