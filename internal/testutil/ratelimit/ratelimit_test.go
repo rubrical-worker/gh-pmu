@@ -452,6 +452,42 @@ func TestConfigFromEnv_RejectsZeroBaseDelay(t *testing.T) {
 	}
 }
 
+func TestConfigFromEnv_MinRemainingQuota(t *testing.T) {
+	for _, tt := range []struct {
+		value string
+		want  int
+	}{
+		{"", 1000},
+		{"250", 250},
+		{" 2500 ", 2500},
+		{"0", 0},
+	} {
+		cfg, err := ConfigFromEnv(func(k string) string {
+			if k == "E2E_MIN_REMAINING_QUOTA" {
+				return tt.value
+			}
+			return ""
+		})
+		if err != nil || cfg.MinRemainingQuota != tt.want {
+			t.Errorf("E2E_MIN_REMAINING_QUOTA=%q: floor = %d (error %v), want %d", tt.value, cfg.MinRemainingQuota, err, tt.want)
+		}
+	}
+}
+
+func TestConfigFromEnv_RejectsInvalidMinRemainingQuota(t *testing.T) {
+	for _, value := range []string{"lots", "-1", "1.5", "1,000"} {
+		_, err := ConfigFromEnv(func(k string) string {
+			if k == EnvMinRemainingQuota {
+				return value
+			}
+			return ""
+		})
+		if err == nil || !strings.Contains(err.Error(), "E2E_MIN_REMAINING_QUOTA") {
+			t.Errorf("E2E_MIN_REMAINING_QUOTA=%q: err = %v, want an error naming the variable", value, err)
+		}
+	}
+}
+
 func containsDuration(ds []time.Duration, want time.Duration) bool {
 	for _, d := range ds {
 		if d == want {
