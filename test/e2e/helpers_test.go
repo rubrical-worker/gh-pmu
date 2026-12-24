@@ -1505,8 +1505,22 @@ func TestPreflight_TemplateMatchingTheDeclaredOptionsPasses(t *testing.T) {
 
 	requireFixture(rec, userFixture)
 
-	if len(rec.errors) != 0 || len(g.calls) == 0 {
-		t.Errorf("want the template read and no failure, got calls %q errors %q", g.calls, rec.errors)
+	if len(rec.errors) != 0 {
+		t.Errorf("want no failure, got %q", rec.errors)
+	}
+	templateRead := []string{
+		"api graphql ",
+		"query=" + templateFieldsQuery,
+		"owner=" + userFixture.Owner,
+		fmt.Sprintf("number=%d", userFixture.TemplateProject),
+	}
+	if len(g.calls) != 2 {
+		t.Fatalf("want the rate_limit read and then the template read, got %q", g.calls)
+	}
+	for _, want := range templateRead {
+		if !strings.Contains(g.calls[1], want) {
+			t.Errorf("template read missing %q: %s", want, g.calls[1])
+		}
 	}
 }
 
