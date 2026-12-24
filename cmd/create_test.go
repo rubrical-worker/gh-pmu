@@ -3301,6 +3301,19 @@ func TestRunCreate_IDPFReadySharingBacklogOptionNeedsNoBranch(t *testing.T) {
 	assertRemappedCreateAccepted(t, cfg, "ready", "", "Backlog")
 }
 
+// A board with fewer columns maps in_review to the in_progress option. The
+// refusal still suggests in_review, the status whose rules it applies.
+func TestValidateCreateOptions_SharedReviewOptionSuggestsInReview(t *testing.T) {
+	cfg := idpfRemappedStatusCfg()
+	cfg.Fields["status"].Values["in_review"] = "Doing Now"
+
+	err := validateCreateOptions(cfg, "Doing Now", "body", "")
+
+	if err == nil || !strings.Contains(err.Error(), "--status in_review --branch") {
+		t.Errorf("expected the refusal to suggest in_review, got: %v", err)
+	}
+}
+
 // With no mapping the suggestion keeps the name, which the shell has to read as
 // one argument.
 func TestValidateCreateOptions_SuggestedStatusWithSpaceIsQuoted(t *testing.T) {
