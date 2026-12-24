@@ -85,9 +85,6 @@ func validateStatusTransition(cfg *config.Config, ctx *issueValidationContext, t
 		return nil
 	}
 
-	// Normalize status values for comparison
-	currentStatus := strings.ToLower(ctx.CurrentStatus)
-	targetStatusLower := strings.ToLower(targetStatus)
 	reviewOrDone := checksCheckboxes(workflowStatus(cfg, targetStatus))
 
 	// Rule 1: Body required for in_review/done (NOT bypassed by --force)
@@ -117,7 +114,7 @@ func validateStatusTransition(cfg *config.Config, ctx *issueValidationContext, t
 	}
 
 	// Rule 3: Release required for backlog → ready/in_progress
-	if currentStatus == "backlog" && (targetStatusLower == "ready" || targetStatusLower == "in progress" || targetStatusLower == "in_progress") {
+	if startsWorkFromBacklog(cfg, ctx.CurrentStatus, targetStatus) {
 		// Check if release is being set or already set
 		releaseValue := targetRelease
 		if releaseValue == "" {
@@ -620,6 +617,25 @@ func workflowStatus(cfg *config.Config, target string) string {
 		}
 	}
 	return target
+}
+
+// startsWorkFromBacklog reports whether a transition takes an issue out of
+// backlog into ready or in_progress, which needs a branch. It asks whether a
+// value stands for each status rather than which one status it stands for: a
+// board with fewer columns maps several to one option (#1108). A move to the
+// backlog option itself, as --backlog makes, never leaves backlog.
+func startsWorkFromBacklog(cfg *config.Config, current, target string) bool {
+	if !standsFor(cfg, current, "backlog") || strings.EqualFold(target, cfg.ResolveFieldValue("status", "backlog")) {
+		return false
+	}
+	return standsFor(cfg, target, "ready") || standsFor(cfg, target, "in_progress") ||
+		strings.EqualFold(target, "in progress")
+}
+
+// standsFor reports whether value is the status itself or the board option the
+// config maps that status to.
+func standsFor(cfg *config.Config, value, status string) bool {
+	return strings.EqualFold(value, status) || strings.EqualFold(value, cfg.ResolveFieldValue("status", status))
 }
 
 // checksCheckboxes reports whether a target status is one whose transition
