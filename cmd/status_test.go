@@ -730,3 +730,33 @@ func TestRunStatusUpdate_StripsControlCharsFromProjectTitle(t *testing.T) {
 		})
 	}
 }
+
+// #1115: the report names every existing option, and an option name is text
+// project admins can write. Stripped before padding, so the actions still line up.
+func TestRunStatusUpdate_ReportStripsControlCharsFromOptionNames(t *testing.T) {
+	options := append(project7Status(),
+		api.FieldOption{ID: "hostile", Name: strings.Repeat("\x1b", 20) + "Triage", Color: "GRAY"},
+		api.FieldOption{ID: "hostile2", Name: hostileText, Color: "GRAY"},
+	)
+	client := &mockStatusClient{fields: []api.ProjectField{{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: options}}}
+	cfg, dir := statusTestConfig(t)
+
+	cmd := newStatusCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := runStatusUpdateWithDeps(cmd, cfg, dir, client); err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out.String())
+	}
+
+	output := out.String()
+	assertNoControlChars(t, output)
+	for _, want := range []string{
+		fmt.Sprintf("  %-18s preserved\n", "Triage"),
+		fmt.Sprintf("  %-18s preserved\n", strippedHostileText),
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("expected %q in output: %q", want, output)
+		}
+	}
+}

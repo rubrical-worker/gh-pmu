@@ -133,7 +133,9 @@ func runStatusUpdateWithDeps(cmd *cobra.Command, cfg *config.Config, configDir s
 		_, _ = fmt.Fprintf(out, "%s field on %s already has the required values and default colors.\n", field.Name, stripControlChars(project.Title))
 	}
 	for _, entry := range plan.Entries {
-		line := fmt.Sprintf("  %-18s %s", entry.Name, strings.Join(entry.Actions, ", "))
+		// An existing option's name is text project admins can write: stripped
+		// before it is padded.
+		line := fmt.Sprintf("  %-18s %s", stripControlChars(entry.Name), strings.Join(entry.Actions, ", "))
 		if entry.Previous != "" {
 			line += fmt.Sprintf(" (was %q)", entry.Previous)
 		}
