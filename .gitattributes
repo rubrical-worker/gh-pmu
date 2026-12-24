@@ -4,3 +4,10 @@
 # bytes on checkout (core.autocrlf=true on Windows) and break that check for
 # everyone but the person who vendored it. Refs #886.
 testdata/graphql/schema.docs.graphql -text
+
+# These files are embedded into the binary with go:embed
+# (internal/defaults/embed.go). A CRLF checkout (core.autocrlf=true on Windows)
+# would embed carriage returns: the tool would print them, and a Windows build
+# would differ from a Linux build. Refs #1119.
+internal/defaults/terms.txt text eol=lf
+internal/defaults/defaults.yml text eol=lf
