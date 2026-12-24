@@ -846,3 +846,48 @@ func TestRefreshConfigVersionInDir_TakenAlias_NoFixHint(t *testing.T) {
 		t.Errorf("--fix cannot alias P3 while p3 is taken; no hint expected, got: %q", buf.String())
 	}
 }
+
+// Cobra prints a command's error after the command's function has returned, so
+// no print site of the command can strip it: the root command does (#1118).
+func TestRootCommand_PrintedErrorHoldsNoControlCharacters(t *testing.T) {
+	dir := t.TempDir()
+	writeTestConfig(t, dir, baseConfig())
+	cause := errors.New("boom " + hostileText)
+	previous := newConfigFixClient
+	t.Cleanup(func() { newConfigFixClient = previous })
+	newConfigFixClient = func() (configFixClient, error) {
+		return &fakeConfigFixClient{projectErr: cause}, nil
+	}
+
+	root := NewRootCommand()
+	var stderr bytes.Buffer
+	root.SetOut(io.Discard)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"config", "verify", "--fix", "--dir", dir})
+	err := root.Execute()
+
+	if !errors.Is(err, cause) {
+		t.Fatalf("the returned error must still wrap its cause, got: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "boom ") {
+		t.Fatalf("expected the error text on stderr, got: %q", stderr.String())
+	}
+	assertNoControlChars(t, stderr.String())
+}
+
+// A flag error is raised before any of the command's functions run.
+func TestRootCommand_PrintedFlagErrorHoldsNoControlCharacters(t *testing.T) {
+	root := NewRootCommand()
+	var stderr bytes.Buffer
+	root.SetOut(io.Discard)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"list", "--bad" + hostileText})
+
+	if err := root.Execute(); err == nil {
+		t.Fatal("expected an unknown-flag error")
+	}
+	if !strings.Contains(stderr.String(), "unknown flag") {
+		t.Fatalf("expected the flag error on stderr, got: %q", stderr.String())
+	}
+	assertNoControlChars(t, stderr.String())
+}
