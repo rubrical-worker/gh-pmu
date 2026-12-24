@@ -2142,3 +2142,15 @@ func TestValidateStatusTransition_UnknownBranchErrorStripsControlChars(t *testin
 		"Branch \"c"+hostileTitleStripped+"\" not found",
 		"Available branches: a"+hostileTitleStripped+", b"+hostileTitleStripped+"\n")
 }
+
+// #1113: checkbox lines come from issue bodies, which other users can write.
+func TestValidateStatusTransition_UncheckedBoxErrorStripsControlChars(t *testing.T) {
+	ctx := &issueValidationContext{Number: 1, Body: "- [ ] " + hostileTitle}
+
+	err := validateStatusTransition(&config.Config{Framework: "IDPF"}, ctx, "done", "", false)
+
+	if err == nil {
+		t.Fatal("expected the unchecked box to be refused")
+	}
+	assertStrippedOutput(t, err.Error(), "  [ ] "+hostileTitleStripped+"\n")
+}

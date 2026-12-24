@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -3417,5 +3418,28 @@ func TestRunCreateWithDeps_DryRunStripsControlCharsFromTitle(t *testing.T) {
 
 			assertStrippedOutput(t, buf.String(), "  Title:      "+hostileTitleStripped+"\n")
 		})
+	}
+}
+
+// #1113: create reports the gate lines of a body the caller may have taken from
+// elsewhere, on a real run and on a dry run.
+func TestRunCreate_GateWaiverReportStripsControlChars(t *testing.T) {
+	for pathName, newOpts := range remappedCreatePaths {
+		for _, dryRun := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s dryRun=%t", pathName, dryRun), func(t *testing.T) {
+				cmd := newCreateCommand()
+				out := new(bytes.Buffer)
+				cmd.SetOut(out)
+				opts := newOpts("done", "- [ ] "+hostileTitle+" → QA: #12", "release/v1.0.0")
+				opts.dryRun = dryRun
+
+				err := runCreateWithDeps(cmd, opts, idpfRemappedStatusCfg(), newMockCreateClient(), "o", "r")
+
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				assertStrippedOutput(t, out.String(), "\n    "+hostileTitleStripped+" → QA: #12\n")
+			})
+		}
 	}
 }
