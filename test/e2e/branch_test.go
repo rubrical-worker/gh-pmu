@@ -4,11 +4,14 @@ package e2e
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rubrical-works/gh-pmu/internal/testutil/ratelimit"
 )
 
 // TestBranchLifecycle tests the complete branch workflow:
@@ -227,17 +230,38 @@ func setupBranchFieldConfig(t *testing.T) (*TestConfig, string) {
 	return writeTestConfig(t, content), field
 }
 
+// retryBoardRead calls read until it returns want, at most five times, two
+// seconds apart, and returns the last read's value and error. A failed read is
+// retried, as waitForProjectSync retries a failed command: the board can lag
+// behind a new issue. A rate limit that outlasted runGH's own retries, or an
+// open circuit, ends it at once, so no further traffic is sent (#876).
+func retryBoardRead(want string, read func() (string, error), sleep func(time.Duration)) (string, error) {
+	var got string
+	var err error
+	for attempt := 1; attempt <= 5; attempt++ {
+		got, err = read()
+		var rlErr *ratelimit.RateLimitError
+		if errors.As(err, &rlErr) || errors.Is(err, ratelimit.ErrCircuitOpen) {
+			break
+		}
+		if (err == nil && got == want) || attempt == 5 {
+			break
+		}
+		sleep(2 * time.Second)
+	}
+	return got, err
+}
+
 // waitForBoardBranch reads an issue's branch field on the user fixture's
-// template project, retrying on waitForProjectSync's schedule until it holds
-// want. It returns the last value read, for the caller to assert on. It reads
-// with gh, not gh pmu, so the value checked does not come from the code under
-// test.
+// template project through retryBoardRead, until it holds want. It returns the
+// last value read, for the caller to assert on, and fails the test when the
+// last read failed. It reads with gh, not gh pmu, so the value checked does not
+// come from the code under test.
 func waitForBoardBranch(t *testing.T, issueNum int, field, want string) string {
 	t.Helper()
 
 	owner, name, _ := strings.Cut(userFixture.Repo, "/")
-	var got string
-	for attempt := 1; attempt <= 5; attempt++ {
+	got, err := retryBoardRead(want, func() (string, error) {
 		stdout, stderr, err := runGH("api", "graphql",
 			"-f", "query="+boardBranchQuery,
 			"-f", "owner="+owner,
@@ -246,15 +270,12 @@ func waitForBoardBranch(t *testing.T, issueNum int, field, want string) string {
 			"-f", "field="+field,
 		)
 		if err != nil {
-			t.Fatalf("Failed to read the %s field of #%d: %v\nOutput: %s%s", field, issueNum, err, stdout, stderr)
+			return "", fmt.Errorf("gh api graphql: %w\nOutput: %s%s", err, stdout, stderr)
 		}
-		if got, err = parseBoardBranch(stdout, userFixture.TemplateProject); err != nil {
-			t.Fatal(err)
-		}
-		if got == want || attempt == 5 {
-			break
-		}
-		time.Sleep(2 * time.Second)
+		return parseBoardBranch(stdout, userFixture.TemplateProject)
+	}, time.Sleep)
+	if err != nil {
+		t.Fatalf("Failed to read the %s field of #%d: %v", field, issueNum, err)
 	}
 	return got
 }
@@ -415,6 +436,58 @@ func TestParseBoardBranch(t *testing.T) {
 	} {
 		if got, err := parseBoardBranch(stdout, 7); err == nil {
 			t.Errorf("%s: want an error, got %q", name, got)
+		}
+	}
+}
+
+func TestRetryBoardRead(t *testing.T) {
+	lag := errors.New("response has no Status for the issue")
+	type read struct {
+		value string
+		err   error
+	}
+	for name, c := range map[string]struct {
+		reads     []read // the last one repeats
+		wantValue string
+		wantErr   error
+		wantReads int
+	}{
+		"holds want on the first read": {[]read{{value: "release/x"}}, "release/x", nil, 1},
+		"failed reads are retried":     {[]read{{err: lag}, {err: lag}, {value: "release/x"}}, "release/x", nil, 3},
+		"another value is retried":     {[]read{{value: ""}, {value: "release/x"}}, "release/x", nil, 2},
+		"never holds want":             {[]read{{value: "old"}}, "old", nil, 5},
+		"never readable":               {[]read{{err: lag}}, "", lag, 5},
+		"rate limit is not retried":    {[]read{{err: fmt.Errorf("gh: %w", &ratelimit.RateLimitError{})}}, "", nil, 1},
+		"open circuit is not retried":  {[]read{{err: fmt.Errorf("gh: %w", ratelimit.ErrCircuitOpen)}}, "", ratelimit.ErrCircuitOpen, 1},
+	} {
+		reads := 0
+		var sleeps []time.Duration
+		got, err := retryBoardRead("release/x", func() (string, error) {
+			r := c.reads[min(reads, len(c.reads)-1)]
+			reads++
+			return r.value, r.err
+		}, func(d time.Duration) { sleeps = append(sleeps, d) })
+
+		if got != c.wantValue || reads != c.wantReads {
+			t.Errorf("%s: want %q after %d reads, got %q after %d", name, c.wantValue, c.wantReads, got, reads)
+		}
+		var rlErr *ratelimit.RateLimitError
+		switch {
+		case name == "rate limit is not retried":
+			if !errors.As(err, &rlErr) {
+				t.Errorf("%s: want the rate limit error, got %v", name, err)
+			}
+		case !errors.Is(err, c.wantErr):
+			t.Errorf("%s: want error %v, got %v", name, c.wantErr, err)
+		}
+		if len(sleeps) != c.wantReads-1 {
+			t.Errorf("%s: want a wait between reads only, got %v", name, sleeps)
+		}
+		for _, d := range sleeps {
+			if d != 2*time.Second {
+				t.Errorf("%s: want 2s waits, got %v", name, sleeps)
+				break
+			}
 		}
 	}
 }
