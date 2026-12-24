@@ -2031,3 +2031,48 @@ func assertRemappedTargetRefused(t *testing.T, target string) {
 		})
 	}
 }
+
+// The branch requirement leaving backlog has to apply to the board option names
+// move passes when backlog, ready and in_progress are renamed (#1108).
+func TestValidateStatusTransition_RemappedBacklogRequiresBranch(t *testing.T) {
+	cfg := &config.Config{
+		Framework: "IDPF",
+		Fields: map[string]config.Field{
+			"status": {Field: "Status", Values: map[string]string{"backlog": "Icebox", "ready": "Up Next", "in_progress": "Doing"}},
+		},
+	}
+	tests := map[string]struct{ current, target string }{
+		"to ready":                  {current: "Icebox", target: "Up Next"},
+		"to in_progress":            {current: "Icebox", target: "Doing"},
+		"options differing in case": {current: "icebox", target: "DOING"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx := &issueValidationContext{Number: 1, CurrentStatus: tc.current}
+
+			err := validateStatusTransition(cfg, ctx, tc.target, "", false)
+
+			if err == nil || !strings.Contains(err.Message, "No branch assignment") {
+				t.Errorf("expected a move from %q to %q without a branch to be refused, got: %v", tc.current, tc.target, err)
+			}
+		})
+	}
+}
+
+// A board with fewer columns can map backlog and ready to one option, which is
+// still the backlog an issue leaves (#1108).
+func TestValidateStatusTransition_BacklogSharingAnOptionRequiresBranch(t *testing.T) {
+	cfg := &config.Config{
+		Framework: "IDPF",
+		Fields: map[string]config.Field{
+			"status": {Field: "Status", Values: map[string]string{"backlog": "Todo", "ready": "Todo"}},
+		},
+	}
+	ctx := &issueValidationContext{Number: 1, CurrentStatus: "Todo"}
+
+	err := validateStatusTransition(cfg, ctx, "in_progress", "", false)
+
+	if err == nil || !strings.Contains(err.Message, "No branch assignment") {
+		t.Errorf("expected a move out of the shared backlog option without a branch to be refused, got: %v", err)
+	}
+}

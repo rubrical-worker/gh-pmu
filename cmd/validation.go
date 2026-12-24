@@ -85,10 +85,8 @@ func validateStatusTransition(cfg *config.Config, ctx *issueValidationContext, t
 		return nil
 	}
 
-	// Normalize status values for comparison
-	currentStatus := strings.ToLower(ctx.CurrentStatus)
-	targetStatusLower := strings.ToLower(targetStatus)
-	reviewOrDone := checksCheckboxes(workflowStatus(cfg, targetStatus))
+	target := workflowStatus(cfg, targetStatus)
+	reviewOrDone := checksCheckboxes(target)
 
 	// Rule 1: Body required for in_review/done (NOT bypassed by --force)
 	if reviewOrDone {
@@ -117,7 +115,7 @@ func validateStatusTransition(cfg *config.Config, ctx *issueValidationContext, t
 	}
 
 	// Rule 3: Release required for backlog → ready/in_progress
-	if currentStatus == "backlog" && (targetStatusLower == "ready" || targetStatusLower == "in progress" || targetStatusLower == "in_progress") {
+	if strings.EqualFold(workflowStatus(cfg, ctx.CurrentStatus), "backlog") && requiresBranch(target) {
 		// Check if release is being set or already set
 		releaseValue := targetRelease
 		if releaseValue == "" {
@@ -609,17 +607,24 @@ func partitionUncheckedItems(body string, markers []string) (blocking, waived []
 	return blocking, waived
 }
 
-// workflowStatus returns the status a transition target stands for. move passes
-// the board option name the config maps a status to and close passes the status
-// itself, so the rules read both as the same status (#1098). A target that no
-// mapping names is returned as given.
-func workflowStatus(cfg *config.Config, target string) string {
-	for _, status := range []string{"done", "in_review"} {
-		if strings.EqualFold(target, cfg.ResolveFieldValue("status", status)) {
+// workflowStatus returns the status a current or target value stands for. move
+// passes the board option name the config maps a status to and close passes the
+// status itself, so the rules read both as the same status (#1098, #1108). A
+// value that no mapping names is returned as given.
+func workflowStatus(cfg *config.Config, value string) string {
+	for _, status := range []string{"done", "in_review", "backlog", "ready", "in_progress"} {
+		if strings.EqualFold(value, cfg.ResolveFieldValue("status", status)) {
 			return status
 		}
 	}
-	return target
+	return value
+}
+
+// requiresBranch reports whether a target status is one that an issue can leave
+// backlog for only with a branch (ready and in_progress).
+func requiresBranch(targetStatus string) bool {
+	s := strings.ToLower(targetStatus)
+	return s == "ready" || s == "in_progress" || s == "in progress"
 }
 
 // checksCheckboxes reports whether a target status is one whose transition
