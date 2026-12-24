@@ -102,6 +102,18 @@ func runSubAdd(cmd *cobra.Command, args []string, opts *subAddOptions) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
+	return runSubAddWithDeps(cmd, args, opts, cfg, func() (subAddCommandClient, error) {
+		client, err := api.NewClient()
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+	})
+}
+
+// runSubAddWithDeps is runSubAdd from the loaded configuration on. newClient is
+// called only once the arguments have been accepted.
+func runSubAddWithDeps(cmd *cobra.Command, args []string, opts *subAddOptions, cfg *config.Config, newClient func() (subAddCommandClient, error)) error {
 	// Parse parent issue reference
 	parentOwner, parentRepo, parentNumber, err := parseIssueReference(args[0])
 	if err != nil {
@@ -157,7 +169,7 @@ func runSubAdd(cmd *cobra.Command, args []string, opts *subAddOptions) error {
 	}
 
 	// Create API client
-	client, err := api.NewClient()
+	client, err := newClient()
 	if err != nil {
 		return err
 	}
@@ -225,6 +237,12 @@ type subAddChild struct {
 	owner  string
 	repo   string
 	number int
+}
+
+// subAddCommandClient is the API surface `gh pmu sub add` uses.
+type subAddCommandClient interface {
+	subAddClient
+	AddSubIssue(parentID, childID string) error
 }
 
 // subAddClient is the API surface the multi-child path needs.
@@ -402,11 +420,21 @@ type subCreatePreview struct {
 	labels, assignees                      []string
 }
 
+// subCreateClient is the API surface `gh pmu sub create` uses.
+type subCreateClient interface {
+	GetIssue(owner, repo string, number int) (*api.Issue, error)
+	ResolveAssignees(logins []string) ([]string, error)
+	CreateIssueWithOptions(owner, repo, title, body string, labels, assignees []string, milestone string) (*api.Issue, error)
+	AddSubIssue(parentID, childID string) error
+	GetProject(owner string, number int) (*api.Project, error)
+	AddIssueToProject(projectID, issueID string) (string, error)
+}
+
 // printSubCreateDryRun reports the resolved parent, target repository, labels,
 // assignees, milestone and project without creating or linking anything (#929).
 // A --project that fails to resolve is an error here, unlike the real run's
 // warning: a dry run exists to surface exactly that before anything is written.
-func printSubCreateDryRun(cmd *cobra.Command, client *api.Client, cfg *config.Config, opts *subCreateOptions, p subCreatePreview) error {
+func printSubCreateDryRun(cmd *cobra.Command, client subCreateClient, cfg *config.Config, opts *subCreateOptions, p subCreatePreview) error {
 	project := "(none)"
 	if opts.projectNumber > 0 {
 		proj, err := client.GetProject(opts.projectOwner, opts.projectNumber)
@@ -465,10 +493,23 @@ func runSubCreate(cmd *cobra.Command, opts *subCreateOptions) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
+	return runSubCreateWithDeps(cmd, opts, cfg, func() (subCreateClient, error) {
+		client, err := api.NewClient()
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+	})
+}
+
+// runSubCreateWithDeps is runSubCreate from the loaded configuration on.
+// newClient is called only once the arguments have been accepted.
+func runSubCreateWithDeps(cmd *cobra.Command, opts *subCreateOptions, cfg *config.Config, newClient func() (subCreateClient, error)) error {
 	// Resolve --project before anything is written (#924). No refusal for a
 	// cross-repo child without it: sub create then adds to no project at all,
 	// so there is no wrong-board fallback.
 	if opts.project != "" {
+		var err error
 		if opts.projectOwner, opts.projectNumber, err = parseProjectRef(opts.project, cfg.Project.Owner); err != nil {
 			return err
 		}
@@ -519,7 +560,7 @@ func runSubCreate(cmd *cobra.Command, opts *subCreateOptions) error {
 	}
 
 	// Create API client
-	client, err := api.NewClient()
+	client, err := newClient()
 	if err != nil {
 		return err
 	}
@@ -603,12 +644,12 @@ func runSubCreate(cmd *cobra.Command, opts *subCreateOptions) error {
 	if opts.projectNumber > 0 {
 		project, err := client.GetProject(opts.projectOwner, opts.projectNumber)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to find project %s: %v\n", opts.project, err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to find project %s: %v\n", opts.project, err)
 			projectErr = err
 		} else {
 			_, err := client.AddIssueToProject(project.ID, newIssue.ID)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: failed to add issue to project: %v\n", err)
+				_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to add issue to project: %v\n", err)
 				projectErr = err
 			}
 		}
@@ -696,6 +737,13 @@ func resolveInheritedMilestone(explicit string, parentMilestone *api.Milestone, 
 	return ""
 }
 
+// subListClient is the API surface `gh pmu sub list` uses.
+type subListClient interface {
+	GetIssue(owner, repo string, number int) (*api.Issue, error)
+	GetSubIssues(owner, repo string, number int) ([]api.SubIssue, error)
+	GetParentIssue(owner, repo string, number int) (*api.Issue, error)
+}
+
 type subListOptions struct {
 	json     bool
 	state    string
@@ -774,6 +822,19 @@ func runSubList(cmd *cobra.Command, args []string, opts *subListOptions) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
+	return runSubListWithDeps(cmd, args, opts, cfg, func() (subListClient, error) {
+		client, err := api.NewClient()
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+	})
+}
+
+// runSubListWithDeps is runSubList from the loaded configuration on, with
+// opts.state and opts.relation already validated. newClient is called only once
+// the arguments have been accepted.
+func runSubListWithDeps(cmd *cobra.Command, args []string, opts *subListOptions, cfg *config.Config, newClient func() (subListClient, error)) error {
 	// Parse issue reference
 	issueOwner, issueRepo, issueNumber, err := parseIssueReference(args[0])
 	if err != nil {
@@ -806,7 +867,7 @@ func runSubList(cmd *cobra.Command, args []string, opts *subListOptions) error {
 	}
 
 	// Create API client
-	client, err := api.NewClient()
+	client, err := newClient()
 	if err != nil {
 		return err
 	}
@@ -1239,6 +1300,12 @@ Examples:
 	return cmd
 }
 
+// subRemoveClient is the API surface `gh pmu sub remove` uses.
+type subRemoveClient interface {
+	GetIssue(owner, repo string, number int) (*api.Issue, error)
+	RemoveSubIssue(parentID, childID string) error
+}
+
 func runSubRemove(cmd *cobra.Command, args []string, opts *subRemoveOptions) error {
 	// Load configuration
 	cwd, err := os.Getwd()
@@ -1255,6 +1322,18 @@ func runSubRemove(cmd *cobra.Command, args []string, opts *subRemoveOptions) err
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
+	return runSubRemoveWithDeps(cmd, args, opts, cfg, func() (subRemoveClient, error) {
+		client, err := api.NewClient()
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+	})
+}
+
+// runSubRemoveWithDeps is runSubRemove from the loaded configuration on.
+// newClient is called only once the arguments have been accepted.
+func runSubRemoveWithDeps(cmd *cobra.Command, args []string, opts *subRemoveOptions, cfg *config.Config, newClient func() (subRemoveClient, error)) error {
 	// Parse parent issue reference
 	parentOwner, parentRepo, parentNumber, err := parseIssueReference(args[0])
 	if err != nil {
@@ -1286,7 +1365,7 @@ func runSubRemove(cmd *cobra.Command, args []string, opts *subRemoveOptions) err
 	}
 
 	// Create API client
-	client, err := api.NewClient()
+	client, err := newClient()
 	if err != nil {
 		return err
 	}

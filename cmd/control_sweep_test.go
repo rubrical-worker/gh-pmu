@@ -158,6 +158,7 @@ func sweepCases() []sweepCase {
 		moveSweepCases(),
 		splitSweepCases(),
 		statusSweepCases(),
+		subSweepCases(),
 		triageSweepCases(),
 		viewSweepCases(),
 	} {
@@ -840,6 +841,197 @@ func statusSweepCases() []sweepCase {
 			return runStatusUpdateWithDeps(cmd, cfg, dir, mock)
 		},
 	}}
+}
+
+// ----------------------------------------------------------------------------
+// sub
+// ----------------------------------------------------------------------------
+
+// sweepSubClient answers every sub command. Issue 10 is the parent; any other
+// number is a child of it.
+type sweepSubClient struct {
+	getErr     map[int]error
+	addErr     error
+	removeErr  error
+	projectErr error
+	itemErr    error
+	batchErr   string // the error of every link in a batch
+}
+
+func (c sweepSubClient) issue(owner, repo string, number int) *api.Issue {
+	marker := "child"
+	if number == 10 {
+		marker = "parent"
+	}
+	return &api.Issue{
+		ID: fmt.Sprintf("I%d", number), Number: number, Title: hostile(marker), State: hostile("state"), URL: hostile("url"),
+		Repository: api.Repository{Owner: owner, Name: repo},
+		Assignees:  []api.Actor{{Login: hostile("assignee")}},
+		Labels:     []api.Label{{Name: hostile("inherited")}},
+		Milestone:  &api.Milestone{Title: hostile("milestone")},
+	}
+}
+
+func (c sweepSubClient) GetIssue(owner, repo string, number int) (*api.Issue, error) {
+	if err := c.getErr[number]; err != nil {
+		return nil, err
+	}
+	return c.issue(owner, repo, number), nil
+}
+
+func (c sweepSubClient) GetParentIssue(owner, repo string, number int) (*api.Issue, error) {
+	return c.issue(owner, repo, 10), nil
+}
+
+func (c sweepSubClient) GetSubIssues(owner, repo string, number int) ([]api.SubIssue, error) {
+	sub := func(n int, state string) api.SubIssue {
+		return api.SubIssue{ID: fmt.Sprintf("I%d", n), Number: n, Title: hostile("sub"), State: state, URL: hostile("url"),
+			Repository: api.Repository{Owner: hostile("subowner"), Name: hostile("subrepo")}}
+	}
+	return []api.SubIssue{sub(11, "OPEN"), sub(12, "CLOSED")}, nil
+}
+
+func (c sweepSubClient) AddSubIssue(parentID, childID string) error { return c.addErr }
+
+func (c sweepSubClient) RemoveSubIssue(parentID, childID string) error { return c.removeErr }
+
+func (c sweepSubClient) BatchAddSubIssues(parentID string, childIDs []string) ([]api.BatchSubIssueResult, error) {
+	results := make([]api.BatchSubIssueResult, len(childIDs))
+	for i, id := range childIDs {
+		results[i] = api.BatchSubIssueResult{ChildID: id, Success: c.batchErr == "", Error: c.batchErr}
+	}
+	return results, nil
+}
+
+func (c sweepSubClient) ResolveAssignees(logins []string) ([]string, error) { return logins, nil }
+
+func (c sweepSubClient) CreateIssueWithOptions(owner, repo, title, body string, labels, assignees []string, milestone string) (*api.Issue, error) {
+	return &api.Issue{ID: "I13", Number: 13, Title: title, URL: hostile("url")}, nil
+}
+
+func (c sweepSubClient) GetProject(owner string, number int) (*api.Project, error) {
+	if c.projectErr != nil {
+		return nil, c.projectErr
+	}
+	return &api.Project{ID: "PVT_1", Title: hostile("project")}, nil
+}
+
+func (c sweepSubClient) AddIssueToProject(projectID, issueID string) (string, error) {
+	return "item-13", c.itemErr
+}
+
+// sweepSubConfig adds a hostile default label to sweepRepoConfig.
+func sweepSubConfig() *config.Config {
+	cfg := sweepRepoConfig()
+	cfg.Defaults.Labels = []string{hostile("default")}
+	return cfg
+}
+
+func sweepSubAdd(client sweepSubClient, args ...string) sweepRun {
+	return func(t *testing.T, cmd *cobra.Command) error {
+		return runSubAddWithDeps(cmd, args, &subAddOptions{}, sweepSubConfig(), func() (subAddCommandClient, error) { return client, nil })
+	}
+}
+
+func sweepSubCreate(opts subCreateOptions, client sweepSubClient) sweepRun {
+	return func(t *testing.T, cmd *cobra.Command) error {
+		run := opts // runSubCreateWithDeps writes to its options
+		run.parent = "10"
+		return runSubCreateWithDeps(cmd, &run, sweepSubConfig(), func() (subCreateClient, error) { return client, nil })
+	}
+}
+
+func sweepSubList(opts subListOptions, number string) sweepRun {
+	return func(t *testing.T, cmd *cobra.Command) error {
+		run := opts
+		run.state = "all"
+		return runSubListWithDeps(cmd, []string{number}, &run, sweepSubConfig(), func() (subListClient, error) { return sweepSubClient{}, nil })
+	}
+}
+
+func sweepSubRemove(client sweepSubClient, args ...string) sweepRun {
+	return func(t *testing.T, cmd *cobra.Command) error {
+		return runSubRemoveWithDeps(cmd, args, &subRemoveOptions{}, sweepSubConfig(), func() (subRemoveClient, error) { return client, nil })
+	}
+}
+
+func subSweepCases() []sweepCase {
+	labelled := subCreateOptions{title: hostile("title"), inheritLabels: true, inheritAssign: true, inheritMilestone: true, project: "7"}
+	preview := labelled
+	preview.dryRun = true
+
+	return []sweepCase{
+		{
+			command: "sub add", variant: "linked",
+			want: []string{"parent-", "child-"},
+			run:  sweepSubAdd(sweepSubClient{}, "10", "15"),
+		},
+		{
+			command: "sub add", variant: "linked across repositories",
+			want: []string{"parent-", "child-", "owner-"},
+			run:  sweepSubAdd(sweepSubClient{}, "10", "other/repo#15"),
+		},
+		{
+			command: "sub add", variant: "several, one unresolved", fails: true,
+			want: []string{"parent-", "child-", "lookup-"},
+			run:  sweepSubAdd(sweepSubClient{getErr: map[int]error{16: errors.New(hostile("lookup"))}}, "10", "15", "16"),
+		},
+		{
+			command: "sub add", variant: "several, links refused", fails: true,
+			want: []string{"refused-"},
+			run:  sweepSubAdd(sweepSubClient{batchErr: hostile("refused")}, "10", "15", "16"),
+		},
+		{
+			command: "sub create", variant: "created",
+			want: []string{"title-", "parent-", "default-", "inherited-", "assignee-", "milestone-", "url-"},
+			run:  sweepSubCreate(labelled, sweepSubClient{}),
+		},
+		{
+			command: "sub create", variant: "dry run",
+			want: []string{"title-", "parent-", "default-", "inherited-", "assignee-", "milestone-", "project-", "projectowner-"},
+			run:  sweepSubCreate(preview, sweepSubClient{}),
+		},
+		{
+			command: "sub create", variant: "failed link", fails: true,
+			want: []string{"title-", "url-"},
+			run:  sweepSubCreate(labelled, sweepSubClient{addErr: errors.New(hostile("link"))}),
+		},
+		{
+			command: "sub create", variant: "failed project lookup", fails: true,
+			want: []string{"lookup-"},
+			run:  sweepSubCreate(labelled, sweepSubClient{projectErr: errors.New(hostile("lookup"))}),
+		},
+		{
+			command: "sub create", variant: "failed project add", fails: true,
+			want: []string{"item-"},
+			run:  sweepSubCreate(labelled, sweepSubClient{itemErr: errors.New(hostile("item"))}),
+		},
+		{
+			command: "sub list", variant: "all relations",
+			want: []string{"sub-", "parent-", "child-"},
+			run:  sweepSubList(subListOptions{relation: "all"}, "15"),
+		},
+		{
+			command: "sub list", variant: "children",
+			want: []string{"sub-", "parent-"},
+			run:  sweepSubList(subListOptions{relation: "children"}, "10"),
+		},
+		{
+			command: "sub remove", variant: "removed",
+			want: []string{"parent-"},
+			run:  sweepSubRemove(sweepSubClient{}, "10", "15"),
+		},
+		{
+			command: "sub remove", variant: "failed", fails: true,
+			want: []string{"unlink-"},
+			run:  sweepSubRemove(sweepSubClient{removeErr: errors.New(hostile("unlink"))}, "10", "15"),
+		},
+		{
+			command: "sub remove", variant: "several, one unresolved", fails: true,
+			want: []string{"parent-", "child-", "lookup-"},
+			run:  sweepSubRemove(sweepSubClient{getErr: map[int]error{16: errors.New(hostile("lookup"))}}, "10", "15", "16"),
+		},
+	}
 }
 
 // ----------------------------------------------------------------------------
