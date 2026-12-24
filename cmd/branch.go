@@ -605,7 +605,7 @@ func printBranchStartDryRun(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 	_, _ = fmt.Fprintf(w, "  Git branch: %s\n", opts.branchName)
 	_, _ = fmt.Fprintf(w, "  Tracker:    Branch: %s (in %s/%s)\n", opts.branchName, owner, repo)
 	_, _ = fmt.Fprintln(w, "  Labels:     branch")
-	_, _ = fmt.Fprintf(w, "  Project:    %s (%s #%d)\n", project.Title, cfg.Project.Owner, cfg.Project.Number)
+	_, _ = fmt.Fprintf(w, "  Project:    %s (%s #%d)\n", stripControlChars(project.Title), cfg.Project.Owner, cfg.Project.Number)
 	_, _ = fmt.Fprintf(w, "  Status:     %s\n", status)
 	return nil
 }

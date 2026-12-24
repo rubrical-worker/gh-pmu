@@ -4351,3 +4351,43 @@ func TestWriteConfigWithMetadata_ReinitKeepsUnmodeledAliasKeys(t *testing.T) {
 		}
 	}
 }
+
+// #1111: both init paths name the project by its title, which other users can
+// write.
+func TestInit_SuccessLineStripsControlCharsFromProjectTitle(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--framework", "none"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--framework", "none"},
+	}
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			oldWd, _ := os.Getwd()
+			if err := os.Chdir(dir); err != nil {
+				t.Fatalf("Failed to chdir: %v", err)
+			}
+			defer func() { _ = os.Chdir(oldWd) }()
+
+			oldNewClient := newInitClient
+			newInitClient = func() (initClient, error) {
+				return &fakeInitCommandClient{
+					fakeInitClient: &fakeInitClient{},
+					project:        &api.Project{ID: "PVT_new99", Number: 99, Title: "Board " + hostileTitle},
+				}, nil
+			}
+			defer func() { newInitClient = oldNewClient }()
+
+			cmd := NewRootCommand()
+			cmd.SetArgs(args)
+			out := new(bytes.Buffer)
+			errBuf := new(bytes.Buffer)
+			cmd.SetOut(out)
+			cmd.SetErr(errBuf)
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("init failed: %v\n%s", err, errBuf.String())
+			}
+
+			assertStrippedOutput(t, out.String(), "for Board "+hostileTitleStripped+" (#99) [")
+		})
+	}
+}

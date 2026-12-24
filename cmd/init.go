@@ -253,7 +253,7 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 
 	// Output success to stdout (minimal for CI/CD parsing)
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Created .gh-pmu.json for %s (#%d) [copied from source project #%d]\n",
-		newProject.Title, newProject.Number, opts.sourceProject)
+		stripControlChars(newProject.Title), newProject.Number, opts.sourceProject)
 
 	return nil
 }
@@ -407,7 +407,7 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Created .gh-pmu.json for %s (#%d) [connected to existing project]\n",
-		project.Title, project.Number)
+		stripControlChars(project.Title), project.Number)
 
 	return nil
 }

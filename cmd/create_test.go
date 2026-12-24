@@ -3278,3 +3278,18 @@ func TestRunCreateWithDeps_CreatedLineStripsControlCharsFromTitle(t *testing.T) 
 	}
 	assertStrippedOutput(t, string(out), "Created issue #42: "+hostileTitleStripped+"\n")
 }
+
+func TestRunCreateWithDeps_DryRunStripsControlCharsFromProjectTitle(t *testing.T) {
+	mock := newMockCreateClient()
+	mock.project.Title = "Board " + hostileTitle
+	cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
+	cmd := newCreateCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	if err := runCreateWithDeps(cmd, &createOptions{title: "Test", dryRun: true}, cfg, mock, "owner", "repo"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertStrippedOutput(t, buf.String(), "  Project:    Board "+hostileTitleStripped+" (test-org #1)\n")
+}

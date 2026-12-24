@@ -4316,3 +4316,16 @@ func TestRunBranchReopenWithDeps_StripsControlCharsFromName(t *testing.T) {
 
 	assertStrippedOutput(t, buf.String(), "Reopened branch "+hostileTitleStripped+" (tracker #9)\n")
 }
+
+func TestRunBranchStartWithDeps_DryRunStripsControlCharsFromProjectTitle(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.project.Title = "Board " + hostileTitle
+	cmd, buf := newTestBranchCmd()
+
+	opts := &branchStartOptions{branchName: "release/v1.2.0", dryRun: true}
+	if err := runBranchStartWithDeps(cmd, opts, testBranchConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertStrippedOutput(t, buf.String(), "  Project:    Board "+hostileTitleStripped+" (testowner #1)\n")
+}
