@@ -44,7 +44,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macos-latest is out for now: GitHub cannot provide macOS runners.
+        os: [ubuntu-latest, windows-latest]
         go-version: ['1.23']
     defaults:
       run:
@@ -154,7 +155,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macos-latest is out for now: GitHub cannot provide macOS runners.
+        os: [ubuntu-latest, windows-latest]
         go-version: ['1.23']
     defaults:
       run:
