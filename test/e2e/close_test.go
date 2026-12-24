@@ -10,6 +10,7 @@ package e2e
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -45,6 +46,28 @@ func TestCloseCompletedWithUpdateStatus(t *testing.T) {
 	}
 	if got := issue.Statuses[project]; got != "Done" {
 		t.Errorf("Expected issue #%d to have Status Done on project #%d, got %q (all: %v)\n%s", number, project, got, issue.Statuses, describeResult(result))
+	}
+}
+
+// TestCloseNotPlannedWithComment closes an issue as not planned with a
+// closing comment, and reads back its state reason and the comment.
+func TestCloseNotPlannedWithComment(t *testing.T) {
+	cfg := setupTestConfig(t)
+	number := createTestIssue(t, cfg, "Close Not Planned Test")
+	defer runCleanupAfterTest(t, number)
+
+	comment := fmt.Sprintf("Closing #%d as not planned (e2e)", number)
+	result := runPMU(t, cfg.Dir, "close", strconv.Itoa(number), "--reason", "not_planned", "--comment", comment)
+	assertExitCode(t, result, 0)
+
+	issue := readIssueUntil(t, userFixture.Repo, number, func(i issueReadback) bool {
+		return i.State == "CLOSED" && slices.Contains(i.Comments, comment)
+	})
+	if issue.State != "CLOSED" || issue.StateReason != "NOT_PLANNED" {
+		t.Errorf("Expected issue #%d CLOSED as NOT_PLANNED, got %q as %q\n%s", number, issue.State, issue.StateReason, describeResult(result))
+	}
+	if !slices.Contains(issue.Comments, comment) {
+		t.Errorf("Expected issue #%d to have the comment %q, got %q\n%s", number, comment, issue.Comments, describeResult(result))
 	}
 }
 
