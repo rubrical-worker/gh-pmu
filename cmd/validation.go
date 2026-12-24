@@ -596,7 +596,9 @@ func partitionUncheckedItems(body string, markers []string) (blocking, waived []
 		if len(match) < 2 {
 			continue
 		}
-		item := "  [ ] " + strings.TrimSpace(match[1])
+		// The text is from the issue body, which other users can write. Markers
+		// are matched against it as written.
+		item := "  [ ] " + strings.TrimSpace(stripControlChars(match[1]))
 		if matchesGateMarker(match[1], markers) {
 			waived = append(waived, item)
 		} else {

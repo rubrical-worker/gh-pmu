@@ -593,22 +593,20 @@ func validateCreateOptions(cfg *config.Config, status, body, release string) err
 }
 
 // suggestedStatusArg returns the --status value a refusal suggests for a board
-// option name: the workflow status it stands for, which the config resolves back
-// to an option. A name that no mapping covers and that holds a space is quoted
-// as given, because the board write matches case.
+// option name: the workflow status the config maps to it, which resolves back to
+// an option. done and in_review come first, as their rules apply to an option
+// they share. A name that no mapping covers is returned as given, because the
+// board write matches case, and quoted if it holds a space.
 func suggestedStatusArg(cfg *config.Config, status string) string {
-	suggested := strings.ToLower(workflowStatus(cfg, status))
-	if !checksCheckboxes(suggested) {
-		for _, key := range []string{"ready", "in_progress"} {
-			if standsFor(cfg, status, key) {
-				return key
-			}
+	for _, key := range []string{"done", "in_review", "ready", "in_progress"} {
+		if mapped := cfg.ResolveFieldValue("status", key); mapped != key && strings.EqualFold(mapped, status) {
+			return key
 		}
 	}
-	if strings.Contains(suggested, " ") {
+	if strings.Contains(status, " ") {
 		return `"` + status + `"`
 	}
-	return suggested
+	return status
 }
 
 // stripBranchPrefix removes a single branch tracker prefix ("Branch: " or "Release: ") from a title.

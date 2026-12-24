@@ -647,7 +647,7 @@ func outputTriageTable(cmd *cobra.Command, issues []api.Issue) error {
 
 		var labels []string
 		for _, l := range issue.Labels {
-			labels = append(labels, l.Name)
+			labels = append(labels, stripControlChars(l.Name))
 		}
 		labelStr := strings.Join(labels, ", ")
 		if labelStr == "" {

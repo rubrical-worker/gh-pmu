@@ -4315,3 +4315,26 @@ func TestRunMoveWithDeps_CurrentBranchChangeLineStripsControlChars(t *testing.T)
 		t.Errorf("expected %q in output: %q", want, out)
 	}
 }
+
+// #1113: checkbox lines come from issue bodies, which other users can write.
+func TestRunMoveWithDeps_DryRunFailStatusStripsControlChars(t *testing.T) {
+	mock, buf, cmd := gateMarkerMoveSetup("## AC\n- [ ] " + hostileTitle)
+
+	err := runMoveWithDeps(cmd, []string{"42"}, &moveOptions{status: "done", dryRun: true}, gateMarkerMoveConfig(), mock)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertStrippedOutput(t, buf.String(), "[FAIL: Has 1 unchecked checkbox(es):\n  [ ] "+hostileTitleStripped+"]")
+}
+
+func TestRunMoveWithDeps_RealRunGateWaiverReportStripsControlChars(t *testing.T) {
+	mock, buf, cmd := gateMarkerMoveSetup("## AC\n- [ ] " + hostileTitle + " → QA: #11")
+
+	err := runMoveWithDeps(cmd, []string{"42"}, &moveOptions{status: "done"}, gateMarkerMoveConfig(), mock)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertStrippedOutput(t, buf.String(), "\n    "+hostileTitleStripped+" → QA: #11\n")
+}

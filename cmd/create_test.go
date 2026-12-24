@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -3416,6 +3418,51 @@ func TestRunCreateWithDeps_DryRunStripsControlCharsFromTitle(t *testing.T) {
 			}
 
 			assertStrippedOutput(t, buf.String(), "  Title:      "+hostileTitleStripped+"\n")
+		})
+	}
+}
+
+// #1113: create reports the gate lines of a body the caller may have taken from
+// elsewhere, on a real run and on a dry run.
+func TestRunCreate_GateWaiverReportStripsControlChars(t *testing.T) {
+	for pathName, newOpts := range remappedCreatePaths {
+		for _, dryRun := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s dryRun=%t", pathName, dryRun), func(t *testing.T) {
+				cmd := newCreateCommand()
+				out := new(bytes.Buffer)
+				cmd.SetOut(out)
+				opts := newOpts("done", "- [ ] "+hostileTitle+" → QA: #12", "release/v1.0.0")
+				opts.dryRun = dryRun
+
+				err := runCreateWithDeps(cmd, opts, idpfRemappedStatusCfg(), newMockCreateClient(), "o", "r")
+
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				assertStrippedOutput(t, out.String(), "\n    "+hostileTitleStripped+" → QA: #12\n")
+			})
+		}
+	}
+}
+
+// #1113: with no mapping, the suggested --status value is used as given, and
+// the board write matches case.
+func TestRunCreate_IDPFUnmappedStatusSuggestionIsWritable(t *testing.T) {
+	suggestion := regexp.MustCompile(`--status (?:"([^"]*)"|(\S+)) --branch`)
+	for _, status := range []string{"Ready", "Done", "DONE", "In_review", "In progress", "In Review"} {
+		t.Run(status, func(t *testing.T) {
+			cfg := &config.Config{Framework: "IDPF", Project: config.Project{Owner: "o", Number: 1}}
+
+			err := runCreateWithDeps(newCreateCommand(), &createOptions{title: "T", body: "b", status: status}, cfg, newMockCreateClient(), "o", "r")
+
+			if err == nil {
+				t.Fatal("expected a missing branch to be refused")
+			}
+			m := suggestion.FindStringSubmatch(err.Error())
+			if m == nil {
+				t.Fatalf("no suggested --status value in: %v", err)
+			}
+			assertRemappedCreateAccepted(t, cfg, m[1]+m[2], "release/v1.0.0", status)
 		})
 	}
 }

@@ -1063,3 +1063,49 @@ func TestRunCloseWithDeps_EmptyBodyRefusalNamesRepo(t *testing.T) {
 		t.Errorf("expected error containing %q, got: %v", want, err)
 	}
 }
+
+// #1113: checkbox lines come from issue bodies, which other users can write.
+// runUpdateStatusWithBody runs close's move to done on an IDPF project for an
+// issue with this body, and returns what it printed and its error.
+func runUpdateStatusWithBody(t *testing.T, body string) (string, error) {
+	t.Helper()
+	mock := newMockCloseClient()
+	mock.issue.Body = body
+	cfg := &config.Config{
+		Framework:           "IDPF",
+		Project:             config.Project{Owner: "test-org", Number: 1},
+		Repositories:        []string{"test-org/test-repo"},
+		CheckboxGateMarkers: []string{"→ QA: #N"},
+	}
+	stdout, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
+	if err != nil {
+		t.Fatalf("failed to create output file: %v", err)
+	}
+	defer func() { _ = stdout.Close() }()
+
+	runErr := updateStatusToDoneWithDeps(42, "", cfg, mock, stdout)
+
+	out, err := os.ReadFile(stdout.Name())
+	if err != nil {
+		t.Fatalf("failed to read output file: %v", err)
+	}
+	return string(out), runErr
+}
+
+func TestUpdateStatusToDoneWithDeps_RefusalStripsControlChars(t *testing.T) {
+	_, err := runUpdateStatusWithBody(t, "- [ ] "+hostileTitle)
+
+	if err == nil {
+		t.Fatal("expected the unchecked box to be refused")
+	}
+	assertStrippedOutput(t, err.Error(), "  [ ] "+hostileTitleStripped+"\n")
+}
+
+func TestUpdateStatusToDoneWithDeps_GateWaiverReportStripsControlChars(t *testing.T) {
+	out, err := runUpdateStatusWithBody(t, "- [ ] "+hostileTitle+" → QA: #12")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertStrippedOutput(t, out, "\n    "+hostileTitleStripped+" → QA: #12\n")
+}
