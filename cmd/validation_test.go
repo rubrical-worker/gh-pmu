@@ -1392,13 +1392,11 @@ func TestStripCodeBlocks_FenceDelimiterRules(t *testing.T) {
 			expected: "Before\nAfter",
 		},
 		{
-			// The case that keeps this criterion earning its place after #911
-			// strips blockquoted lines: the fence lines carry the > prefix but
-			// the content does not, so a blockquote-stripping rule would leave
-			// the checkbox behind and only fence recognition reaches it.
-			name:     "blockquote-prefixed fence strips non-blockquoted content",
-			body:     "> ```\n- [ ] example\n> ```",
-			expected: "",
+			// Fenced code has no lazy continuation, so an unquoted line ends
+			// the blockquote and the fence in it (#1099).
+			name:     "blockquote-prefixed fence ends where its quote does",
+			body:     "> ```\n- [ ] real\n> ```",
+			expected: "- [ ] real",
 		},
 	}
 
@@ -1418,15 +1416,14 @@ func TestStripCodeBlocks_FenceDelimiterRules(t *testing.T) {
 // change in stripping moves both of its operands.
 func TestFenceRulesReachTheCountingFunctions(t *testing.T) {
 	// One real unchecked criterion, one real checked one, and two examples
-	// inside a blockquoted fence that the old delimiter test never recognized.
+	// inside a fence that the old delimiter test closed early: it did not
+	// compare the length of a closer with its opener.
 	//
-	// The example lines deliberately carry NO blockquote prefix. Prefixing them
-	// would make them invisible to the checkbox patterns themselves (#911), and
-	// countCodeBlockCheckboxes would then correctly report 0 — it counts boxes
-	// the patterns can see that stripping removed, so a box the patterns never
-	// matched cannot be one of them. Leaving them unprefixed also makes this the
-	// mixed-fence case, which is the one blockquote stripping alone cannot reach.
-	body := "- [ ] real unchecked\n- [x] real checked\n> ```\n- [ ] example one\n- [x] example two\n> ```"
+	// The fence is not blockquoted on purpose. countCodeBlockCheckboxes counts
+	// boxes the patterns can see that stripping removed, and a quoted box is one
+	// they never match (#911), while an unquoted line is outside a quoted fence
+	// (#1099).
+	body := "- [ ] real unchecked\n- [x] real checked\n````\n```\n- [ ] example one\n- [x] example two\n````"
 
 	if got := countUncheckedBoxes(body); got != 1 {
 		t.Errorf("countUncheckedBoxes() = %d, want 1", got)
@@ -1600,11 +1597,10 @@ func TestStripCodeBlocks_BlockquotedContent(t *testing.T) {
 			expected: "- [ ] real",
 		},
 		{
-			// The rule must not consume a blockquoted FENCE, which is a delimiter
-			// (#907). Consuming it here would leave the block unclosed and swallow
-			// everything after it.
-			name:     "blockquoted fence still delimits rather than being stripped",
-			body:     "Before\n> ```\n- [ ] example\n> ```\nAfter",
+			// A blockquoted fence is a delimiter (#907), but it ends with its
+			// quote (#1099), so it swallows nothing after the quote.
+			name:     "blockquoted fence does not outlast its quote",
+			body:     "Before\n> ```\n> log\nAfter",
 			expected: "Before\nAfter",
 		},
 	}
@@ -1936,6 +1932,57 @@ func TestCountUncheckedBoxes_LoneMarkerKeepsEarlierCounts(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := countUncheckedBoxes(tt.body); got != 1 {
 				t.Errorf("countUncheckedBoxes() = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// A quoted fence ends with its blockquote, as GitHub ends it: fenced code has no
+// lazy continuation, so an unquoted line is outside both (#1099). 0 means the
+// box is example text, 1 that it is a criterion.
+func TestCountUncheckedBoxes_FenceEndsWithItsBlockquote(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"an unclosed fence before a blank line", "> ```\n> log\n\n- [ ] real", 1},
+		{"an unclosed fence with no blank line", "> ```\n> log\n- [ ] real", 1},
+		{"an unclosed fence with CRLF", "> ```\r\n> log\r\n\r\n- [ ] real\r", 1},
+		{"a fence in a nested quote", "> > ```\n> > log\n\n- [ ] real", 1},
+		{"a tab between nested markers keeps the depth", "> > ```\n>\t> log\n    - [ ] example", 0},
+		{"a quote inside a list item", "- item\n\n  > ```\n  > log\n\n  - [ ] real", 1},
+		{"a fence opened on the item line", "- > ```\n  > log\n\n  - [ ] real", 1},
+		{"indented code after the quote stays code", "> ```\n> log\n    - [ ] example", 0},
+		{"a tab-indented quote in a list item goes on", "- item\n\n\t> ```\n\t> log\n      - [ ] example", 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != tt.want {
+				t.Errorf("countUncheckedBoxes() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// Only a delimiter quoted as deeply as the opener closes a fence; one quoted
+// more deeply is content (#1099).
+func TestCountUncheckedBoxes_CloserAtTheOpenersQuoteDepth(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"a quoted delimiter does not close an unquoted fence", "```\n> ```\n```\n- [ ] real", 1},
+		{"so what follows it is still code", "```\n> ```\n- [ ] example\n```", 0},
+		{"a deeper delimiter does not close a quoted fence", "> ```\n> > ```\n> text\n    - [ ] example", 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != tt.want {
+				t.Errorf("countUncheckedBoxes() = %d, want %d", got, tt.want)
 			}
 		})
 	}

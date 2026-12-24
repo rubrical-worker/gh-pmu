@@ -196,31 +196,34 @@ func isBodyEmpty(body string) bool {
 
 // fenceDelimiter describes a line that opens or closes a fenced code block.
 type fenceDelimiter struct {
-	char   byte // '`' or '~'
-	length int  // how many fence characters the run holds
-	bare   bool // only whitespace follows the run, as a closing fence requires
+	char       byte // '`' or '~'
+	length     int  // how many fence characters the run holds
+	bare       bool // only whitespace follows the run, as a closing fence requires
+	quoteDepth int  // how many blockquote markers precede the run
 }
 
-// stripBlockquotePrefix removes a leading blockquote marker run and returns the
-// rest of the line. Nested markers ("> > ") are consumed together, and the one
-// optional space after the final marker belongs to the marker rather than to
-// the content.
-func stripBlockquotePrefix(line string) string {
-	i := 0
+// splitBlockquote returns how many markers the leading blockquote run of a line
+// holds, and the rest of the line. Nested markers ("> > ") are consumed
+// together, and the one optional space after the final marker belongs to the
+// marker rather than to the content. A tab may separate two markers; before the
+// first it is four columns of indent, which makes the line code.
+func splitBlockquote(line string) (int, string) {
+	i, depth := 0, 0
 	for {
 		j := i
-		for j < len(line) && line[j] == ' ' {
+		for j < len(line) && (line[j] == ' ' || depth > 0 && line[j] == '\t') {
 			j++
 		}
 		if j >= len(line) || line[j] != '>' {
 			break
 		}
 		i = j + 1
+		depth++
 	}
 	if i > 0 && i < len(line) && line[i] == ' ' {
 		i++
 	}
-	return line[i:]
+	return depth, line[i:]
 }
 
 // parseFenceDelimiter reports whether line is a fenced-code delimiter.
@@ -238,7 +241,7 @@ func stripBlockquotePrefix(line string) string {
 // holds a backtick is not a fence, so a line starting with an inline code span
 // opens nothing; and only a bare run can close a block.
 func parseFenceDelimiter(line string) (fenceDelimiter, bool) {
-	rest := stripBlockquotePrefix(line)
+	quoteDepth, rest := splitBlockquote(line)
 
 	indent := 0
 	for indent < len(rest) && rest[indent] == ' ' {
@@ -269,7 +272,8 @@ func parseFenceDelimiter(line string) (fenceDelimiter, bool) {
 		return fenceDelimiter{}, false
 	}
 
-	return fenceDelimiter{char: char, length: length, bare: strings.Trim(info, " \t\r") == ""}, true
+	bare := strings.Trim(info, " \t\r") == ""
+	return fenceDelimiter{char: char, length: length, bare: bare, quoteDepth: quoteDepth}, true
 }
 
 // listItemPrefixRegex matches a list item once its indent is gone, capturing
@@ -473,18 +477,24 @@ func stripCodeBlocks(body string) string {
 
 		// Skip content inside fenced code blocks.
 		if inFencedCodeBlock {
-			if isBlank || indent >= fenceColumn {
+			// Read relative to the list item holding the fence, tabs expanded.
+			inner := dedent(line, fenceColumn)
+			quoteDepth, _ := splitBlockquote(inner)
+			if (isBlank || indent >= fenceColumn) && quoteDepth >= openFence.quoteDepth {
 				// A closer must use the same character, be at least as long as
 				// its opener, so a longer outer fence encloses a shorter quoted
-				// one, and carry no info string. A fence indented four or more
-				// past the opener column is content, not an early closer.
-				fence, isDelimiter := parseFenceDelimiter(dedent(line, fenceColumn))
-				if isDelimiter && fence.char == openFence.char && fence.length >= openFence.length && fence.bare {
+				// one, carry no info string, and be quoted as deeply as the
+				// opener. A fence indented four or more past the opener column
+				// is content, not an early closer.
+				fence, isDelimiter := parseFenceDelimiter(inner)
+				if isDelimiter && fence.char == openFence.char && fence.length >= openFence.length &&
+					fence.bare && fence.quoteDepth == openFence.quoteDepth {
 					inFencedCodeBlock = false
 				}
 				continue
 			}
-			// The list item holding the fence has ended, and the fence with it.
+			// The list item or blockquote holding the fence has ended, and the
+			// fence with it. Fenced code has no lazy continuation (#1099).
 			inFencedCodeBlock = false
 		}
 
@@ -507,12 +517,14 @@ func stripCodeBlocks(body string) string {
 		// happening to score zero for unrelated reasons.
 		//
 		// This runs AFTER the fence branch on purpose. A blockquoted fence is a
-		// delimiter (#907), and consuming it here would leave its block unclosed.
+		// delimiter (#907): read here, its lines would leave a paragraph open,
+		// and indented code after the quote would be read as continuing it.
 		if isBlockquoted(line) {
 			blocks.interrupt(indent)
 			// A lazy line may continue a quoted paragraph, which a blank quoted
 			// line or a quoted heading does not leave open.
-			quoted := strings.TrimSpace(stripBlockquotePrefix(line))
+			_, quoted := splitBlockquote(line)
+			quoted = strings.TrimSpace(quoted)
 			blocks.paragraph = quoted != "" && !headingOrBreakRegex.MatchString(quoted)
 			continue
 		}
