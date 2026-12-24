@@ -116,6 +116,10 @@ func captureSweep(t *testing.T, run sweepRun) (map[string]string, error) {
 func TestControlCharacterSweep(t *testing.T) {
 	for _, c := range sweepCases() {
 		t.Run(c.command+"/"+c.variant, func(t *testing.T) {
+			// Without a marker a case passes when the command prints nothing.
+			if !slices.ContainsFunc(c.want, func(marker string) bool { return strings.HasSuffix(marker, "-") }) {
+				t.Errorf("the case must name a hostile value it prints; want: %q", c.want)
+			}
 			skipWithoutJQ(t, c.needsJQ)
 			streams, err := captureSweep(t, c.run)
 			if c.fails != (err != nil) {
@@ -1137,7 +1141,7 @@ func sweepLabelClient(t *testing.T) *mockLabelClient {
 	for _, def := range defs.Labels {
 		mock.labels[def.Name] = &api.RepoLabel{Name: def.Name, Color: hostile("color"), Description: hostile("description")}
 	}
-	mock.labels["mine"] = &api.RepoLabel{Name: "mine", Color: hostile("color"), Description: hostile("description")}
+	mock.labels[hostile("mine")] = &api.RepoLabel{Name: hostile("mine"), Color: hostile("color"), Description: hostile("description")}
 	mock.allLabels = []api.RepoLabel{{Name: hostile("name"), Color: hostile("color"), Description: hostile("description")}}
 	return mock
 }
@@ -1180,23 +1184,23 @@ func labelSweepCases() []sweepCase {
 		},
 		{
 			command: "label add", variant: "created",
-			want: []string{"Created label"},
+			want: []string{"Created label", "mine-"},
 			run: label(func(cmd *cobra.Command, mock *mockLabelClient) error {
-				return runLabelAddWithDeps(cmd, []string{"mine"}, &labelAddOptions{repo: "owner/repo", color: "ff0000"}, mock)
+				return runLabelAddWithDeps(cmd, []string{hostile("mine")}, &labelAddOptions{repo: "owner/repo", color: "ff0000"}, mock)
 			}, nil),
 		},
 		{
 			command: "label update", variant: "updated",
-			want: []string{"Updated label"},
+			want: []string{"Updated label", "mine-"},
 			run: label(func(cmd *cobra.Command, mock *mockLabelClient) error {
-				return runLabelUpdateWithDeps(sweepOn(newLabelUpdateCommand(), cmd), []string{"mine"}, &labelUpdateOptions{repo: "owner/repo"}, mock)
+				return runLabelUpdateWithDeps(sweepOn(newLabelUpdateCommand(), cmd), []string{hostile("mine")}, &labelUpdateOptions{repo: "owner/repo"}, mock)
 			}, nil),
 		},
 		{
 			command: "label delete", variant: "deleted",
-			want: []string{"Deleted label"},
+			want: []string{"Deleted label", "mine-"},
 			run: label(func(cmd *cobra.Command, mock *mockLabelClient) error {
-				return runLabelDeleteWithDeps(cmd, []string{"mine"}, &labelDeleteOptions{repo: "owner/repo"}, mock)
+				return runLabelDeleteWithDeps(cmd, []string{hostile("mine")}, &labelDeleteOptions{repo: "owner/repo"}, mock)
 			}, nil),
 		},
 	}
@@ -2063,9 +2067,12 @@ func configSweepCases() []sweepCase {
 			run:  sweepVerify(configVerifyOptions{fix: true}, hostileInFile, nil, nil),
 		},
 		{
+			// The option is added before the board is read again, so the line
+			// naming the field is printed before the command fails.
 			command: "config verify", variant: "failed fix", fails: true,
+			want: []string{"priorityfield-", "added"},
 			run: sweepVerify(configVerifyOptions{fix: true}, hostileInFile, nil, func(c *fakeConfigFixClient) {
-				c.updateErr = errors.New(hostile("update"))
+				c.fieldsErr, c.fieldsErrOnCall = errors.New("refused"), 2
 			}),
 		},
 	}
@@ -2197,10 +2204,10 @@ func viewSweepCases() []sweepCase {
 		},
 		{
 			// jq's error message quotes the value it could not work with.
-			command: "view", variant: "failed jq filter", fails: true, want: []string{"cannot be added"}, needsJQ: true,
+			command: "view", variant: "failed jq filter", fails: true, want: []string{"cannot be added", "ti-"}, needsJQ: true,
 			run: view(viewOptions{jsonFields: "title", jq: ".title + 1"}, []string{"42"}, func() sweepViewClient {
 				mock := hostileViewClient()
-				mock.issue.Title = "\u009b2J\x7f"
+				mock.issue.Title = "ti-\u009b2J\x7f"
 				return sweepViewClient{mockViewClient: mock}
 			}),
 		},
