@@ -1563,3 +1563,34 @@ func TestOutputBoard_StripsControlCharsFromColumnHeaders(t *testing.T) {
 		})
 	}
 }
+
+// #1115: stripping is for the column layouts only; --json keeps the values.
+func TestOutputBoardJSON_LeavesControlCharactersInStatusAndPriority(t *testing.T) {
+	cmd := newBoardCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	grouped := map[string][]api.BoardItem{jsonHostileText: {{Number: 1, Title: "title", Priority: jsonHostileText}}}
+
+	if err := outputBoardJSON(cmd, grouped, []statusColumn{{alias: jsonHostileText, value: jsonHostileText}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got []struct {
+		Status string `json:"status"`
+		Issues []struct {
+			Priority string `json:"priority"`
+		} `json:"issues"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if len(got) != 1 || len(got[0].Issues) != 1 {
+		t.Fatalf("expected one column holding one issue: %s", buf.String())
+	}
+	if got[0].Status != jsonHostileText {
+		t.Errorf("--json should keep the status as is, got %q, want %q", got[0].Status, jsonHostileText)
+	}
+	if got[0].Issues[0].Priority != jsonHostileText {
+		t.Errorf("--json should keep the priority as is, got %q, want %q", got[0].Issues[0].Priority, jsonHostileText)
+	}
+}
