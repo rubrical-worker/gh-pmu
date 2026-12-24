@@ -610,7 +610,9 @@ func partitionUncheckedItems(body string, markers []string) (blocking, waived []
 // workflowStatus returns the status a current or target value stands for. move
 // passes the board option name the config maps a status to and close passes the
 // status itself, so the rules read both as the same status (#1098, #1108). A
-// value that no mapping names is returned as given.
+// value that no mapping names is returned as given. The first match wins, so
+// backlog precedes ready and in_progress: an option mapped to both is still the
+// backlog an issue leaves.
 func workflowStatus(cfg *config.Config, value string) string {
 	for _, status := range []string{"done", "in_review", "backlog", "ready", "in_progress"} {
 		if strings.EqualFold(value, cfg.ResolveFieldValue("status", status)) {
