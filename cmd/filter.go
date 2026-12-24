@@ -283,9 +283,9 @@ func outputFilterTable(cmd *cobra.Command, issues []FilterInput) error {
 	w := cmd.OutOrStdout()
 	_, _ = fmt.Fprintln(w, "NUMBER\tTITLE\tSTATE")
 	for _, issue := range issues {
-		title := issue.Title
+		title := stripControlChars(issue.Title)
 		if len(title) > 50 {
-			title = title[:47] + "..."
+			title = strings.ToValidUTF8(title[:47], "") + "..."
 		}
 		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\n", issue.Number, title, issue.State)
 	}

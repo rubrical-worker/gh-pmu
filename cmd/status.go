@@ -128,9 +128,9 @@ func runStatusUpdateWithDeps(cmd *cobra.Command, cfg *config.Config, configDir s
 			return err
 		}
 		current = updated
-		_, _ = fmt.Fprintf(out, "Updated %s field on %s:\n", field.Name, project.Title)
+		_, _ = fmt.Fprintf(out, "Updated %s field on %s:\n", field.Name, stripControlChars(project.Title))
 	} else {
-		_, _ = fmt.Fprintf(out, "%s field on %s already has the required values and default colors.\n", field.Name, project.Title)
+		_, _ = fmt.Fprintf(out, "%s field on %s already has the required values and default colors.\n", field.Name, stripControlChars(project.Title))
 	}
 	for _, entry := range plan.Entries {
 		line := fmt.Sprintf("  %-18s %s", entry.Name, strings.Join(entry.Actions, ", "))

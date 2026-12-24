@@ -149,9 +149,10 @@ func runSplitWithDeps(cmd *cobra.Command, args []string, opts *splitOptions, cli
 		if opts.json {
 			return outputSplitJSON(cmd, parentIssue, tasks, "dry-run")
 		}
-		cmd.Printf("Would create %d sub-issue(s) under #%d: %s\n\n", len(tasks), parentIssue.Number, parentIssue.Title)
+		cmd.Printf("Would create %d sub-issue(s) under #%d: %s\n\n", len(tasks), parentIssue.Number, stripControlChars(parentIssue.Title))
 		for i, task := range tasks {
-			cmd.Printf("  %d. %s\n", i+1, task)
+			// Each task is a title to be, taken from text such as the parent's body.
+			cmd.Printf("  %d. %s\n", i+1, stripControlChars(task))
 		}
 		return nil
 	}
@@ -185,7 +186,7 @@ func runSplitWithDeps(cmd *cobra.Command, args []string, opts *splitOptions, cli
 
 		created = append(created, *newIssue)
 		if !opts.json {
-			cmd.Printf("Created sub-issue #%d: %s\n", newIssue.Number, newIssue.Title)
+			cmd.Printf("Created sub-issue #%d: %s\n", newIssue.Number, stripControlChars(newIssue.Title))
 		}
 	}
 

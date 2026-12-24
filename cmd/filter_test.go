@@ -1305,3 +1305,47 @@ func TestStreamingJSONParse_EmptyStdin(t *testing.T) {
 		t.Errorf("Expected 'empty input' error, got: %v", err)
 	}
 }
+
+// #1111: issue titles are text other users can write.
+func runFilterTableFor(t *testing.T, title string) string {
+	t.Helper()
+	cmd := newFilterCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputFilterTable(cmd, []FilterInput{{Number: 1, Title: title, State: "OPEN"}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return buf.String()
+}
+
+func TestOutputFilterTable_StripsControlCharsFromTitle(t *testing.T) {
+	out := runFilterTableFor(t, hostileTitle)
+
+	assertStrippedOutput(t, out, "#1\t"+hostileTitleStripped+"\tOPEN\n")
+}
+
+// Stripped before truncating, and truncation leaves no part of a rune behind.
+func TestOutputFilterTable_TruncatesTheStrippedTitle(t *testing.T) {
+	out := runFilterTableFor(t, "\x1b\u009b\x7f"+strings.Repeat("x", 48))
+	assertStrippedOutput(t, out, "\t"+strings.Repeat("x", 48)+"\t")
+
+	out = runFilterTableFor(t, strings.Repeat("x", 45)+"\u26db"+strings.Repeat("y", 10))
+	assertStrippedOutput(t, out, "\t"+strings.Repeat("x", 45)+"...\t")
+}
+
+func TestOutputFilterJSON_KeepsTitleAsReceived(t *testing.T) {
+	cmd := newFilterCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputFilterJSON(cmd, []FilterInput{{Number: 1, Title: hostileTitle}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got []FilterInput
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON: %v: %q", err, buf.String())
+	}
+	if len(got) != 1 || got[0].Title != hostileTitle {
+		t.Errorf("JSON title changed: %q", buf.String())
+	}
+}

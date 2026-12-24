@@ -435,7 +435,8 @@ func printSubCreateDryRun(cmd *cobra.Command, client *api.Client, cfg *config.Co
 		milestone = "(none)"
 	}
 
-	w := cmd.OutOrStdout()
+	// The parent and project titles are text other users can write.
+	w := controlStripper{cmd.OutOrStdout()}
 	_, _ = fmt.Fprintln(w, "Dry run: no issue will be created or linked.")
 	_, _ = fmt.Fprintf(w, "  Repository: %s\n", p.target)
 	_, _ = fmt.Fprintf(w, "  Parent:     %s: %s\n", p.parent, p.parentTitle)
@@ -585,8 +586,9 @@ func runSubCreate(cmd *cobra.Command, opts *subCreateOptions) error {
 		return fmt.Errorf("failed to create issue in %s/%s: %w", targetOwner, targetRepo, err)
 	}
 
-	// Link as sub-issue
-	w := cmd.OutOrStdout()
+	// Link as sub-issue. The lines printed from here on hold titles, which
+	// other users can write, and add no control sequences themselves.
+	w := controlStripper{cmd.OutOrStdout()}
 	err = client.AddSubIssue(parentIssue.ID, newIssue.ID)
 	if err != nil {
 		// Issue was created but linking failed - report as partial failure

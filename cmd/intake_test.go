@@ -1705,3 +1705,47 @@ func BenchmarkIntake_ClassifyCandidates(b *testing.B) {
 
 	b.ReportMetric(float64(issueCount), "issues_classified")
 }
+
+// #1111: issue titles are text other users can write.
+func runIntakeTableFor(t *testing.T, title string) string {
+	t.Helper()
+	cmd := newIntakeCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputIntakeTable(cmd, []api.Issue{{Number: 1, Title: title, State: "OPEN"}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return buf.String()
+}
+
+func TestOutputIntakeTable_StripsControlCharsFromTitle(t *testing.T) {
+	out := runIntakeTableFor(t, hostileTitle)
+
+	assertStrippedOutput(t, out, hostileTitleStripped+"  ")
+}
+
+// Stripped before truncating, and truncation leaves no part of a rune behind.
+func TestOutputIntakeTable_TruncatesTheStrippedTitle(t *testing.T) {
+	out := runIntakeTableFor(t, "\x1b\u009b\x7f"+strings.Repeat("x", 48))
+	assertStrippedOutput(t, out, strings.Repeat("x", 48)+"  ")
+
+	out = runIntakeTableFor(t, strings.Repeat("x", 45)+"\u26db"+strings.Repeat("y", 10))
+	assertStrippedOutput(t, out, strings.Repeat("x", 45)+"...")
+}
+
+func TestOutputIntakeJSON_KeepsTitleAsReceived(t *testing.T) {
+	cmd := newIntakeCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputIntakeJSON(cmd, []api.Issue{{Number: 1, Title: hostileTitle}}, "untracked"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got intakeJSONOutput
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON: %v: %q", err, buf.String())
+	}
+	if len(got.Issues) != 1 || got.Issues[0].Title != hostileTitle {
+		t.Errorf("JSON title changed: %q", buf.String())
+	}
+}

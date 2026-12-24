@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -687,5 +688,45 @@ func TestStatusCommand_Structure(t *testing.T) {
 	root.SetArgs([]string{"status", "--help"})
 	if err := root.Execute(); err != nil {
 		t.Errorf("status command not registered: %v", err)
+	}
+}
+
+// #1111: the project title is text other users can write.
+type hostileTitleStatusClient struct{ *mockStatusClient }
+
+func (hostileTitleStatusClient) GetProject(owner string, number int) (*api.Project, error) {
+	return &api.Project{ID: "PVT_1", Title: "Board " + hostileTitle}, nil
+}
+
+func TestRunStatusUpdate_StripsControlCharsFromProjectTitle(t *testing.T) {
+	var current []api.FieldOption
+	for i, def := range canonicalStatusDefs(t) {
+		current = append(current, api.FieldOption{ID: fmt.Sprintf("s%d", i), Name: def.Name, Color: def.Color, Description: def.Description})
+	}
+	cases := map[string]struct {
+		options []api.FieldOption
+		want    string
+	}{
+		"updated": {project7Status(), "Updated Status field on Board " + hostileTitleStripped + ":\n"},
+		"already current": {current,
+			"Status field on Board " + hostileTitleStripped + " already has the required values"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			client := hostileTitleStatusClient{&mockStatusClient{
+				fields: []api.ProjectField{{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: tc.options}},
+			}}
+			cfg, dir := statusTestConfig(t)
+			cmd := newStatusCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+
+			if err := runStatusUpdateWithDeps(cmd, cfg, dir, client); err != nil {
+				t.Fatalf("unexpected error: %v\n%s", err, out.String())
+			}
+
+			assertStrippedOutput(t, out.String(), tc.want)
+		})
 	}
 }

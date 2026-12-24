@@ -2123,3 +2123,22 @@ func TestValidateStatusTransition_ToSharedBacklogOptionNeedsNoBranch(t *testing.
 		t.Errorf("expected a move to the backlog option to be allowed, got: %v", err)
 	}
 }
+
+// #1111: branch names come from tracker titles and the Branch field, which
+// other users can write.
+func TestValidateStatusTransition_UnknownBranchErrorStripsControlChars(t *testing.T) {
+	ctx := &issueValidationContext{
+		Number:         1,
+		CurrentStatus:  "Backlog",
+		ActiveReleases: []string{"a" + hostileTitle, "b" + hostileTitle},
+	}
+
+	err := validateStatusTransition(&config.Config{Framework: "IDPF"}, ctx, "In progress", "c"+hostileTitle, false)
+
+	if err == nil {
+		t.Fatal("expected an unknown branch to be refused")
+	}
+	assertStrippedOutput(t, err.Error(),
+		"Branch \"c"+hostileTitleStripped+"\" not found",
+		"Available branches: a"+hostileTitleStripped+", b"+hostileTitleStripped+"\n")
+}

@@ -884,3 +884,68 @@ func TestRunSplit_RejectsMalformedIssueNumber(t *testing.T) {
 		}
 	})
 }
+
+// #1111: issue titles, and checklist text that becomes titles, are text other
+// users can write.
+func hostileSplitClient() *mockSplitClient {
+	mock := newMockSplitClient()
+	mock.issue.Title = "parent " + hostileTitle
+	mock.issue.Body = "- [ ] task " + hostileTitle
+	mock.createdIssues = []*api.Issue{{ID: "new-1", Number: 101, Title: "task " + hostileTitle}}
+	return mock
+}
+
+func runHostileSplit(t *testing.T, opts *splitOptions) string {
+	t.Helper()
+	cmd := newSplitCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	if err := runSplitWithDeps(cmd, []string{"42"}, opts, hostileSplitClient(), "owner", "repo", 42); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return buf.String()
+}
+
+func TestSplit_DryRunStripsControlCharsFromTitles(t *testing.T) {
+	out := runHostileSplit(t, &splitOptions{from: "body", dryRun: true})
+
+	assertStrippedOutput(t, out,
+		"under #42: parent "+hostileTitleStripped+"\n",
+		"  1. task "+hostileTitleStripped+"\n")
+}
+
+func TestSplit_CreatedLineStripsControlCharsFromTitle(t *testing.T) {
+	out := runHostileSplit(t, &splitOptions{from: "body"})
+
+	assertStrippedOutput(t, out, "Created sub-issue #101: task "+hostileTitleStripped+"\n")
+}
+
+func TestSplit_JSONKeepsTitlesAsReceived(t *testing.T) {
+	for name, opts := range map[string]*splitOptions{
+		"dry run": {from: "body", dryRun: true, json: true},
+		"created": {from: "body", json: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got struct {
+				Parent  struct{ Title string }
+				Tasks   []string
+				Created []struct{ Title string }
+			}
+			out := runHostileSplit(t, opts)
+			if err := json.Unmarshal([]byte(out), &got); err != nil {
+				t.Fatalf("invalid JSON: %v: %q", err, out)
+			}
+			if got.Parent.Title != "parent "+hostileTitle {
+				t.Errorf("JSON parent title changed: %q", got.Parent.Title)
+			}
+			titles := got.Tasks
+			for _, c := range got.Created {
+				titles = append(titles, c.Title)
+			}
+			if len(titles) != 1 || titles[0] != "task "+hostileTitle {
+				t.Errorf("JSON title changed: %q", titles)
+			}
+		})
+	}
+}
