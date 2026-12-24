@@ -237,7 +237,8 @@ func refreshConfigVersion(cmd *cobra.Command) {
 		return
 	}
 
-	refreshConfigVersionInDir(filepath.Dir(jsonPath), getVersion(), cmd.ErrOrStderr())
+	// The hint and the warnings quote field names from .gh-pmu.json.
+	refreshConfigVersionInDir(filepath.Dir(jsonPath), getVersion(), controlStripper{cmd.ErrOrStderr()})
 }
 
 // readConfigForHint reads the just-stamped config for the missing default
@@ -436,7 +437,8 @@ func runDailyIntegrityCheck(cmd *cobra.Command) error {
 		return nil // No config — skip
 	}
 
-	return runIntegrityCheck(configPath, cmd.ErrOrStderr())
+	// A drift warning names keys from .gh-pmu.json and quotes git.
+	return runIntegrityCheck(configPath, controlStripper{cmd.ErrOrStderr()})
 }
 
 // printTermsAndHint writes the full terms text and acceptance hints to stderr.

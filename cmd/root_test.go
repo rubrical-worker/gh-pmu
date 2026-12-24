@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -888,6 +889,63 @@ func TestRootCommand_PrintedFlagErrorHoldsNoControlCharacters(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "unknown flag") {
 		t.Fatalf("expected the flag error on stderr, got: %q", stderr.String())
+	}
+	assertNoControlChars(t, stderr.String())
+}
+
+// The pre-run hooks print values from .gh-pmu.json before any command runs, so
+// they strip them too (#1118).
+func TestRefreshConfigVersion_HintHoldsNoControlCharacters(t *testing.T) {
+	dir := t.TempDir()
+	cfg := priorityWithoutP3("1.7.0")
+	priority := cfg.Fields["priority"]
+	priority.Field = hostileInFile("field")
+	cfg.Fields["priority"] = priority
+	writeTestConfig(t, dir, cfg)
+	chdirTemp(t, dir)
+	setTestVersion(t, "1.8.0")
+
+	cmd := &cobra.Command{Use: "list"}
+	var stderr bytes.Buffer
+	cmd.SetErr(&stderr)
+	refreshConfigVersion(cmd)
+
+	if !strings.Contains(stderr.String(), "field-") {
+		t.Fatalf("expected the hint naming the field, got: %q", stderr.String())
+	}
+	assertNoControlChars(t, stderr.String())
+}
+
+func TestRunDailyIntegrityCheck_WarningHoldsNoControlCharacters(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	cfg := baseConfig()
+	cfg.Fields = map[string]config.Field{"status": {Field: "Status"}}
+	writeTestConfig(t, dir, cfg)
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "."},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "config"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", args, err, out)
+		}
+	}
+	// A drift warning names the keys that changed.
+	cfg.Fields[hostileInFile("key")] = config.Field{Field: "Added"}
+	writeTestConfig(t, dir, cfg)
+	chdirTemp(t, dir)
+
+	cmd := &cobra.Command{Use: "list"}
+	var stderr bytes.Buffer
+	cmd.SetErr(&stderr)
+	if err := runDailyIntegrityCheck(cmd); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !strings.Contains(stderr.String(), "key-") {
+		t.Fatalf("expected the drift warning naming the key, got: %q", stderr.String())
 	}
 	assertNoControlChars(t, stderr.String())
 }
