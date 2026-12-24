@@ -99,7 +99,9 @@ func readStoredTitle(client *http.Client, apiURL, token, repo string, number int
 }
 
 // authToken returns the token gh is logged in with. Its stdout is the token, so
-// no failure message holds it.
+// no failure message holds it. --hostname is listed by gh auth token --help in
+// gh version 2.45.0; it keeps a GH_HOST setting from choosing another host's
+// token to send to githubAPIURL.
 func authToken(t *testing.T) string {
 	t.Helper()
 
