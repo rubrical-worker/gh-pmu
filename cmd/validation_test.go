@@ -2059,9 +2059,58 @@ func TestValidateStatusTransition_RemappedBacklogRequiresBranch(t *testing.T) {
 	}
 }
 
-// A board with fewer columns can map backlog and ready to one option, which is
-// still the backlog an issue leaves (#1108).
-func TestValidateStatusTransition_BacklogSharingAnOptionRequiresBranch(t *testing.T) {
+// A board with fewer columns maps several statuses to one option. The branch
+// requirement applies whichever of them the option is also mapped to (#1108).
+func TestValidateStatusTransition_SharedOptionRequiresBranch(t *testing.T) {
+	tests := map[string]struct {
+		values          map[string]string
+		current, target string
+	}{
+		"backlog shared with ready": {
+			values:  map[string]string{"backlog": "Todo", "ready": "Todo"},
+			current: "Todo", target: "in_progress",
+		},
+		"in_progress shared with in_review": {
+			values:  map[string]string{"in_progress": "In progress", "in_review": "In progress"},
+			current: "Backlog", target: "In progress",
+		},
+		"ready shared with in_review": {
+			values:  map[string]string{"ready": "Next", "in_review": "Next"},
+			current: "Backlog", target: "Next",
+		},
+		"in_progress shared with done": {
+			values:  map[string]string{"in_progress": "Active", "done": "Active"},
+			current: "Backlog", target: "Active",
+		},
+		"in_review mapped to an option named Ready": {
+			values:  map[string]string{"in_review": "Ready"},
+			current: "Backlog", target: "Ready",
+		},
+		"done mapped to an option named In progress": {
+			values:  map[string]string{"done": "In progress"},
+			current: "Backlog", target: "In progress",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{
+				Framework: "IDPF",
+				Fields:    map[string]config.Field{"status": {Field: "Status", Values: tc.values}},
+			}
+			ctx := &issueValidationContext{Number: 1, CurrentStatus: tc.current, Body: "Description"}
+
+			err := validateStatusTransition(cfg, ctx, tc.target, "", false)
+
+			if err == nil || !strings.Contains(err.Message, "No branch assignment") {
+				t.Errorf("expected a move from %q to %q without a branch to be refused, got: %v", tc.current, tc.target, err)
+			}
+		})
+	}
+}
+
+// move --backlog sets the backlog option and clears the branch, so an option
+// backlog shares with ready must not ask for one (#1108).
+func TestValidateStatusTransition_ToSharedBacklogOptionNeedsNoBranch(t *testing.T) {
 	cfg := &config.Config{
 		Framework: "IDPF",
 		Fields: map[string]config.Field{
@@ -2070,9 +2119,7 @@ func TestValidateStatusTransition_BacklogSharingAnOptionRequiresBranch(t *testin
 	}
 	ctx := &issueValidationContext{Number: 1, CurrentStatus: "Todo"}
 
-	err := validateStatusTransition(cfg, ctx, "in_progress", "", false)
-
-	if err == nil || !strings.Contains(err.Message, "No branch assignment") {
-		t.Errorf("expected a move out of the shared backlog option without a branch to be refused, got: %v", err)
+	if err := validateStatusTransition(cfg, ctx, "Todo", "", false); err != nil {
+		t.Errorf("expected a move to the backlog option to be allowed, got: %v", err)
 	}
 }
