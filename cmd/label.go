@@ -109,7 +109,8 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 	var created, updated, unchanged, failed int
 	var failures partialFailures
 	fail := func(step string, err error) {
-		u.Warning(fmt.Sprintf("Could not %s: %v", step, err))
+		// The API's error is remote text. u adds its own color around it.
+		u.Warning(stripControlChars(fmt.Sprintf("Could not %s: %v", step, err)))
 		failures.add(step, err)
 		failed++
 	}
@@ -150,7 +151,7 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 				if dryRun {
 					changes := []string{}
 					if colorDiffers {
-						changes = append(changes, fmt.Sprintf("color #%s → #%s", existing.Color, labelDef.Color))
+						changes = append(changes, fmt.Sprintf("color #%s → #%s", stripControlChars(existing.Color), labelDef.Color))
 					}
 					if descDiffers {
 						changes = append(changes, "description")

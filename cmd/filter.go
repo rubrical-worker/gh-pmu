@@ -287,7 +287,7 @@ func outputFilterTable(cmd *cobra.Command, issues []FilterInput) error {
 		if len(title) > 50 {
 			title = strings.ToValidUTF8(title[:47], "") + "..."
 		}
-		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\n", issue.Number, title, issue.State)
+		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\n", issue.Number, title, stripControlChars(issue.State))
 	}
 	return nil
 }

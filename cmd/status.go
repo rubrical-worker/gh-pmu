@@ -120,7 +120,9 @@ func runStatusUpdateWithDeps(cmd *cobra.Command, cfg *config.Config, configDir s
 		return err
 	}
 
-	out := cmd.OutOrStdout()
+	// Field and option names come from the board, and the report adds no
+	// control sequences of its own.
+	out := controlStripper{cmd.OutOrStdout()}
 	current := field.Options
 	if plan.Changed {
 		updated, err := client.UpdateProjectFieldOptions(field.ID, plan.Options)

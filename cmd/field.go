@@ -170,7 +170,7 @@ func runFieldCreateWithDeps(cmd *cobra.Command, fieldName string, opts *fieldCre
 		return fmt.Errorf("failed to create field: %w", err)
 	}
 
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "✓ Created field %q (type: %s)\n", createdField.Name, createdField.DataType)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "✓ Created field %q (type: %s)\n", createdField.Name, stripControlChars(createdField.DataType))
 
 	// Update config metadata. The field already exists, so a failure here is a
 	// partial success: re-running would create a duplicate (#938).

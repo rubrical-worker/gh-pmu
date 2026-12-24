@@ -600,7 +600,9 @@ func printBranchStartDryRun(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 		}
 	}
 
-	w := cmd.OutOrStdout()
+	// The project, its owner and the status come from GitHub and .gh-pmu.json,
+	// and the preview adds no control sequences of its own.
+	w := controlStripper{cmd.OutOrStdout()}
 	_, _ = fmt.Fprintln(w, "Dry run: no git branch or tracker issue will be created.")
 	_, _ = fmt.Fprintf(w, "  Git branch: %s\n", opts.branchName)
 	_, _ = fmt.Fprintf(w, "  Tracker:    Branch: %s (in %s/%s)\n", opts.branchName, owner, repo)
@@ -834,17 +836,20 @@ func runBranchRemoveWithDeps(cmd *cobra.Command, opts *branchRemoveOptions, cfg 
 		return fmt.Errorf("failed to clear branch field: %w", err)
 	}
 
+	// The warnings below quote API errors.
+	errOut := controlStripper{cmd.ErrOrStderr()}
+
 	// Unlink the sub-issue relationship established by `branch add`. Non-fatal: an
 	// issue assigned by field only (legacy, or another tool) may not be a sub-issue.
 	if err := client.RemoveSubIssue(activeRelease.ID, issue.ID); err != nil {
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to unlink #%d from tracker #%d: %v\n",
+		_, _ = fmt.Fprintf(errOut, "Warning: failed to unlink #%d from tracker #%d: %v\n",
 			opts.issueNumber, activeRelease.Number, err)
 	}
 
 	// Remove 'assigned' label if issue is open
 	if issue.State == "OPEN" || issue.State == "open" {
 		if err := client.RemoveLabelFromIssue(owner, repo, issue.ID, "assigned"); err != nil {
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to remove 'assigned' label from #%d: %v\n", opts.issueNumber, err)
+			_, _ = fmt.Fprintf(errOut, "Warning: failed to remove 'assigned' label from #%d: %v\n", opts.issueNumber, err)
 		}
 	}
 
@@ -1028,6 +1033,8 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	// The branch name may come from the tracker title, and the issue lines
 	// hold titles: text other users can write (#1111).
 	w := controlStripper{cmd.OutOrStdout()}
+	// The warnings quote API errors.
+	errOut := controlStripper{cmd.ErrOrStderr()}
 	// The close carries on past per-issue failures, then reports them (#938).
 	var closeFailures partialFailures
 	movedCount := 0
@@ -1129,7 +1136,7 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 
 		status, _, sErr := client.GetProjectItemFieldValue(proj.ID, itemID, statusFieldName)
 		if sErr != nil {
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "  Warning: could not read status for #%d (treating as movable): %v\n", issue.Number, sErr)
+			_, _ = fmt.Fprintf(errOut, "  Warning: could not read status for #%d (treating as movable): %v\n", issue.Number, sErr)
 		}
 		if status == parkingLotValue {
 			parkingLotIssues = append(parkingLotIssues, issue)
@@ -1186,7 +1193,7 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 				// Get project item ID
 				itemID, err := client.GetProjectItemID(proj.ID, issue.ID)
 				if err != nil {
-					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "  Warning: could not find project item for #%d: %v\n", issue.Number, err)
+					_, _ = fmt.Fprintf(errOut, "  Warning: could not find project item for #%d: %v\n", issue.Number, err)
 					closeFailures.add(fmt.Sprintf("move #%d to backlog", issue.Number), err)
 					continue
 				}
@@ -1195,7 +1202,7 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 				// Clear Branch field
 				if branchField, ok := cfg.Fields["branch"]; ok {
 					if err := client.SetProjectItemField(proj.ID, itemID, branchField.Field, ""); err != nil {
-						_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "  Warning: failed to clear branch field for #%d: %v\n", issue.Number, err)
+						_, _ = fmt.Fprintf(errOut, "  Warning: failed to clear branch field for #%d: %v\n", issue.Number, err)
 						closeFailures.add(fmt.Sprintf("clear branch field for #%d", issue.Number), err)
 						moved = false
 					}
@@ -1208,7 +1215,7 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 						backlogValue = "Backlog"
 					}
 					if err := client.SetProjectItemField(proj.ID, itemID, statusField.Field, backlogValue); err != nil {
-						_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "  Warning: failed to move #%d to backlog: %v\n", issue.Number, err)
+						_, _ = fmt.Fprintf(errOut, "  Warning: failed to move #%d to backlog: %v\n", issue.Number, err)
 						closeFailures.add(fmt.Sprintf("move #%d to backlog", issue.Number), err)
 						moved = false
 					}
@@ -1228,7 +1235,7 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	// Remove 'assigned' label from all open branch issues
 	for _, issue := range incompleteIssues {
 		if err := client.RemoveLabelFromIssue(owner, repo, issue.ID, "assigned"); err != nil {
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to remove 'assigned' label from #%d: %v\n", issue.Number, err)
+			_, _ = fmt.Fprintf(errOut, "Warning: failed to remove 'assigned' label from #%d: %v\n", issue.Number, err)
 			closeFailures.add(fmt.Sprintf("remove 'assigned' label from #%d", issue.Number), err)
 		}
 	}

@@ -41,10 +41,6 @@ type sweepCase struct {
 	variant string
 	fails   bool     // the run returns an error
 	want    []string // markers that must be printed, so that a case cannot pass by printing nothing
-	// leaksIn names a file outside #1118's declared scope whose print sites
-	// still let control characters through. The case then asserts that they
-	// do, so the entry has to go when the file is fixed.
-	leaksIn string
 	run     sweepRun
 }
 
@@ -109,23 +105,14 @@ func TestControlCharacterSweep(t *testing.T) {
 				t.Fatalf("want error %v, got: %v", c.fails, err)
 			}
 			var all strings.Builder
-			var leaks []string
 			for name, text := range streams {
 				all.WriteString(text)
 				for _, line := range strings.SplitAfter(text, "\n") {
 					if controls := controlRunes(line); controls != "" {
-						leaks = append(leaks, fmt.Sprintf("control characters %q reached %s in line %q", controls, name, line))
+						t.Errorf("control characters %q reached %s in line %q", controls, name, line)
 						break
 					}
 				}
-			}
-			switch {
-			case c.leaksIn == "":
-				for _, leak := range leaks {
-					t.Error(leak)
-				}
-			case len(leaks) == 0:
-				t.Errorf("no control character was printed: remove leaksIn %q from this case", c.leaksIn)
 			}
 			for _, marker := range c.want {
 				if !strings.Contains(all.String(), marker) {
@@ -625,7 +612,7 @@ func branchSweepCases() []sweepCase {
 
 	return []sweepCase{
 		{
-			command: "branch start", variant: "dry run", leaksIn: "cmd/branch.go",
+			command: "branch start", variant: "dry run",
 			want: []string{"project-", "owner-", "inprogress-"},
 			run:  branch(noActive, start(branchStartOptions{branchName: "next", dryRun: true})),
 		},
@@ -645,7 +632,7 @@ func branchSweepCases() []sweepCase {
 			run:  branch(nil, remove),
 		},
 		{
-			command: "branch remove", variant: "failed unlink and label", leaksIn: "cmd/branch.go",
+			command: "branch remove", variant: "failed unlink and label",
 			want: []string{"unlink-", "label-"},
 			run: branch(func(m *mockBranchClient) {
 				m.removeSubIssueErr = errors.New(hostile("unlink"))
@@ -670,12 +657,19 @@ func branchSweepCases() []sweepCase {
 			run:  branch(nil, closeBranch(branchCloseOptions{yes: true, tag: true})),
 		},
 		{
-			command: "branch close", variant: "failed writes", fails: true, leaksIn: "cmd/branch.go",
+			command: "branch close", variant: "failed writes", fails: true,
 			want: []string{"read-", "write-", "label-"},
 			run: branch(func(m *mockBranchClient) {
 				m.getProjectItemFieldErr = errors.New(hostile("read"))
 				m.setFieldErr = errors.New(hostile("write"))
 				m.removeLabelErr = errors.New(hostile("label"))
+			}, closeBranch(branchCloseOptions{yes: true})),
+		},
+		{
+			command: "branch close", variant: "failed item lookup", fails: true,
+			want: []string{"item-"},
+			run: branch(func(m *mockBranchClient) {
+				m.getProjectItemErr = errors.New(hostile("item"))
 			}, closeBranch(branchCloseOptions{yes: true})),
 		},
 		{
@@ -718,12 +712,12 @@ func closeSweepCases() []sweepCase {
 	}
 	return []sweepCase{
 		{
-			command: "close", variant: "status updated", leaksIn: "cmd/close.go",
+			command: "close", variant: "status updated",
 			want: []string{"done-", "gate-"},
 			run:  closeIssue(nil),
 		},
 		{
-			command: "close", variant: "failed status update", fails: true, leaksIn: "cmd/close.go",
+			command: "close", variant: "failed status update", fails: true,
 			want: []string{"write-"},
 			run: closeIssue(func(m *mockCloseClient) {
 				m.setProjectItemFieldErr = errors.New(hostile("write"))
@@ -739,7 +733,7 @@ func closeSweepCases() []sweepCase {
 func commentAndEditSweepCases() []sweepCase {
 	return []sweepCase{
 		{
-			command: "comment", variant: "added", leaksIn: "cmd/comment.go",
+			command: "comment", variant: "added",
 			want: []string{"url-"},
 			run: func(t *testing.T, cmd *cobra.Command) error {
 				mock := newMockCommentClient()
@@ -748,7 +742,7 @@ func commentAndEditSweepCases() []sweepCase {
 			},
 		},
 		{
-			command: "edit", variant: "updated", leaksIn: "cmd/edit.go",
+			command: "edit", variant: "updated",
 			want: []string{"url-"},
 			run: func(t *testing.T, cmd *cobra.Command) error {
 				mock := setupMockForEdit()
@@ -863,7 +857,7 @@ func fieldSweepCases() []sweepCase {
 			run:  createField(fieldCreateOptions{fieldType: "text"}),
 		},
 		{
-			command: "field create", variant: "created", leaksIn: "cmd/field.go",
+			command: "field create", variant: "created",
 			want: []string{"created-", "datatype-"},
 			run:  createField(fieldCreateOptions{fieldType: "text", yes: true}),
 		},
@@ -910,7 +904,7 @@ func sweepFilter(opts filterOptions, value func(marker string) string) sweepRun 
 
 func filterSweepCases() []sweepCase {
 	return []sweepCase{{
-		command: "filter", variant: "table", leaksIn: "cmd/filter.go",
+		command: "filter", variant: "table",
 		want: []string{"title-", "state-"},
 		run:  sweepFilter(filterOptions{}, hostile),
 	}}
@@ -949,31 +943,45 @@ func sweepIntake(opts intakeOptions, apply string, value func(marker string) str
 func intakeSweepCases() []sweepCase {
 	return []sweepCase{
 		{
-			command: "intake", variant: "list", leaksIn: "cmd/intake.go",
+			command: "intake", variant: "list",
 			want: []string{"title-", "state-"},
 			run:  sweepIntake(intakeOptions{list: true}, "", hostile, nil),
 		},
 		{
-			command: "intake", variant: "dry run", leaksIn: "cmd/intake.go",
+			command: "intake", variant: "dry run",
 			want: []string{"title-", "state-"},
 			run:  sweepIntake(intakeOptions{dryRun: true}, "", hostile, nil),
 		},
 		{
-			command: "intake", variant: "failed search", fails: true, leaksIn: "cmd/intake.go",
+			command: "intake", variant: "failed search", fails: true,
 			want: []string{"search-"},
 			run: sweepIntake(intakeOptions{list: true}, "", hostile, func(m *mockIntakeClient) {
 				m.searchRepositoryIssuesErr = errors.New(hostile("search"))
 			}),
 		},
 		{
-			command: "intake", variant: "failed add", fails: true, leaksIn: "cmd/intake.go",
+			command: "intake", variant: "unknown membership",
+			want: []string{"more than 20 projects", "owner-"},
+			run: sweepIntake(intakeOptions{list: true}, "", hostile, func(m *mockIntakeClient) {
+				m.unknownMembership = map[string]bool{"I1": true}
+			}),
+		},
+		{
+			command: "intake", variant: "failed field update", fails: true,
+			want: []string{"update-"},
+			run: sweepIntake(intakeOptions{}, "status:x", hostile, func(m *mockIntakeClient) {
+				m.updateFailures = map[string]string{"item-I1": hostile("update")}
+			}),
+		},
+		{
+			command: "intake", variant: "failed add", fails: true,
 			want: []string{"add-"},
 			run: sweepIntake(intakeOptions{}, "status:x", hostile, func(m *mockIntakeClient) {
 				m.addFailures = map[string]string{"I1": hostile("add")}
 			}),
 		},
 		{
-			command: "intake", variant: "failed batch update", fails: true, leaksIn: "cmd/intake.go",
+			command: "intake", variant: "failed batch update", fails: true,
 			want: []string{"batch-"},
 			run: sweepIntake(intakeOptions{}, "status:x", hostile, func(m *mockIntakeClient) {
 				m.batchFailure = hostile("batch")
@@ -1021,12 +1029,12 @@ func labelSweepCases() []sweepCase {
 	}
 	return []sweepCase{
 		{
-			command: "label sync", variant: "dry run of updates", leaksIn: "cmd/label.go",
+			command: "label sync", variant: "dry run of updates",
 			want: []string{"color-"},
 			run:  label(sync(labelSyncOptions{dryRun: true, update: true}), nil),
 		},
 		{
-			command: "label sync", variant: "failed checks", fails: true, leaksIn: "cmd/label.go",
+			command: "label sync", variant: "failed checks", fails: true,
 			want: []string{"check-"},
 			run: label(sync(labelSyncOptions{update: true}), func(m *mockLabelClient) {
 				m.getLabelErr = errors.New(hostile("check"))
@@ -1089,12 +1097,12 @@ func sweepList(opts listOptions, value func(marker string) string, setup func(*m
 func listSweepCases() []sweepCase {
 	return []sweepCase{
 		{
-			command: "list", variant: "table", leaksIn: "cmd/list.go",
+			command: "list", variant: "table",
 			want: []string{"title-", "status-", "priority-", "assignee-"},
 			run:  sweepList(listOptions{}, hostile, nil),
 		},
 		{
-			command: "list", variant: "failed sub-issue counts", leaksIn: "cmd/list.go",
+			command: "list", variant: "failed sub-issue counts",
 			want: []string{"counts-", "owner-"},
 			run: sweepList(listOptions{hasSubIssues: true}, hostile, func(m *mockListClient) {
 				m.getSubIssueCountsErr = errors.New(hostile("counts"))
@@ -1132,14 +1140,14 @@ func splitSweepCases() []sweepCase {
 			run:  sweepSplit(splitOptions{from: "body"}, hostile, nil),
 		},
 		{
-			command: "split", variant: "failed create", fails: true, leaksIn: "cmd/split.go",
+			command: "split", variant: "failed create", fails: true,
 			want: []string{"create-"},
 			run: sweepSplit(splitOptions{from: "body"}, hostile, func(m *mockSplitClient) {
 				m.createIssueErr = errors.New(hostile("create"))
 			}),
 		},
 		{
-			command: "split", variant: "failed link", fails: true, leaksIn: "cmd/split.go",
+			command: "split", variant: "failed link", fails: true,
 			want: []string{"link-"},
 			run: sweepSplit(splitOptions{from: "body"}, hostile, func(m *mockSplitClient) {
 				m.addSubIssueErr = errors.New(hostile("link"))
@@ -1152,9 +1160,34 @@ func splitSweepCases() []sweepCase {
 // status
 // ----------------------------------------------------------------------------
 
+// sweepStatusClient is mockStatusClient with a project title of the sweep's own.
+type sweepStatusClient struct{ *mockStatusClient }
+
+func (c sweepStatusClient) GetProject(owner string, number int) (*api.Project, error) {
+	return &api.Project{ID: "PVT_1", Title: hostile("project")}, nil
+}
+
+// sweepUnchangedStatus runs status --update on a field that already has every
+// required value in its default color.
+func sweepUnchangedStatus(t *testing.T, cmd *cobra.Command) error {
+	var options []api.FieldOption
+	for i, def := range canonicalStatusDefs(t) {
+		options = append(options, api.FieldOption{ID: fmt.Sprintf("O%d", i), Name: def.Name, Color: def.Color, Description: def.Description})
+	}
+	cfg := baseConfig()
+	cfg.Fields = map[string]config.Field{"status": {Field: hostile("field")}}
+	dir := sweepChdirConfig(t, cfg)
+	mock := &mockStatusClient{fields: []api.ProjectField{{ID: "F1", Name: hostile("field"), DataType: "SINGLE_SELECT", Options: options}}}
+	return runStatusUpdateWithDeps(cmd, cfg, dir, sweepStatusClient{mock})
+}
+
 func statusSweepCases() []sweepCase {
 	return []sweepCase{{
-		command: "status", variant: "update", leaksIn: "cmd/status.go",
+		command: "status", variant: "already up to date",
+		want: []string{"already has the required values", "field-", "project-"},
+		run:  sweepUnchangedStatus,
+	}, {
+		command: "status", variant: "update",
 		want: []string{"field-", "option-"},
 		run: func(t *testing.T, cmd *cobra.Command) error {
 			cfg := baseConfig()
@@ -1709,22 +1742,32 @@ func triageSweepCases() []sweepCase {
 	mine := []string{"mine"}
 	return []sweepCase{
 		{
-			command: "triage", variant: "list of configs", leaksIn: "cmd/triage.go",
+			command: "triage", variant: "list of configs",
 			want: []string{"queried-", "applied-"},
 			run:  sweepTriage(triageOptions{list: true}, nil, hostile, nil),
 		},
 		{
-			command: "triage", variant: "dry run", leaksIn: "cmd/triage.go",
+			command: "triage", variant: "dry run",
 			want: []string{"title-", "applied-", "aliased-"},
 			run:  sweepTriage(triageOptions{dryRun: true}, mine, hostile, nil),
 		},
 		{
-			command: "triage", variant: "ad-hoc dry run", leaksIn: "cmd/triage.go",
+			command: "triage", variant: "ad-hoc dry run",
 			want: []string{"title-", "aliased-"},
 			run:  sweepTriage(triageOptions{query: "repo:other/other", apply: "status:x", dryRun: true}, nil, hostile, nil),
 		},
 		{
-			command: "triage", variant: "failed writes", fails: true, leaksIn: "cmd/triage.go",
+			command: "triage", variant: "processed",
+			want: []string{"title-"},
+			run:  sweepTriage(triageOptions{}, mine, hostile, nil),
+		},
+		{
+			command: "triage", variant: "dry run of every state",
+			want: []string{"title-", "state-"},
+			run:  sweepTriage(triageOptions{query: "state:all", dryRun: true}, nil, hostile, nil),
+		},
+		{
+			command: "triage", variant: "failed writes", fails: true,
 			want: []string{"write-"},
 			run: sweepTriage(triageOptions{}, mine, hostile, func(m *mockTriageClient) {
 				m.setFieldError = errors.New(hostile("write"))
@@ -1732,7 +1775,7 @@ func triageSweepCases() []sweepCase {
 			}),
 		},
 		{
-			command: "triage", variant: "failed search", fails: true, leaksIn: "cmd/triage.go",
+			command: "triage", variant: "failed search", fails: true,
 			want: []string{"search-"},
 			run: sweepTriage(triageOptions{}, mine, hostile, func(m *mockTriageClient) {
 				m.searchIssuesError = errors.New(hostile("search"))
