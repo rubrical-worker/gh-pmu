@@ -2370,3 +2370,43 @@ func TestSubAdd_MultiChildStripsControlCharsFromTitles(t *testing.T) {
 		"#16: C16 "+hostileTitleStripped+"\n",
 	)
 }
+
+func TestSubRemove_StripsControlCharsFromTitles(t *testing.T) {
+	cases := []struct {
+		name     string
+		children []string
+		wants    []string
+	}{
+		{"one child", []string{"15"}, []string{
+			"Former parent: P10 " + hostileTitleStripped + "\n",
+		}},
+		{"several children", []string{"15", "16"}, []string{
+			"parent #10: P10 " + hostileTitleStripped + "\n",
+			"#15: C15 " + hostileTitleStripped + "\n",
+			"#16: C16 " + hostileTitleStripped + "\n",
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := newMockGraphQLHandler()
+			handler.respondToFunc("GetIssue", hostileSubTitles())
+			handler.respondTo("RemoveSubIssue", gqlData(map[string]interface{}{
+				"removeSubIssue": map[string]interface{}{
+					"issue":    map[string]interface{}{"id": "issue-10"},
+					"subIssue": map[string]interface{}{"id": "issue-15"},
+				},
+			}))
+			setupRawTitleEnvironment(t, handler)
+			cmd := newSubRemoveCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			err := runSubRemove(cmd, append([]string{"10"}, tc.children...), &subRemoveOptions{})
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v\n%q", err, buf.String())
+			}
+			assertStrippedOutput(t, buf.String(), tc.wants...)
+		})
+	}
+}

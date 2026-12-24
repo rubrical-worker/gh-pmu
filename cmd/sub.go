@@ -1365,8 +1365,9 @@ func runSubRemove(cmd *cobra.Command, args []string, opts *subRemoveOptions) err
 		results = append(results, fmt.Sprintf("✓ #%d: %s", child.number, childIssue.Title))
 	}
 
-	// Output results
-	w := cmd.OutOrStdout()
+	// Output results. Titles are text other users can write, and these lines add
+	// no control sequences themselves.
+	w := controlStripper{cmd.OutOrStdout()}
 	if len(children) == 1 {
 		// Single child - use simple output format
 		if successCount == 1 {
