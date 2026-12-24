@@ -1341,8 +1341,9 @@ func TestClassifyProjectView_OtherFailureIsAnError(t *testing.T) {
 // rate_limit with rateLimit (ample quota when empty) and rateLimitErr, and the
 // template project's fields with template and templateErr. It records every
 // command.
-// The responses are written by hand in the shape of the vendored schema, not
-// recorded from the API.
+// Its rate_limit responses take the shape of recordedRateLimit. Its template
+// responses are written by hand in the shape of the vendored GraphQL schema,
+// not recorded from the API.
 type fakePreflightGH struct {
 	rateLimit    string
 	rateLimitErr error
@@ -1604,5 +1605,18 @@ func TestPreflight_TemplateFieldsQueryMatchesTheVendoredSchema(t *testing.T) {
 
 	if _, errs := gqlparser.LoadQueryWithRules(schema, templateFieldsQuery, nil); len(errs) > 0 {
 		t.Errorf("templateFieldsQuery does not match the schema: %v", errs)
+	}
+}
+
+// recordedRateLimit is the stdout of gh api rate_limit, recorded on 2026-12-24
+// and trimmed to resources.core, resources.graphql and rate. The other keys of
+// resources (search, code_search and so on) are left out.
+const recordedRateLimit = `{"resources":{"core":{"limit":5000,"used":19,"remaining":4981,"reset":1798147740},"graphql":{"limit":5000,"used":711,"remaining":4289,"reset":1798147630}},"rate":{"limit":5000,"used":19,"remaining":4981,"reset":1798147740}}`
+
+func TestPreflight_ParseRateLimitReadsTheRecordedResponse(t *testing.T) {
+	core, graphQL, err := parseRateLimit([]byte(recordedRateLimit))
+
+	if err != nil || core != 4981 || graphQL != 4289 {
+		t.Errorf("want core 4981 and graphql 4289, got %d and %d (error %v)", core, graphQL, err)
 	}
 }
