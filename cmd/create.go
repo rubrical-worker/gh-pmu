@@ -351,7 +351,7 @@ func finishCreate(client createClient, cfg *config.Config, targets *createTarget
 	failedSteps, unset, firstErr := setCreateFields(client, cfg, targets, itemID, status, priority)
 	printCreatedIssue(issue)
 	for _, u := range unset {
-		fmt.Fprintf(os.Stderr, "Warning: %s\n", u)
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: %s\n", u)
 	}
 	if len(failedSteps) > 0 {
 		return createPartialSuccess(issue, failedSteps, firstErr)
@@ -369,7 +369,9 @@ type createPreview struct {
 // source without creating anything (#929). Status and priority fall back to
 // the config defaults exactly as a real create would apply them.
 func printCreateDryRun(cmd *cobra.Command, cfg *config.Config, targets *createTargets, p createPreview) {
-	w := cmd.OutOrStdout()
+	// Every value below may come from GitHub or .gh-pmu.json, and the preview
+	// adds no control sequences of its own (#1117).
+	w := controlStripper{cmd.OutOrStdout()}
 	orNone := func(values []string) string {
 		if len(values) == 0 {
 			return "(none)"
@@ -397,7 +399,7 @@ func printCreateDryRun(cmd *cobra.Command, cfg *config.Config, targets *createTa
 	}
 	branch := "(none)"
 	if targets.branchValue != "" {
-		branch = fmt.Sprintf("%s (%s field)", stripControlChars(targets.branchValue), targets.branchFieldName)
+		branch = fmt.Sprintf("%s (%s field)", targets.branchValue, targets.branchFieldName)
 	}
 	milestone := p.milestone
 	if milestone == "" {
@@ -407,8 +409,8 @@ func printCreateDryRun(cmd *cobra.Command, cfg *config.Config, targets *createTa
 	_, _ = fmt.Fprintln(w, "Dry run: no issue will be created.")
 	printGateWaivers(w, p.gateWaivers) // after the banner, as for move (#951)
 	_, _ = fmt.Fprintf(w, "  Repository: %s\n", p.repo)
-	_, _ = fmt.Fprintf(w, "  Project:    %s (%s #%d)\n", stripControlChars(targets.project.Title), targets.projectOwner, targets.projectNumber)
-	_, _ = fmt.Fprintf(w, "  Title:      %s\n", stripControlChars(p.title))
+	_, _ = fmt.Fprintf(w, "  Project:    %s (%s #%d)\n", targets.project.Title, targets.projectOwner, targets.projectNumber)
+	_, _ = fmt.Fprintf(w, "  Title:      %s\n", p.title)
 	_, _ = fmt.Fprintf(w, "  Body:       %s\n", p.bodySource)
 	_, _ = fmt.Fprintf(w, "  Labels:     %s\n", orNone(p.labels))
 	_, _ = fmt.Fprintf(w, "  Assignees:  %s\n", orNone(p.assignees))
@@ -438,7 +440,7 @@ func createBodySource(opts *createOptions) string {
 
 func printCreatedIssue(issue *api.Issue) {
 	fmt.Printf("Created issue #%d: %s\n", issue.Number, stripControlChars(issue.Title))
-	fmt.Printf("%s\n", issue.URL)
+	fmt.Printf("%s\n", stripControlChars(issue.URL))
 }
 
 func createPartialSuccess(issue *api.Issue, steps []string, err error) error {
@@ -759,7 +761,7 @@ func setCreateFields(client createClient, cfg *config.Config, targets *createTar
 			}
 		}
 		if err := client.SetProjectItemField(projectID, itemID, fieldName, value); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to %s: %v\n", step, err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to %s: %v\n", step, err)
 			failedSteps = append(failedSteps, step)
 			if firstErr == nil {
 				firstErr = fmt.Errorf("failed to %s: %w", step, err)
