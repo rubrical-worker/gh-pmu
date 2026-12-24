@@ -1942,11 +1942,36 @@ func moveSweepCases() []sweepCase {
 			}),
 		},
 		{
+			command: "move", variant: "failed label removal", fails: true,
+			want: []string{"unlabel-"},
+			run: move(moveOptions{backlog: true}, []string{"42"}, func(m *mockMoveClient) {
+				m.removeLabelErr = errors.New(hostile("unlabel"))
+			}),
+		},
+		{
+			command: "move", variant: "failed whole batch",
+			want: []string{"whole-"},
+			run: move(moveOptions{priority: "high"}, []string{"42"}, func(m *mockMoveClient) {
+				m.batchUpdateResults = []api.BatchUpdateResult{{ItemID: "item-42", BatchFailed: true, Error: hostile("whole")}}
+			}),
+		},
+		{
 			command: "move", variant: "failed sub-issue lookup", fails: true,
 			want: []string{"subissues-"},
 			run: move(moveOptions{status: "in_progress", recursive: true, yes: true, depth: 3}, []string{"42"}, func(m *mockMoveClient) {
 				m.getSubIssuesErr = errors.New(hostile("subissues"))
 				m.getSubIssuesBatchErr = errors.New(hostile("subissues"))
+			}),
+		},
+		{
+			// The lookup of the named issues falls back to the whole project,
+			// the lookup of their sub-issues warns.
+			command: "move", variant: "failed sub-issue enrichment", fails: true,
+			want: []string{"enrich-"},
+			run: move(moveOptions{status: "in_progress", recursive: true, yes: true, depth: 3}, []string{"42"}, func(m *mockMoveClient) {
+				m.subIssues["testowner/testrepo#42"] = []api.SubIssue{{Number: 43, Title: hostile("child"),
+					Repository: api.Repository{Owner: "testowner", Name: "testrepo"}}}
+				m.getProjectItemsByIssuesErr = errors.New(hostile("enrich"))
 			}),
 		},
 	}
