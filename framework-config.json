@@ -190,9 +190,7 @@
       "exclude": [
         "PRD",
         "Proposal",
-        "Releases",
-        "docs",
-        "testdata"
+        "Releases"
       ]
     }
   },
