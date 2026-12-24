@@ -197,6 +197,16 @@ func assertViewJSONTitle(t testing.TB, result *CommandResult, stored string) {
 	}
 }
 
+// skipIfNoneKept skips the output checks when GitHub kept none of the control
+// characters. The title is their only carrier, so there is then nothing for
+// view and list to strip or rewrite.
+func skipIfNoneKept(t testing.TB, kept []string) {
+	t.Helper()
+	if len(kept) == 0 {
+		t.Skipf("GitHub kept none of the %d control characters in the title: nothing to check in the view and list output", len(sentControls))
+	}
+}
+
 // TestLiveControlCharacters stores a title holding control characters through
 // the GitHub API, reads back which of them GitHub kept, and checks what view,
 // list and view --json print for it.
@@ -217,6 +227,7 @@ func TestLiveControlCharacters(t *testing.T) {
 	kept := keptControls(stored)
 	t.Logf("Stored title of #%d: %q", number, stored)
 	t.Logf("GitHub kept %d of the %d control characters: %s", len(kept), len(sentControls), strings.Join(kept, "; "))
+	skipIfNoneKept(t, kept)
 
 	keptDEL := strings.ContainsRune(stored, 0x7f)
 	view := runPMU(t, cfg.Dir, "view", itoa(number))
@@ -416,6 +427,29 @@ func TestAssertViewJSONTitle_FailsOnAnyOtherTitleOrUnreadableOutput(t *testing.T
 
 		if len(rec.errors) != 1 {
 			t.Errorf("%s: want one failure, got %q", name, rec.errors)
+		}
+	}
+}
+
+func TestSkipIfNoneKept_SkipsOnlyWhenGitHubKeptNoControl(t *testing.T) {
+	for name, c := range map[string]struct {
+		kept []string
+		skip bool
+	}{
+		"none kept": {nil, true},
+		"one kept":  {[]string{"DEL (U+007F)"}, false},
+	} {
+		var sub *testing.T
+		ranOn := false
+
+		t.Run(name, func(t *testing.T) {
+			sub = t
+			skipIfNoneKept(t, c.kept)
+			ranOn = true
+		})
+
+		if sub.Skipped() != c.skip || ranOn == c.skip {
+			t.Errorf("%s: want skipped %v, got skipped %v", name, c.skip, sub.Skipped())
 		}
 	}
 }
