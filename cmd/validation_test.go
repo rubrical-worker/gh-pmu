@@ -1953,6 +1953,7 @@ func TestCountUncheckedBoxes_FenceEndsWithItsBlockquote(t *testing.T) {
 		{"a quote inside a list item", "- item\n\n  > ```\n  > log\n\n  - [ ] real", 1},
 		{"a fence opened on the item line", "- > ```\n  > log\n\n  - [ ] real", 1},
 		{"indented code after the quote stays code", "> ```\n> log\n    - [ ] example", 0},
+		{"a tab-indented quote in a list item goes on", "- item\n\n\t> ```\n\t> log\n      - [ ] example", 0},
 	}
 
 	for _, tt := range tests {

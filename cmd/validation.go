@@ -476,14 +476,16 @@ func stripCodeBlocks(body string) string {
 
 		// Skip content inside fenced code blocks.
 		if inFencedCodeBlock {
-			quoteDepth, _ := splitBlockquote(line)
+			// Read relative to the list item holding the fence, tabs expanded.
+			inner := dedent(line, fenceColumn)
+			quoteDepth, _ := splitBlockquote(inner)
 			if (isBlank || indent >= fenceColumn) && quoteDepth >= openFence.quoteDepth {
 				// A closer must use the same character, be at least as long as
 				// its opener, so a longer outer fence encloses a shorter quoted
 				// one, carry no info string, and be quoted as deeply as the
 				// opener. A fence indented four or more past the opener column
 				// is content, not an early closer.
-				fence, isDelimiter := parseFenceDelimiter(dedent(line, fenceColumn))
+				fence, isDelimiter := parseFenceDelimiter(inner)
 				if isDelimiter && fence.char == openFence.char && fence.length >= openFence.length &&
 					fence.bare && fence.quoteDepth == openFence.quoteDepth {
 					inFencedCodeBlock = false
