@@ -1533,3 +1533,33 @@ func TestOutputBoardJSON_LeavesControlCharactersInTitles(t *testing.T) {
 		t.Errorf("--json should keep the title as is, got %q, want %q", title, jsonHostileText)
 	}
 }
+
+// #1115: a column header for a status the config does not name is the board's
+// own option name, which project admins can write.
+func TestOutputBoard_StripsControlCharsFromColumnHeaders(t *testing.T) {
+	layouts := map[string]func(*cobra.Command, map[string][]api.BoardItem, []statusColumn) error{
+		"bordered": boxLayout,
+		"simple":   outputBoardSimple,
+	}
+	for name, layout := range layouts {
+		t.Run(name, func(t *testing.T) {
+			// The leading ESCs would use up the header's width if it were
+			// truncated before they were stripped.
+			status := strings.Repeat("\x1b", 40) + hostileTitle
+			cmd := newBoardCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			grouped := map[string][]api.BoardItem{status: {{Number: 1, Title: "title"}}}
+
+			if err := layout(cmd, grouped, []statusColumn{{alias: status, value: status}}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			output := buf.String()
+			assertNoControlChars(t, output)
+			if want := hostileTitleStripped + " (1)"; !strings.Contains(output, want) {
+				t.Errorf("expected %q in the output: %q", want, output)
+			}
+		})
+	}
+}

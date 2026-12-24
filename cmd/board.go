@@ -584,7 +584,9 @@ func outputBoardBox(cmd *cobra.Command, grouped map[string][]api.BoardItem, colu
 	_, _ = fmt.Fprint(out, boardVertical)
 	for _, col := range columns {
 		items := grouped[col.value]
-		header := fmt.Sprintf("%s (%d)", col.value, len(items))
+		// The value can be an option name from the board: stripped like the
+		// titles below, before truncating and padding.
+		header := fmt.Sprintf("%s (%d)", stripControlChars(col.value), len(items))
 		header = truncateString(header, colWidth-2)
 		padding := colWidth - utf8.RuneCountInString(header) - 1
 		if padding < 0 {
@@ -646,7 +648,7 @@ func outputBoardSimple(cmd *cobra.Command, grouped map[string][]api.BoardItem, c
 
 	for _, col := range columns {
 		items := grouped[col.value]
-		_, _ = fmt.Fprintf(out, "\n## %s (%d)\n", col.value, len(items))
+		_, _ = fmt.Fprintf(out, "\n## %s (%d)\n", stripControlChars(col.value), len(items))
 		if len(items) == 0 {
 			_, _ = fmt.Fprintln(out, "  (empty)")
 			continue
