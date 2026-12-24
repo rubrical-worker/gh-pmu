@@ -172,8 +172,32 @@ func parseIssueReadback(stdout []byte) (issueReadback, error) {
 	return readback, nil
 }
 
-// The response below is written by hand from the fields issueReadbackQuery
-// asks for, not recorded: the live tests are what confirm the API's shape.
+func TestParseIssueReadback_ReadsRecordedResponse(t *testing.T) {
+	// Recorded stdout of issueReadbackQuery, sent with gh api graphql on
+	// 2026-12-24 for closed issue #1116 of this module's own repository, whose
+	// board is project number 11.
+	recorded := `{"data":{"repository":{"issue":{"state":"CLOSED","stateReason":"COMPLETED","comments":{"nodes":[{"body":"Fixed by #1118 (merged in 88438e2): the site this issue names is now stripped, and the control-character sweep test covers it."}]},"projectItems":{"nodes":[{"project":{"number":11},"fieldValueByName":{"name":"Done"}}]}}}}}`
+
+	issue, err := parseIssueReadback([]byte(recorded))
+
+	if err != nil {
+		t.Fatalf("want the issue, got error: %v", err)
+	}
+	if issue.State != "CLOSED" || issue.StateReason != "COMPLETED" {
+		t.Errorf("want CLOSED as COMPLETED, got %q as %q", issue.State, issue.StateReason)
+	}
+	want := "Fixed by #1118 (merged in 88438e2): the site this issue names is now stripped, and the control-character sweep test covers it."
+	if len(issue.Comments) != 1 || issue.Comments[0] != want {
+		t.Errorf("want the one comment %q, got %q", want, issue.Comments)
+	}
+	if len(issue.Statuses) != 1 || issue.Statuses[11] != "Done" {
+		t.Errorf("want Status Done on project 11 only, got %v", issue.Statuses)
+	}
+}
+
+// This response is written by hand, not recorded. It holds what the recorded
+// one above does not: two comments, one of two lines, and a second project
+// item with no Status.
 func TestParseIssueReadback_ReadsStateReasonCommentsAndStatuses(t *testing.T) {
 	stdout := `{"data":{"repository":{"issue":{"state":"CLOSED","stateReason":"NOT_PLANNED",` +
 		`"comments":{"nodes":[{"body":"first"},{"body":"two\nlines"}]},` +
@@ -196,6 +220,7 @@ func TestParseIssueReadback_ReadsStateReasonCommentsAndStatuses(t *testing.T) {
 	}
 }
 
+// These responses are written by hand, not recorded.
 func TestParseIssueReadback_MissingIssueIsAnError(t *testing.T) {
 	for name, stdout := range map[string]string{
 		"no repository": `{"data":{"repository":null}}`,
