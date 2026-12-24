@@ -3,7 +3,10 @@
 package e2e
 
 import (
+	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -106,4 +109,256 @@ func TestBranchLifecycle(t *testing.T) {
 		// ...and current must positively report that no branch is active.
 		assertResultContains(t, result, "No active release")
 	})
+}
+
+// boardBranchFieldName returns the board field that holds an issue's branch,
+// from the stdout of gh project field-list --format json: Branch, or the legacy
+// Release on a board without one, the choice gh pmu move --branch makes.
+func boardBranchFieldName(stdout []byte) (string, error) {
+	var resp struct {
+		Fields []struct {
+			Name string `json:"name"`
+		} `json:"fields"`
+	}
+	if err := json.Unmarshal(stdout, &resp); err != nil {
+		return "", fmt.Errorf("parse gh project field-list output: %w\n%s", err, stdout)
+	}
+	found := map[string]bool{}
+	for _, f := range resp.Fields {
+		found[f.Name] = true
+	}
+	for _, name := range []string{"Branch", "Release"} {
+		if found[name] {
+			return name, nil
+		}
+	}
+	return "", fmt.Errorf("board has no Branch or Release field: %s", stdout)
+}
+
+// withBranchField returns the .gh-pmu.json content with fields.branch mapped
+// to the board field.
+func withBranchField(content, field string) (string, error) {
+	var cfg map[string]interface{}
+	if err := json.Unmarshal([]byte(content), &cfg); err != nil {
+		return "", fmt.Errorf("parse config: %w\n%s", err, content)
+	}
+	fields, ok := cfg["fields"].(map[string]interface{})
+	if !ok {
+		return "", fmt.Errorf("config has no fields section: %s", content)
+	}
+	fields["branch"] = map[string]string{"field": field}
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		return "", fmt.Errorf("write config: %w", err)
+	}
+	return string(out), nil
+}
+
+// boardBranchQuery reads an issue's branch field, and its Status, on each
+// board the issue is on.
+const boardBranchQuery = `query($owner:String!,$name:String!,$number:Int!,$field:String!){repository(owner:$owner,name:$name){issue(number:$number){projectItems(first:10){nodes{project{number} branch:fieldValueByName(name:$field){... on ProjectV2ItemFieldTextValue{text}} status:fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}`
+
+// parseBoardBranch reads an issue's branch field on project number from a
+// boardBranchQuery response. An unset field reads as "". An issue the suite
+// creates always has a Status, so a response without the issue's item on that
+// project, or without its Status, is an error: the board was not read.
+func parseBoardBranch(stdout []byte, number int) (string, error) {
+	var resp struct {
+		Data struct {
+			Repository struct {
+				Issue *struct {
+					ProjectItems struct {
+						Nodes []struct {
+							Project struct {
+								Number int `json:"number"`
+							} `json:"project"`
+							Branch *struct {
+								Text string `json:"text"`
+							} `json:"branch"`
+							Status *struct {
+								Name string `json:"name"`
+							} `json:"status"`
+						} `json:"nodes"`
+					} `json:"projectItems"`
+				} `json:"issue"`
+			} `json:"repository"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout, &resp); err != nil {
+		return "", fmt.Errorf("parse branch field read: %w\n%s", err, stdout)
+	}
+	if issue := resp.Data.Repository.Issue; issue != nil {
+		for _, item := range issue.ProjectItems.Nodes {
+			if item.Project.Number != number || item.Status == nil {
+				continue
+			}
+			if item.Branch == nil {
+				return "", nil
+			}
+			return item.Branch.Text, nil
+		}
+	}
+	return "", fmt.Errorf("response has no Status for the issue on project #%d: %s", number, stdout)
+}
+
+// setupBranchFieldConfig is setupTestConfig with fields.branch configured,
+// which branch add and branch remove require. It also returns the name of the
+// board field they write.
+func setupBranchFieldConfig(t *testing.T) (*TestConfig, string) {
+	t.Helper()
+
+	f := requireFixture(t, userFixture)
+	stdout, stderr, err := runGH("project", "field-list", strconv.Itoa(f.TemplateProject),
+		"--owner", f.Owner,
+		"--format", "json",
+		"--limit", "100",
+	)
+	if err != nil {
+		t.Fatalf("Failed to list the fields of project #%d: %v\nOutput: %s%s", f.TemplateProject, err, stdout, stderr)
+	}
+	field, err := boardBranchFieldName(stdout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := withBranchField(fixtureConfig(f), field)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return writeTestConfig(t, content), field
+}
+
+// waitForBoardBranch reads an issue's branch field on the user fixture's
+// template project, retrying on waitForProjectSync's schedule until it holds
+// want. It returns the last value read, for the caller to assert on. It reads
+// with gh, not gh pmu, so the value checked does not come from the code under
+// test.
+func waitForBoardBranch(t *testing.T, issueNum int, field, want string) string {
+	t.Helper()
+
+	owner, name, _ := strings.Cut(userFixture.Repo, "/")
+	var got string
+	for attempt := 1; attempt <= 5; attempt++ {
+		stdout, stderr, err := runGH("api", "graphql",
+			"-f", "query="+boardBranchQuery,
+			"-f", "owner="+owner,
+			"-f", "name="+name,
+			"-F", "number="+strconv.Itoa(issueNum),
+			"-f", "field="+field,
+		)
+		if err != nil {
+			t.Fatalf("Failed to read the %s field of #%d: %v\nOutput: %s%s", field, issueNum, err, stdout, stderr)
+		}
+		if got, err = parseBoardBranch(stdout, userFixture.TemplateProject); err != nil {
+			t.Fatal(err)
+		}
+		if got == want || attempt == 5 {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return got
+}
+
+// TestBranchMembership adds an issue to the active branch with branch add and
+// reads the Branch field back.
+func TestBranchMembership(t *testing.T) {
+	cfg, branchField := setupBranchFieldConfig(t)
+
+	info, branchCleanup := setupTestBranch(t, cfg)
+	defer branchCleanup()
+
+	// Deferred after branchCleanup, so it runs first: the issue is gone before
+	// the branch is closed.
+	issueNum := createTestIssue(t, cfg, "Branch Membership Test Issue")
+	defer runCleanupAfterTest(t, issueNum)
+
+	added := t.Run("add", func(t *testing.T) {
+		if before := waitForBoardBranch(t, issueNum, branchField, ""); before != "" {
+			t.Fatalf("Expected a new issue to have no %s value, got %q", branchField, before)
+		}
+
+		result := runPMU(t, cfg.Dir, "branch", "add", strconv.Itoa(issueNum))
+		assertExitCode(t, result, 0)
+		assertResultContains(t, result, fmt.Sprintf("Added #%d", issueNum))
+
+		if got := waitForBoardBranch(t, issueNum, branchField, info.Name); got != info.Name {
+			t.Errorf("Expected %s of #%d to be %q, got %q", branchField, issueNum, info.Name, got)
+		}
+	})
+	if !added {
+		t.FailNow()
+	}
+}
+
+func TestBoardBranchFieldName(t *testing.T) {
+	for name, c := range map[string]struct{ stdout, want string }{
+		"Branch":                {`{"fields":[{"name":"Status"},{"name":"Branch"}],"totalCount":2}`, "Branch"},
+		"legacy Release":        {`{"fields":[{"name":"Release"}],"totalCount":1}`, "Release"},
+		"Branch before Release": {`{"fields":[{"name":"Release"},{"name":"Branch"}],"totalCount":2}`, "Branch"},
+	} {
+		if got, err := boardBranchFieldName([]byte(c.stdout)); err != nil || got != c.want {
+			t.Errorf("%s: want %q, got %q (error %v)", name, c.want, got, err)
+		}
+	}
+	for name, stdout := range map[string]string{
+		"neither field": `{"fields":[{"name":"Status"}],"totalCount":1}`,
+		"not JSON":      `HTTP 502`,
+	} {
+		if got, err := boardBranchFieldName([]byte(stdout)); err == nil {
+			t.Errorf("%s: want an error, got %q", name, got)
+		}
+	}
+}
+
+func TestWithBranchField_AddsTheAliasAndKeepsTheRest(t *testing.T) {
+	content, err := withBranchField(fixtureConfig(userFixture), "Branch")
+	if err != nil {
+		t.Fatalf("want a config, got error: %v", err)
+	}
+	var cfg struct {
+		Repositories []string `json:"repositories"`
+		Fields       map[string]struct {
+			Field string `json:"field"`
+		} `json:"fields"`
+	}
+	if err := json.Unmarshal([]byte(content), &cfg); err != nil {
+		t.Fatalf("config is not JSON: %v\n%s", err, content)
+	}
+	if cfg.Fields["branch"].Field != "Branch" {
+		t.Errorf("want fields.branch.field %q, got %q", "Branch", cfg.Fields["branch"].Field)
+	}
+	if cfg.Fields["status"].Field != "Status" || len(cfg.Repositories) != 1 {
+		t.Errorf("want the rest of the config kept, got %s", content)
+	}
+}
+
+func TestParseBoardBranch(t *testing.T) {
+	// Hand-written in the shape boardBranchQuery asks for: another board's
+	// item first, then the item on project 7.
+	response := func(item string) []byte {
+		return []byte(`{"data":{"repository":{"issue":{"projectItems":{"nodes":[` +
+			`{"project":{"number":3},"branch":{"text":"other/board"},"status":{"name":"Done"}},` +
+			item + `]}}}}}`)
+	}
+	for name, c := range map[string]struct{ item, want string }{
+		"set":     {`{"project":{"number":7},"branch":{"text":"release/x"},"status":{"name":"Backlog"}}`, "release/x"},
+		"cleared": {`{"project":{"number":7},"branch":null,"status":{"name":"Backlog"}}`, ""},
+		"empty":   {`{"project":{"number":7},"branch":{"text":""},"status":{"name":"Backlog"}}`, ""},
+	} {
+		if got, err := parseBoardBranch(response(c.item), 7); err != nil || got != c.want {
+			t.Errorf("%s: want %q, got %q (error %v)", name, c.want, got, err)
+		}
+	}
+	// A read that did not see the issue's item and its values must not pass
+	// for a cleared Branch field: an issue the suite creates has a Status.
+	for name, stdout := range map[string][]byte{
+		"not on the board": response(`{"project":{"number":8},"status":{"name":"Backlog"}}`),
+		"no status":        response(`{"project":{"number":7},"branch":null,"status":null}`),
+		"no issue":         []byte(`{"data":{"repository":{"issue":null}}}`),
+		"not JSON":         []byte(`HTTP 502`),
+	} {
+		if got, err := parseBoardBranch(stdout, 7); err == nil {
+			t.Errorf("%s: want an error, got %q", name, got)
+		}
+	}
 }
