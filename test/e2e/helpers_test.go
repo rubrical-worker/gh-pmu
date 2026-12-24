@@ -86,20 +86,27 @@ func runPMU(t *testing.T, workDir string, args ...string) *CommandResult {
 	return result
 }
 
+// ghCallTimeout bounds each attempt of a runGH call (#1125). It applies to
+// every caller, cleanup included, so it is set well above what the slowest of
+// them, gh project copy, is expected to take. It is a variable so that its
+// test need not wait that long.
+var ghCallTimeout = 2 * time.Minute
+
 // runGH runs a gh CLI command through limiter, the same pacing point runPMU
 // uses (#920). Unlike gh pmu, gh has no rate-limit retry of its own, so a
 // rate-limited attempt is retried here with bounded backoff. Returns stdout,
 // stderr, and an error that is a *ratelimit.RateLimitError when retries ran
 // out, wraps ratelimit.ErrCircuitOpen when the breaker blocked the call, and
-// is the command's own error otherwise.
+// is the command's own error otherwise. Each attempt is given ghCallTimeout to
+// answer. A write killed at that limit may still have taken effect on GitHub.
 func runGH(args ...string) (stdout, stderr []byte, err error) {
-	return runGHBounded(0, args...)
+	return runGHBounded(ghCallTimeout, args...)
 }
 
-// runGHBounded is runGH with each attempt given at most limit to answer, when
-// limit is positive: a gh still running then is killed, and the error says it
-// gave no answer. The limit is per attempt, so pacing and backoff waits do not
-// count against it.
+// runGHBounded runs gh as runGH does, with each attempt given at most limit to
+// answer, when limit is positive: a gh still running then is killed, and the
+// error says it gave no answer. The limit is per attempt, so pacing and backoff
+// waits do not count against it.
 func runGHBounded(limit time.Duration, args ...string) (stdout, stderr []byte, err error) {
 	o := limiter.Do(ratelimit.IsMutating(args), true, func() (string, error) {
 		ctx, cancel := context.Background(), context.CancelFunc(func() {})
@@ -1670,10 +1677,11 @@ func TestPreflight_ParseRateLimitReadsTheRecordedResponse(t *testing.T) {
 	}
 }
 
-// The stand-in gh is alone on PATH, so nothing this test runs can reach GitHub.
-// It runs sleep as a child, which keeps the output pipes open after the
-// stand-in itself is killed.
-func TestPreflight_ReadGivesUpOnAGHThatDoesNotAnswer(t *testing.T) {
+// useUnansweringGH puts a stand-in gh that does not answer alone on PATH, so
+// nothing the test runs can reach GitHub. The stand-in runs sleep as a child,
+// which keeps the output pipes open after the stand-in itself is killed.
+func useUnansweringGH(t *testing.T) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("the stand-in gh is a shell script")
 	}
@@ -1682,6 +1690,27 @@ func TestPreflight_ReadGivesUpOnAGHThatDoesNotAnswer(t *testing.T) {
 		t.Fatalf("write the stand-in gh: %v", err)
 	}
 	t.Setenv("PATH", dir)
+}
+
+func TestRunGH_GivesUpOnAGHThatDoesNotAnswer(t *testing.T) {
+	useUnansweringGH(t)
+	timeout := ghCallTimeout
+	t.Cleanup(func() { ghCallTimeout = timeout })
+	ghCallTimeout = 200 * time.Millisecond
+	start := time.Now()
+
+	_, _, err := runGH("issue", "view", "1")
+
+	if err == nil || !strings.Contains(err.Error(), "no answer from gh within 200ms") {
+		t.Errorf("want an error saying gh did not answer within 200ms, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("want the call to give up, it took %s", elapsed)
+	}
+}
+
+func TestPreflight_ReadGivesUpOnAGHThatDoesNotAnswer(t *testing.T) {
+	useUnansweringGH(t)
 	timeout := preflightReadTimeout
 	t.Cleanup(func() { preflightReadTimeout = timeout })
 	preflightReadTimeout = 200 * time.Millisecond
