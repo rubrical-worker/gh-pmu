@@ -4,18 +4,23 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/rubrical-works/gh-pmu/internal/testutil/ratelimit"
+	"github.com/vektah/gqlparser/v2"
+	"github.com/vektah/gqlparser/v2/ast"
 )
 
 // CommandResult holds the result of running a command
@@ -88,16 +93,49 @@ func runPMU(t *testing.T, workDir string, args ...string) *CommandResult {
 // out, wraps ratelimit.ErrCircuitOpen when the breaker blocked the call, and
 // is the command's own error otherwise.
 func runGH(args ...string) (stdout, stderr []byte, err error) {
+	return runGHBounded(0, args...)
+}
+
+// runGHBounded is runGH with each attempt given at most limit to answer, when
+// limit is positive: a gh still running then is killed, and the error says it
+// gave no answer. The limit is per attempt, so pacing and backoff waits do not
+// count against it.
+func runGHBounded(limit time.Duration, args ...string) (stdout, stderr []byte, err error) {
 	o := limiter.Do(ratelimit.IsMutating(args), true, func() (string, error) {
+		ctx, cancel := context.Background(), context.CancelFunc(func() {})
+		if limit > 0 {
+			ctx, cancel = context.WithTimeout(ctx, limit)
+		}
+		defer cancel()
+
 		var out, errOut bytes.Buffer
-		cmd := exec.Command("gh", args...)
+		cmd := exec.CommandContext(ctx, "gh", args...)
 		cmd.Stdout = &out
 		cmd.Stderr = &errOut
+		if limit > 0 {
+			// Whatever gh started keeps the output pipes open after gh is
+			// killed; do not wait for it.
+			cmd.WaitDelay = time.Second
+		}
 		runErr := cmd.Run()
 		stdout, stderr = out.Bytes(), errOut.Bytes()
+		if runErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			runErr = fmt.Errorf("no answer from gh within %s: %w", limit, runErr)
+		}
 		return errOut.String(), runErr
 	})
 	return stdout, stderr, o.Err
+}
+
+// preflightReadTimeout bounds each attempt of the two precondition reads
+// (#1122). It is a variable so that its test need not wait that long.
+var preflightReadTimeout = 30 * time.Second
+
+// runPreflightGH runs one precondition read, giving up on a gh that does not
+// answer, so a hung read fails the check rather than running into go test's
+// -timeout.
+func runPreflightGH(args ...string) (stdout, stderr []byte, err error) {
+	return runGHBounded(preflightReadTimeout, args...)
 }
 
 // assertContains checks that the output contains the expected substring.
@@ -585,6 +623,154 @@ func parsePriorityOptions(stdout []byte) ([]boardOption, error) {
 	return field.Options, nil
 }
 
+// checkPreconditions returns why the fixture tests must not run: the core or
+// GraphQL quota is below minRemaining, a selected fixture's template project
+// has drifted from what the tests assume, or either could not be read. The
+// quota is read first, and costs none, so a run short of quota sends nothing
+// else.
+func checkPreconditions(selected map[string]bool, minRemaining int, gh ghRunner) error {
+	core, graphQL, err := readRemainingQuota(gh)
+	if err != nil {
+		return fmt.Errorf("cannot read gh api rate_limit: %w", err)
+	}
+	if err := ratelimit.CheckQuota(core, graphQL, minRemaining); err != nil {
+		return err
+	}
+	for _, f := range allFixtures {
+		if !selected[f.Name] || f.Template == nil {
+			continue
+		}
+		fields, err := readTemplateFields(f, gh)
+		if err != nil {
+			return fmt.Errorf("cannot read the %s fixture's template project #%d: %w", f.Name, f.TemplateProject, err)
+		}
+		if err := compareTemplateFields(f, fields); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readRemainingQuota reads the remaining core and GraphQL quota with gh api
+// rate_limit.
+func readRemainingQuota(gh ghRunner) (core, graphQL int, err error) {
+	stdout, stderr, err := gh("api", "rate_limit")
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w\nOutput: %s%s", err, stdout, stderr)
+	}
+	return parseRateLimit(stdout)
+}
+
+// parseRateLimit reads the remaining core and GraphQL counts from a gh api
+// rate_limit response. A response without either count is an error, never zero
+// or a pass.
+func parseRateLimit(stdout []byte) (core, graphQL int, err error) {
+	type resource struct {
+		Remaining *int `json:"remaining"`
+	}
+	var resp struct {
+		Resources struct {
+			Core    resource `json:"core"`
+			GraphQL resource `json:"graphql"`
+		} `json:"resources"`
+	}
+	if err := json.Unmarshal(stdout, &resp); err != nil {
+		return 0, 0, fmt.Errorf("parse rate_limit response: %w\n%s", err, stdout)
+	}
+	c, g := resp.Resources.Core.Remaining, resp.Resources.GraphQL.Remaining
+	if c == nil || g == nil {
+		return 0, 0, fmt.Errorf("response has no core and graphql remaining counts: %s", stdout)
+	}
+	return *c, *g, nil
+}
+
+// projectField is one field of a project board, with its options when it is
+// single-select.
+type projectField struct {
+	Name    string        `json:"name"`
+	Options []boardOption `json:"options"`
+}
+
+// templateFieldsQuery reads the names of a project's fields, and the option
+// names of its single-select fields, in one query. A project holds at most 50
+// fields, so one page of 100 is all of them.
+const templateFieldsQuery = `query($owner:String!,$number:Int!){repositoryOwner(login:$owner){... on ProjectV2Owner{projectV2(number:$number){fields(first:100){nodes{... on ProjectV2FieldCommon{name} ... on ProjectV2SingleSelectField{options{name}}}}}}}}`
+
+// readTemplateFields reads the fields of f's template project from the API.
+func readTemplateFields(f Fixture, gh ghRunner) ([]projectField, error) {
+	stdout, stderr, err := gh("api", "graphql",
+		"-f", "query="+templateFieldsQuery,
+		"-f", "owner="+f.Owner,
+		"-F", "number="+strconv.Itoa(f.TemplateProject),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("gh api graphql: %w\nOutput: %s%s", err, stdout, stderr)
+	}
+	return parseTemplateFields(stdout)
+}
+
+// parseTemplateFields reads the fields from a templateFieldsQuery response. A
+// response without the project's field list is an error, never an empty list.
+func parseTemplateFields(stdout []byte) ([]projectField, error) {
+	var resp struct {
+		Data struct {
+			RepositoryOwner *struct {
+				ProjectV2 *struct {
+					Fields *struct {
+						Nodes []projectField `json:"nodes"`
+					} `json:"fields"`
+				} `json:"projectV2"`
+			} `json:"repositoryOwner"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout, &resp); err != nil {
+		return nil, fmt.Errorf("parse project fields: %w\n%s", err, stdout)
+	}
+	owner := resp.Data.RepositoryOwner
+	if owner == nil || owner.ProjectV2 == nil || owner.ProjectV2.Fields == nil {
+		return nil, fmt.Errorf("response has no project fields: %s", stdout)
+	}
+	return owner.ProjectV2.Fields.Nodes, nil
+}
+
+// compareTemplateFields reports how fields, read from f's template project,
+// differ from what f.Template declares: each field that is missing, and each
+// Priority option that is unexpected or missing. The order of the options does
+// not matter.
+func compareTemplateFields(f Fixture, fields []projectField) error {
+	byName := make(map[string]projectField, len(fields))
+	for _, field := range fields {
+		byName[field.Name] = field
+	}
+	var problems []string
+	for _, name := range f.Template.Fields {
+		if _, ok := byName[name]; !ok {
+			problems = append(problems, fmt.Sprintf("no %q field", name))
+		}
+	}
+	if priority, ok := byName["Priority"]; ok {
+		have := optionIDs(priority.Options)
+		want := make(map[string]bool, len(f.Template.PriorityOptions))
+		for _, name := range f.Template.PriorityOptions {
+			want[name] = true
+			if _, ok := have[name]; !ok {
+				problems = append(problems, fmt.Sprintf("field %q has missing option %q", priority.Name, name))
+			}
+		}
+		for _, o := range priority.Options {
+			if !want[o.Name] {
+				problems = append(problems, fmt.Sprintf("field %q has unexpected option %q", priority.Name, o.Name))
+			}
+		}
+	}
+	if len(problems) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s fixture: template project #%d has drifted: %s (want the fields %s, and exactly the Priority options %s)",
+		f.Name, f.TemplateProject, strings.Join(problems, "; "),
+		strings.Join(f.Template.Fields, ", "), strings.Join(f.Template.PriorityOptions, ", "))
+}
+
 // initFailureTrailerHeader opens the structured trailer init writes to stderr
 // when it fails (cmd/init_failure.go printInitFailureTrailer).
 const initFailureTrailerHeader = "gh-pmu init failed:"
@@ -765,6 +951,11 @@ type recordingTB struct {
 func (r *recordingTB) Helper() {}
 
 func (r *recordingTB) Errorf(format string, args ...any) {
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+
+// Fatalf records the failure and, unlike testing.T, returns to the caller.
+func (r *recordingTB) Fatalf(format string, args ...any) {
 	r.errors = append(r.errors, fmt.Sprintf(format, args...))
 }
 
@@ -1178,5 +1369,330 @@ func TestClassifyProjectView_OtherFailureIsAnError(t *testing.T) {
 	exists, err := classifyProjectView(nil, []byte("HTTP 502: Bad Gateway\n"), errors.New("exit status 1"))
 	if exists || err == nil || !strings.Contains(err.Error(), "Bad Gateway") {
 		t.Errorf("want (false, error naming the output), got (%v, %v)", exists, err)
+	}
+}
+
+// fakePreflightGH answers the reads checkPreconditions makes: gh api
+// rate_limit with rateLimit (ample quota when empty) and rateLimitErr, and the
+// template project's fields with template and templateErr. It records every
+// command.
+// Its rate_limit responses take the shape of recordedRateLimit. Its template
+// responses are written by hand in the shape of the vendored GraphQL schema,
+// not recorded from the API.
+type fakePreflightGH struct {
+	rateLimit    string
+	rateLimitErr error
+	template     string
+	templateErr  error
+	calls        []string
+}
+
+// rateLimitResponse is a gh api rate_limit response with the given remaining
+// counts.
+func rateLimitResponse(core, graphQL int) string {
+	return fmt.Sprintf(`{"resources":{"core":{"limit":5000,"remaining":%d},"graphql":{"limit":5000,"remaining":%d}}}`, core, graphQL)
+}
+
+func (g *fakePreflightGH) run(args ...string) (stdout, stderr []byte, err error) {
+	call := strings.Join(args, " ")
+	g.calls = append(g.calls, call)
+	if call == "api rate_limit" {
+		switch {
+		case g.rateLimitErr != nil:
+			return nil, []byte("HTTP 502: Bad Gateway"), g.rateLimitErr
+		case g.rateLimit != "":
+			return []byte(g.rateLimit), nil, nil
+		}
+		return []byte(rateLimitResponse(4990, 4980)), nil, nil
+	}
+	if strings.HasPrefix(call, "api graphql ") {
+		if g.templateErr != nil {
+			return nil, []byte("HTTP 502: Bad Gateway"), g.templateErr
+		}
+		return []byte(g.template), nil, nil
+	}
+	return nil, nil, fmt.Errorf("unexpected gh command %v", args)
+}
+
+// templateResponse is a templateFieldsQuery response holding the given field
+// nodes.
+func templateResponse(nodes ...string) string {
+	return `{"data":{"repositoryOwner":{"projectV2":{"fields":{"nodes":[` + strings.Join(nodes, ",") + `]}}}}}`
+}
+
+// singleSelectNode is one single-select field of a templateResponse.
+func singleSelectNode(name string, options ...string) string {
+	quoted := make([]string, len(options))
+	for i, o := range options {
+		quoted[i] = fmt.Sprintf(`{"name":%q}`, o)
+	}
+	return fmt.Sprintf(`{"name":%q,"options":[%s]}`, name, strings.Join(quoted, ","))
+}
+
+// stubPreflight makes requireFixture check its preconditions against gh, with
+// only the user fixture selected and a quota floor of 1000, until the test
+// ends.
+func stubPreflight(t *testing.T, gh ghRunner) {
+	t.Helper()
+	selected, preflight, floor := selectedFixtures, fixturePreflight, minRemainingQuota
+	t.Cleanup(func() { selectedFixtures, fixturePreflight, minRemainingQuota = selected, preflight, floor })
+	minRemainingQuota = 1000
+	selectedFixtures = map[string]bool{userFixture.Name: true}
+	fixturePreflight = newFixturePreflight(gh)
+}
+
+// requireUserFixtureTwice is requireFixtureTwice for the user fixture.
+func requireUserFixtureTwice(t *testing.T, g *fakePreflightGH) string {
+	t.Helper()
+	return requireFixtureTwice(t, g, userFixture)
+}
+
+// requireFixtureTwice calls requireFixture as two tests would and returns the
+// failure both got. It fails t unless both failed with one message and the
+// second call sent nothing.
+func requireFixtureTwice(t *testing.T, g *fakePreflightGH, f Fixture) string {
+	t.Helper()
+	first, second := &recordingTB{TB: t}, &recordingTB{TB: t}
+
+	requireFixture(first, f)
+	sent := len(g.calls)
+	requireFixture(second, f)
+
+	if len(first.errors) != 1 || len(second.errors) != 1 {
+		t.Fatalf("want requireFixture to fail both tests once, got %q and %q", first.errors, second.errors)
+	}
+	if first.errors[0] != second.errors[0] {
+		t.Errorf("want one message for every test, got %q and %q", first.errors[0], second.errors[0])
+	}
+	if len(g.calls) != sent {
+		t.Errorf("want no further gh command after the first test, got %q", g.calls[sent:])
+	}
+	return first.errors[0]
+}
+
+func TestPreflight_DriftedPriorityOptionsFailRequireFixture(t *testing.T) {
+	status := singleSelectNode("Status", "Backlog", "Done")
+	for name, c := range map[string]struct {
+		options []string
+		want    string
+	}{
+		"unexpected option": {[]string{"P0", "P1", "P2", "P3"}, `unexpected option "P3"`},
+		"missing option":    {[]string{"P0", "P2"}, `missing option "P1"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := &fakePreflightGH{template: templateResponse(status, singleSelectNode("Priority", c.options...))}
+			stubPreflight(t, g.run)
+
+			msg := requireUserFixtureTwice(t, g)
+
+			for _, want := range []string{"user fixture", `"Priority"`, c.want} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("failure message missing %q: %s", want, msg)
+				}
+			}
+		})
+	}
+}
+
+func TestPreflight_TemplateMatchingTheDeclaredOptionsPasses(t *testing.T) {
+	g := &fakePreflightGH{template: templateResponse(
+		`{"name":"Title"}`,
+		singleSelectNode("Status", "Backlog", "Done"),
+		singleSelectNode("Priority", "P2", "P0", "P1"),
+	)}
+	stubPreflight(t, g.run)
+	rec := &recordingTB{TB: t}
+
+	requireFixture(rec, userFixture)
+
+	if len(rec.errors) != 0 {
+		t.Errorf("want no failure, got %q", rec.errors)
+	}
+	templateRead := []string{
+		"api graphql ",
+		"query=" + templateFieldsQuery,
+		"owner=" + userFixture.Owner,
+		fmt.Sprintf("number=%d", userFixture.TemplateProject),
+	}
+	if len(g.calls) != 2 {
+		t.Fatalf("want the rate_limit read and then the template read, got %q", g.calls)
+	}
+	for _, want := range templateRead {
+		if !strings.Contains(g.calls[1], want) {
+			t.Errorf("template read missing %q: %s", want, g.calls[1])
+		}
+	}
+}
+
+func TestPreflight_MissingTemplateFieldFailsRequireFixture(t *testing.T) {
+	status := singleSelectNode("Status", "Backlog", "Done")
+	priority := singleSelectNode("Priority", "P0", "P1", "P2")
+	for missing, fields := range map[string][]string{
+		"Status":   {priority},
+		"Priority": {status},
+	} {
+		t.Run(missing, func(t *testing.T) {
+			g := &fakePreflightGH{template: templateResponse(fields...)}
+			stubPreflight(t, g.run)
+
+			msg := requireUserFixtureTwice(t, g)
+
+			for _, want := range []string{"user fixture", fmt.Sprintf("no %q field", missing)} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("failure message missing %q: %s", want, msg)
+				}
+			}
+			if strings.Contains(msg, "missing option") {
+				t.Errorf("a missing field must not be reported as missing options: %s", msg)
+			}
+		})
+	}
+}
+
+func TestPreflight_LowQuotaFailsRequireFixtureBeforeTheTemplateRead(t *testing.T) {
+	for resource, response := range map[string]string{
+		"core":    rateLimitResponse(999, 4980),
+		"GraphQL": rateLimitResponse(4990, 999),
+	} {
+		t.Run(resource, func(t *testing.T) {
+			g := &fakePreflightGH{rateLimit: response}
+			stubPreflight(t, g.run)
+
+			msg := requireUserFixtureTwice(t, g)
+
+			if want := resource + " has 999 remaining"; !strings.Contains(msg, want) {
+				t.Errorf("failure message missing %q: %s", want, msg)
+			}
+			if len(g.calls) != 1 || g.calls[0] != "api rate_limit" {
+				t.Errorf("want only the rate_limit read, got %q", g.calls)
+			}
+		})
+	}
+}
+
+func TestPreflight_LowQuotaFailsTheOrgFixtureToo(t *testing.T) {
+	g := &fakePreflightGH{rateLimit: rateLimitResponse(12, 4980)}
+	stubPreflight(t, g.run)
+	selectedFixtures = map[string]bool{orgFixture.Name: true}
+
+	msg := requireFixtureTwice(t, g, orgFixture)
+
+	if want := "core has 12 remaining"; !strings.Contains(msg, want) {
+		t.Errorf("failure message missing %q: %s", want, msg)
+	}
+}
+
+func TestPreflight_UnreadableRateLimitFailsRequireFixture(t *testing.T) {
+	for name, g := range map[string]*fakePreflightGH{
+		"gh fails":            {rateLimitErr: errors.New("exit status 1")},
+		"not JSON":            {rateLimit: `HTTP 502`},
+		"no resources":        {rateLimit: `{}`},
+		"no graphql resource": {rateLimit: `{"resources":{"core":{"remaining":4990}}}`},
+		"no remaining count":  {rateLimit: `{"resources":{"core":{},"graphql":{}}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stubPreflight(t, g.run)
+			// A floor of 0 passes any count that was read, so only the failed
+			// read can fail the check.
+			minRemainingQuota = 0
+
+			msg := requireUserFixtureTwice(t, g)
+
+			if want := "cannot read gh api rate_limit"; !strings.Contains(msg, want) {
+				t.Errorf("failure message missing %q: %s", want, msg)
+			}
+			if len(g.calls) != 1 {
+				t.Errorf("want only the rate_limit read, got %q", g.calls)
+			}
+		})
+	}
+}
+
+func TestPreflight_UnreadableTemplateFailsRequireFixture(t *testing.T) {
+	for name, g := range map[string]*fakePreflightGH{
+		"gh fails":       {templateErr: errors.New("exit status 1")},
+		"not JSON":       {template: `HTTP 502`},
+		"no project":     {template: `{"data":{"repositoryOwner":{"projectV2":null}}}`},
+		"no field list":  {template: `{"data":{"repositoryOwner":{"projectV2":{}}}}`},
+		"no owner found": {template: `{"data":{"repositoryOwner":null}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stubPreflight(t, g.run)
+
+			msg := requireUserFixtureTwice(t, g)
+
+			want := fmt.Sprintf("cannot read the user fixture's template project #%d", userFixture.TemplateProject)
+			if !strings.Contains(msg, want) {
+				t.Errorf("failure message missing %q: %s", want, msg)
+			}
+		})
+	}
+}
+
+func TestPreflight_TestMainSetsTheConfiguredQuotaFloor(t *testing.T) {
+	cfg, err := ratelimit.ConfigFromEnv(os.Getenv)
+	if err != nil {
+		t.Fatalf("ConfigFromEnv: %v", err)
+	}
+
+	if minRemainingQuota != cfg.MinRemainingQuota {
+		t.Errorf("quota floor = %d, want %d from %s", minRemainingQuota, cfg.MinRemainingQuota, ratelimit.EnvMinRemainingQuota)
+	}
+}
+
+// The other preflight tests answer templateFieldsQuery with a fake gh, which
+// accepts any query, so the query is checked against the vendored schema here.
+func TestPreflight_TemplateFieldsQueryMatchesTheVendoredSchema(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(getProjectRoot(), "testdata", "graphql", "schema.docs.graphql"))
+	if err != nil {
+		t.Fatalf("read the vendored schema: %v", err)
+	}
+	schema, err := gqlparser.LoadSchema(&ast.Source{Name: "github.docs", Input: string(raw)})
+	if err != nil {
+		t.Fatalf("load the vendored schema: %v", err)
+	}
+
+	if _, errs := gqlparser.LoadQueryWithRules(schema, templateFieldsQuery, nil); len(errs) > 0 {
+		t.Errorf("templateFieldsQuery does not match the schema: %v", errs)
+	}
+}
+
+// recordedRateLimit is the stdout of gh api rate_limit, recorded on 2026-12-24
+// and trimmed to resources.core, resources.graphql and rate. The other keys of
+// resources (search, code_search and so on) are left out.
+const recordedRateLimit = `{"resources":{"core":{"limit":5000,"used":19,"remaining":4981,"reset":1798147740},"graphql":{"limit":5000,"used":711,"remaining":4289,"reset":1798147630}},"rate":{"limit":5000,"used":19,"remaining":4981,"reset":1798147740}}`
+
+func TestPreflight_ParseRateLimitReadsTheRecordedResponse(t *testing.T) {
+	core, graphQL, err := parseRateLimit([]byte(recordedRateLimit))
+
+	if err != nil || core != 4981 || graphQL != 4289 {
+		t.Errorf("want core 4981 and graphql 4289, got %d and %d (error %v)", core, graphQL, err)
+	}
+}
+
+// The stand-in gh is alone on PATH, so nothing this test runs can reach GitHub.
+// It runs sleep as a child, which keeps the output pipes open after the
+// stand-in itself is killed.
+func TestPreflight_ReadGivesUpOnAGHThatDoesNotAnswer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in gh is a shell script")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte("#!/bin/sh\n/bin/sleep 10\n"), 0o700); err != nil {
+		t.Fatalf("write the stand-in gh: %v", err)
+	}
+	t.Setenv("PATH", dir)
+	timeout := preflightReadTimeout
+	t.Cleanup(func() { preflightReadTimeout = timeout })
+	preflightReadTimeout = 200 * time.Millisecond
+	start := time.Now()
+
+	_, _, err := readRemainingQuota(runPreflightGH)
+
+	if err == nil || !strings.Contains(err.Error(), "no answer from gh within 200ms") {
+		t.Errorf("want an error saying gh did not answer within 200ms, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("want the read to give up, it took %s", elapsed)
 	}
 }

@@ -27,6 +27,11 @@ var (
 	// limiter is the single pacing point for every live API call the suite
 	// makes: runPMU and runGH both go through it (#920).
 	limiter *ratelimit.Limiter
+
+	// minRemainingQuota is the core and GraphQL quota floor requireFixture's
+	// precondition check applies, set in TestMain from
+	// E2E_MIN_REMAINING_QUOTA (#1122).
+	minRemainingQuota int
 )
 
 // TestMain builds the binary with coverage instrumentation before running tests.
@@ -47,6 +52,7 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	limiter = ratelimit.New(rlCfg, ratelimit.RealClock{})
+	minRemainingQuota = rlCfg.MinRemainingQuota
 
 	// Select fixtures (#940): user by default, so today's runs are unchanged.
 	selectedFixtures, err = parseFixtureSelection(os.Getenv(envFixture))

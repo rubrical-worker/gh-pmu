@@ -54,6 +54,23 @@ The repository must be **org-owned**. `rubrical-works/gh-pmu-e2e-test` resolves 
 
 Orphan cleanup (`E2E_CLEANUP=true`) runs for every fixture owner, selected or not. It deletes projects titled after the fixture's repository, and the template copies some tests make, titled `<repository>-copy-<digits>`, that a failed delete or a killed test process left behind. A copy is collected only once the creation time in its title is more than an hour old, so a run still in progress keeps its copy. It never deletes the template. An owner whose template isn't recorded yet is skipped.
 
+### Precondition checks
+
+The first test that needs a fixture checks that the run can succeed before it sends anything else (#1122). The checks run once per run, from `requireFixture`. They are not in `TestMain`, which also runs for `-run` selections of the tests that need no network.
+
+1. **Quota.** `gh api rate_limit`, which costs no quota, must report at least `E2E_MIN_REMAINING_QUOTA` (default `1000`) remaining for both core and GraphQL.
+2. **Template (user fixture only, when it is selected).** One GraphQL query reads the template project's fields. The template must have a Status field and a Priority field, and the Priority options must be exactly P0, P1 and P2, in any order. The expected fields are declared on `userFixture` in `fixture_test.go`.
+
+A read that fails, of either, fails the check: an unknown state is not a pass. A read that gets no answer within 30 seconds counts as failed. When a check fails, that test and every later test needing a fixture, the org fixture's included, fails at `requireFixture` with the same message and makes no other live call. The message names what to fix: the resource and its remaining count, the template's field and option, or the read that failed. For low quota, wait for the reset (`gh api rate_limit` shows the time) and run again. For a drifted template, restore its fields by hand.
+
+Orphan cleanup (`E2E_CLEANUP=true`) does not go through `requireFixture`, so these checks do not gate it.
+
+The unit tests of the checks use a fake `gh` and make no live call:
+
+```bash
+go test -tags e2e ./test/e2e/ -run 'TestPreflight_' -v -count=1
+```
+
 ### Token scopes
 
 | Fixture | Needs |
@@ -89,6 +106,7 @@ Every live API call the suite makes, `runPMU` and every direct `gh` call (`runGH
 | `E2E_MAX_RATE_LIMIT_RETRIES` | `3` | Retries for a rate-limited direct `gh` call |
 | `E2E_RATE_LIMIT_BASE_DELAY_MS` | `5000` | First backoff delay; doubles per retry |
 | `E2E_RATE_LIMIT_MAX_DELAY_MS` | `60000` | Cap on any single wait, including a server `Retry-After` |
+| `E2E_MIN_REMAINING_QUOTA` | `1000` | Core and GraphQL quota that must remain for fixture tests to start (see [Precondition checks](#precondition-checks)) |
 
 An invalid value (not a non-negative integer) stops the run in `TestMain` with an error naming the variable. It never falls back silently to the default.
 
