@@ -21,7 +21,7 @@ A value printed with `%q` needs neither: Go's quoting escapes every control char
 
 - `TestControlCharacterSweep_ListsEveryCommand` walks the command tree and fails for a runnable command with neither a sweep case nor an entry in `sweepExemptions`. A command is exempt only when it prints no API, git or `.gh-pmu.json` value, and the entry states that.
 - `TestControlCharacterSweep_JSONKeepsValues` fails for a command with `--json` that has no JSON case.
-- `TestControlCharacterSweep_ColumnsLineUp` runs each table that pads or truncates a value twice, with hostile text and with that text already stripped, and fails when the outputs differ. A new such table needs a case there; nothing lists the tables for it.
+- `TestControlCharacterSweep_ColumnsLineUp` runs each table or box that pads or truncates a remote value twice, with hostile text and with that text already stripped, and fails when the outputs differ. A new one needs a case there; nothing lists them for it.
 - A new print path in an existing command needs its own case: the sweep checks the paths its cases reach.
 
 The warnings `internal/api` writes itself are outside this decision.
