@@ -29,10 +29,10 @@ const E2E_COVERAGE_MAP = {
     field: ['test/e2e/org_test.go'],
     init: ['test/e2e/init_test.go', 'test/e2e/org_test.go'],
     label: ['test/e2e/label_test.go'],
-    list: ['test/e2e/branch_test.go', 'test/e2e/filter_test.go'],
+    list: ['test/e2e/branch_test.go', 'test/e2e/control_chars_test.go', 'test/e2e/filter_test.go'],
     move: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/filter_test.go', 'test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
     sub: ['test/e2e/workflow_test.go'],
-    view: ['test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
+    view: ['test/e2e/control_chars_test.go', 'test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
 };
 
 // Shared cmd/ sources (#1015): flat cmd/<stem>.go files that define no command

@@ -5,6 +5,8 @@ package e2e
 // The live control-character test (#1123). cmd/control_sweep_test.go runs every
 // command against fakes (#1118); this file stores control characters through the
 // real API, so that what gh pmu prints is checked against values GitHub returns.
+//
+// @covers #1123
 
 import (
 	"encoding/json"
@@ -16,6 +18,7 @@ import (
 	"testing"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // githubAPIURL is the REST API of the host the fixtures live on.
@@ -109,8 +112,49 @@ func authToken(t *testing.T) string {
 	return token
 }
 
+// unprintable returns the characters of s a terminal may act on: each control
+// character but newline and tab, and U+FFFD for each byte that is not UTF-8,
+// which a terminal may read as a C1 control.
+func unprintable(s string) string {
+	var found strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1) || (r != '\n' && r != '\t' && unicode.IsControl(r)) {
+			found.WriteRune(r)
+		}
+		i += size
+	}
+	return found.String()
+}
+
+// assertPlainText fails unless the run succeeded, printed marker on stdout and
+// put no unprintable character on stdout or stderr. With keptDEL, a DEL in
+// either is also reported by name. Its messages quote the output, so that a
+// failure does not itself send those characters to the terminal.
+func assertPlainText(t testing.TB, result *CommandResult, marker string, keptDEL bool) {
+	t.Helper()
+
+	command := "gh pmu " + strings.Join(result.Args, " ")
+	if result.ExitCode != 0 {
+		t.Errorf("%s: exit code %d\nStderr: %q", command, result.ExitCode, result.Stderr)
+		return
+	}
+	if !strings.Contains(result.Stdout, marker) {
+		t.Errorf("%s: stdout is missing the marker %q: %q", command, marker, result.Stdout)
+	}
+	for _, stream := range []struct{ name, text string }{{"stdout", result.Stdout}, {"stderr", result.Stderr}} {
+		if keptDEL && strings.ContainsRune(stream.text, 0x7f) {
+			t.Errorf("%s: DEL (U+007F), which GitHub kept, reached %s: %q", command, stream.name, stream.text)
+		}
+		if found := unprintable(stream.text); found != "" {
+			t.Errorf("%s: control characters %q reached %s: %q", command, found, stream.name, stream.text)
+		}
+	}
+}
+
 // TestLiveControlCharacters stores a title holding control characters through
-// the GitHub API and reads back which of them GitHub kept.
+// the GitHub API, reads back which of them GitHub kept, and checks what view
+// and list print for it.
 func TestLiveControlCharacters(t *testing.T) {
 	cfg := setupTestConfig(t)
 
@@ -128,6 +172,13 @@ func TestLiveControlCharacters(t *testing.T) {
 	kept := keptControls(stored)
 	t.Logf("Stored title of #%d: %q", number, stored)
 	t.Logf("GitHub kept %d of the %d control characters: %s", len(kept), len(sentControls), strings.Join(kept, "; "))
+
+	keptDEL := strings.ContainsRune(stored, 0x7f)
+	view := runPMU(t, cfg.Dir, "view", itoa(number))
+	assertPlainText(t, view, marker, keptDEL)
+
+	list := waitForProjectSync(t, cfg, 5, []string{"list", "--status", "backlog"}, marker)
+	assertPlainText(t, list, marker, keptDEL)
 }
 
 func TestControlTitle_HoldsEveryControlWithinWhatListPrints(t *testing.T) {
@@ -190,5 +241,71 @@ func TestReadStoredTitle_FailedResponseIsAnError(t *testing.T) {
 
 	if err == nil || !strings.Contains(err.Error(), "404") || strings.Contains(err.Error(), "secret-token") {
 		t.Errorf("want an error naming the status and not the token, got title %q error %v", title, err)
+	}
+}
+
+// textResult is a successful run that printed stdout and stderr.
+func textResult(stdout, stderr string) *CommandResult {
+	return &CommandResult{Args: []string{"view", "7"}, Stdout: stdout, Stderr: stderr}
+}
+
+func TestAssertPlainText_PassesOnMarkerWithNewlinesTabsAndCaretText(t *testing.T) {
+	rec := &recordingTB{TB: t}
+
+	assertPlainText(rec, textResult("#7\tMARKa^[b^[]0;e2e^Gc^[de\n", "warning: GOCOVERDIR not set\n"), "MARK", true)
+
+	if len(rec.errors) != 0 {
+		t.Errorf("want no failure, got %v", rec.errors)
+	}
+}
+
+func TestAssertPlainText_FailsOnAControlCharacterInEitherStream(t *testing.T) {
+	for name, control := range map[string]string{
+		"ESC": "\x1b", "BEL": "\x07", "carriage return": "\r", "C1": "\u009b", "DEL": "\x7f", "raw C1 byte": "\x9b",
+	} {
+		for stream, result := range map[string]*CommandResult{
+			"stdout": textResult("MARK"+control+"\n", ""),
+			"stderr": textResult("MARK\n", "warning"+control+"\n"),
+		} {
+			rec := &recordingTB{TB: t}
+
+			assertPlainText(rec, result, "MARK", false)
+
+			if len(rec.errors) != 1 || !strings.Contains(rec.errors[0], stream) {
+				t.Errorf("%s on %s: want one failure naming the stream, got %q", name, stream, rec.errors)
+				continue
+			}
+			// The failure is printed to a terminal too.
+			if strings.Contains(rec.errors[0], control) {
+				t.Errorf("%s on %s: the failure message holds the character unescaped: %q", name, stream, rec.errors[0])
+			}
+		}
+	}
+}
+
+func TestAssertPlainText_NamesAKeptDELThatReachesTheOutput(t *testing.T) {
+	rec := &recordingTB{TB: t}
+
+	assertPlainText(rec, textResult("MARK\x7f\n", ""), "MARK", true)
+
+	if !strings.Contains(strings.Join(rec.errors, "\n"), "DEL (U+007F), which GitHub kept") {
+		t.Errorf("want a failure naming DEL, got %q", rec.errors)
+	}
+}
+
+func TestAssertPlainText_FailsWithoutTheMarkerOrOnAFailedRun(t *testing.T) {
+	failed := textResult("MARK\n", "")
+	failed.ExitCode = 1
+	for name, result := range map[string]*CommandResult{
+		"no marker":  textResult("No issues found\n", ""),
+		"failed run": failed,
+	} {
+		rec := &recordingTB{TB: t}
+
+		assertPlainText(rec, result, "MARK", false)
+
+		if len(rec.errors) != 1 {
+			t.Errorf("%s: want one failure, got %q", name, rec.errors)
+		}
 	}
 }
