@@ -23,9 +23,11 @@ const { execSync } = require('child_process');
 const E2E_COVERAGE_MAP = {
     board: ['test/e2e/board_test.go'],
     branch: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/filter_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
+    close: ['test/e2e/close_test.go'],
+    comment: ['test/e2e/comment_test.go'],
     config: ['test/e2e/config_test.go'],
-    create: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/control_chars_test.go', 'test/e2e/filter_test.go', 'test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
-    edit: ['test/e2e/board_test.go', 'test/e2e/workflow_test.go'],
+    create: ['test/e2e/board_test.go', 'test/e2e/branch_test.go', 'test/e2e/close_test.go', 'test/e2e/comment_test.go', 'test/e2e/control_chars_test.go', 'test/e2e/filter_test.go', 'test/e2e/org_test.go', 'test/e2e/view_test.go', 'test/e2e/workflow_test.go'],
+    edit: ['test/e2e/board_test.go', 'test/e2e/close_test.go', 'test/e2e/workflow_test.go'],
     field: ['test/e2e/org_test.go'],
     init: ['test/e2e/init_test.go', 'test/e2e/org_test.go'],
     label: ['test/e2e/label_test.go'],
