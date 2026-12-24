@@ -672,6 +672,18 @@ func branchSweepCases() []sweepCase {
 		}
 	}
 	noActive := func(m *mockBranchClient) { m.openIssues = nil }
+	// A step that fails after the git branch exists names the branch in the
+	// recovery advice.
+	startFailed := func(variant string, fail func(*mockBranchClient)) sweepCase {
+		return sweepCase{
+			command: "branch start", variant: variant, fails: true,
+			want: []string{"Partial state", "next-"},
+			run: branch(func(m *mockBranchClient) {
+				noActive(m)
+				fail(m)
+			}, start(branchStartOptions{branchName: hostile("next")})),
+		}
+	}
 	twoActive := func(m *mockBranchClient) {
 		m.openIssues = append(m.openIssues, api.Issue{ID: "TRACKER_4", Number: 10, Title: "Branch: " + hostile("second")})
 	}
@@ -713,14 +725,18 @@ func branchSweepCases() []sweepCase {
 		},
 		{
 			command: "branch start", variant: "dry run",
-			want: []string{"project-", "owner-", "inprogress-"},
-			run:  branch(noActive, start(branchStartOptions{branchName: "next", dryRun: true})),
+			want: []string{"next-", "project-", "owner-", "inprogress-"},
+			run:  branch(noActive, start(branchStartOptions{branchName: hostile("next"), dryRun: true})),
 		},
 		{
 			command: "branch start", variant: "started",
-			want: []string{"Created branch"},
-			run:  branch(noActive, start(branchStartOptions{branchName: "next"})),
+			want: []string{"next-"},
+			run:  branch(noActive, start(branchStartOptions{branchName: hostile("next")})),
 		},
+		startFailed("failed tracker", func(m *mockBranchClient) { m.createIssueErr = errors.New("refused") }),
+		startFailed("failed project lookup", func(m *mockBranchClient) { m.getProjectErr = errors.New("refused") }),
+		startFailed("failed project add", func(m *mockBranchClient) { m.addToProjectErr = errors.New("refused") }),
+		startFailed("failed status", func(m *mockBranchClient) { m.setFieldErr = errors.New("refused") }),
 		{
 			command: "branch add", variant: "added",
 			want: []string{"version-"},
