@@ -1503,12 +1503,17 @@ func subSweepCases() []sweepCase {
 			command: "sub list", variant: "table without relations",
 			want: []string{"sub-", "parent-"},
 			run: func(t *testing.T, cmd *cobra.Command) error {
-				client := sweepSubClient{}
-				subs, err := client.GetSubIssues("owner", "repo", 10)
-				if err != nil {
-					return err
+				// Sub-issues of another repository, then of the parent's own.
+				for _, client := range []sweepSubClient{{}, {sameRepo: true}} {
+					subs, err := client.GetSubIssues("owner", "repo", 10)
+					if err != nil {
+						return err
+					}
+					if err := outputSubListTable(cmd.OutOrStdout(), subs, client.issue("owner", "repo", 10)); err != nil {
+						return err
+					}
 				}
-				return outputSubListTable(cmd.OutOrStdout(), subs, client.issue("owner", "repo", 10))
+				return nil
 			},
 		},
 		{
@@ -1734,7 +1739,7 @@ func sweepInitConfig(t *testing.T) {
 		"repositories": []string{"owner/repo", hostile("badrepo")},
 		"fields": map[string]any{
 			hostile("alias"): map[string]any{"field": hostile("nofield")},
-			"status":         map[string]any{"field": "Status", "values": map[string]string{hostile("key"): hostile("gone")}},
+			"status":         map[string]any{"field": "Status", "values": map[string]string{hostile("key"): hostile("gone"), "done": hostile("stale")}},
 		},
 		"triage": map[string]any{hostile("badtriage"): 5},
 	})
@@ -1823,7 +1828,7 @@ func initSweepCases() []sweepCase {
 		},
 		{
 			command: "init", variant: "existing project, aliases without options",
-			want: []string{"gone-", "exists-"},
+			want: []string{"gone-", "stale-", "exists-"},
 			run: sweepInit(initOptions{project: 7}, func(t *testing.T, c *sweepInitClient) {
 				c.getFieldsResult = sweepInitFields(t)
 				c.fieldExistsErr = errors.New(hostile("exists"))
@@ -2231,6 +2236,14 @@ func moveSweepCases() []sweepCase {
 			command: "move", variant: "dry run with a failing check",
 			want: []string{"done-", "gate-"},
 			run:  move(moveOptions{status: "done", dryRun: true}, []string{"42"}, nil),
+		},
+		{
+			command: "move", variant: "forced dry run",
+			want: []string{"PASS with --force", "title-"},
+			run: move(moveOptions{status: "done", dryRun: true, force: true}, []string{"42"}, func(m *mockMoveClient) {
+				m.issues["testowner/testrepo#42"].Body = "- [ ] not done"
+				m.projectItems[0].Issue.Body = "- [ ] not done"
+			}),
 		},
 		{
 			command: "move", variant: "gate waiver",
