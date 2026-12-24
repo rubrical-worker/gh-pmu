@@ -169,7 +169,7 @@ func runSplitWithDeps(cmd *cobra.Command, args []string, opts *splitOptions, cli
 		// Create the issue
 		newIssue, err := client.CreateIssue(owner, repo, task, "", nil)
 		if err != nil {
-			cmd.PrintErrf("Failed to create sub-issue %q: %v\n", task, err)
+			_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Failed to create sub-issue %q: %v\n", task, err)
 			failures.add(fmt.Sprintf("create sub-issue %q", task), err)
 			failed = append(failed, task)
 			continue
@@ -179,7 +179,7 @@ func runSplitWithDeps(cmd *cobra.Command, args []string, opts *splitOptions, cli
 		// record it so --json and the summary surface it (still counted as created
 		// since the issue exists).
 		if err := client.AddSubIssue(parentIssue.ID, newIssue.ID); err != nil {
-			cmd.PrintErrf("Created #%d but failed to link as sub-issue: %v\n", newIssue.Number, err)
+			_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Created #%d but failed to link as sub-issue: %v\n", newIssue.Number, err)
 			failures.add(fmt.Sprintf("link #%d to #%d", newIssue.Number, parentIssue.Number), err)
 			linkFailed = append(linkFailed, newIssue.Number)
 		}

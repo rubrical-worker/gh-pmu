@@ -149,7 +149,7 @@ func runCloseWithDeps(cmd *cobra.Command, client closeClient, owner, repo string
 			if errors.As(err, &refusal) || errors.Is(err, errDoneUnverified) {
 				return fmt.Errorf("issue #%d not closed and its status not changed: %w", issueNum, err)
 			}
-			fmt.Fprintf(os.Stderr, "Warning: failed to update status: %v\n", err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to update status: %v\n", err)
 			failures.add(fmt.Sprintf("move #%d to done", issueNum), err)
 		} else {
 			moved = true
@@ -334,7 +334,7 @@ func updateStatusToDoneWithDeps(issueNum int, repoOverride string, cfg *config.C
 		return fmt.Errorf("failed to update status: %w", err)
 	}
 
-	_, _ = fmt.Fprintf(stdout, "✓ Updated issue #%d status to %s\n", issueNum, doneValue)
+	_, _ = fmt.Fprintf(stdout, "✓ Updated issue #%d status to %s\n", issueNum, stripControlChars(doneValue))
 	return nil
 }
 

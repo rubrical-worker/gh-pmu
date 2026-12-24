@@ -200,6 +200,8 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 // that were searched.
 func collectUntracked(cmd *cobra.Command, opts *intakeOptions, cfg *config.Config, client intakeClient, projectID string, failures *partialFailures) ([]api.Issue, int) {
 	var untrackedIssues []api.Issue
+	// The warnings quote configured repositories and API errors.
+	errOut := controlStripper{cmd.ErrOrStderr()}
 	searched := 0
 	for _, repoFullName := range cfg.Repositories {
 		// Every entry holds a slash, checked in runIntakeWithDeps.
@@ -208,7 +210,7 @@ func collectUntracked(cmd *cobra.Command, opts *intakeOptions, cfg *config.Confi
 		// Label filtering happens server-side in the search query
 		candidates, err := client.SearchIntakeCandidates(owner, repo, opts.label, projectID)
 		if err != nil {
-			cmd.PrintErrf("Warning: failed to get issues from %s: %v\n", repoFullName, err)
+			_, _ = fmt.Fprintf(errOut, "Warning: failed to get issues from %s: %v\n", repoFullName, err)
 			failures.add("search "+repoFullName, err)
 			continue
 		}
@@ -217,7 +219,7 @@ func collectUntracked(cmd *cobra.Command, opts *intakeOptions, cfg *config.Confi
 		for _, candidate := range candidates {
 			issue := candidate.Issue
 			if candidate.MembershipUnknown {
-				cmd.PrintErrf("Warning: #%d in %s belongs to more than 20 projects; could not confirm whether it is on this project, so it is not listed\n",
+				_, _ = fmt.Fprintf(errOut, "Warning: #%d in %s belongs to more than 20 projects; could not confirm whether it is on this project, so it is not listed\n",
 					issue.Number, repoFullName)
 				continue
 			}
@@ -291,7 +293,7 @@ func addIntakeIssues(cmd *cobra.Command, client intakeClient, projectID string, 
 	for _, result := range addResults {
 		issue := byID[result.IssueID]
 		if !result.Success {
-			cmd.PrintErrf("Failed to add #%d: %s\n", issue.Number, result.Error)
+			_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Failed to add #%d: %s\n", issue.Number, result.Error)
 			failures.add(fmt.Sprintf("add #%d", issue.Number), fmt.Errorf("%s", result.Error))
 			failedIDs[issue.ID] = true
 			continue
@@ -336,7 +338,7 @@ func setIntakeFields(cmd *cobra.Command, client intakeClient, projectID string, 
 		failedIDs[issue.ID] = true
 		if !reportedBatchErrs[result.Error] {
 			reportedBatchErrs[result.Error] = true
-			cmd.PrintErrf("Warning: batch field update failed: %s\n", result.Error)
+			_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Warning: batch field update failed: %s\n", result.Error)
 		}
 	}
 	for _, result := range updateResults {
@@ -344,7 +346,7 @@ func setIntakeFields(cmd *cobra.Command, client intakeClient, projectID string, 
 			continue
 		}
 		issue := itemIssue[result.ItemID]
-		cmd.PrintErrf("Warning: failed to set %s on #%d: %s\n", result.FieldName, issue.Number, result.Error)
+		_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Warning: failed to set %s on #%d: %s\n", result.FieldName, issue.Number, result.Error)
 		failures.add(fmt.Sprintf("set %s on #%d", result.FieldName, issue.Number), fmt.Errorf("%s", result.Error))
 		failedIDs[issue.ID] = true
 	}
@@ -449,8 +451,10 @@ func outputIntakeTable(cmd *cobra.Command, issues []api.Issue) error {
 		if len(title) > 50 {
 			title = strings.ToValidUTF8(title[:47], "") + "..."
 		}
-		repoName := fmt.Sprintf("%s/%s", issue.Repository.Owner, issue.Repository.Name)
-		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", issue.Number, title, repoName, issue.State)
+		// Stripped here, not at the writer, so that the columns are measured
+		// as they are printed.
+		repoName := stripControlChars(fmt.Sprintf("%s/%s", issue.Repository.Owner, issue.Repository.Name))
+		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", issue.Number, title, repoName, stripControlChars(issue.State))
 	}
 
 	return w.Flush()

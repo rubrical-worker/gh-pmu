@@ -106,7 +106,52 @@ Use 'gh pmu <command> --help' for more information about a command.`,
 	cmd.AddCommand(newConfigCommand())
 	cmd.AddCommand(newStatusCommand())
 
+	stripErrorText(cmd)
+
 	return cmd
+}
+
+// strippedError prints as its cause does, without the control characters, and
+// still unwraps to it, so errors.Is, errors.As and the exit code read it as
+// before.
+type strippedError struct{ err error }
+
+func (e strippedError) Error() string { return stripControlChars(e.err.Error()) }
+
+func (e strippedError) Unwrap() error { return e.err }
+
+// stripError returns err as it is when its text holds no control characters.
+func stripError(err error) error {
+	if err == nil || stripControlChars(err.Error()) == err.Error() {
+		return err
+	}
+	return strippedError{err}
+}
+
+// stripErrorText strips the control characters from every error that cobra
+// prints for root or a command beneath it. Cobra prints an error after the
+// command's function has returned, so no print site of the command can strip
+// it, and it may quote text from an API, git or .gh-pmu.json (#1118).
+func stripErrorText(root *cobra.Command) {
+	// Inherited by the subcommands: a flag error is raised before any of a
+	// command's functions run.
+	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return stripError(err)
+	})
+	var wrap func(c *cobra.Command)
+	wrap = func(c *cobra.Command) {
+		for _, run := range []*func(*cobra.Command, []string) error{&c.PersistentPreRunE, &c.PreRunE, &c.RunE} {
+			if fn := *run; fn != nil {
+				*run = func(c *cobra.Command, args []string) error {
+					return stripError(fn(c, args))
+				}
+			}
+		}
+		for _, sub := range c.Commands() {
+			wrap(sub)
+		}
+	}
+	wrap(root)
 }
 
 func Execute() error {
@@ -192,7 +237,8 @@ func refreshConfigVersion(cmd *cobra.Command) {
 		return
 	}
 
-	refreshConfigVersionInDir(filepath.Dir(jsonPath), getVersion(), cmd.ErrOrStderr())
+	// The hint and the warnings quote field names from .gh-pmu.json.
+	refreshConfigVersionInDir(filepath.Dir(jsonPath), getVersion(), controlStripper{cmd.ErrOrStderr()})
 }
 
 // readConfigForHint reads the just-stamped config for the missing default
@@ -391,7 +437,8 @@ func runDailyIntegrityCheck(cmd *cobra.Command) error {
 		return nil // No config — skip
 	}
 
-	return runIntegrityCheck(configPath, cmd.ErrOrStderr())
+	// A drift warning names keys from .gh-pmu.json and quotes git.
+	return runIntegrityCheck(configPath, controlStripper{cmd.ErrOrStderr()})
 }
 
 // printTermsAndHint writes the full terms text and acceptance hints to stderr.

@@ -172,7 +172,7 @@ func processTriageIssues(cmd *cobra.Command, opts *triageOptions, cfg *config.Co
 
 	for _, issue := range issues {
 		if err := applyTriageRules(client, cfg, project, &issue, tc); err != nil {
-			cmd.PrintErrf("Failed to process #%d: %v\n", issue.Number, err)
+			_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Failed to process #%d: %v\n", issue.Number, err)
 			failures.add(fmt.Sprintf("triage #%d", issue.Number), err)
 			failedNumbers = append(failedNumbers, issue.Number)
 			continue
@@ -241,12 +241,14 @@ func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) 
 	_, _ = fmt.Fprintln(w, "NAME\tQUERY\tACTIONS")
 
 	for name, tc := range cfg.Triage {
-		actions := describeActions(&tc)
-		query := tc.Query
+		// Everything here is .gh-pmu.json text: stripped before the query is
+		// cut and before the columns are measured.
+		actions := stripControlChars(describeActions(&tc))
+		query := stripControlChars(tc.Query)
 		if len(query) > 40 {
-			query = query[:37] + "..."
+			query = strings.ToValidUTF8(query[:37], "") + "..."
 		}
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\n", name, query, actions)
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\n", stripControlChars(name), query, actions)
 	}
 
 	return w.Flush()
@@ -271,15 +273,17 @@ func describeActions(tc *config.Triage) string {
 }
 
 func describeTriageActions(cmd *cobra.Command, cfg *config.Config, tc *config.Triage) {
+	// Labels and field values come from .gh-pmu.json.
+	out := controlStripper{cmd.OutOrStderr()}
 	cmd.Println("Actions to apply:")
 
 	if len(tc.Apply.Labels) > 0 {
-		cmd.Printf("  • Add labels: %s\n", strings.Join(tc.Apply.Labels, ", "))
+		_, _ = fmt.Fprintf(out, "  • Add labels: %s\n", strings.Join(tc.Apply.Labels, ", "))
 	}
 
 	for field, value := range tc.Apply.Fields {
 		resolved := cfg.ResolveFieldValue(field, value)
-		cmd.Printf("  • Set %s: %s\n", field, resolved)
+		_, _ = fmt.Fprintf(out, "  • Set %s: %s\n", field, resolved)
 	}
 
 }
@@ -463,7 +467,7 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 	// A scope qualifier does not choose the repositories; say so once, rather
 	// than drop it silently.
 	if len(queryFilters.unappliedScope) > 0 {
-		fmt.Fprintf(os.Stderr, "Warning: query qualifier %s is not applied; searching %s (use --repo to target one repository)\n",
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: query qualifier %s is not applied; searching %s (use --repo to target one repository)\n",
 			strings.Join(queryFilters.unappliedScope, " "), strings.Join(repos, ", "))
 	}
 
@@ -505,7 +509,7 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 			}
 
 			// Reported whether or not the listing below stands in for it.
-			fmt.Fprintf(os.Stderr, "Warning: failed to search issues in %s/%s: %v\n", owner, repo, err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to search issues in %s/%s: %v\n", owner, repo, err)
 			if !queryFilters.listingCanEvaluate() {
 				// Using the listing here would select issues the query
 				// excludes, so this repository is a failure instead.
@@ -517,7 +521,7 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 			// issues instead.
 			issues, err = client.GetRepositoryIssues(owner, repo, queryFilters.state)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: failed to fetch issues from %s/%s: %v\n", owner, repo, err)
+				_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to fetch issues from %s/%s: %v\n", owner, repo, err)
 				failed++
 				continue
 			}
@@ -600,7 +604,7 @@ func applyTriageRules(client triageClient, cfg *config.Config, project *api.Proj
 			}, 3); err != nil {
 				// Warn but don't fail — the label might already exist, but a genuine
 				// failure (undefined label, permissions, rate limit) must not be silent.
-				fmt.Fprintf(os.Stderr, "Warning: failed to apply label %q to #%d after retries: %v\n", label, issue.Number, err)
+				_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to apply label %q to #%d after retries: %v\n", label, issue.Number, err)
 				continue
 			}
 		}
@@ -654,7 +658,7 @@ func outputTriageTable(cmd *cobra.Command, issues []api.Issue) error {
 			labelStr = "-"
 		}
 
-		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", issue.Number, title, issue.State, labelStr)
+		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", issue.Number, title, stripControlChars(issue.State), labelStr)
 	}
 
 	return w.Flush()

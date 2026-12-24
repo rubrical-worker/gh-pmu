@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -258,7 +259,7 @@ func runViewWithConfig(cmd *cobra.Command, args []string, opts *viewOptions, cfg
 	if project, perr := client.GetProject(cfg.Project.Owner, cfg.Project.Number); perr == nil {
 		opts.projectID = project.ID
 	} else {
-		fmt.Fprintf(os.Stderr, "Warning: could not resolve configured project; cross-project field filtering disabled: %v\n", perr)
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: could not resolve configured project; cross-project field filtering disabled: %v\n", perr)
 	}
 
 	// Single-issue path (backward compatible, unchanged behavior)
@@ -291,7 +292,7 @@ func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs
 
 	// Report parse errors to stderr
 	for _, pe := range parseErrors {
-		fmt.Fprintf(os.Stderr, "Warning: %s\n", pe)
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: %s\n", pe)
 	}
 
 	if len(refs) == 0 {
@@ -397,7 +398,7 @@ func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs
 	var results []viewResult
 	for _, k := range refOrder {
 		if e, ok := allErrors[k]; ok && e != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to get issue #%d: %v\n", k.number, e)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to get issue #%d: %v\n", k.number, e)
 			loadFailures.add(fmt.Sprintf("load #%d", k.number), e)
 			continue
 		}
@@ -1237,6 +1238,12 @@ func applyJQFilter(jsonBytes []byte, jqExpr string) error {
 	cmd := exec.CommandContext(ctx, "jq", jqExpr)
 	cmd.Stdin = strings.NewReader(string(jsonBytes))
 	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	// jq's error messages quote the values it could not work with, which are
+	// remote text. Held until jq exits, so that no character is split between
+	// two writes.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	_, _ = io.WriteString(controlStripper{os.Stderr}, stderr.String())
+	return err
 }

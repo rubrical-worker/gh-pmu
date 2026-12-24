@@ -220,7 +220,7 @@ func runEditWithDeps(cmd *cobra.Command, opts *editOptions, cfg *config.Config, 
 
 	// Output confirmation
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Updated issue #%d: %s\n", opts.issueNumber, strings.Join(updates, ", "))
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", issue.URL)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", stripControlChars(issue.URL))
 
 	return nil
 }

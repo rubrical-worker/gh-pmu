@@ -501,7 +501,7 @@ func filterByHasSubIssues(cmd *cobra.Command, client listClient, items []api.Pro
 		counts, err := client.GetSubIssueCounts(key.owner, key.repo, numbers)
 		if err != nil {
 			// Warn about the failure but don't exclude items
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not fetch sub-issue counts for %s/%s: %v\n", key.owner, key.repo, err)
+			_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Warning: could not fetch sub-issue counts for %s/%s: %v\n", key.owner, key.repo, err)
 			failedRepos = append(failedRepos, key)
 			continue
 		}
@@ -562,7 +562,7 @@ func outputTable(cmd *cobra.Command, items []api.ProjectItem, statusFieldName, p
 		// Format assignees
 		var assignees []string
 		for _, a := range item.Issue.Assignees {
-			assignees = append(assignees, a.Login)
+			assignees = append(assignees, stripControlChars(a.Login))
 		}
 		assigneeStr := strings.Join(assignees, ", ")
 		if assigneeStr == "" {

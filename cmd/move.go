@@ -209,7 +209,9 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 		return err
 	}
 
-	w := cmd.OutOrStdout()
+	// Titles, field names and option names are text from GitHub or
+	// .gh-pmu.json, and move adds no control sequences of its own (#1116).
+	w := io.Writer(controlStripper{cmd.OutOrStdout()})
 	validation, err := validateMove(w, opts, cfg, client, issuesToUpdate, plan)
 	if err != nil {
 		return err
@@ -330,7 +332,7 @@ func resolveMoveTargets(args []string, opts *moveOptions, cfg *config.Config, cl
 	}
 
 	for _, errMsg := range collectionErrors {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", errMsg)
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Error: %s\n", errMsg)
 	}
 
 	if len(issuesToUpdate) == 0 {
@@ -407,7 +409,7 @@ func collectMoveSubIssues(client moveClient, projectID string, root api.IssueRef
 	// Collect sub-issue tree (maps may be partially populated from root query)
 	subIssues, err := collectSubIssuesRecursive(client, root.Owner, root.Repo, root.Number, index.ids, index.fields, index.data, 1, maxDepth)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to collect sub-issues for #%d: %v\n", root.Number, err)
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to collect sub-issues for #%d: %v\n", root.Number, err)
 		failures.add(fmt.Sprintf("move sub-issues of #%d", root.Number), err)
 	}
 
@@ -426,7 +428,7 @@ func collectMoveSubIssues(client moveClient, projectID string, root api.IssueRef
 	if serr != nil {
 		// Swallowing this made the affected sub-issues look like they
 		// were "(not in project, will skip)". Surface the real cause.
-		fmt.Fprintf(os.Stderr, "Warning: failed to enrich %d sub-issue(s) with project data; they may be misreported as not in project: %v\n", len(missingRefs), serr)
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to enrich %d sub-issue(s) with project data; they may be misreported as not in project: %v\n", len(missingRefs), serr)
 		failures.add(fmt.Sprintf("move %d sub-issue(s) of #%d", len(missingRefs), root.Number), serr)
 		return subIssues
 	}
@@ -843,7 +845,7 @@ func (r *moveRun) batchUpdate(issuesToUpdate []issueInfo) (map[string][]api.Batc
 	results, err := r.client.BatchUpdateProjectItemFields(r.projectID, allUpdates, r.projectFields)
 	if err != nil {
 		// Batch failed entirely - fall back to sequential updates
-		fmt.Fprintf(os.Stderr, "Warning: batch update failed, falling back to sequential: %v\n", err)
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: batch update failed, falling back to sequential: %v\n", err)
 		return itemResults, true
 	}
 
@@ -862,7 +864,7 @@ func (r *moveRun) batchUpdate(issuesToUpdate []issueInfo) (map[string][]api.Batc
 		batchFailedItems[result.ItemID] = true
 		if !reportedBatchErrs[result.Error] {
 			reportedBatchErrs[result.Error] = true
-			fmt.Fprintf(os.Stderr, "Warning: batch update failed, falling back to sequential: %s\n", result.Error)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: batch update failed, falling back to sequential: %s\n", result.Error)
 		}
 	}
 
@@ -898,7 +900,7 @@ func (r *moveRun) reportBatchResults(info issueInfo, itemRes []api.BatchUpdateRe
 	ok := true
 	for _, res := range itemRes {
 		if !res.Success {
-			fmt.Fprintf(os.Stderr, "Warning: failed to set %s for #%d: %s\n", res.FieldName, info.Number, res.Error)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to set %s for #%d: %s\n", res.FieldName, info.Number, res.Error)
 			r.failures.add(fmt.Sprintf("set %s on #%d", res.FieldName, info.Number), fmt.Errorf("%s", res.Error))
 			ok = false
 		}
@@ -914,7 +916,7 @@ func (r *moveRun) setFieldsSequentially(info issueInfo) bool {
 		if err := api.WithRetry(func() error {
 			return r.client.SetProjectItemFieldWithFields(r.projectID, info.ItemID, s.field, s.value, r.projectFields)
 		}, 3); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to %s for #%d: %v\n", s.step, info.Number, err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to %s for #%d: %v\n", s.step, info.Number, err)
 			r.failures.add(fmt.Sprintf("%s on #%d", s.step, info.Number), err)
 			return false
 		}
@@ -930,7 +932,7 @@ func (r *moveRun) clearFields(info issueInfo) bool {
 		if err := api.WithRetry(func() error {
 			return r.client.ClearProjectItemField(r.projectID, info.ItemID, name, r.projectFields)
 		}, 3); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to clear %s for #%d: %v\n", name, info.Number, err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to clear %s for #%d: %v\n", name, info.Number, err)
 			r.failures.add(fmt.Sprintf("clear %s on #%d", name, info.Number), err)
 			ok = false
 		}
@@ -948,13 +950,13 @@ func (r *moveRun) syncAssignedLabel(info issueInfo) {
 	if r.plan.releaseValue != "" {
 		// Adding to a branch — add 'assigned' label
 		if err := r.client.AddLabelToIssue(info.Owner, info.Repo, info.IssueID, "assigned"); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to add 'assigned' label to #%d: %v\n", info.Number, err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to add 'assigned' label to #%d: %v\n", info.Number, err)
 			r.failures.add(fmt.Sprintf("add 'assigned' label to #%d", info.Number), err)
 		}
 	} else if r.plan.clearRelease && (info.State == "OPEN" || info.State == "open" || info.State == "") {
 		// Returning to backlog — remove 'assigned' label (only for open issues)
 		if err := r.client.RemoveLabelFromIssue(info.Owner, info.Repo, info.IssueID, "assigned"); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to remove 'assigned' label from #%d: %v\n", info.Number, err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to remove 'assigned' label from #%d: %v\n", info.Number, err)
 			r.failures.add(fmt.Sprintf("remove 'assigned' label from #%d", info.Number), err)
 		}
 	}
@@ -1146,7 +1148,7 @@ func (c *subIssueCollector) fetchSubIssues(repoOwner, repoName string, parents [
 		for _, p := range parents {
 			subIssues, ferr := c.client.GetSubIssues(p.owner, p.repo, p.number)
 			if ferr != nil {
-				fmt.Fprintf(os.Stderr, "Warning: failed to get sub-issues for #%d: %v\n", p.number, ferr)
+				_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to get sub-issues for #%d: %v\n", p.number, ferr)
 				c.unlisted = append(c.unlisted, fmt.Sprintf("#%d", p.number))
 				if c.firstErr == nil {
 					c.firstErr = ferr

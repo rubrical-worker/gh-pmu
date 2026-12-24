@@ -110,17 +110,28 @@ var newInitClient = func() (initClient, error) {
 }
 
 func runInit(cmd *cobra.Command, args []string, opts *initOptions) error {
+	return runInitWithDeps(cmd, args, opts, newInitClient)
+}
+
+// runInitWithDeps is runInit with the client newClient builds. newClient is
+// called only once the flags and the existing config have been accepted.
+func runInitWithDeps(cmd *cobra.Command, args []string, opts *initOptions, newClient func() (initClient, error)) error {
 	// --non-interactive is now a no-op (all modes are non-interactive)
 	if opts.project > 0 {
-		return runInitExistingProject(cmd, opts)
+		return runInitExistingProject(cmd, opts, newClient)
 	}
-	return runInitNonInteractive(cmd, opts)
+	return runInitNonInteractive(cmd, opts, newClient)
 }
 
 // runInitNonInteractive handles init in non-interactive mode (for CI/CD).
 // It copies from a source project specified by --source-project, creates a new
 // project, links the repository, and writes config with the new project number.
-func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
+func runInitNonInteractive(cmd *cobra.Command, opts *initOptions, newClient func() (initClient, error)) error {
+	// The warnings quote API errors and values from GitHub and from the config
+	// being replaced, and carry no control sequences of their own.
+	errOut := controlStripper{cmd.ErrOrStderr()}
+	stderr := controlStripper{os.Stderr}
+
 	// Validate required flags
 	var missingFlags []string
 	if opts.sourceProject == 0 {
@@ -180,7 +191,7 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Initialize API client
-	client, clientErr := newInitClient()
+	client, clientErr := newClient()
 	if clientErr != nil {
 		return clientErr
 	}
@@ -194,7 +205,7 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	// Fetch source project to copy from
 	sourceProject, err := client.GetProject(owner, opts.sourceProject)
 	if err != nil {
-		printInitFailureTrailer(os.Stderr, 0, FailedStepSourceCopy, false)
+		printInitFailureTrailer(stderr, 0, FailedStepSourceCopy, false)
 		return fmt.Errorf("failed to find source project %s/%d: %w", owner, opts.sourceProject, err)
 	}
 
@@ -204,17 +215,17 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	// failure must roll back via client.DeleteProject (handled by runInitPostCreate).
 	newProject, err := client.CopyProjectFromTemplate(ownerID, sourceProject.ID, projectTitle)
 	if err != nil {
-		printInitFailureTrailer(os.Stderr, 0, FailedStepCreateProject, false)
+		printInitFailureTrailer(stderr, 0, FailedStepCreateProject, false)
 		return fmt.Errorf("failed to create project from source: %w", err)
 	}
 
 	// Link repository — warn-only (non-essential to atomicity).
 	repoID, err := client.GetRepositoryID(repoOwner, repoName)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not get repository ID: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "warning: could not get repository ID: %v\n", err)
 	} else {
 		if linkErr := client.LinkProjectToRepository(newProject.ID, repoID); linkErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not link repository: %v\n", linkErr)
+			_, _ = fmt.Fprintf(stderr, "warning: could not link repository: %v\n", linkErr)
 		}
 	}
 
@@ -222,9 +233,9 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	if err != nil {
 		// Defaults are embedded; this is a build-time issue, not a runtime one.
 		// Roll back since we can't proceed.
-		printInitFailureTrailer(os.Stderr, newProject.Number, FailedStepGetFields, false)
+		printInitFailureTrailer(stderr, newProject.Number, FailedStepGetFields, false)
 		if delErr := client.DeleteProject(newProject.ID); delErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: rollback DeleteProject(%s) failed: %v\n", newProject.ID, delErr)
+			_, _ = fmt.Fprintf(stderr, "warning: rollback DeleteProject(%s) failed: %v\n", newProject.ID, delErr)
 		}
 		return fmt.Errorf("failed to load embedded defaults: %w", err)
 	}
@@ -245,7 +256,7 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 		NewProject: newProject,
 		Cfg:        cfg,
 		Defs:       defs,
-		ErrOut:     cmd.ErrOrStderr(),
+		ErrOut:     errOut,
 	}); err != nil {
 		// Trailer + rollback already emitted by runInitPostCreate.
 		return err
@@ -259,7 +270,11 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 }
 
 // runInitExistingProject connects to an existing project (--project flag).
-func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
+func runInitExistingProject(cmd *cobra.Command, opts *initOptions, newClient func() (initClient, error)) error {
+	// As in runInitNonInteractive.
+	errOut := controlStripper{cmd.ErrOrStderr()}
+	stderr := controlStripper{os.Stderr}
+
 	// Validate --repo is required
 	if opts.repo == "" {
 		return fmt.Errorf("missing required flag: --repo (--project requires --repo)")
@@ -304,7 +319,7 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Initialize API client
-	client, clientErr := newInitClient()
+	client, clientErr := newClient()
 	if clientErr != nil {
 		return clientErr
 	}
@@ -336,11 +351,11 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		if errors.Is(err, api.ErrFieldResolverUnavailable) {
 			recovered, missing := client.FetchFieldsByNames(project.ID, api.StandardProjectV2FieldNames)
 			total := len(api.StandardProjectV2FieldNames)
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
+			_, _ = fmt.Fprintf(errOut,
 				"warning: ProjectV2 fields resolver unavailable (GraphQL 5xx); recovered %d/%d standard fields via per-name lookup.\n",
 				len(recovered), total)
 			if len(missing) > 0 {
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
+				_, _ = fmt.Fprintf(errOut,
 					"  unreadable: %s\n  re-run 'gh pmu init' once GitHub recovers to capture the full set.\n",
 					strings.Join(missing, ", "))
 			}
@@ -358,17 +373,17 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		if hint, err := validateRequiredFields(projectFields, defs.Fields.Required); err != nil {
 			return fmt.Errorf("%w%s", err, hint)
 		}
-		if err := reconcileInitStatus(client, projectFields, defs.Fields.Required, cmd.ErrOrStderr()); err != nil {
+		if err := reconcileInitStatus(client, projectFields, defs.Fields.Required, errOut); err != nil {
 			return err
 		}
-		reconcileInitPriority(client, projectFields, defs.Fields.CreateIfMissing, cmd.ErrOrStderr())
+		reconcileInitPriority(client, projectFields, defs.Fields.CreateIfMissing, errOut)
 
 		// Create optional fields if missing (Priority, Branch, …) and refetch
 		// so metadata captures any newly-created field IDs.
-		ensureOptionalProjectFields(client, project.ID, defs.Fields.CreateIfMissing, cmd.ErrOrStderr())
+		ensureOptionalProjectFields(client, project.ID, defs.Fields.CreateIfMissing, errOut)
 		refetched, err := client.GetProjectFields(project.ID)
 		if err != nil {
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to refetch project fields: %v\n", err)
+			_, _ = fmt.Fprintf(errOut, "Warning: failed to refetch project fields: %v\n", err)
 		} else {
 			projectFields = refetched
 		}
@@ -377,10 +392,10 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	// Link repository to the project
 	repoID, err := client.GetRepositoryID(repoOwner, repoName)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not get repository ID: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "warning: could not get repository ID: %v\n", err)
 	} else {
 		if linkErr := client.LinkProjectToRepository(project.ID, repoID); linkErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not link repository: %v\n", linkErr)
+			_, _ = fmt.Fprintf(stderr, "warning: could not link repository: %v\n", linkErr)
 		}
 	}
 
@@ -402,7 +417,7 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Write config
-	if err := writeConfigWithMetadata(target.Dir, cfg, metadata, cmd.ErrOrStderr()); err != nil {
+	if err := writeConfigWithMetadata(target.Dir, cfg, metadata, errOut); err != nil {
 		return fmt.Errorf("failed to write config: %w", err)
 	}
 

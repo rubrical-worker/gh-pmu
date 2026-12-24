@@ -182,7 +182,7 @@ func runCommentWithDeps(cmd *cobra.Command, opts *commentOptions, client comment
 	}
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Added comment to issue #%d\n", opts.issueNumber)
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s#issuecomment-%d\n", issue.URL, comment.DatabaseId)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s#issuecomment-%d\n", stripControlChars(issue.URL), comment.DatabaseId)
 
 	return nil
 }

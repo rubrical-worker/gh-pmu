@@ -123,6 +123,19 @@ report to stderr. Exit codes are the same as without it.`,
 }
 
 func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
+	return runConfigVerifyWithDeps(cmd, opts, func() (backlogViewResolver, error) {
+		client, err := api.NewClient()
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+	}, newConfigFixClient)
+}
+
+// runConfigVerifyWithDeps is runConfigVerify with the clients newResolver
+// builds for --resolve-view and newFixClient for --fix. Neither is called
+// without its flag.
+func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newResolver func() (backlogViewResolver, error), newFixClient func() (configFixClient, error)) error {
 	dir := opts.dir
 	if dir == "" {
 		var err error
@@ -139,11 +152,15 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 
 	configDir := filepath.Dir(configPath)
 	configName := filepath.Base(configPath)
+	// The report and the alerts quote .gh-pmu.json, git and API values and carry
+	// no control sequences of their own. The JSON object is written to the
+	// unwrapped writer, so it keeps its bytes.
+	errOut := controlStripper{cmd.ErrOrStderr()}
 	// Under --json, stdout carries the one JSON object and nothing else, so the
 	// human report moves to stderr beside the boxed alerts.
-	out := cmd.OutOrStdout()
+	out := controlStripper{cmd.OutOrStdout()}
 	if opts.json {
-		out = cmd.ErrOrStderr()
+		out = errOut
 	}
 
 	// project.view resolution is opt-in. Plain `config verify` stays read-only,
@@ -159,7 +176,7 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 		if cfgErr != nil {
 			return fmt.Errorf("cannot resolve project.view: %w", cfgErr)
 		}
-		client, clientErr := api.NewClient()
+		client, clientErr := newResolver()
 		if clientErr != nil {
 			// Explicitly asked for, so say why it did not happen — but do not
 			// fail the verification the user also asked for.
@@ -179,7 +196,7 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 		if cfgErr != nil {
 			return fmt.Errorf("config verify --fix: %w", cfgErr)
 		}
-		client, clientErr := newConfigFixClient()
+		client, clientErr := newFixClient()
 		if clientErr != nil {
 			return fmt.Errorf("config verify --fix: %w", clientErr)
 		}
@@ -216,11 +233,11 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 	// no checksum file is present, so this only fires for real failures.
 	currentChecksum, err := integrity.ComputeChecksum(configPath)
 	if err != nil {
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not compute checksum: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "Warning: could not compute checksum: %v\n", err)
 	}
 	storedChecksum, err := integrity.LoadChecksum(configDir)
 	if err != nil {
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not read stored checksum: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "Warning: could not read stored checksum: %v\n", err)
 	}
 
 	_, _ = fmt.Fprintf(out, "Config: %s\n", configPath)
@@ -256,7 +273,7 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 		criticalChanges := compareCriticalFields(localContent, committedContent)
 		if len(criticalChanges) > 0 {
 			hasCriticalDrift = true
-			writeCriticalAlert(cmd.ErrOrStderr(), criticalChanges)
+			writeCriticalAlert(errOut, criticalChanges)
 		}
 	}
 
@@ -288,7 +305,7 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 				remoteCritical := compareCriticalFields(localContent, remoteContent)
 				if len(remoteCritical) > 0 {
 					hasCriticalDrift = true
-					writeCriticalAlert(cmd.ErrOrStderr(), remoteCritical)
+					writeCriticalAlert(errOut, remoteCritical)
 				}
 			}
 		}
@@ -298,14 +315,14 @@ func runConfigVerify(cmd *cobra.Command, opts *configVerifyOptions) error {
 	// stays offline and needs no auth. Advisory: never affects the exit code,
 	// including in strict mode.
 	if missing := missingRequiredStatusValues(localContent); len(missing) > 0 {
-		writeMissingStatusAlert(cmd.ErrOrStderr(), missing)
+		writeMissingStatusAlert(errOut, missing)
 	}
 
 	// Default field options (#958), the same kind of offline advisory: it
 	// names the remedy and never affects the exit code, strict mode included.
 	advisories := missingDefaultOptions(localContent)
 	if len(advisories) > 0 {
-		writeMissingDefaultOptionsAlert(cmd.ErrOrStderr(), advisories)
+		writeMissingDefaultOptionsAlert(errOut, advisories)
 	}
 
 	// Last line, so it is not lost above the report: the repair is drift
@@ -889,6 +906,9 @@ func writeMissingDefaultOptionsAlert(w io.Writer, advisories []defaultOptionAdvi
 	const width = 63
 	border := strings.Repeat("─", width)
 	row := func(text string) {
+		// The field name comes from .gh-pmu.json: stripped before padding, so
+		// the box keeps its right edge.
+		text = stripControlChars(text)
 		padding := width + 2 - len([]rune(text))
 		if padding < 1 {
 			padding = 1
@@ -965,7 +985,8 @@ func writeCriticalAlert(w io.Writer, changes []criticalFieldChange) {
 	_, _ = fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
 
 	for _, c := range changes {
-		line := fmt.Sprintf("    %s:  %s  →  %s", c.Field, c.OldValue, c.NewValue)
+		// Stripped before padding, so the box keeps its right edge.
+		line := stripControlChars(fmt.Sprintf("    %s:  %s  →  %s", c.Field, c.OldValue, c.NewValue))
 		padding := width + 2 - len([]rune(line))
 		if padding < 1 {
 			padding = 1
