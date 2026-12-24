@@ -201,8 +201,9 @@ func runSubAdd(cmd *cobra.Command, args []string, opts *subAddOptions) error {
 		return fmt.Errorf("failed to add sub-issue link: %w", err)
 	}
 
-	// Output confirmation - show repo info if cross-repo
-	w := cmd.OutOrStdout()
+	// Output confirmation - show repo info if cross-repo. Titles are text other
+	// users can write, and these lines add no control sequences themselves.
+	w := controlStripper{cmd.OutOrStdout()}
 	isCrossRepo := (parentOwner != childOwner || parentRepo != childRepo)
 	if isCrossRepo {
 		_, _ = fmt.Fprintf(w, "✓ Linked %s/%s#%d as sub-issue of %s/%s#%d\n",
@@ -307,7 +308,8 @@ func addSubIssuesBatch(cmd *cobra.Command, client subAddClient, parentIssue *api
 		}
 	}
 
-	w := cmd.OutOrStdout()
+	// The lines carry issue titles, which other users can write.
+	w := controlStripper{cmd.OutOrStdout()}
 	_, _ = fmt.Fprintf(w, "Linking sub-issues to parent #%d: %s\n\n", parentNumber, parentIssue.Title)
 	for _, l := range lines {
 		_, _ = fmt.Fprintln(w, "  "+l)
