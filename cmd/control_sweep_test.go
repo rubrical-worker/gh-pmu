@@ -1684,9 +1684,16 @@ func historySweepCases() []sweepCase {
 			},
 		},
 		{
+			// The report's file name is made from the paths, and keeps their
+			// DEL and C1 controls.
 			command: "history", variant: "markdown report",
-			want: []string{"History written to"},
-			run:  sweepHistory(historyOptions{output: true}, "src", nil),
+			want: []string{"History written to", "path-"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				sweepHistoryRepo(t, hostile)
+				// hostileInFile, because a file name must be valid UTF-8 on
+				// some systems.
+				return runHistoryWithDeps(cmd, []string{"src", ":!" + hostileInFile("path")}, &historyOptions{limit: 10, output: true}, sweepRepoConfig(), sweepNoComments)
+			},
 		},
 	}
 }

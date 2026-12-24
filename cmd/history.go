@@ -694,7 +694,8 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 		return fmt.Errorf("failed to write history file: %w", err)
 	}
 
-	fmt.Printf("✓ History written to %s\n", fullPath)
+	// The file name is made from the paths, which the screen output strips too.
+	fmt.Printf("✓ History written to %s\n", stripControlChars(fullPath))
 	return nil
 }
 
