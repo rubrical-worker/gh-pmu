@@ -133,11 +133,11 @@ func validateStatusTransition(cfg *config.Config, ctx *issueValidationContext, t
 		if !isReleaseActiveInContext(ctx.ActiveReleases, releaseValue) {
 			suggestion := "Use 'gh pmu branch start' to create a new branch."
 			if len(ctx.ActiveReleases) > 0 {
-				suggestion = fmt.Sprintf("Available branches: %s\n\n%s", strings.Join(ctx.ActiveReleases, ", "), suggestion)
+				suggestion = fmt.Sprintf("Available branches: %s\n\n%s", stripControlChars(strings.Join(ctx.ActiveReleases, ", ")), suggestion)
 			}
 			return &ValidationError{
 				IssueNumber: ctx.Number,
-				Message:     fmt.Sprintf("Branch \"%s\" not found in active branches.", releaseValue),
+				Message:     fmt.Sprintf("Branch \"%s\" not found in active branches.", stripControlChars(releaseValue)),
 				Suggestion:  suggestion,
 			}
 		}

@@ -4147,3 +4147,172 @@ func TestBranchAddRemove_RejectNonPositiveIntegerIssueNumber(t *testing.T) {
 		}
 	}
 }
+
+// #1111: branch tracker titles are text other users can write, so no output or
+// error that names a branch may carry their control characters.
+
+// hostileBranchMock returns a mock with one active tracker whose branch name is
+// hostileTitle.
+func hostileBranchMock() *mockBranchClient {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{{ID: "TRACKER_1", Number: 9, Title: "Branch: " + hostileTitle}}
+	mock.issueByNumber = &api.Issue{ID: "ISSUE_5", Number: 5, Title: "Plain", State: "OPEN"}
+	mock.projectItemID = "ITEM_5"
+	mock.projectItemFieldValue = "v1"
+	return mock
+}
+
+func hostileBranchConfig() *config.Config {
+	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Branch"}
+	return cfg
+}
+
+func TestErrMultipleActiveBranches_StripsControlCharsFromNames(t *testing.T) {
+	err := errMultipleActiveBranches([]api.Issue{
+		{Title: "Branch: " + hostileTitle},
+		{Title: "Release: " + hostileTitle},
+	})
+
+	assertStrippedOutput(t, err.Error(), "Specify one: "+hostileTitleStripped+", "+hostileTitleStripped)
+}
+
+func TestRunBranchStartWithDeps_ActiveBranchErrorStripsControlChars(t *testing.T) {
+	cmd, _ := newTestBranchCmd()
+
+	err := runBranchStartWithDeps(cmd, &branchStartOptions{branchName: "next"}, hostileBranchConfig(), hostileBranchMock())
+
+	if err == nil {
+		t.Fatal("expected the active branch to be refused")
+	}
+	assertStrippedOutput(t, err.Error(), "active branch exists: Branch: "+hostileTitleStripped)
+}
+
+func TestRunBranchListWithDeps_StripsControlCharsFromNameAndCodename(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{{Number: 9, Title: "Branch: " + hostileTitle}}
+	mock.closedIssues = []api.Issue{{Number: 8, Title: "Branch: v1 (" + hostileTitle + ")"}}
+	cmd, buf := newTestBranchCmd()
+
+	if err := runBranchListWithDeps(cmd, &branchListOptions{}, hostileBranchConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// The columns are padded to the width of what is printed.
+	assertStrippedOutput(t, buf.String(),
+		fmt.Sprintf("%-12s %-15s #%-9d", hostileTitleStripped, "-", 9),
+		fmt.Sprintf("%-12s %-15s #%-9d", "v1", hostileTitleStripped, 8))
+}
+
+func TestRunBranchCurrentWithDeps_TextStripsControlCharsFromName(t *testing.T) {
+	cmd, buf := newTestBranchCmd()
+
+	if err := runBranchCurrentWithDeps(cmd, &branchCurrentOptions{}, hostileBranchConfig(), hostileBranchMock()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertStrippedOutput(t, buf.String(), "Current Branch: "+hostileTitleStripped+"\n")
+}
+
+func TestRunBranchAddWithDeps_StripsControlCharsFromNameButWritesItAsIs(t *testing.T) {
+	mock := hostileBranchMock()
+	cmd, buf := newTestBranchCmd()
+
+	if err := runBranchAddWithDeps(cmd, &branchAddOptions{issueNumber: 5}, hostileBranchConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertStrippedOutput(t, buf.String(), "Added #5 to release "+hostileTitleStripped+"\n")
+	// Only the output is stripped; the field must still match the tracker.
+	if len(mock.setFieldCalls) != 1 || mock.setFieldCalls[0].value != hostileTitle {
+		t.Errorf("expected the branch field set to the name as received, got %+v", mock.setFieldCalls)
+	}
+}
+
+func TestRunBranchRemoveWithDeps_StripsControlCharsFromName(t *testing.T) {
+	cmd, buf := newTestBranchCmd()
+
+	if err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 5}, hostileBranchConfig(), hostileBranchMock()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertStrippedOutput(t, buf.String(), "Removed #5 from release "+hostileTitleStripped+"\n")
+}
+
+// branch close without an argument takes the name from the tracker title, so
+// every line that repeats it, and every issue line, carries remote text.
+func runHostileBranchClose(t *testing.T, mock *mockBranchClient, opts *branchCloseOptions) (string, error) {
+	t.Helper()
+	mock.subIssues = []api.SubIssue{{ID: "ISSUE_5", Number: 5, Title: "child " + hostileTitle, State: "OPEN"}}
+	cfg := hostileBranchConfig()
+	name, err := resolveCurrentBranch(cfg, mock)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	opts.branchName = name
+	cmd, buf := newTestBranchCmd()
+	err = runBranchCloseWithDeps(cmd, opts, cfg, mock)
+	return buf.String(), err
+}
+
+func TestRunBranchCloseWithDeps_DryRunStripsControlChars(t *testing.T) {
+	out, err := runHostileBranchClose(t, hostileBranchMock(), &branchCloseOptions{dryRun: true, tag: true})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertStrippedOutput(t, out,
+		"Closing branch: "+hostileTitleStripped+"\n",
+		"Would close branch: "+hostileTitleStripped+"\n",
+		"  #5 - child "+hostileTitleStripped+"\n",
+		"Would create git tag: "+hostileTitleStripped+"\n")
+}
+
+func TestRunBranchCloseWithDeps_CloseStripsControlChars(t *testing.T) {
+	out, err := runHostileBranchClose(t, hostileBranchMock(), &branchCloseOptions{yes: true, tag: true})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertStrippedOutput(t, out,
+		"  #5 - child "+hostileTitleStripped+"\n",
+		"Branch closed: "+hostileTitleStripped+"\n",
+		"Tag created: "+hostileTitleStripped+"\n")
+}
+
+func TestRunBranchCloseWithDeps_PartialFailureErrorStripsControlChars(t *testing.T) {
+	mock := hostileBranchMock()
+	mock.removeLabelErr = errors.New("boom")
+
+	_, err := runHostileBranchClose(t, mock, &branchCloseOptions{yes: true})
+
+	if err == nil {
+		t.Fatal("expected the label failure to be reported")
+	}
+	assertStrippedOutput(t, err.Error(), "closed branch "+hostileTitleStripped)
+}
+
+// A tracker title with a trailing space resolves to a name no tracker matches.
+func TestRunBranchCloseWithDeps_NotFoundErrorStripsControlChars(t *testing.T) {
+	mock := hostileBranchMock()
+	mock.openIssues[0].Title += " "
+
+	_, err := runHostileBranchClose(t, mock, &branchCloseOptions{yes: true})
+
+	if err == nil {
+		t.Fatal("expected the branch not to be found")
+	}
+	assertStrippedOutput(t, err.Error(), "branch not found: "+hostileTitleStripped)
+}
+
+func TestRunBranchReopenWithDeps_StripsControlCharsFromName(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.closedIssues = []api.Issue{{ID: "TRACKER_1", Number: 9, Title: "Branch: " + hostileTitle}}
+	cmd, buf := newTestBranchCmd()
+
+	if err := runBranchReopenWithDeps(cmd, hostileTitle, hostileBranchConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertStrippedOutput(t, buf.String(), "Reopened branch "+hostileTitleStripped+" (tracker #9)\n")
+}

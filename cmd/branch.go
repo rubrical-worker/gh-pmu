@@ -509,7 +509,7 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 	// Find any active branch tracker
 	activeBranch := findActiveBranch(existingIssues)
 	if activeBranch != nil {
-		return fmt.Errorf("active branch exists: %s", activeBranch.Title)
+		return fmt.Errorf("active branch exists: %s", stripControlChars(activeBranch.Title))
 	}
 
 	if opts.dryRun {
@@ -645,7 +645,7 @@ func findAllActiveBranches(issues []api.Issue) []api.Issue {
 func errMultipleActiveBranches(branches []api.Issue) error {
 	names := make([]string, 0, len(branches))
 	for i := range branches {
-		names = append(names, extractBranchVersion(branches[i].Title))
+		names = append(names, stripControlChars(extractBranchVersion(branches[i].Title)))
 	}
 	return fmt.Errorf("multiple active branches. Specify one: %s", strings.Join(names, ", "))
 }
@@ -749,7 +749,7 @@ func runBranchAddWithDeps(cmd *cobra.Command, opts *branchAddOptions, cfg *confi
 	}
 
 	// Output confirmation (AC-019-2)
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Added #%d to release %s\n", opts.issueNumber, releaseVersion)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Added #%d to release %s\n", opts.issueNumber, stripControlChars(releaseVersion))
 
 	return nil
 }
@@ -849,7 +849,7 @@ func runBranchRemoveWithDeps(cmd *cobra.Command, opts *branchRemoveOptions, cfg 
 	}
 
 	// Output confirmation (AC-039-2)
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed #%d from release %s\n", opts.issueNumber, releaseVersion)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed #%d from release %s\n", opts.issueNumber, stripControlChars(releaseVersion))
 
 	return nil
 }
@@ -918,7 +918,7 @@ func runBranchCurrentWithDeps(cmd *cobra.Command, opts *branchCurrentOptions, cf
 	}
 
 	// Default text output (unchanged format)
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Current Branch: %s\n", releaseVersion)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Current Branch: %s\n", stripControlChars(releaseVersion))
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Tracker: #%d\n", activeRelease.Number)
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Issues: %d\n", issueCount)
 
@@ -1025,6 +1025,9 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	if err != nil {
 		return err
 	}
+	// The branch name may come from the tracker title, and the issue lines
+	// hold titles: text other users can write (#1111).
+	w := controlStripper{cmd.OutOrStdout()}
 	// The close carries on past per-issue failures, then reports them (#938).
 	var closeFailures partialFailures
 	movedCount := 0
@@ -1048,7 +1051,7 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		}
 	}
 	if targetBranch == nil {
-		return fmt.Errorf("branch not found: %s", opts.branchName)
+		return fmt.Errorf("branch not found: %s", stripControlChars(opts.branchName))
 	}
 
 	// Extract version from title
@@ -1080,11 +1083,11 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	releaseIssues := append(doneIssues, incompleteIssues...)
 
 	// Show branch summary
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Closing branch: %s\n", opts.branchName)
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Tracker issue: #%d\n", targetBranch.Number)
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Issues in release: %d (%d done, %d incomplete)\n",
+	_, _ = fmt.Fprintf(w, "Closing branch: %s\n", opts.branchName)
+	_, _ = fmt.Fprintf(w, "  Tracker issue: #%d\n", targetBranch.Number)
+	_, _ = fmt.Fprintf(w, "  Issues in release: %d (%d done, %d incomplete)\n",
 		len(releaseIssues), len(doneIssues), len(incompleteIssues))
-	_, _ = fmt.Fprintln(cmd.OutOrStdout())
+	_, _ = fmt.Fprintln(w)
 
 	// Lazy-load project only when needed for field operations on incomplete issues
 	var project *api.Project
@@ -1137,42 +1140,42 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 
 	// Dry-run mode: show preview and exit
 	if opts.dryRun {
-		_, _ = fmt.Fprintln(cmd.OutOrStdout(), "[DRY RUN] Preview of changes:")
-		_, _ = fmt.Fprintln(cmd.OutOrStdout())
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would close branch: %s\n", opts.branchName)
+		_, _ = fmt.Fprintln(w, "[DRY RUN] Preview of changes:")
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintf(w, "Would close branch: %s\n", opts.branchName)
 		if len(issuesToMove) > 0 {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would move %d incomplete issue(s) to backlog:\n", len(issuesToMove))
+			_, _ = fmt.Fprintf(w, "Would move %d incomplete issue(s) to backlog:\n", len(issuesToMove))
 			for _, issue := range issuesToMove {
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  #%d - %s\n", issue.Number, issue.Title)
+				_, _ = fmt.Fprintf(w, "  #%d - %s\n", issue.Number, issue.Title)
 			}
 		}
 		if len(parkingLotIssues) > 0 {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would skip %d Parking Lot issue(s)\n", len(parkingLotIssues))
+			_, _ = fmt.Fprintf(w, "Would skip %d Parking Lot issue(s)\n", len(parkingLotIssues))
 		}
 		if opts.tag {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would create git tag: %s\n", releaseVersion)
+			_, _ = fmt.Fprintf(w, "Would create git tag: %s\n", releaseVersion)
 		}
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would close tracker issue #%d\n", targetBranch.Number)
+		_, _ = fmt.Fprintf(w, "Would close tracker issue #%d\n", targetBranch.Number)
 		return nil
 	}
 
 	// Warn about incomplete issues and confirm
 	if len(incompleteIssues) > 0 {
 		if len(issuesToMove) > 0 {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "⚠️  %d issue(s) are not done. They will be moved to backlog.\n", len(issuesToMove))
+			_, _ = fmt.Fprintf(w, "⚠️  %d issue(s) are not done. They will be moved to backlog.\n", len(issuesToMove))
 		}
 		if len(parkingLotIssues) > 0 {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "ℹ️  Skipping %d Parking Lot issue(s).\n", len(parkingLotIssues))
+			_, _ = fmt.Fprintf(w, "ℹ️  Skipping %d Parking Lot issue(s).\n", len(parkingLotIssues))
 		}
 
 		if !opts.yes {
 			return fmt.Errorf("use --yes to confirm branch close")
 		}
-		_, _ = fmt.Fprintln(cmd.OutOrStdout())
+		_, _ = fmt.Fprintln(w)
 
 		// Move non-parking-lot incomplete issues to backlog and clear Branch field
 		if len(issuesToMove) > 0 {
-			_, _ = fmt.Fprintln(cmd.OutOrStdout(), "Moving incomplete issues to backlog...")
+			_, _ = fmt.Fprintln(w, "Moving incomplete issues to backlog...")
 
 			proj, pErr := getProject()
 			if pErr != nil {
@@ -1213,10 +1216,10 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 
 				if moved {
 					movedCount++
-					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  #%d - %s\n", issue.Number, issue.Title)
+					_, _ = fmt.Fprintf(w, "  #%d - %s\n", issue.Number, issue.Title)
 				}
 			}
-			_, _ = fmt.Fprintln(cmd.OutOrStdout())
+			_, _ = fmt.Fprintln(w)
 		}
 	} else if !opts.yes {
 		return fmt.Errorf("use --yes to confirm branch close")
@@ -1246,15 +1249,15 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	}
 
 	// Output confirmation
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "✓ Branch closed: %s\n", releaseVersion)
+	_, _ = fmt.Fprintf(w, "✓ Branch closed: %s\n", releaseVersion)
 	if len(issuesToMove) > 0 {
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "✓ %d issue(s) moved to backlog (Branch cleared)\n", movedCount)
+		_, _ = fmt.Fprintf(w, "✓ %d issue(s) moved to backlog (Branch cleared)\n", movedCount)
 	}
 	if opts.tag {
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "✓ Tag created: %s\n", releaseVersion)
+		_, _ = fmt.Fprintf(w, "✓ Tag created: %s\n", releaseVersion)
 	}
 
-	return closeFailures.err(fmt.Sprintf("closed branch %s", releaseVersion))
+	return closeFailures.err(fmt.Sprintf("closed branch %s", stripControlChars(releaseVersion)))
 }
 
 // newBranchReopenCommand creates the release reopen subcommand
@@ -1335,7 +1338,7 @@ func runBranchReopenWithDeps(cmd *cobra.Command, branchName string, cfg *config.
 	}
 
 	branchVersion := extractBranchVersion(targetBranch.Title)
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Reopened branch %s (tracker #%d)\n", branchVersion, targetBranch.Number)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Reopened branch %s (tracker #%d)\n", stripControlChars(branchVersion), targetBranch.Number)
 
 	return nil
 }
@@ -1396,11 +1399,12 @@ func runBranchListWithDeps(cmd *cobra.Command, opts *branchListOptions, cfg *con
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-12s %-15s %-10s %-10s\n", "VERSION", "CODENAME", "TRACKER", "STATUS")
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-12s %-15s %-10s %-10s\n", "-------", "--------", "-------", "------")
 	for _, b := range branches {
-		codenameDisplay := b.codename
+		// Stripped before padding, so the columns keep their width.
+		codenameDisplay := stripControlChars(b.codename)
 		if codenameDisplay == "" {
 			codenameDisplay = "-"
 		}
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-12s %-15s #%-9d %-10s\n", b.version, codenameDisplay, b.trackerNum, b.status)
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-12s %-15s #%-9d %-10s\n", stripControlChars(b.version), codenameDisplay, b.trackerNum, b.status)
 	}
 
 	return nil

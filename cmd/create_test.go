@@ -3233,3 +3233,21 @@ func TestRunCreate_IDPFRemappedInReviewRefusesMissingBranch(t *testing.T) {
 func TestRunCreate_IDPFRemappedInReviewReportsGateMarkerLines(t *testing.T) {
 	assertRemappedCreateReportsGates(t, "in_review")
 }
+
+// #1111: --branch current takes the name from a tracker title, which other
+// users can write.
+func TestRunCreateWithDeps_DryRunStripsControlCharsFromBranch(t *testing.T) {
+	mock := newMockCreateClient()
+	mock.issuesByLabel = []api.Issue{{Number: 9, Title: "Branch: " + hostileTitle}}
+	cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
+	cmd := newCreateCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	opts := &createOptions{title: "Test", release: "current", dryRun: true}
+	if err := runCreateWithDeps(cmd, opts, cfg, mock, "owner", "repo"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertStrippedOutput(t, buf.String(), "  Branch:     "+hostileTitleStripped+" (Branch field)\n")
+}

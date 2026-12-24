@@ -397,7 +397,7 @@ func printCreateDryRun(cmd *cobra.Command, cfg *config.Config, targets *createTa
 	}
 	branch := "(none)"
 	if targets.branchValue != "" {
-		branch = fmt.Sprintf("%s (%s field)", targets.branchValue, targets.branchFieldName)
+		branch = fmt.Sprintf("%s (%s field)", stripControlChars(targets.branchValue), targets.branchFieldName)
 	}
 	milestone := p.milestone
 	if milestone == "" {
