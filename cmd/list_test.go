@@ -3377,6 +3377,65 @@ func TestList_TableStripsControlCharsFromTitle(t *testing.T) {
 	}
 }
 
+// #1115: Status and Priority values are option names project admins can write.
+func TestList_TableStripsControlCharsFromStatusAndPriority(t *testing.T) {
+	cmd := newListCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	items := []api.ProjectItem{{
+		ID:    "item-1",
+		Issue: &api.Issue{Number: 1, Title: "title", State: "OPEN"},
+		FieldValues: []api.FieldValue{
+			{Field: "Status", Value: "status-" + hostileTitle},
+			{Field: "Priority", Value: "priority-" + hostileTitle},
+		},
+	}}
+
+	if err := outputTable(cmd, items, "Status", "Priority"); err != nil {
+		t.Fatalf("outputTable() error = %v", err)
+	}
+
+	out := buf.String()
+	assertNoControlChars(t, out)
+	for _, want := range []string{"status-" + hostileTitleStripped, "priority-" + hostileTitleStripped} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in output: %q", want, out)
+		}
+	}
+}
+
+// #1115: stripping is for the terminal table only; --json keeps the values.
+func TestList_JSONLeavesControlCharsInFieldValues(t *testing.T) {
+	cmd := newListCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	items := []api.ProjectItem{{
+		ID:    "item-1",
+		Issue: &api.Issue{Number: 1, Title: "title", State: "OPEN"},
+		FieldValues: []api.FieldValue{
+			{Field: "Status", Value: jsonHostileText},
+			{Field: "Priority", Value: jsonHostileText},
+		},
+	}}
+
+	if err := outputJSON(cmd, items); err != nil {
+		t.Fatalf("outputJSON() error = %v", err)
+	}
+
+	var got JSONOutput
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if len(got.Items) != 1 {
+		t.Fatalf("expected one item: %s", buf.String())
+	}
+	for _, field := range []string{"Status", "Priority"} {
+		if value := got.Items[0].FieldValues[field]; value != jsonHostileText {
+			t.Errorf("--json should keep %s as is, got %q, want %q", field, value, jsonHostileText)
+		}
+	}
+}
+
 // Truncation cuts bytes, so it must not leave part of a rune behind: U+26DB is
 // E2 9B 9B, and a lone 9B is the C1 control sequence introducer.
 func TestList_TableTruncationLeavesNoPartialRune(t *testing.T) {
