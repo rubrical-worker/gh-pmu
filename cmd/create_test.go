@@ -3129,6 +3129,8 @@ func idpfRemappedStatusCfg() *config.Config {
 	cfg := idpfDefaultStatusCfg("")
 	cfg.Fields["status"].Values["done"] = "Shipped"
 	cfg.Fields["status"].Values["in_review"] = "Under test"
+	cfg.Fields["status"].Values["ready"] = "Up Next"
+	cfg.Fields["status"].Values["in_progress"] = "Doing Now"
 	cfg.CheckboxGateMarkers = []string{"→ QA: #N"}
 	return cfg
 }
@@ -3233,6 +3235,85 @@ func TestRunCreate_IDPFRemappedInReviewRefusesMissingBranch(t *testing.T) {
 
 func TestRunCreate_IDPFRemappedInReviewReportsGateMarkerLines(t *testing.T) {
 	assertRemappedCreateReportsGates(t, "in_review")
+}
+
+// #1109: the branch rule reads a renamed ready and in_progress through the
+// config mapping, whether the status is given as the workflow status or as the
+// board option.
+func TestRunCreate_IDPFRemappedReadyRefusesMissingBranch(t *testing.T) {
+	for _, status := range []string{"ready", "Up Next"} {
+		t.Run(status, func(t *testing.T) {
+			assertRemappedCreateRefused(t, status, "b", "",
+				"cannot create issue with status 'Up Next' without --branch flag\nUse: gh pmu create --status ready --branch")
+		})
+	}
+}
+
+func TestRunCreate_IDPFRemappedInProgressRefusesMissingBranch(t *testing.T) {
+	for _, status := range []string{"in_progress", "Doing Now"} {
+		t.Run(status, func(t *testing.T) {
+			assertRemappedCreateRefused(t, status, "b", "",
+				"cannot create issue with status 'Doing Now' without --branch flag\nUse: gh pmu create --status in_progress --branch")
+		})
+	}
+}
+
+// assertRemappedCreateAccepted runs one create on both paths and expects one
+// issue to be created with the board option written as its status.
+func assertRemappedCreateAccepted(t *testing.T, cfg *config.Config, status, branch, wantStatus string) {
+	t.Helper()
+	for pathName, newOpts := range remappedCreatePaths {
+		t.Run(pathName, func(t *testing.T) {
+			mock := newMockCreateClient()
+
+			err := runCreateWithDeps(newCreateCommand(), newOpts(status, "b", branch), cfg, mock, "o", "r")
+
+			if err != nil {
+				t.Fatalf("expected the create to be accepted, got: %v", err)
+			}
+			var written string
+			for _, c := range mock.setFieldCalls {
+				if c.fieldName == "Status" {
+					written = c.value
+				}
+			}
+			if mock.createCalls != 1 || written != wantStatus {
+				t.Errorf("expected one create with status %q, got %d create(s) with status %q", wantStatus, mock.createCalls, written)
+			}
+		})
+	}
+}
+
+func TestRunCreate_IDPFRemappedReadyAcceptsBranch(t *testing.T) {
+	assertRemappedCreateAccepted(t, idpfRemappedStatusCfg(), "ready", "release/v1.0.0", "Up Next")
+}
+
+func TestRunCreate_IDPFRemappedInProgressAcceptsBranch(t *testing.T) {
+	assertRemappedCreateAccepted(t, idpfRemappedStatusCfg(), "in_progress", "release/v1.0.0", "Doing Now")
+}
+
+// A board with fewer columns maps ready to the backlog option, which is not
+// leaving backlog.
+func TestRunCreate_IDPFReadySharingBacklogOptionNeedsNoBranch(t *testing.T) {
+	cfg := idpfRemappedStatusCfg()
+	cfg.Fields["status"].Values["ready"] = "Backlog"
+
+	assertRemappedCreateAccepted(t, cfg, "ready", "", "Backlog")
+}
+
+// With no mapping the suggestion keeps the name, which the shell has to read as
+// one argument.
+func TestValidateCreateOptions_SuggestedStatusWithSpaceIsQuoted(t *testing.T) {
+	for _, status := range []string{"In Progress", "In Review"} {
+		t.Run(status, func(t *testing.T) {
+			err := validateCreateOptions(&config.Config{}, status, "body", "")
+
+			want := `--status "` + strings.ToLower(status) + `" --branch`
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("expected error containing %q, got: %v", want, err)
+			}
+		})
+	}
 }
 
 // #1111: --branch current takes the name from a tracker title, which other
