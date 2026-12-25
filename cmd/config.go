@@ -215,11 +215,11 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 
 	// Read committed config via git show (cwd-relative pathspec — correct in a
 	// monorepo subdirectory, not just at the repo root)
-	committedContent, err := gitShowFile(configDir, configPathspec("HEAD", configName))
-	if err != nil {
+	committedContent, committedErr := gitShowFile(configDir, configPathspec("HEAD", configName))
+	if committedErr != nil {
 		// git's reason is on stderr; the error alone says only "exit status 128"
 		// (#1059) — the same rendering the startup integrity warning uses.
-		_, _ = fmt.Fprintf(out, "Warning: could not read committed config: %s\n", readFailureReason(err))
+		_, _ = fmt.Fprintf(out, "Warning: could not read committed config: %s\n", readFailureReason(committedErr))
 		committedContent = nil
 	}
 
@@ -268,14 +268,11 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 		}
 	}
 
-	// Critical field check against HEAD
+	// Critical field check against HEAD. It runs on whatever git read, an empty
+	// file included, so an unusable committed version is reported.
 	var hasCriticalDrift bool
-	if committedContent != nil {
-		criticalChanges := compareCriticalFields(localContent, committedContent)
-		if len(criticalChanges) > 0 {
-			hasCriticalDrift = true
-			writeCriticalAlert(errOut, "HEAD", criticalChanges)
-		}
+	if committedErr == nil {
+		hasCriticalDrift = checkCriticalFields(errOut, "HEAD", localContent, committedContent)
 	}
 
 	// Remote comparison
@@ -303,10 +300,8 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 				}
 
 				// Critical field check against remote
-				remoteCritical := compareCriticalFields(localContent, remoteContent)
-				if len(remoteCritical) > 0 {
+				if checkCriticalFields(errOut, "origin/main", localContent, remoteContent) {
 					hasCriticalDrift = true
-					writeCriticalAlert(errOut, "origin/main", remoteCritical)
 				}
 			}
 		}
@@ -690,9 +685,27 @@ type criticalFieldChange struct {
 	NewValue string
 }
 
-// compareCriticalFields compares identity fields between local and reference configs.
-// Returns nil if no critical fields changed.
-func compareCriticalFields(local, reference []byte) []criticalFieldChange {
+// checkCriticalFields compares the identity fields of local with content, the
+// config at the git ref reference. It writes the critical-change alert when one
+// differs, or a warning when the comparison could not run, and reports whether
+// one differs.
+func checkCriticalFields(w io.Writer, reference string, local, content []byte) bool {
+	changes, err := compareCriticalFields(local, content)
+	if err != nil {
+		_, _ = fmt.Fprintf(w, "Warning: critical-field check against %s could not run: %v\n", reference, err)
+		return false
+	}
+	if len(changes) == 0 {
+		return false
+	}
+	writeCriticalAlert(w, reference, changes)
+	return true
+}
+
+// compareCriticalFields compares identity fields between local and reference
+// configs. It returns no changes when no critical field differs, and an error
+// when either config cannot be parsed, so nothing was compared.
+func compareCriticalFields(local, reference []byte) ([]criticalFieldChange, error) {
 	type configShape struct {
 		Project struct {
 			Owner  string `json:"owner"`
@@ -702,11 +715,11 @@ func compareCriticalFields(local, reference []byte) []criticalFieldChange {
 	}
 
 	var localCfg, refCfg configShape
-	if err := json.Unmarshal(local, &localCfg); err != nil {
-		return nil
-	}
 	if err := json.Unmarshal(reference, &refCfg); err != nil {
-		return nil
+		return nil, fmt.Errorf("the reference config cannot be parsed: %w", err)
+	}
+	if err := json.Unmarshal(local, &localCfg); err != nil {
+		return nil, fmt.Errorf("the local config cannot be parsed: %w", err)
 	}
 
 	var changes []criticalFieldChange
@@ -742,7 +755,7 @@ func compareCriticalFields(local, reference []byte) []criticalFieldChange {
 		})
 	}
 
-	return changes
+	return changes, nil
 }
 
 // missingRequiredStatusValues returns the required Status values from the

@@ -2004,3 +2004,44 @@ func TestConfigVerify_CriticalAlert_NamesHEADAndRestoresStagedChange(t *testing.
 		t.Errorf("the advised command left %s, want %s", got, committed)
 	}
 }
+
+// #1131: a config that cannot be parsed leaves the identity fields uncompared,
+// and verify says so instead of showing no alert.
+func TestConfigVerify_UnparsableConfig_SaysCriticalCheckDidNotRun(t *testing.T) {
+	valid := identityConfig(t, "test")
+	cases := map[string]struct{ committed, local, want string }{
+		"HEAD is not JSON": {"{not json", valid, "the reference config cannot be parsed"},
+		"HEAD is empty":    {"", valid, "the reference config cannot be parsed"},
+		"HEAD has a string project number": {`{"project":{"number":"1"}}`, valid,
+			"the reference config cannot be parsed"},
+		"local is not JSON": {valid, "{not json", "the local config cannot be parsed"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, stderr := verifyWithLocalConfig(t, tc.committed, tc.local)
+			want := "critical-field check against HEAD could not run: " + tc.want
+			if !strings.Contains(stderr, want) {
+				t.Errorf("expected %q, got:\n%s", want, stderr)
+			}
+		})
+	}
+}
+
+func TestConfigVerify_Remote_UnparsableOriginMain_SaysCriticalCheckDidNotRun(t *testing.T) {
+	dir := commitAndPush(t, "{not json")
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "test")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "commit", "-am", "repair")
+
+	_, stderr, err := runVerifyIn(t, dir, "--remote")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(stderr, "critical-field check against origin/main could not run: the reference config cannot be parsed") {
+		t.Errorf("expected the origin/main check to say it did not run, got:\n%s", stderr)
+	}
+	if strings.Contains(stderr, "against HEAD could not run") {
+		t.Errorf("HEAD parses, so its check ran; got:\n%s", stderr)
+	}
+}
