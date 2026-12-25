@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -751,8 +752,11 @@ func runBranchAddWithDeps(cmd *cobra.Command, opts *branchAddOptions, cfg *confi
 	// enumerates via GetSubIssues) sees it. Keeps add/close membership symmetric —
 	// without this, an added issue is orphaned at close with a stale Branch field.
 	if err := client.AddSubIssue(activeRelease.ID, issue.ID); err != nil {
-		return fmt.Errorf("failed to link issue #%d as a sub-issue of tracker #%d: %w",
-			opts.issueNumber, activeRelease.Number, err)
+		return &api.PartialSuccessError{
+			Done:  fmt.Sprintf("set the Branch field of #%d to %s", opts.issueNumber, stripControlChars(releaseVersion)),
+			Steps: []string{fmt.Sprintf("link #%d as a sub-issue of tracker #%d", opts.issueNumber, activeRelease.Number)},
+			Err:   err,
+		}
 	}
 
 	// Output confirmation (AC-019-2)
@@ -1042,7 +1046,40 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	errOut := controlStripper{cmd.ErrOrStderr()}
 	// The close carries on past per-issue failures, then reports them (#938).
 	var closeFailures partialFailures
-	movedCount := 0
+	// What has been written, so that a step that stops the close can name it
+	// (#1133). An issue counts in partlyMoved when only one of its two field
+	// writes succeeded.
+	movedCount, partlyMoved, unlabeledCount := 0, 0, 0
+	tag := ""
+	written := func() []string {
+		var done []string
+		if movedCount > 0 {
+			done = append(done, fmt.Sprintf("moved %d issue(s) to backlog", movedCount))
+		}
+		if partlyMoved > 0 {
+			done = append(done, fmt.Sprintf("updated %d issue(s) in part", partlyMoved))
+		}
+		if unlabeledCount > 0 {
+			done = append(done, fmt.Sprintf("removed the 'assigned' label from %d issue(s)", unlabeledCount))
+		}
+		if tag != "" {
+			done = append(done, "created tag "+tag)
+		}
+		return done
+	}
+	// stopped is the error of a step the close cannot go past: plain when
+	// nothing has been written, otherwise a partial success naming what has.
+	stopped := func(plain error, step string, cause error) error {
+		done := written()
+		if len(done) == 0 {
+			return plain
+		}
+		return &api.PartialSuccessError{
+			Done:  strings.Join(done, ", "),
+			Steps: append(closeFailures.steps, step),
+			Err:   cause,
+		}
+	}
 
 	// Get open release issues
 	issues, err := client.GetOpenIssuesByLabel(owner, repo, "branch")
@@ -1202,7 +1239,7 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 					closeFailures.add(fmt.Sprintf("move #%d to backlog", issue.Number), err)
 					continue
 				}
-				moved := true
+				moved, wrote := true, false
 
 				// Clear Branch field
 				if branchField, ok := cfg.Fields["branch"]; ok {
@@ -1210,6 +1247,8 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 						_, _ = fmt.Fprintf(errOut, "  Warning: failed to clear branch field for #%d: %v\n", issue.Number, err)
 						closeFailures.add(fmt.Sprintf("clear branch field for #%d", issue.Number), err)
 						moved = false
+					} else {
+						wrote = true
 					}
 				}
 
@@ -1223,12 +1262,16 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 						_, _ = fmt.Fprintf(errOut, "  Warning: failed to move #%d to backlog: %v\n", issue.Number, err)
 						closeFailures.add(fmt.Sprintf("move #%d to backlog", issue.Number), err)
 						moved = false
+					} else {
+						wrote = true
 					}
 				}
 
 				if moved {
 					movedCount++
 					_, _ = fmt.Fprintf(w, "  #%d - %s\n", issue.Number, issue.Title)
+				} else if wrote {
+					partlyMoved++
 				}
 			}
 			_, _ = fmt.Fprintln(w)
@@ -1242,6 +1285,8 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		if err := client.RemoveLabelFromIssue(owner, repo, issue.ID, "assigned"); err != nil {
 			_, _ = fmt.Fprintf(errOut, "Warning: failed to remove 'assigned' label from #%d: %v\n", issue.Number, err)
 			closeFailures.add(fmt.Sprintf("remove 'assigned' label from #%d", issue.Number), err)
+		} else {
+			unlabeledCount++
 		}
 	}
 
@@ -1251,14 +1296,17 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		err = client.GitTag(releaseVersion, tagMessage)
 		if err != nil {
 			// A refused tag name is quoted in the error as it was received.
-			return fmt.Errorf("failed to create git tag: %s", stripControlChars(err.Error()))
+			cause := errors.New(stripControlChars(err.Error()))
+			return stopped(fmt.Errorf("failed to create git tag: %s", cause), "create git tag", cause)
 		}
+		tag = stripControlChars(releaseVersion)
 	}
 
 	// Close the tracker issue
 	err = client.CloseIssue(targetBranch.ID, "")
 	if err != nil {
-		return fmt.Errorf("failed to close tracker issue: %w", err)
+		return stopped(fmt.Errorf("failed to close tracker issue: %w", err),
+			fmt.Sprintf("close tracker issue #%d", targetBranch.Number), err)
 	}
 
 	// Output confirmation

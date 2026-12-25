@@ -61,6 +61,7 @@ func TestPartialFailureSweep(t *testing.T) {
 func partialCases() []partialCase {
 	var cases []partialCase
 	for _, group := range [][]partialCase{
+		branchPartialCases(),
 		editPartialCases(),
 		movePartialCases(),
 		triagePartialCases(),
@@ -69,6 +70,121 @@ func partialCases() []partialCase {
 		cases = append(cases, group...)
 	}
 	return cases
+}
+
+// ----------------------------------------------------------------------------
+// branch
+// ----------------------------------------------------------------------------
+
+// sweepBranchRefusal is a branch client that fails the steps mockBranchClient
+// cannot.
+type sweepBranchRefusal struct {
+	*mockBranchClient
+	tagErr   error
+	closeErr error
+}
+
+func (c sweepBranchRefusal) GitTag(tag, message string) error {
+	if c.tagErr != nil {
+		return c.tagErr
+	}
+	return c.mockBranchClient.GitTag(tag, message)
+}
+
+func (c sweepBranchRefusal) CloseIssue(issueID, reason string) error {
+	if c.closeErr != nil {
+		return c.closeErr
+	}
+	return c.mockBranchClient.CloseIssue(issueID, reason)
+}
+
+func branchPartialCases() []partialCase {
+	branchConfig := func() *config.Config {
+		cfg := testBranchConfig()
+		cfg.Fields["branch"] = config.Field{Field: "Branch"}
+		return cfg
+	}
+	start := func(fail func(*mockBranchClient)) sweepRun {
+		return func(t *testing.T, cmd *cobra.Command) error {
+			mock := setupMockForBranch()
+			fail(mock)
+			return runBranchStartWithDeps(cmd, &branchStartOptions{branchName: "next"}, branchConfig(), mock)
+		}
+	}
+	// active is one branch with one incomplete issue.
+	active := func() *mockBranchClient {
+		mock := setupMockForBranch()
+		mock.openIssues = []api.Issue{{ID: "T1", Number: 9, Title: "Branch: v1"}}
+		mock.issueByNumber = &api.Issue{ID: "I5", Number: 5, State: "OPEN"}
+		mock.subIssues = []api.SubIssue{{ID: "I5", Number: 5, State: "OPEN"}}
+		mock.projectItemID = "ITEM_5"
+		return mock
+	}
+	closeBranch := func(client func() branchClient) sweepRun {
+		return func(t *testing.T, cmd *cobra.Command) error {
+			return runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1", yes: true, tag: true}, branchConfig(), client())
+		}
+	}
+
+	return []partialCase{
+		{
+			command: "branch start", variant: "failed tracker",
+			run: start(func(m *mockBranchClient) { m.createIssueErr = errSweepStep }),
+		},
+		{
+			command: "branch start", variant: "failed project lookup",
+			run: start(func(m *mockBranchClient) { m.getProjectErr = errSweepStep }),
+		},
+		{
+			command: "branch start", variant: "failed project add",
+			run: start(func(m *mockBranchClient) { m.addToProjectErr = errSweepStep }),
+		},
+		{
+			command: "branch start", variant: "failed status",
+			run: start(func(m *mockBranchClient) { m.setFieldErr = errSweepStep }),
+		},
+		{
+			command: "branch add", variant: "failed sub-issue link",
+			done: []string{"set the Branch field of #5 to v1", "link #5"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				mock := active()
+				mock.addSubIssueErr = errSweepStep
+				return runBranchAddWithDeps(cmd, &branchAddOptions{issueNumber: 5}, branchConfig(), mock)
+			},
+		},
+		{
+			command: "branch close", variant: "failed field writes",
+			done: []string{"closed branch v1", "move #5 to backlog"},
+			run: closeBranch(func() branchClient {
+				mock := active()
+				mock.setFieldErr = errSweepStep
+				return mock
+			}),
+		},
+		{
+			command: "branch close", variant: "failed tag after the moves",
+			done: []string{"moved 1 issue(s) to backlog", "removed the 'assigned' label from 1 issue(s)", "create git tag"},
+			run: closeBranch(func() branchClient {
+				return sweepBranchRefusal{mockBranchClient: active(), tagErr: errSweepStep}
+			}),
+		},
+		{
+			command: "branch close", variant: "failed tracker close",
+			done: []string{"moved 1 issue(s) to backlog", "created tag v1", "close tracker issue #9"},
+			run: closeBranch(func() branchClient {
+				return sweepBranchRefusal{mockBranchClient: active(), closeErr: errSweepStep}
+			}),
+		},
+		{
+			command: "branch close", variant: "failed tracker close, nothing to move",
+			done: []string{"created tag v1", "close tracker issue #9"},
+			run: closeBranch(func() branchClient {
+				mock := active()
+				mock.subIssues = nil
+				return sweepBranchRefusal{mockBranchClient: mock, closeErr: errSweepStep}
+			}),
+		},
+	}
 }
 
 // ----------------------------------------------------------------------------
