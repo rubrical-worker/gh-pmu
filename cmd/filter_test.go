@@ -1349,3 +1349,15 @@ func TestOutputFilterJSON_KeepsTitleAsReceived(t *testing.T) {
 		t.Errorf("JSON title changed: %q", buf.String())
 	}
 }
+
+// An issue with no URL takes the configured repository. A malformed one yields
+// no reference, not one with a slash inside the repository name (#1132).
+func TestBuildIssueRefsFromInput_MalformedConfiguredRepository(t *testing.T) {
+	cfg := &config.Config{Repositories: []string{"owner/repo/extra"}}
+
+	refs := buildIssueRefsFromInput([]FilterInput{{Number: 1}}, cfg)
+
+	if len(refs) != 0 {
+		t.Errorf("expected no references, got %+v", refs)
+	}
+}

@@ -1109,3 +1109,28 @@ func TestUpdateStatusToDoneWithDeps_GateWaiverReportStripsControlChars(t *testin
 	}
 	assertStrippedOutput(t, out, "\n    "+hostileTitleStripped+" → QA: #12\n")
 }
+
+// The status move parses the repository itself, so it holds the same rule as
+// close does (#1132).
+func TestUpdateStatusToDoneWithDeps_MalformedRepository(t *testing.T) {
+	tests := []struct {
+		name, repoFlag, configured, want string
+	}{
+		{"flag", "owner/", "owner/repo", "invalid --repo format"},
+		{"configured", "", "owner/repo/extra", "invalid configured repository format"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newMockCloseClient()
+			client.getProjectErr = errors.New("API called")
+			client.getIssueErr = errors.New("API called")
+			cfg := &config.Config{Repositories: []string{tt.configured}}
+
+			err := updateStatusToDoneWithDeps(42, tt.repoFlag, cfg, client, os.Stdout)
+
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
