@@ -136,11 +136,11 @@ func runList(cmd *cobra.Command, opts *listOptions) error {
 
 // runListWithDeps is the testable implementation of runList
 func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, client listClient) error {
-	// A malformed --repo is rejected before any API call.
-	if opts.repo != "" {
-		if _, _, err := splitOwnerRepo(opts.repo, "--repo"); err != nil {
-			return err
-		}
+	// Determine repository filter (--repo flag takes precedence over config),
+	// before any API call so that a malformed one is rejected first.
+	repoOwner, repoName, err := resolveRepoFilter(cfg, opts.repo)
+	if err != nil {
+		return err
 	}
 
 	// Resolve --assignee before either consumer sees it. The search path passes
@@ -169,13 +169,10 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 		return fmt.Errorf("failed to get project: %w", err)
 	}
 
-	// Determine repository filter (--repo flag takes precedence over config).
 	// repoFilter stays as an "owner/repo" string.
 	repoFilter := ""
-	if opts.repo != "" {
-		repoFilter = opts.repo
-	} else if len(cfg.Repositories) > 0 {
-		repoFilter = cfg.Repositories[0]
+	if repoOwner != "" {
+		repoFilter = repoOwner + "/" + repoName
 	}
 
 	// Determine query strategy based on state filter and repo availability
@@ -210,8 +207,6 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 	var unknown []int // issues listed without a determined project membership
 
 	if useSearchAPI {
-		repoParts := strings.Split(repoFilter, "/")
-
 		if stateLower == "all" {
 			// Dual-call strategy: fetch open and closed separately, then merge
 			openFilters := api.SearchFilters{
@@ -231,7 +226,7 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 				closedFilters.Labels = []string{opts.label}
 			}
 
-			openItems, openUnknown, err := searchListItems(cmd.ErrOrStderr(), client, project.ID, repoParts[0], repoParts[1], openFilters, fetchLimit, "open issues")
+			openItems, openUnknown, err := searchListItems(cmd.ErrOrStderr(), client, project.ID, repoOwner, repoName, openFilters, fetchLimit, "open issues")
 			if err != nil {
 				return err
 			}
@@ -241,7 +236,7 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 			// need to fill what the open ones left.
 			if fetchLimit <= 0 || len(openItems) < fetchLimit {
 				closedWant := max(fetchLimit-len(openItems), 0)
-				closedItems, closedUnknown, err := searchListItems(cmd.ErrOrStderr(), client, project.ID, repoParts[0], repoParts[1], closedFilters, closedWant, "closed issues")
+				closedItems, closedUnknown, err := searchListItems(cmd.ErrOrStderr(), client, project.ID, repoOwner, repoName, closedFilters, closedWant, "closed issues")
 				if err != nil {
 					return err
 				}
@@ -259,7 +254,7 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 				searchFilters.Labels = []string{opts.label}
 			}
 
-			items, unknown, err = searchListItems(cmd.ErrOrStderr(), client, project.ID, repoParts[0], repoParts[1], searchFilters, fetchLimit, "issues")
+			items, unknown, err = searchListItems(cmd.ErrOrStderr(), client, project.ID, repoOwner, repoName, searchFilters, fetchLimit, "issues")
 			if err != nil {
 				return err
 			}
@@ -416,12 +411,12 @@ func resolveCurrentBranchForList(client listClient, repoFilter string) (string, 
 	if repoFilter == "" {
 		return "", fmt.Errorf("cannot resolve --branch current: no repository configured (use --repo owner/repo)")
 	}
-	parts := strings.Split(repoFilter, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", fmt.Errorf("cannot resolve --branch current: invalid repository %q", repoFilter)
+	owner, repo, err := splitOwnerRepo(repoFilter, "repository")
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve --branch current: %w", err)
 	}
 
-	releaseIssues, err := client.GetOpenIssuesByLabel(parts[0], parts[1], "branch")
+	releaseIssues, err := client.GetOpenIssuesByLabel(owner, repo, "branch")
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve --branch current: %w", err)
 	}

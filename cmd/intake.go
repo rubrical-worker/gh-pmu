@@ -123,12 +123,12 @@ func runIntake(cmd *cobra.Command, opts *intakeOptions) error {
 // runIntakeWithDeps is the testable implementation of runIntake. It collects
 // the untracked issues, then runs the selected mode: dry run, apply or list.
 func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Config, client intakeClient) error {
-	// A configured entry with no slash is rejected input, as triage treats it
+	// A malformed configured entry is rejected input, as triage treats it
 	// (#1063): it fails the same way on every attempt, so the command fails
 	// with it, before any repository is searched (#1070).
 	for _, repoFullName := range cfg.Repositories {
-		if !strings.Contains(repoFullName, "/") {
-			return fmt.Errorf("malformed repository %q (expected owner/repo): %w", repoFullName, api.ErrInvalidInput)
+		if err := checkRepoInput(repoFullName, "configured repository"); err != nil {
+			return err
 		}
 	}
 
@@ -204,8 +204,8 @@ func collectUntracked(cmd *cobra.Command, opts *intakeOptions, cfg *config.Confi
 	errOut := controlStripper{cmd.ErrOrStderr()}
 	searched := 0
 	for _, repoFullName := range cfg.Repositories {
-		// Every entry holds a slash, checked in runIntakeWithDeps.
-		owner, repo, _ := strings.Cut(repoFullName, "/")
+		// Every entry parses, checked in runIntakeWithDeps.
+		owner, repo, _ := splitOwnerRepo(repoFullName, "configured repository")
 
 		// Label filtering happens server-side in the search query
 		candidates, err := client.SearchIntakeCandidates(owner, repo, opts.label, projectID)

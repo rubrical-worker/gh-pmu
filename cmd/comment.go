@@ -92,21 +92,10 @@ func runComment(cmd *cobra.Command, opts *commentOptions) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
-	// Determine repository
-	var owner, repo string
-	if opts.repo != "" {
-		if owner, repo, err = splitOwnerRepo(opts.repo, "--repo"); err != nil {
-			return err
-		}
-	} else {
-		if len(cfg.Repositories) == 0 {
-			return fmt.Errorf("no repository configured")
-		}
-		repoParts := strings.Split(cfg.Repositories[0], "/")
-		if len(repoParts) != 2 {
-			return fmt.Errorf("invalid repository format in config: %s", cfg.Repositories[0])
-		}
-		owner, repo = repoParts[0], repoParts[1]
+	// Determine repository (--repo flag takes precedence over config)
+	owner, repo, err := resolveRepoDefaults(cfg, opts.repo)
+	if err != nil {
+		return err
 	}
 
 	// Create API client

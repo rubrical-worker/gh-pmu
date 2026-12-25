@@ -106,7 +106,7 @@ func runTriage(cmd *cobra.Command, args []string, opts *triageOptions) error {
 func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, cfg *config.Config, client triageClient) error {
 	// A malformed --repo is rejected before any API call, in every mode.
 	if opts.repo != "" {
-		if err := checkTriageRepo(opts.repo, "--repo"); err != nil {
+		if err := checkRepoInput(opts.repo, "--repo"); err != nil {
 			return err
 		}
 	}
@@ -484,23 +484,14 @@ func parseTriageQuery(query string) triageQueryFilters {
 	return filters
 }
 
-// checkTriageRepo rejects a malformed repository. It is rejected input, so the
-// error also matches api.ErrInvalidInput (#1071).
-func checkTriageRepo(value, source string) error {
-	if _, _, err := splitOwnerRepo(value, source); err != nil {
-		return fmt.Errorf("%w: %w", err, api.ErrInvalidInput)
-	}
-	return nil
-}
-
 func searchIssuesForTriage(client triageClient, cfg *config.Config, query string, targetRepo string) ([]api.Issue, error) {
 	// Determine which repositories to search
-	repos := cfg.Repositories
+	repos, source := cfg.Repositories, "configured repository"
 	if targetRepo != "" {
-		if err := checkTriageRepo(targetRepo, "--repo"); err != nil {
+		if err := checkRepoInput(targetRepo, "--repo"); err != nil {
 			return nil, err
 		}
-		repos = []string{targetRepo}
+		repos, source = []string{targetRepo}, "--repo"
 	}
 
 	// Parse query to extract filters
@@ -513,12 +504,12 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 			strings.Join(queryFilters.unappliedScope, " "), strings.Join(repos, ", "))
 	}
 
-	// A configured entry with no slash is rejected input, like a repository
-	// the validators reject: it fails the same way on every attempt, so the
-	// command fails with it, before any repository is searched (#1063).
+	// A malformed configured entry is rejected input, like a repository the
+	// validators reject: it fails the same way on every attempt, so the command
+	// fails with it, before any repository is searched (#1063).
 	for _, repoFullName := range repos {
-		if !strings.Contains(repoFullName, "/") {
-			return nil, fmt.Errorf("malformed repository %q (expected owner/repo): %w", repoFullName, api.ErrInvalidInput)
+		if err := checkRepoInput(repoFullName, source); err != nil {
+			return nil, err
 		}
 	}
 
@@ -531,8 +522,8 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 
 	for _, repoFullName := range repos {
 		attempted++
-		// Every entry holds a slash, checked above.
-		owner, repo, _ := strings.Cut(repoFullName, "/")
+		// Every entry parses, checked above.
+		owner, repo, _ := splitOwnerRepo(repoFullName, source)
 
 		// Every query goes to the Search API: it is the only place the parts
 		// of the query this command does not evaluate itself are applied.

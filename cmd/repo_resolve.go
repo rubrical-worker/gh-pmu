@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 )
 
@@ -43,6 +44,16 @@ func splitOwnerRepo(s, source string) (string, string, error) {
 		return "", "", fmt.Errorf("invalid %s format: expected owner/repo, got %q", source, s)
 	}
 	return parts[0], parts[1], nil
+}
+
+// checkRepoInput is splitOwnerRepo for triage and intake, which report a
+// malformed repository as rejected input: the error also matches
+// api.ErrInvalidInput (#1071).
+func checkRepoInput(value, source string) error {
+	if _, _, err := splitOwnerRepo(value, source); err != nil {
+		return fmt.Errorf("%w: %w", err, api.ErrInvalidInput)
+	}
+	return nil
 }
 
 // applyRepoDefaults fills empty owner/repo components on a parsed issue reference

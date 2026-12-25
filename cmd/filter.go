@@ -308,9 +308,8 @@ func buildIssueRefsFromInput(issues []FilterInput, cfg *config.Config) []api.Iss
 		// Fall back to first configured repository if URL parsing fails
 		if owner == "" || repo == "" {
 			if len(cfg.Repositories) > 0 {
-				parts := strings.SplitN(cfg.Repositories[0], "/", 2)
-				if len(parts) == 2 {
-					owner, repo = parts[0], parts[1]
+				if o, r, err := splitOwnerRepo(cfg.Repositories[0], "configured repository"); err == nil {
+					owner, repo = o, r
 				}
 			}
 		}

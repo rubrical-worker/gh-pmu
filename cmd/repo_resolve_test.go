@@ -3,9 +3,14 @@ package cmd
 import (
 	"bytes"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -246,5 +251,155 @@ func TestConfiguredRepo_MalformedValueIsRejectedBeforeAnyAPICall(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// slashSplit is a line that takes a string apart on "/".
+type slashSplit struct {
+	file string // file name within cmd/
+	line string // the source line, without surrounding space
+}
+
+// slashSplitAllowed lists the lines outside repo_resolve.go that split on "/"
+// without parsing an owner/repo value, each with the reason. An entry covers
+// one line.
+var slashSplitAllowed = []struct {
+	slashSplit
+	reason string
+}{
+	{slashSplit{"branch.go", `v1 = v1[strings.LastIndex(v1, "/")+1:]`}, "version comparison: drops a branch prefix"},
+	{slashSplit{"branch.go", `v2 = v2[strings.LastIndex(v2, "/")+1:]`}, "version comparison: drops a branch prefix"},
+	{slashSplit{"branch.go", `parts := strings.SplitN(remainder, "/", 2)`}, "tracker title: track/version"},
+	{slashSplit{"create.go", `if o, n, ok := strings.Cut(ref, "/"); ok {`}, "--project reference: owner/number"},
+	{slashSplit{"filter.go", `parts := strings.Split(url, "/")`}, "issue URL"},
+	{slashSplit{"view.go", `parts := strings.Split(url, "/")`}, "issue URL"},
+	{slashSplit{"view.go", `if slashIdx := strings.Index(repoRef, "/"); slashIdx > 0 {`}, "issue reference owner/repo#number, not covered by #1132"},
+}
+
+// findSlashSplits returns the calls in src to strings.Split, SplitN, Cut, Index
+// or LastIndex whose separator is the literal "/".
+func findSlashSplits(t *testing.T, file string, src []byte) []slashSplit {
+	t.Helper()
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, file, src, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", file, err)
+	}
+
+	pkg := "" // the name the file imports "strings" under
+	for _, imp := range parsed.Imports {
+		if imp.Path.Value == `"strings"` {
+			pkg = "strings"
+			if imp.Name != nil {
+				pkg = imp.Name.Name
+			}
+		}
+	}
+
+	lines := strings.Split(string(src), "\n")
+	var found []slashSplit
+	ast.Inspect(parsed, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) < 2 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if x, ok := sel.X.(*ast.Ident); !ok || x.Name != pkg {
+			return true
+		}
+		if !slices.Contains([]string{"Split", "SplitN", "Cut", "Index", "LastIndex"}, sel.Sel.Name) {
+			return true
+		}
+		lit, ok := call.Args[1].(*ast.BasicLit)
+		if !ok {
+			return true
+		}
+		if sep, err := strconv.Unquote(lit.Value); err == nil && sep == "/" {
+			line := strings.TrimSpace(lines[fset.Position(call.Pos()).Line-1])
+			found = append(found, slashSplit{file, line})
+		}
+		return true
+	})
+	return found
+}
+
+// matchSlashSplits pairs each found line with one allow-list entry. It returns
+// the lines no entry covers and the entries no line matched.
+func matchSlashSplits(found, allowed []slashSplit) (unlisted, stale []slashSplit) {
+	stale = slices.Clone(allowed)
+	for _, f := range found {
+		if i := slices.Index(stale, f); i >= 0 {
+			stale = slices.Delete(stale, i, i+1)
+			continue
+		}
+		unlisted = append(unlisted, f)
+	}
+	return unlisted, stale
+}
+
+// Every owner/repo value goes through splitOwnerRepo: a hand-rolled split is
+// how commands came to accept "owner/" and "owner/repo/extra" (#1132).
+func TestNoHandRolledRepoSplit(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("list cmd/: %v", err)
+	}
+	var found []slashSplit
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") || file == "repo_resolve.go" {
+			continue
+		}
+		src, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+		found = append(found, findSlashSplits(t, file, src)...)
+	}
+
+	allowed := make([]slashSplit, len(slashSplitAllowed))
+	for i, entry := range slashSplitAllowed {
+		allowed[i] = entry.slashSplit
+	}
+	unlisted, stale := matchSlashSplits(found, allowed)
+	for _, u := range unlisted {
+		t.Errorf("%s splits on \"/\": %s\nparse an owner/repo value with splitOwnerRepo (repo_resolve.go), or add the line to slashSplitAllowed with a reason", u.file, u.line)
+	}
+	for _, s := range stale {
+		t.Errorf("slashSplitAllowed entry matches no line, remove it: %s: %s", s.file, s.line)
+	}
+}
+
+// The scan passes on a clean tree, so its detection is shown on a sample.
+func TestFindAndMatchSlashSplits(t *testing.T) {
+	src := []byte(`package sample
+
+import s "strings"
+
+func f(v string) {
+	_ = s.Split(v, "/")
+	_ = s.SplitN(v, "/", 2)
+	_, _, _ = s.Cut(v, "/")
+	_ = s.Index(v, ` + "`/`" + `)
+	_ = s.LastIndex(v, "/")
+	_ = s.Split(v, ".")
+	_ = s.Contains(v, "/")
+	// s.Split(v, "/") in a comment is not a call
+}
+`)
+	found := findSlashSplits(t, "sample.go", src)
+	if len(found) != 5 {
+		t.Fatalf("found %d calls, want the five splits on a slash: %v", len(found), found)
+	}
+
+	gone := slashSplit{"sample.go", `_ = s.Split(gone, "/")`}
+	unlisted, stale := matchSlashSplits(append(found, found[0]), append(slices.Clone(found), gone))
+	if !slices.Equal(unlisted, found[:1]) {
+		t.Errorf("a second copy of an allowed line must be unlisted, got %v", unlisted)
+	}
+	if !slices.Equal(stale, []slashSplit{gone}) {
+		t.Errorf("an entry matching no line must be stale, got %v", stale)
 	}
 }
