@@ -600,9 +600,9 @@ func TestGenerateHistoryHTML_RepositoryMarkupFromConfigIsNotRendered(t *testing.
 		// One slash only: parseRepoFromConfig splits owner from repo on it.
 		Repositories: []string{`ev"il<img src=x onerror=alert(1)>/re"po onmouseover="x`},
 	}
-	owner, repo := parseRepoFromConfig(cfg)
-	if owner == "" || repo == "" {
-		t.Fatalf("fixture repository did not parse into owner and repo: %q, %q", owner, repo)
+	owner, repo, err := parseRepoFromConfig(cfg)
+	if err != nil || owner == "" || repo == "" {
+		t.Fatalf("fixture repository did not parse into owner and repo: %q, %q, %v", owner, repo, err)
 	}
 
 	subject := "fix: something, fixes #12"
@@ -739,7 +739,10 @@ func TestParseRepoFromConfig_ValidRepo(t *testing.T) {
 		Repositories: []string{"owner/repo"},
 	}
 
-	owner, repo := parseRepoFromConfig(cfg)
+	owner, repo, err := parseRepoFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("parseRepoFromConfig() error = %v", err)
+	}
 	if owner != "owner" {
 		t.Errorf("Expected owner 'owner', got %q", owner)
 	}
@@ -753,7 +756,10 @@ func TestParseRepoFromConfig_EmptyRepos(t *testing.T) {
 		Repositories: []string{},
 	}
 
-	owner, repo := parseRepoFromConfig(cfg)
+	owner, repo, err := parseRepoFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("parseRepoFromConfig() error = %v", err)
+	}
 	if owner != "" {
 		t.Errorf("Expected empty owner, got %q", owner)
 	}
@@ -767,7 +773,10 @@ func TestParseRepoFromConfig_InvalidFormat(t *testing.T) {
 		Repositories: []string{"invalid-no-slash"},
 	}
 
-	owner, repo := parseRepoFromConfig(cfg)
+	owner, repo, err := parseRepoFromConfig(cfg)
+	if err == nil || !strings.Contains(err.Error(), "invalid configured repository format") {
+		t.Errorf("Expected an error naming the configured repository, got %v", err)
+	}
 	if owner != "" || repo != "" {
 		t.Errorf("Expected empty owner/repo for invalid format, got %q/%q", owner, repo)
 	}
@@ -779,7 +788,10 @@ func TestParseRepoFromConfig_MultipleRepos(t *testing.T) {
 		Repositories: []string{"first-owner/first-repo", "second-owner/second-repo"},
 	}
 
-	owner, repo := parseRepoFromConfig(cfg)
+	owner, repo, err := parseRepoFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("parseRepoFromConfig() error = %v", err)
+	}
 	if owner != "first-owner" {
 		t.Errorf("Expected owner 'first-owner', got %q", owner)
 	}

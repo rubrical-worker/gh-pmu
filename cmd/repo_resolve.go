@@ -26,6 +26,16 @@ func resolveRepoDefaults(cfg *config.Config, repoFlag string) (owner, repo strin
 	return splitOwnerRepo(cfg.Repositories[0], "configured repository")
 }
 
+// resolveRepoFilter is resolveRepoDefaults for a command that also works
+// without a repository: with no --repo flag and none configured, owner and repo
+// are empty and there is no error.
+func resolveRepoFilter(cfg *config.Config, repoFlag string) (owner, repo string, err error) {
+	if repoFlag == "" && len(cfg.Repositories) == 0 {
+		return "", "", nil
+	}
+	return resolveRepoDefaults(cfg, repoFlag)
+}
+
 // splitOwnerRepo parses an "owner/repo" string and rejects empty components.
 func splitOwnerRepo(s, source string) (string, string, error) {
 	parts := strings.Split(s, "/")

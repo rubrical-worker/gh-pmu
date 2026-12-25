@@ -173,6 +173,13 @@ func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions,
 		paths = []string{"."}
 	}
 
+	// history does not run cfg.Validate, so a malformed configured repository
+	// is rejected here: the issue links and the commit comments both need it.
+	repoOwner, repoName, err := parseRepoFromConfig(cfg)
+	if err != nil {
+		return err
+	}
+
 	// Safety validation
 	if err := validateHistorySafety(paths, opts); err != nil {
 		return err
@@ -188,9 +195,6 @@ func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions,
 		fmt.Println("No commits found for the specified path(s).")
 		return nil
 	}
-
-	// Get repo info for issue URLs
-	repoOwner, repoName := parseRepoFromConfig(cfg)
 
 	// Determine if single file mode (detailed view)
 	isSingleFile := len(paths) == 1 && !isDirectory(paths[0])
@@ -483,15 +487,10 @@ func issueReferenceURL(owner, repo string, number int) string {
 		url.PathEscape(owner), url.PathEscape(repo), number)
 }
 
-// parseRepoFromConfig extracts owner and repo from config
-func parseRepoFromConfig(cfg *config.Config) (string, string) {
-	if len(cfg.Repositories) > 0 {
-		parts := strings.Split(cfg.Repositories[0], "/")
-		if len(parts) == 2 {
-			return parts[0], parts[1]
-		}
-	}
-	return "", ""
+// parseRepoFromConfig extracts owner and repo from config. Both are empty when
+// no repository is configured; a malformed one is an error.
+func parseRepoFromConfig(cfg *config.Config) (string, string, error) {
+	return resolveRepoFilter(cfg, "")
 }
 
 // renderHistoryScreen outputs styled history to terminal

@@ -180,14 +180,7 @@ func resolveCloseRepo(repoOverride string) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("failed to load configuration: %w", err)
 	}
-	if len(cfg.Repositories) == 0 {
-		return "", "", fmt.Errorf("no repository specified and none configured (use --repo or configure in .gh-pmu.json)")
-	}
-	parts := strings.Split(cfg.Repositories[0], "/")
-	if len(parts) != 2 {
-		return "", "", fmt.Errorf("invalid repository format in config: %s", cfg.Repositories[0])
-	}
-	return parts[0], parts[1], nil
+	return resolveRepoDefaults(cfg, "")
 }
 
 // reasonToGraphQL maps normalized close reasons to GitHub GraphQL enum values.
@@ -263,20 +256,9 @@ func updateStatusToDone(issueNum int, repoOverride string) error {
 // updateStatusToDoneWithDeps is the testable implementation of updateStatusToDone
 func updateStatusToDoneWithDeps(issueNum int, repoOverride string, cfg *config.Config, client closeClient, stdout *os.File) error {
 	// Determine repository (--repo flag takes precedence over config)
-	var owner, repo string
-	if repoOverride != "" {
-		var err error
-		if owner, repo, err = splitOwnerRepo(repoOverride, "--repo"); err != nil {
-			return err
-		}
-	} else if len(cfg.Repositories) > 0 {
-		parts := strings.Split(cfg.Repositories[0], "/")
-		if len(parts) != 2 {
-			return fmt.Errorf("invalid repository format in config: %s", cfg.Repositories[0])
-		}
-		owner, repo = parts[0], parts[1]
-	} else {
-		return fmt.Errorf("no repository specified and none configured (use --repo or configure in .gh-pmu.json)")
+	owner, repo, err := resolveRepoDefaults(cfg, repoOverride)
+	if err != nil {
+		return err
 	}
 
 	// Moving to done is subject to the same IDPF rules as move (#1093). The

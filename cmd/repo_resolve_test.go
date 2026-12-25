@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -164,6 +165,84 @@ func TestRepoFlag_MalformedValueIsRejectedBeforeAnyAPICall(t *testing.T) {
 				}
 				if len(requests) != 0 {
 					t.Errorf("made API requests before rejecting --repo: %v", requests)
+				}
+			})
+		}
+	}
+}
+
+// configuredRepoCommands holds every command that reads the configured
+// repository to resolve its target.
+var configuredRepoCommands = [][]string{
+	{"board"},
+	{"branch", "add", "1"},
+	{"branch", "close"},
+	{"branch", "current"},
+	{"branch", "list"},
+	{"branch", "remove", "1"},
+	{"branch", "reopen", "release/v1.0.0"},
+	{"branch", "start", "--name", "release/v1.0.0"},
+	{"close", "1"},
+	{"comment", "1", "--body", "x"},
+	{"create", "--title", "x"},
+	{"edit", "1", "--title", "x"},
+	{"filter"},
+	{"history", "file.txt"},
+	{"intake", "--list"},
+	{"label", "add", "bug", "--color", "ff0000"},
+	{"label", "delete", "bug"},
+	{"label", "list"},
+	{"label", "sync"},
+	{"label", "update", "bug", "--color", "ff0000"},
+	{"list"},
+	{"move", "1", "--status", "done"},
+	{"split", "1", "task"},
+	{"sub", "add", "1", "2"},
+	{"sub", "create", "--parent", "o/r#1", "--title", "x"},
+	{"sub", "list", "1"},
+	{"sub", "remove", "1", "2"},
+	{"triage", "--query", "is:open"},
+	{"view", "1"},
+}
+
+// pipeStdin replaces os.Stdin with a pipe holding input, which filter requires.
+func pipeStdin(t *testing.T, input string) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	if _, err := w.WriteString(input); err != nil {
+		t.Fatalf("write pipe: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close pipe: %v", err)
+	}
+	original := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() {
+		os.Stdin = original
+		_ = r.Close()
+	})
+}
+
+// A command that validates the config first answers with that error, which
+// names the configuration; one that does not names the configured repository.
+func TestConfiguredRepo_MalformedValueIsRejectedBeforeAnyAPICall(t *testing.T) {
+	for _, args := range configuredRepoCommands {
+		for _, value := range malformedRepos {
+			t.Run(strings.Join(args, " ")+" "+value, func(t *testing.T) {
+				cfg := baseConfig()
+				cfg.Repositories = []string{value}
+				pipeStdin(t, `[{"number":1}]`)
+
+				requests, err := runRecorded(t, cfg, args...)
+				if err == nil || (!strings.Contains(err.Error(), "invalid configuration: invalid repository format") &&
+					!strings.Contains(err.Error(), "invalid configured repository format")) {
+					t.Errorf("error = %v, want one naming the configured repository", err)
+				}
+				if len(requests) != 0 {
+					t.Errorf("made API requests before rejecting the configured repository: %v", requests)
 				}
 			})
 		}

@@ -20,11 +20,7 @@ func parseOwnerRepo(cfg *config.Config) (string, string, error) {
 	if len(cfg.Repositories) == 0 {
 		return "", "", fmt.Errorf("no repositories configured")
 	}
-	parts := strings.SplitN(cfg.Repositories[0], "/", 2)
-	if len(parts) != 2 {
-		return "", "", fmt.Errorf("invalid repository format: %s", cfg.Repositories[0])
-	}
-	return parts[0], parts[1], nil
+	return splitOwnerRepo(cfg.Repositories[0], "configured repository")
 }
 
 // semverRegex matches valid semver versions with optional v prefix
