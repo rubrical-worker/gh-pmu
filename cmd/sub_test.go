@@ -479,6 +479,83 @@ func TestSubList_RelationFetchFailureReturnsError(t *testing.T) {
 	}
 }
 
+// runCrossRepoSiblings runs `sub list 15 --relation siblings` for the child
+// test-org/test-repo#15, whose parent is other-org/epics#10 (#1127). Issue #10
+// of the child's repository is a different issue with children of its own.
+func runCrossRepoSiblings(t *testing.T, siblings ...map[string]interface{}) (*mockGraphQLHandler, string) {
+	t.Helper()
+	subIssuesResponse := func(nodes []map[string]interface{}) map[string]interface{} {
+		return gqlData(map[string]interface{}{
+			"repository": map[string]interface{}{"issue": map[string]interface{}{"subIssues": map[string]interface{}{
+				"nodes":    nodes,
+				"pageInfo": map[string]interface{}{"hasNextPage": false, "endCursor": ""},
+			}}},
+		})
+	}
+
+	handler := newMockGraphQLHandler()
+	handler.respondToFunc("GetIssue", issueByNumberFixture(map[int]string{15: "Child"}))
+	handler.respondToFunc("GetParentIssue", func(req graphQLRequest) interface{} {
+		parent := map[string]interface{}{
+			"id": "epic-10", "number": 10, "title": "Parent epic", "state": "OPEN",
+			"url": "https://github.com/other-org/epics/issues/10",
+		}
+		// As GraphQL does, answer only what the query selects.
+		if strings.Contains(req.Query, "owner{login}") {
+			parent["repository"] = map[string]interface{}{"name": "epics", "owner": map[string]interface{}{"login": "other-org"}}
+		}
+		return gqlData(map[string]interface{}{
+			"repository": map[string]interface{}{"issue": map[string]interface{}{"parent": parent}},
+		})
+	})
+	handler.respondToFunc("GetSubIssues", func(req graphQLRequest) interface{} {
+		if req.Variables["owner"] == "other-org" && req.Variables["repo"] == "epics" {
+			return subIssuesResponse(siblings)
+		}
+		return subIssuesResponse([]map[string]interface{}{
+			siblingNode("unrelated-30", 30, "Unrelated issue", "test-org", "test-repo"),
+		})
+	})
+	_, cleanup := setupTestEnvironment(t, handler)
+	t.Cleanup(cleanup)
+
+	cmd := newSubListCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	if err := runSubList(cmd, []string{"15"}, &subListOptions{state: "all", relation: "siblings"}); err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, buf.String())
+	}
+	return handler, buf.String()
+}
+
+// siblingNode builds one node of a GetSubIssues response in any repository.
+func siblingNode(id string, number int, title, owner, repo string) map[string]interface{} {
+	return map[string]interface{}{
+		"id": id, "number": number, "title": title, "state": "OPEN",
+		"url":        "https://github.com/" + owner + "/" + repo + "/issues/" + strconv.Itoa(number),
+		"repository": map[string]interface{}{"name": repo, "owner": map[string]interface{}{"login": owner}},
+	}
+}
+
+func TestSubList_SiblingsOfCrossRepoParentAreThatParentsChildren(t *testing.T) {
+	handler, out := runCrossRepoSiblings(t,
+		siblingNode("epic-20", 20, "Epic sibling", "other-org", "epics"),
+	)
+
+	reqs := handler.requestsFor("GetSubIssues")
+	if len(reqs) != 1 {
+		t.Fatalf("GetSubIssues requests = %d, want 1", len(reqs))
+	}
+	vars := reqs[0].Variables
+	if vars["owner"] != "other-org" || vars["repo"] != "epics" || vars["number"] != float64(10) {
+		t.Errorf("sibling lookup queried %v/%v#%v, want the parent other-org/epics#10", vars["owner"], vars["repo"], vars["number"])
+	}
+	if !strings.Contains(out, "other-org/epics#20 - Epic sibling") {
+		t.Errorf("expected the parent's child in the sibling list:\n%s", out)
+	}
+}
+
 func TestSubListCommand_Exists(t *testing.T) {
 	cmd := NewRootCommand()
 	cmd.SetArgs([]string{"sub", "list", "--help"})
