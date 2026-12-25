@@ -172,6 +172,7 @@ type sweepBranchRefusal struct {
 	*mockBranchClient
 	tagErr   error
 	closeErr error
+
 	noStatus bool // the Status field cannot be set
 }
 
@@ -755,13 +756,22 @@ func triagePartialCases() []partialCase {
 	}
 }
 
-// The --json summary of a run that failed a step no issue failed on says
+// Every --json document of a run that failed a step no issue failed on says
 // "partial", as the exit code does (#1004).
 func TestPartialFailureSweep_TriageJSONStatus(t *testing.T) {
+	mine := []string{"mine"}
+	adHoc := triageOptions{json: true, query: "is:open label:bug", apply: "status:backlog"}
+	adHocDryRun := adHoc
+	adHocDryRun.dryRun = true
+	noMatch := func(m *mockTriageClient) { m.issues = nil }
 	cases := map[string]sweepRun{
-		"failed label": sweepTriageRun(triageOptions{json: true}, []string{"mine"}, "",
+		"failed label": sweepTriageRun(triageOptions{json: true}, mine, "",
 			func(m *mockTriageClient) { m.addLabelError = errSweepStep }),
-		"failed search": sweepTriageRun(triageOptions{json: true}, []string{"mine"}, "two", nil),
+		"failed search":                       sweepTriageRun(triageOptions{json: true}, mine, "two", nil),
+		"failed search, no match":             sweepTriageRun(triageOptions{json: true}, mine, "two", noMatch),
+		"failed search, dry run":              sweepTriageRun(triageOptions{json: true, dryRun: true}, mine, "two", nil),
+		"failed search, ad-hoc with no match": sweepTriageRun(adHoc, nil, "two", noMatch),
+		"failed search, ad-hoc dry run":       sweepTriageRun(adHocDryRun, nil, "two", nil),
 	}
 	for name, run := range cases {
 		t.Run(name, func(t *testing.T) {

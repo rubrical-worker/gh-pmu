@@ -139,7 +139,7 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 
 	if len(matchingIssues) == 0 {
 		if opts.json {
-			if err := outputTriageJSON(cmd, nil, "no-matches", configName); err != nil {
+			if err := outputTriageJSON(cmd, nil, triageSearchStatus("no-matches", failures), configName); err != nil {
 				return err
 			}
 		} else {
@@ -151,7 +151,7 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 	// Dry run - just show what would be changed
 	if opts.dryRun {
 		if opts.json {
-			if err := outputTriageJSON(cmd, matchingIssues, "dry-run", configName); err != nil {
+			if err := outputTriageJSON(cmd, matchingIssues, triageSearchStatus("dry-run", failures), configName); err != nil {
 				return err
 			}
 		} else {
@@ -725,6 +725,16 @@ func outputTriageJSON(cmd *cobra.Command, issues []api.Issue, status, configName
 	return encodeTriageJSON(cmd, newTriageJSONOutput(issues, status, configName))
 }
 
+// triageSearchStatus is the status of a document written without processing
+// anything: status, or "partial" when a repository could not be searched, which
+// the exit code reports too (#1133).
+func triageSearchStatus(status string, failures partialFailures) string {
+	if len(failures.steps) > 0 {
+		return "partial"
+	}
+	return status
+}
+
 // outputTriageCompletionJSON writes the post-run summary. issues lists only
 // the issues that were processed; failed names the issues that were not, and
 // incomplete says that some step of the run failed. The status agrees with the
@@ -797,7 +807,7 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 
 	if len(matchingIssues) == 0 {
 		if opts.json {
-			if err := outputTriageJSON(cmd, nil, "no-matches", "ad-hoc"); err != nil {
+			if err := outputTriageJSON(cmd, nil, triageSearchStatus("no-matches", failures), "ad-hoc"); err != nil {
 				return err
 			}
 		} else {
@@ -816,7 +826,7 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 	// Dry run - show what would be changed
 	if opts.dryRun {
 		if opts.json {
-			if err := outputTriageJSON(cmd, matchingIssues, "dry-run", "ad-hoc"); err != nil {
+			if err := outputTriageJSON(cmd, matchingIssues, triageSearchStatus("dry-run", failures), "ad-hoc"); err != nil {
 				return err
 			}
 		} else {
