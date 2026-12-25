@@ -910,12 +910,17 @@ const alertWidth = 63
 // own.
 const alertContinuation = "        "
 
+// alertEscaper shows newline and tab as \n and \t.
+var alertEscaper = strings.NewReplacer("\n", `\n`, "\t", `\t`)
+
 // writeAlertRow writes text as one row of an alert box, or as several when it
-// is too wide for one. Width is measured in terminal columns, and one column
+// is too wide for one. Values in text come from .gh-pmu.json: newline and tab
+// are shown escaped, so a value cannot add a line of its own, and other control
+// characters are removed. Width is measured in terminal columns, and one column
 // stays free before the right side.
 func writeAlertRow(w io.Writer, text string) {
-	// Stripped before measuring, so the box keeps its right edge.
-	text = stripControlChars(text)
+	// Escaped and stripped before measuring, so the box keeps its right edge.
+	text = alertEscaper.Replace(stripControlChars(text))
 	writeLine := func(line string) {
 		_, _ = fmt.Fprintf(w, "│%s%s│\n", line, strings.Repeat(" ", alertWidth+2-lipgloss.Width(line)))
 	}

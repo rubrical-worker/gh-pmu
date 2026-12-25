@@ -1885,3 +1885,46 @@ func TestConfigVerify_CriticalAlert_ContinuationRowCannotPassAsFieldRow(t *testi
 		}
 	}
 }
+
+// An owner holding a newline or tab is shown escaped: it adds no line to the
+// box, where it could forge a row of the alert.
+func TestConfigVerify_CriticalAlert_NewlineOrTabAddsNoLine(t *testing.T) {
+	committed := identityConfig(t, "test")
+	_, plain := verifyWithLocalConfig(t, committed, identityConfig(t, "evil"))
+	cases := map[string]struct{ owner, shown string }{
+		"newline": {"ev\nil", `ev\nil`},
+		"tab":     {"ev\til", `ev\til`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, stderr := verifyWithLocalConfig(t, committed, identityConfig(t, tc.owner))
+			if got, want := strings.Count(stderr, "\n"), strings.Count(plain, "\n"); got != want {
+				t.Errorf("alert has %d lines, want %d:\n%s", got, want, stderr)
+			}
+			if strings.Contains(stderr, "\t") || !strings.Contains(stderr, tc.shown) {
+				t.Errorf("expected the owner shown as %s, got:\n%q", tc.shown, stderr)
+			}
+			assertOneRowWidth(t, stderr)
+		})
+	}
+}
+
+// The priority field name, from .gh-pmu.json, goes into the default options box.
+func TestConfigVerify_DefaultOptionsAlert_NewlineInFieldNameAddsNoLine(t *testing.T) {
+	stderrFor := func(field string) string {
+		content := `{"project":{"owner":"test","number":1},"repositories":["test/repo"],` +
+			`"fields":{"priority":{"field":"` + field + `","values":` + p0ToP2Values + `}}}`
+		_, stderr, err := runVerifyOnCommittedConfig(t, content)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return stderr
+	}
+	plain, got := stderrFor("Pri-ority"), stderrFor(`Pri\nority`)
+	if strings.Count(got, "\n") != strings.Count(plain, "\n") {
+		t.Errorf("the field name added a line:\n%s", got)
+	}
+	if !strings.Contains(got, `• Pri\nority: P3`) {
+		t.Errorf("expected the field name shown escaped, got:\n%s", got)
+	}
+}
