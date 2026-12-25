@@ -126,25 +126,10 @@ func runEdit(cmd *cobra.Command, opts *editOptions) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
-	// Determine repository
-	var owner, repo string
-	if opts.repo != "" {
-		// Use --repo flag
-		repoParts := strings.Split(opts.repo, "/")
-		if len(repoParts) != 2 {
-			return fmt.Errorf("invalid --repo format: expected owner/repo, got %s", opts.repo)
-		}
-		owner, repo = repoParts[0], repoParts[1]
-	} else {
-		// Use config
-		if len(cfg.Repositories) == 0 {
-			return fmt.Errorf("no repository configured")
-		}
-		repoParts := strings.Split(cfg.Repositories[0], "/")
-		if len(repoParts) != 2 {
-			return fmt.Errorf("invalid repository format in config: %s", cfg.Repositories[0])
-		}
-		owner, repo = repoParts[0], repoParts[1]
+	// Determine repository (--repo flag takes precedence over config)
+	owner, repo, err := resolveRepoDefaults(cfg, opts.repo)
+	if err != nil {
+		return err
 	}
 
 	// Create API client

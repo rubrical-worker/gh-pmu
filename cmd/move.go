@@ -1104,12 +1104,12 @@ func collectSubIssuesRecursive(client moveClient, owner, repo string, number int
 		var nextLevel []parentInfo
 
 		for repoKey, parents := range repoParents {
-			parts := strings.SplitN(repoKey, "/", 2)
-			if len(parts) != 2 {
+			repoOwner, repoName, err := splitOwnerRepo(repoKey, "sub-issue repository")
+			if err != nil {
 				continue
 			}
 
-			subIssuesMap := c.fetchSubIssues(parts[0], parts[1], parents)
+			subIssuesMap := c.fetchSubIssues(repoOwner, repoName, parents)
 
 			for _, p := range parents {
 				infos, children := c.processParentSubIssues(p, subIssuesMap[p.number], maxDepth)

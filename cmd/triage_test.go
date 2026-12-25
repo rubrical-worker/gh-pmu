@@ -829,8 +829,8 @@ func TestSearchIssuesForTriage(t *testing.T) {
 		if err == nil {
 			t.Error("expected error for invalid repo format")
 		}
-		if !strings.Contains(err.Error(), "invalid repository format") {
-			t.Errorf("expected 'invalid repository format' error, got: %v", err)
+		if !strings.Contains(err.Error(), "invalid --repo format") {
+			t.Errorf("expected 'invalid --repo format' error, got: %v", err)
 		}
 	})
 
@@ -1419,8 +1419,8 @@ func TestSearchIssuesForTriage_InvalidTargetRepo(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for repository without a slash")
 	}
-	if !strings.Contains(err.Error(), "invalid repository format") {
-		t.Errorf("expected 'invalid repository format' error, got: %v", err)
+	if !strings.Contains(err.Error(), "invalid --repo format") {
+		t.Errorf("expected 'invalid --repo format' error, got: %v", err)
 	}
 }
 

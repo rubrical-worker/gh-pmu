@@ -236,70 +236,6 @@ func TestWriteConfigWithMetadata_IncludesFields(t *testing.T) {
 	}
 }
 
-func TestSplitRepository(t *testing.T) {
-	tests := []struct {
-		name          string
-		input         string
-		expectedOwner string
-		expectedName  string
-	}{
-		{
-			name:          "valid owner/repo format",
-			input:         "rubrical-works/gh-pmu",
-			expectedOwner: "rubrical-works",
-			expectedName:  "gh-pmu",
-		},
-		{
-			name:          "simple owner/repo",
-			input:         "owner/repo",
-			expectedOwner: "owner",
-			expectedName:  "repo",
-		},
-		{
-			name:          "no slash - invalid input",
-			input:         "noslash",
-			expectedOwner: "",
-			expectedName:  "",
-		},
-		{
-			name:          "empty string",
-			input:         "",
-			expectedOwner: "",
-			expectedName:  "",
-		},
-		{
-			name:          "multiple slashes - takes first split",
-			input:         "owner/repo/extra",
-			expectedOwner: "owner",
-			expectedName:  "repo/extra",
-		},
-		{
-			name:          "only slash",
-			input:         "/",
-			expectedOwner: "",
-			expectedName:  "",
-		},
-		{
-			name:          "owner with trailing slash",
-			input:         "owner/",
-			expectedOwner: "owner",
-			expectedName:  "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			owner, name := splitRepository(tt.input)
-			if owner != tt.expectedOwner {
-				t.Errorf("splitRepository(%q) owner = %q, want %q", tt.input, owner, tt.expectedOwner)
-			}
-			if name != tt.expectedName {
-				t.Errorf("splitRepository(%q) name = %q, want %q", tt.input, name, tt.expectedName)
-			}
-		})
-	}
-}
-
 // A re-init rewrites .gh-pmu.json; the stored checksum must follow it, or
 // gh pmu config verify reports a MISMATCH nothing caused (#972).
 func TestWriteConfigWithMetadata_UpdatesStoredChecksum(t *testing.T) {
@@ -1443,28 +1379,6 @@ func TestInitNonInteractive_InvalidRepoFormat(t *testing.T) {
 	errOutput := errBuf.String()
 	if !strings.Contains(errOutput, "owner/repo") && !strings.Contains(errOutput, "invalid repo format") {
 		t.Errorf("Expected error to mention format issue, got: %s", errOutput)
-	}
-}
-
-func TestInitNonInteractive_OwnerInferredFromRepo(t *testing.T) {
-	// Test that owner is correctly inferred from repo
-	// This tests the splitRepository function which is used internally
-	tests := []struct {
-		repo          string
-		expectedOwner string
-	}{
-		{"myorg/myrepo", "myorg"},
-		{"company/repo-name", "company"},
-		{"user123/project", "user123"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.repo, func(t *testing.T) {
-			owner, _ := splitRepository(tt.repo)
-			if owner != tt.expectedOwner {
-				t.Errorf("Expected owner %q from repo %q, got %q", tt.expectedOwner, tt.repo, owner)
-			}
-		})
 	}
 }
 
@@ -4388,6 +4302,47 @@ func TestInit_SuccessLineStripsControlCharsFromProjectTitle(t *testing.T) {
 			}
 
 			assertStrippedOutput(t, out.String(), "for Board "+hostileTitleStripped+" (#99) [")
+		})
+	}
+}
+
+// init used to take everything after the first slash as the repository name, so
+// an extra component got as far as copying the project and writing a config
+// that every later command rejected (#1132).
+func TestInit_RepoWithExtraComponent_CopiesNoProjectAndWritesNoConfig(t *testing.T) {
+	paths := map[string]initOptions{
+		"--project":        {project: 99, repo: "owner/repo/extra"},
+		"--source-project": {sourceProject: 5, repo: "owner/repo/extra"},
+	}
+	for name, opts := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			chdirTemp(t, dir)
+
+			clients := 0
+			newClient := func() (initClient, error) {
+				clients++
+				return &fakeInitCommandClient{
+					fakeInitClient: &fakeInitClient{},
+					project:        &api.Project{ID: "PVT_new99", Number: 99, Title: "repo"},
+				}, nil
+			}
+			cmd := newInitCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+
+			err := runInitWithDeps(cmd, nil, &opts, newClient)
+
+			if err == nil || !strings.Contains(err.Error(), "invalid --repo format") {
+				t.Errorf("error = %v, want one naming --repo", err)
+			}
+			// Without a client, no project can have been copied or linked.
+			if clients != 0 {
+				t.Errorf("built %d API client(s) before rejecting --repo", clients)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, ".gh-pmu.json")); !os.IsNotExist(statErr) {
+				t.Errorf("expected no config to be written, stat error = %v", statErr)
+			}
 		})
 	}
 }

@@ -144,23 +144,22 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 		return fmt.Errorf("invalid --state %q: must be one of open, closed, all", opts.state)
 	}
 
+	// Determine repository filter (--repo flag takes precedence over config),
+	// before any API call so that a malformed one is rejected first.
+	repoOwner, repoName, err := resolveRepoFilter(cfg, opts.repo)
+	if err != nil {
+		return err
+	}
+
 	// Get project
 	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
 	if err != nil {
 		return fmt.Errorf("failed to get project: %w", err)
 	}
 
-	// Determine repository filter (--repo flag takes precedence over config)
 	repoFilter := ""
-	if opts.repo != "" {
-		// Validate repo format
-		parts := strings.Split(opts.repo, "/")
-		if len(parts) != 2 {
-			return fmt.Errorf("invalid --repo format: expected owner/repo, got %s", opts.repo)
-		}
-		repoFilter = opts.repo
-	} else if len(cfg.Repositories) > 0 {
-		repoFilter = cfg.Repositories[0]
+	if repoOwner != "" {
+		repoFilter = repoOwner + "/" + repoName
 	}
 
 	var items []api.BoardItem
@@ -179,18 +178,13 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 	useSearchAPI := repoFilter != ""
 
 	if useSearchAPI {
-		repoParts := strings.SplitN(repoFilter, "/", 2)
-		if len(repoParts) != 2 {
-			return fmt.Errorf("invalid repository format: %s (expected owner/repo)", repoFilter)
-		}
-
 		if opts.state == "all" {
 			// Dual-call strategy: fetch open and closed separately, then merge
-			openIssues, err := client.SearchRepositoryIssues(repoParts[0], repoParts[1], api.SearchFilters{State: "open"}, 0)
+			openIssues, err := client.SearchRepositoryIssues(repoOwner, repoName, api.SearchFilters{State: "open"}, 0)
 			if err != nil {
 				return fmt.Errorf("failed to search open issues: %w", err)
 			}
-			closedIssues, err := client.SearchRepositoryIssues(repoParts[0], repoParts[1], api.SearchFilters{State: "closed"}, 0)
+			closedIssues, err := client.SearchRepositoryIssues(repoOwner, repoName, api.SearchFilters{State: "closed"}, 0)
 			if err != nil {
 				return fmt.Errorf("failed to search closed issues: %w", err)
 			}
@@ -206,7 +200,7 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 				State: opts.state,
 			}
 
-			issues, err := client.SearchRepositoryIssues(repoParts[0], repoParts[1], searchFilters, 0)
+			issues, err := client.SearchRepositoryIssues(repoOwner, repoName, searchFilters, 0)
 			if err != nil {
 				return fmt.Errorf("failed to search issues: %w", err)
 			}
