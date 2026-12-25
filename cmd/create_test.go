@@ -3166,6 +3166,28 @@ func TestLoadIssueTemplate_FileInPlaceOfTemplateDirectoryUsesRemote(t *testing.T
 	}
 }
 
+// A folder at the bare-name path is not a template.
+func TestLoadIssueTemplate_FolderNamedLikeTemplateUsesRemote(t *testing.T) {
+	for _, name := range []string{"bug", "."} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug/notes.txt", "not a template")
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+
+			content, err := loadIssueTemplate("owner", "repo", name, true)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if content != "remote body" || len(fake.paths) != 1 {
+				t.Errorf("content = %q after %d requests, want the remote template", content, len(fake.paths))
+			}
+		})
+	}
+}
+
 func TestNoSuchFile(t *testing.T) {
 	lstat := func(err error) error { return &fs.PathError{Op: "lstat", Path: "x", Err: err} }
 	cases := []struct {

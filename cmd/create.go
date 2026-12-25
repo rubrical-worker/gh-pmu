@@ -893,11 +893,12 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 
 	if useLocal {
 		// First, try to find it locally in .github/ISSUE_TEMPLATE/
+		bare := filepath.Join(".github", "ISSUE_TEMPLATE", templateName)
 		localPaths := []string{
 			filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".md"),
 			filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yml"),
 			filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yaml"),
-			filepath.Join(".github", "ISSUE_TEMPLATE", templateName),
+			bare,
 		}
 
 		// A candidate that exists is the template: one that cannot be used is
@@ -905,6 +906,10 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 		// a dangling link counts as existing.
 		for _, path := range localPaths {
 			if _, err := os.Lstat(path); noSuchFile(runtime.GOOS, err) {
+				continue
+			}
+			// A folder with the bare name is not a template.
+			if info, err := os.Stat(path); path == bare && err == nil && info.IsDir() {
 				continue
 			}
 			content, err := readLimitedFile(path)
