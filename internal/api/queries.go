@@ -2747,6 +2747,13 @@ func (c *Client) GetParentIssue(owner, repo string, number int) (*Issue, error) 
 					Title  string
 					State  string
 					URL    string `graphql:"url"`
+					// The parent can be in another repository than its child.
+					Repository struct {
+						Name  string
+						Owner struct {
+							Login string
+						}
+					}
 				} `graphql:"parent"`
 			} `graphql:"issue(number: $number)"`
 		} `graphql:"repository(owner: $owner, name: $repo)"`
@@ -2779,6 +2786,10 @@ func (c *Client) GetParentIssue(owner, repo string, number int) (*Issue, error) 
 		Title:  query.Repository.Issue.Parent.Title,
 		State:  query.Repository.Issue.Parent.State,
 		URL:    query.Repository.Issue.Parent.URL,
+		Repository: Repository{
+			Owner: query.Repository.Issue.Parent.Repository.Owner.Login,
+			Name:  query.Repository.Issue.Parent.Repository.Name,
+		},
 	}, nil
 }
 

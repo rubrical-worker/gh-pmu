@@ -918,10 +918,11 @@ func runSubListWithDeps(cmd *cobra.Command, args []string, opts *subListOptions,
 			if err != nil {
 				return fmt.Errorf("failed to get siblings: %w", err)
 			}
-			// Filter out the current issue from siblings
+			// Filter out the current issue from siblings, by ID: a sibling in
+			// another repository can have the same number.
 			var filteredSiblings []api.SubIssue
 			for _, sib := range siblings {
-				if sib.Number != issueNumber {
+				if sib.ID != issue.ID {
 					filteredSiblings = append(filteredSiblings, sib)
 				}
 			}
