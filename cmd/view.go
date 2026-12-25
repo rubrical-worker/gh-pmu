@@ -240,6 +240,15 @@ func runViewWithConfig(cmd *cobra.Command, args []string, opts *viewOptions, cfg
 		refs = append(refs, viewIssueRef{owner, repo, number})
 	}
 
+	// With no valid reference there is nothing to fetch, so the arguments are
+	// refused before the client is created (#1134).
+	if len(refs) == 0 && len(parseErrors) > 0 {
+		for _, pe := range parseErrors {
+			warnViewParseError(pe)
+		}
+		return fmt.Errorf("no valid issue numbers provided: %w", parseErrors[0].err)
+	}
+
 	// The board fields --json status and --json priority read, as the config
 	// maps them (#1027).
 	opts.statusField = cfg.GetFieldNameOr("status", "Status")
@@ -277,6 +286,11 @@ type viewParseError struct {
 	err error
 }
 
+// warnViewParseError reports an argument view could not read.
+func warnViewParseError(pe viewParseError) {
+	_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: %s: %v\n", pe.arg, pe.err)
+}
+
 // runViewMulti handles viewing multiple issues with batch API calls
 func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs []viewIssueRef, parseErrors []viewParseError) error {
 	// Validate single-issue-only flags
@@ -302,7 +316,7 @@ func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs
 
 	// Report parse errors to stderr
 	for _, pe := range parseErrors {
-		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: %s: %v\n", pe.arg, pe.err)
+		warnViewParseError(pe)
 		loadFailures.add(fmt.Sprintf("parse %q", pe.arg), pe.err)
 	}
 
@@ -1114,11 +1128,14 @@ func parseIssueURL(url string) (owner, repo string, number int, err error) {
 		return "", "", 0, fmt.Errorf("invalid GitHub issue URL format")
 	}
 
-	owner = parts[0]
-	repo = parts[1]
-
 	if parts[2] != "issues" {
 		return "", "", 0, fmt.Errorf("URL is not an issue URL (expected /issues/)")
+	}
+
+	// An empty component is refused, not replaced with the default (#1134).
+	owner, repo, err = splitOwnerRepo(parts[0]+"/"+parts[1], "issue reference")
+	if err != nil {
+		return "", "", 0, err
 	}
 
 	// Parse issue number (may have anchor suffix like #issuecomment-123)

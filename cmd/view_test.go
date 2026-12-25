@@ -612,6 +612,8 @@ func TestViewCommand_ParsesIssueReference(t *testing.T) {
 		{"URL with anchor", "https://github.com/owner/repo/issues/123#issuecomment-456", "owner", "repo", 123, false, ""},
 		{"invalid URL - not issues", "https://github.com/owner/repo/pulls/123", "", "", 0, true, ""},
 		{"invalid URL - too short", "https://github.com/owner", "", "", 0, true, ""},
+		{"URL with empty repo", "https://github.com/owner//issues/5", "", "", 0, true, badIssueRef},
+		{"URL with empty owner", "https://github.com//repo/issues/5", "", "", 0, true, badIssueRef},
 		// A half-typed repository before "#" is not a request for the default one.
 		{"empty repo", "owner/#5", "", "", 0, true, badIssueRef},
 		{"empty owner", "/repo#5", "", "", 0, true, badIssueRef},
@@ -642,6 +644,38 @@ func TestViewCommand_ParsesIssueReference(t *testing.T) {
 				if number != tt.wantNumber {
 					t.Errorf("parseIssueReference(%q) number = %v, want %v", tt.arg, number, tt.wantNumber)
 				}
+			}
+		})
+	}
+}
+
+// An argument list with no valid reference is refused before the first
+// request, reads included (#1134).
+func TestIssueReference_RejectedMakesNoAPICall(t *testing.T) {
+	const emptyRepo = "https://github.com/owner//issues/5"
+	const emptyOwner = "https://github.com//repo/issues/5"
+	tests := [][]string{
+		{"view", emptyRepo},
+		{"view", emptyOwner},
+		{"view", "owner/#5"},
+		{"view", "owner/#5", "/repo#6"},
+		{"move", emptyRepo, "--status", "done"},
+		{"move", emptyOwner, "--status", "done"},
+		{"sub", "add", emptyRepo, "6"},
+		{"sub", "create", "--parent", emptyRepo, "--title", "x"},
+		{"sub", "list", emptyRepo},
+		{"sub", "remove", emptyRepo, "6"},
+	}
+
+	for _, args := range tests {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			requests, err := runRecorded(t, baseConfig(), args...)
+
+			if err == nil || !strings.Contains(err.Error(), "invalid issue reference format") {
+				t.Errorf("error = %v, want one naming the issue reference", err)
+			}
+			if len(requests) != 0 {
+				t.Errorf("made API requests for a rejected reference: %v", requests)
 			}
 		})
 	}
