@@ -13,16 +13,22 @@ import (
 // marker, digits followed by . or ) (#1090).
 const listMarker = `(?:[-*+]|\d+[.)])`
 
+// boxPadding matches the spaces and tabs between a list marker and its box. It
+// stops at four, CommonMark's list padding: after five spaces the box is
+// indented code. Tabs are counted as one each, so a run of them matches though
+// it is wider, which errs toward blocking (#1128).
+const boxPadding = `[ \t]{1,4}`
+
 // Regex patterns for checkbox detection.
 // GitHub renders task-list items in bulleted and ordered lists alike and
 // treats [x] and [X] as checked; these patterns match all of those forms.
 var (
 	checkedBoxRegex   = regexp.MustCompile(`(?m)^\s*` + listMarker + ` \[[xX]\]`)
-	uncheckedBoxRegex = regexp.MustCompile(`(?m)^\s*` + listMarker + ` \[ \]`)
+	uncheckedBoxRegex = regexp.MustCompile(`(?m)^\s*` + listMarker + boxPadding + `\[ \]`)
 	// uncheckedItemRegex matches every line uncheckedBoxRegex matches, with
 	// the (possibly empty) text after the box, so a bare "- [ ]" is still an
 	// item and still blocks (#948).
-	uncheckedItemRegex = regexp.MustCompile(`(?m)^\s*` + listMarker + ` \[ \](.*)$`)
+	uncheckedItemRegex = regexp.MustCompile(`(?m)^\s*` + listMarker + boxPadding + `\[ \](.*)$`)
 )
 
 // ValidationError represents a validation failure with actionable message
