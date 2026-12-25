@@ -665,6 +665,9 @@ func TestIssueReference_RejectedMakesNoAPICall(t *testing.T) {
 		{"sub", "create", "--parent", emptyRepo, "--title", "x"},
 		{"sub", "list", emptyRepo},
 		{"sub", "remove", emptyRepo, "6"},
+		{"sub", "remove", "1", emptyRepo},
+		{"sub", "remove", "1", "owner/#5"},
+		{"sub", "remove", "1", "2", "owner/#5"},
 	}
 
 	for _, args := range tests {
