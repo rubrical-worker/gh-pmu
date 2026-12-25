@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -388,8 +389,73 @@ func editPartialCases() []partialCase {
 		{
 			command: "edit", variant: "one of several label removals failing",
 			done: []string{"updated issue #123: 1 label(s) removed", `remove label "bug"`},
-			run:  edit(editOptions{removeLabels: []string{"docs", "bug"}}, "bug", nil),
+			run: edit(editOptions{removeLabels: []string{"docs", "bug"}}, "bug", func(m *mockEditClient) {
+				m.issue.Labels = []api.Label{{Name: "docs"}, {Name: "bug"}}
+			}),
 		},
+	}
+}
+
+// Adding a label an issue has, and removing one it lacks, succeed and change
+// nothing, so edit names a label change only when it was one. The label "bug"
+// is refused in every case.
+func TestPartialFailureSweep_EditNamesOnlyLabelChanges(t *testing.T) {
+	// As many labels as GetIssue reads: the issue may have more.
+	var many []string
+	for i := range 20 {
+		many = append(many, fmt.Sprintf("label-%d", i))
+	}
+	cases := []struct {
+		name string
+		has  []string
+		opts editOptions
+		done string // empty: nothing was changed, so the error is plain
+	}{
+		{name: "removal of an absent label",
+			opts: editOptions{removeLabels: []string{"docs", "bug"}}},
+		{name: "removal of a carried label, spelled in another case", has: []string{"Docs", "bug"},
+			opts: editOptions{removeLabels: []string{"docs", "bug"}},
+			done: "1 label(s) removed"},
+		{name: "addition of a carried label", has: []string{"Docs"},
+			opts: editOptions{addLabels: []string{"docs", "bug"}}},
+		{name: "one label added twice",
+			opts: editOptions{addLabels: []string{"docs", "docs", "bug"}},
+			done: "1 label(s) added"},
+		{name: "removal of an absent label after the title",
+			opts: editOptions{title: "New", removeLabels: []string{"docs", "bug"}},
+			done: "title"},
+		{name: "removal of a label that may be beyond those read", has: many,
+			opts: editOptions{removeLabels: []string{"docs", "bug"}},
+			done: "may have removed 1 label(s)"},
+		{name: "addition of a label that may be beyond those read", has: many,
+			opts: editOptions{addLabels: []string{"docs", "bug"}},
+			done: "may have added 1 label(s)"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := captureSweep(t, func(t *testing.T, cmd *cobra.Command) error {
+				mock := setupMockForEdit()
+				for _, name := range c.has {
+					mock.issue.Labels = append(mock.issue.Labels, api.Label{Name: name})
+				}
+				run := c.opts
+				run.issueNumber = 123
+				return runEditWithDeps(cmd, &run, testEditConfig(), sweepEditLabel{mock, "bug"}, "owner", "repo")
+			})
+			if err == nil || !strings.Contains(err.Error(), errSweepStep.Error()) {
+				t.Fatalf("expected the refused label to fail, got: %v", err)
+			}
+			if c.done == "" {
+				if api.IsPartialSuccess(err) {
+					t.Errorf("nothing was changed, so the error must be plain, got: %v", err)
+				}
+				return
+			}
+			want := "partial success: updated issue #123: " + c.done + ", but"
+			if !api.IsPartialSuccess(err) || !strings.HasPrefix(err.Error(), want) {
+				t.Errorf("expected %q, got: %v", want, err)
+			}
+		})
 	}
 }
 
