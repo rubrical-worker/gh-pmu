@@ -872,10 +872,11 @@ func validateTemplateName(name string) error {
 const errWindowsInvalidName = syscall.Errno(123)
 
 // noSuchFile reports whether a stat error on goos means that no file has the
-// name: none exists, or none can, the name being too long or, on Windows,
-// holding a character it forbids.
+// name: none exists, or none can, a parent being a file, the name too long or,
+// on Windows, holding a character it forbids. Any other error leaves that
+// unknown.
 func noSuchFile(goos string, err error) bool {
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENAMETOOLONG) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENAMETOOLONG) {
 		return true
 	}
 	// 123 is a different error elsewhere.

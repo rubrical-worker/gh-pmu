@@ -3143,6 +3143,29 @@ func TestLoadIssueTemplate_NameNoLocalFileCanHaveUsesRemote(t *testing.T) {
 	}
 }
 
+// A regular file where a directory of the template path should be means no
+// template is there.
+func TestLoadIssueTemplate_FileInPlaceOfTemplateDirectoryUsesRemote(t *testing.T) {
+	for _, file := range []string{".github", ".github/ISSUE_TEMPLATE"} {
+		t.Run(file, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, file, "not a directory")
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+
+			content, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if content != "remote body" || len(fake.paths) != 1 {
+				t.Errorf("content = %q after %d requests, want the remote template", content, len(fake.paths))
+			}
+		})
+	}
+}
+
 func TestNoSuchFile(t *testing.T) {
 	lstat := func(err error) error { return &fs.PathError{Op: "lstat", Path: "x", Err: err} }
 	cases := []struct {
@@ -3154,6 +3177,8 @@ func TestNoSuchFile(t *testing.T) {
 		{"no error", "linux", nil, false},
 		{"does not exist", "linux", lstat(fs.ErrNotExist), true},
 		{"name too long", "linux", lstat(syscall.ENAMETOOLONG), true},
+		{"parent is a file", "linux", lstat(syscall.ENOTDIR), true},
+		{"symlink loop", "linux", lstat(syscall.ELOOP), false},
 		{"invalid name on Windows", "windows", lstat(syscall.Errno(123)), true},
 		{"the same number elsewhere", "linux", lstat(syscall.Errno(123)), false},
 		{"permission denied", "linux", lstat(fs.ErrPermission), false},
