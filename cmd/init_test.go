@@ -4305,3 +4305,44 @@ func TestInit_SuccessLineStripsControlCharsFromProjectTitle(t *testing.T) {
 		})
 	}
 }
+
+// init used to take everything after the first slash as the repository name, so
+// an extra component got as far as copying the project and writing a config
+// that every later command rejected (#1132).
+func TestInit_RepoWithExtraComponent_CopiesNoProjectAndWritesNoConfig(t *testing.T) {
+	paths := map[string]initOptions{
+		"--project":        {project: 99, repo: "owner/repo/extra"},
+		"--source-project": {sourceProject: 5, repo: "owner/repo/extra"},
+	}
+	for name, opts := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			chdirTemp(t, dir)
+
+			clients := 0
+			newClient := func() (initClient, error) {
+				clients++
+				return &fakeInitCommandClient{
+					fakeInitClient: &fakeInitClient{},
+					project:        &api.Project{ID: "PVT_new99", Number: 99, Title: "repo"},
+				}, nil
+			}
+			cmd := newInitCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+
+			err := runInitWithDeps(cmd, nil, &opts, newClient)
+
+			if err == nil || !strings.Contains(err.Error(), "invalid --repo format") {
+				t.Errorf("error = %v, want one naming --repo", err)
+			}
+			// Without a client, no project can have been copied or linked.
+			if clients != 0 {
+				t.Errorf("built %d API client(s) before rejecting --repo", clients)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, ".gh-pmu.json")); !os.IsNotExist(statErr) {
+				t.Errorf("expected no config to be written, stat error = %v", statErr)
+			}
+		})
+	}
+}
