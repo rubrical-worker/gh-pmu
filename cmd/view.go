@@ -1071,20 +1071,17 @@ func parseIssueReference(s string) (owner, repo string, number int, err error) {
 
 	// Check for owner/repo#number format
 	if idx := strings.Index(s, "#"); idx > 0 {
-		// Has # with something before it - could be owner/repo#number
-		repoRef := s[:idx]
-		numStr := s[idx+1:]
-
-		if slashIdx := strings.Index(repoRef, "/"); slashIdx > 0 {
-			owner = repoRef[:slashIdx]
-			repo = repoRef[slashIdx+1:]
-
-			number, err = parseIssueNumber(numStr)
-			if err != nil {
-				return "", "", 0, err
-			}
-			return owner, repo, number, nil
+		// Anything before the # names a repository, so a half-typed one is
+		// refused rather than replaced with the default (#1134).
+		owner, repo, err = splitOwnerRepo(s[:idx], "issue reference")
+		if err != nil {
+			return "", "", 0, err
 		}
+		number, err = parseIssueNumber(s[idx+1:])
+		if err != nil {
+			return "", "", 0, err
+		}
+		return owner, repo, number, nil
 	}
 
 	// Try parsing as simple number or #number

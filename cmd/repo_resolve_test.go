@@ -273,7 +273,6 @@ var slashSplitAllowed = []struct {
 	{slashSplit{"create.go", `if o, n, ok := strings.Cut(ref, "/"); ok {`}, "--project reference: owner/number"},
 	{slashSplit{"filter.go", `parts := strings.Split(url, "/")`}, "issue URL"},
 	{slashSplit{"view.go", `parts := strings.Split(url, "/")`}, "issue URL"},
-	{slashSplit{"view.go", `if slashIdx := strings.Index(repoRef, "/"); slashIdx > 0 {`}, "issue reference owner/repo#number, not covered by #1132"},
 }
 
 // findSlashSplits returns the calls in src to strings.Split, SplitN, Cut, Index

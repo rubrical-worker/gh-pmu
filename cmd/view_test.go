@@ -592,6 +592,7 @@ func TestViewCommand_ParsesIssueNumber(t *testing.T) {
 }
 
 func TestViewCommand_ParsesIssueReference(t *testing.T) {
+	const badIssueRef = "invalid issue reference format: expected owner/repo"
 	tests := []struct {
 		name       string
 		arg        string
@@ -599,17 +600,26 @@ func TestViewCommand_ParsesIssueReference(t *testing.T) {
 		wantRepo   string
 		wantNumber int
 		wantErr    bool
+		errText    string // text the error must hold, "" for any error
 	}{
-		{"number only", "123", "", "", 123, false},
-		{"with hash", "#123", "", "", 123, false},
-		{"full reference", "owner/repo#123", "owner", "repo", 123, false},
-		{"invalid", "invalid", "", "", 0, true},
+		{"number only", "123", "", "", 123, false, ""},
+		{"with hash", "#123", "", "", 123, false, ""},
+		{"full reference", "owner/repo#123", "owner", "repo", 123, false, ""},
+		{"invalid", "invalid", "", "", 0, true, ""},
 		// URL formats
-		{"https URL", "https://github.com/owner/repo/issues/123", "owner", "repo", 123, false},
-		{"http URL", "http://github.com/owner/repo/issues/123", "owner", "repo", 123, false},
-		{"URL with anchor", "https://github.com/owner/repo/issues/123#issuecomment-456", "owner", "repo", 123, false},
-		{"invalid URL - not issues", "https://github.com/owner/repo/pulls/123", "", "", 0, true},
-		{"invalid URL - too short", "https://github.com/owner", "", "", 0, true},
+		{"https URL", "https://github.com/owner/repo/issues/123", "owner", "repo", 123, false, ""},
+		{"http URL", "http://github.com/owner/repo/issues/123", "owner", "repo", 123, false, ""},
+		{"URL with anchor", "https://github.com/owner/repo/issues/123#issuecomment-456", "owner", "repo", 123, false, ""},
+		{"invalid URL - not issues", "https://github.com/owner/repo/pulls/123", "", "", 0, true, ""},
+		{"invalid URL - too short", "https://github.com/owner", "", "", 0, true, ""},
+		// A half-typed repository before "#" is not a request for the default one.
+		{"empty repo", "owner/#5", "", "", 0, true, badIssueRef},
+		{"empty owner", "/repo#5", "", "", 0, true, badIssueRef},
+		{"extra component", "owner/repo/extra#5", "", "", 0, true, badIssueRef},
+		{"missing component", "owner#5", "", "", 0, true, badIssueRef},
+		{"space in owner", "own er/repo#5", "", "", 0, true, badIssueRef},
+		{"space before the hash", "owner/repo #5", "", "", 0, true, badIssueRef},
+		{"tab in repo", "owner/re\tpo#5", "", "", 0, true, badIssueRef},
 	}
 
 	for _, tt := range tests {
@@ -618,6 +628,9 @@ func TestViewCommand_ParsesIssueReference(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Errorf("parseIssueReference(%q) error = %v, wantErr %v", tt.arg, err, tt.wantErr)
 				return
+			}
+			if err != nil && !strings.Contains(err.Error(), tt.errText) {
+				t.Errorf("parseIssueReference(%q) error = %v, want one holding %q", tt.arg, err, tt.errText)
 			}
 			if !tt.wantErr {
 				if owner != tt.wantOwner {
