@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -899,6 +900,94 @@ func TestRunBoardWithDeps_StateFilterInFallbackPath(t *testing.T) {
 	}
 	if strings.Contains(output, "Closed Issue") {
 		t.Error("Closed Issue should be filtered out when state=open")
+	}
+}
+
+// mixedCaseStates lists --state values in other letter cases, with the states
+// each one must select.
+var mixedCaseStates = []struct {
+	state      string
+	wantStates []string
+}{
+	{"Open", []string{"open"}},
+	{"OPEN", []string{"open"}},
+	{"Closed", []string{"closed"}},
+	{"cLOSED", []string{"closed"}},
+	{"All", []string{"open", "closed"}},
+	{"ALL", []string{"open", "closed"}},
+}
+
+// assertBoardShowsStates fails unless the output holds exactly the issues of
+// the wanted states.
+func assertBoardShowsStates(t *testing.T, output string, wantStates []string) {
+	t.Helper()
+	for state, title := range map[string]string{"open": "Open Issue", "closed": "Closed Issue"} {
+		want := slices.Contains(wantStates, state)
+		if got := strings.Contains(output, title); got != want {
+			t.Errorf("%q shown = %v, want %v; output:\n%s", title, got, want, output)
+		}
+	}
+}
+
+func TestRunBoardWithDeps_StateIgnoresCaseInSearchPath(t *testing.T) {
+	for _, tt := range mixedCaseStates {
+		t.Run(tt.state, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.issuesByState = map[string][]api.Issue{
+				"open":   {membershipIssue("issue-1", 1, "Open Issue")},
+				"closed": {membershipIssue("issue-2", 2, "Closed Issue")},
+			}
+			mock.fieldsByID = map[string][]api.FieldValue{
+				"issue-1": {{Field: "Status", Value: "Backlog"}},
+				"issue-2": {{Field: "Status", Value: "Backlog"}},
+			}
+
+			cmd := newBoardCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			err := runBoardWithDeps(cmd, &boardOptions{state: tt.state, noBorder: true}, membershipConfig(), mock)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var searched []string
+			for _, call := range mock.searchCalls {
+				searched = append(searched, call.State)
+			}
+			if !slices.Equal(searched, tt.wantStates) {
+				t.Errorf("searched states = %q, want %q", searched, tt.wantStates)
+			}
+			assertBoardShowsStates(t, buf.String(), tt.wantStates)
+		})
+	}
+}
+
+func TestRunBoardWithDeps_StateIgnoresCaseInFallbackPath(t *testing.T) {
+	for _, tt := range mixedCaseStates {
+		t.Run(tt.state, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.boardItems = []api.BoardItem{
+				{Number: 1, Title: "Open Issue", Status: "Backlog", State: "OPEN"},
+				{Number: 2, Title: "Closed Issue", Status: "Backlog", State: "CLOSED"},
+			}
+			cfg := membershipConfig()
+			cfg.Repositories = nil // no repository: the full project scan
+
+			cmd := newBoardCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			err := runBoardWithDeps(cmd, &boardOptions{state: tt.state, noBorder: true}, cfg, mock)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if !mock.getBoardItemsForBoardCalled {
+				t.Error("expected GetProjectItemsForBoard when no repository is set")
+			}
+			assertBoardShowsStates(t, buf.String(), tt.wantStates)
+		})
 	}
 }
 

@@ -136,8 +136,10 @@ func runBoard(cmd *cobra.Command, opts *boardOptions) error {
 // runBoardWithDeps is the testable implementation of runBoard
 func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config, client boardClient) error {
 	// Validate --state up front so an invalid value fails loudly instead of
-	// silently filtering out every item and rendering an empty board.
-	switch strings.ToLower(opts.state) {
+	// silently filtering out every item and rendering an empty board. The value
+	// is read in any letter case; only the lowercased one is used from here on.
+	state := strings.ToLower(opts.state)
+	switch state {
 	case "", "open", "closed", "all":
 		// valid
 	default:
@@ -178,7 +180,7 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 	useSearchAPI := repoFilter != ""
 
 	if useSearchAPI {
-		if opts.state == "all" {
+		if state == "all" {
 			// Dual-call strategy: fetch open and closed separately, then merge
 			openIssues, err := client.SearchRepositoryIssues(repoOwner, repoName, api.SearchFilters{State: "open"}, 0)
 			if err != nil {
@@ -197,7 +199,7 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 		} else {
 			// Single-call strategy
 			searchFilters := api.SearchFilters{
-				State: opts.state,
+				State: state,
 			}
 
 			issues, err := client.SearchRepositoryIssues(repoOwner, repoName, searchFilters, 0)
@@ -222,8 +224,8 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 		warnTruncatedBoardItems(cmd.ErrOrStderr(), items)
 
 		// Apply state filter client-side (only needed for fallback path)
-		if opts.state != "" && opts.state != "all" {
-			items = filterBoardItemsByState(items, opts.state)
+		if state != "" && state != "all" {
+			items = filterBoardItemsByState(items, state)
 		}
 	}
 
