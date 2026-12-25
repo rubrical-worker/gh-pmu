@@ -597,8 +597,8 @@ func TestParseCommitReferences_PathEscapesOwnerAndRepoInURL(t *testing.T) {
 
 func TestGenerateHistoryHTML_RepositoryMarkupFromConfigIsNotRendered(t *testing.T) {
 	cfg := &config.Config{
-		// One slash only: parseRepoFromConfig splits owner from repo on it.
-		Repositories: []string{`ev"il<img src=x onerror=alert(1)>/re"po onmouseover="x`},
+		// One slash and no whitespace: parseRepoFromConfig refuses anything else.
+		Repositories: []string{`ev"il<img;src=x;onerror=alert(1)>/re"po"onmouseover="x`},
 	}
 	owner, repo, err := parseRepoFromConfig(cfg)
 	if err != nil || owner == "" || repo == "" {
@@ -622,7 +622,7 @@ func TestGenerateHistoryHTML_RepositoryMarkupFromConfigIsNotRendered(t *testing.
 	if !strings.Contains(out, `class="issue-link"`) {
 		t.Fatal("expected the report to render an issue link")
 	}
-	for _, markup := range []string{"<img src=x", `ev"il`, `re"po`, `onmouseover="x`} {
+	for _, markup := range []string{"<img;src=x", `ev"il`, `re"po`, `onmouseover="x`} {
 		if strings.Contains(out, markup) {
 			t.Errorf("unescaped repository markup %q reached the HTML report", markup)
 		}

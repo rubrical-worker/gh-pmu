@@ -247,10 +247,12 @@ func sweepChdirConfig(t *testing.T, cfg *config.Config) string {
 }
 
 // sweepRepoConfig holds hostileText in the project owner and the repository.
+// The repository drops its carriage return: one holding whitespace is refused
+// before anything is printed (#1132).
 func sweepRepoConfig() *config.Config {
 	return &config.Config{
 		Project:      config.Project{Owner: hostile("projectowner"), Number: 1},
-		Repositories: []string{hostile("owner") + "/" + hostile("repo")},
+		Repositories: []string{strings.ReplaceAll(hostile("owner")+"/"+hostile("repo"), "\r", "")},
 		Fields: map[string]config.Field{
 			"status": {Field: "Status", Values: map[string]string{
 				"backlog": hostile("backlog"), "in_progress": hostile("inprogress"),

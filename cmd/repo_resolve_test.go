@@ -403,3 +403,19 @@ func f(v string) {
 		t.Errorf("an entry matching no line must be stale, got %v", stale)
 	}
 }
+
+// config.Validate rejects whitespace in a configured repository, so the shared
+// parser does too: a --repo value and a command that skips Validate get the
+// same answer (#1132).
+func TestSplitOwnerRepo_RejectsWhitespace(t *testing.T) {
+	for _, value := range []string{"own er/repo", "owner/re po", "owner/repo\t", "owner\r/repo", "owner/repo\n"} {
+		_, _, err := splitOwnerRepo(value, "--repo")
+		if err == nil {
+			t.Errorf("splitOwnerRepo(%q) accepted a value containing whitespace", value)
+			continue
+		}
+		if !strings.Contains(err.Error(), "invalid --repo format") {
+			t.Errorf("splitOwnerRepo(%q) error = %v, want it to name --repo", value, err)
+		}
+	}
+}

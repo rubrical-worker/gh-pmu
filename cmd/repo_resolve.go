@@ -37,10 +37,12 @@ func resolveRepoFilter(cfg *config.Config, repoFlag string) (owner, repo string,
 	return resolveRepoDefaults(cfg, repoFlag)
 }
 
-// splitOwnerRepo parses an "owner/repo" string and rejects empty components.
+// splitOwnerRepo parses an "owner/repo" string. It rejects a missing, empty or
+// extra component, and whitespace, as config.Validate does. source names where
+// the value came from in the error.
 func splitOwnerRepo(s, source string) (string, string, error) {
 	parts := strings.Split(s, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(s, " \t\r\n") {
 		return "", "", fmt.Errorf("invalid %s format: expected owner/repo, got %q", source, s)
 	}
 	return parts[0], parts[1], nil
