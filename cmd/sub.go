@@ -1364,21 +1364,6 @@ func runSubRemoveWithDeps(cmd *cobra.Command, args []string, opts *subRemoveOpti
 		parentRepo = defaultRepo
 	}
 
-	// Create API client
-	client, err := newClient()
-	if err != nil {
-		return err
-	}
-
-	// Validate parent issue exists
-	parentIssue, err := client.GetIssue(parentOwner, parentRepo, parentNumber)
-	if err != nil {
-		return fmt.Errorf("failed to get parent issue #%d: %w", parentNumber, err)
-	}
-	if err := requireResolvedIssue(parentIssue, parentNumber); err != nil {
-		return err
-	}
-
 	// Parse all child issue references (args[1:])
 	type childRef struct {
 		owner  string
@@ -1407,6 +1392,21 @@ func runSubRemoveWithDeps(cmd *cobra.Command, args []string, opts *subRemoveOpti
 			repo:   childRepo,
 			number: childNumber,
 		})
+	}
+
+	// Create API client
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+
+	// Validate parent issue exists
+	parentIssue, err := client.GetIssue(parentOwner, parentRepo, parentNumber)
+	if err != nil {
+		return fmt.Errorf("failed to get parent issue #%d: %w", parentNumber, err)
+	}
+	if err := requireResolvedIssue(parentIssue, parentNumber); err != nil {
+		return err
 	}
 
 	// Track results for batch operations

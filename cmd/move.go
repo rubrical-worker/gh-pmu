@@ -277,13 +277,20 @@ func resolveMoveTargets(args []string, opts *moveOptions, cfg *config.Config, cl
 		return nil, nil, err
 	}
 
+	// Parsed before the first request: with no valid reference there is
+	// nothing to read, and what is wrong with the arguments is the answer
+	// (#1134).
+	issueRefs, collectionErrors := parseMoveArgs(args, defaultOwner, defaultRepo, failures)
+	if len(issueRefs) == 0 {
+		printMoveErrors(collectionErrors)
+		return nil, nil, fmt.Errorf("no valid issues to update: %w", failures.first)
+	}
+
 	// Get project (once for all issues)
 	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get project: %w", err)
 	}
-
-	issueRefs, collectionErrors := parseMoveArgs(args, defaultOwner, defaultRepo, failures)
 
 	items, err := fetchMoveItems(client, project.ID, issueRefs)
 	if err != nil {
@@ -336,14 +343,19 @@ func resolveMoveTargets(args []string, opts *moveOptions, cfg *config.Config, cl
 		}
 	}
 
-	for _, errMsg := range collectionErrors {
-		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Error: %s\n", errMsg)
-	}
+	printMoveErrors(collectionErrors)
 
 	if len(issuesToUpdate) == 0 {
 		return nil, nil, fmt.Errorf("no valid issues to update")
 	}
 	return project, issuesToUpdate, nil
+}
+
+// printMoveErrors reports the arguments and issues a move could not take up.
+func printMoveErrors(messages []string) {
+	for _, msg := range messages {
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Error: %s\n", msg)
+	}
 }
 
 // moveDefaultRepo determines the default repository (--repo flag takes
@@ -391,13 +403,10 @@ func parseMoveArgs(args []string, defaultOwner, defaultRepo string, failures *pa
 }
 
 // fetchMoveItems gets the project items of the referenced issues with a
-// targeted query, falling back to a full fetch when that query fails. With no
-// valid reference it still fetches, so the errors are reported properly.
+// targeted query, falling back to a full fetch when that query fails.
 func fetchMoveItems(client moveClient, projectID string, issueRefs []api.IssueRef) ([]api.ProjectItem, error) {
-	if len(issueRefs) > 0 {
-		if items, err := client.GetProjectItemsByIssues(projectID, issueRefs); err == nil {
-			return items, nil
-		}
+	if items, err := client.GetProjectItemsByIssues(projectID, issueRefs); err == nil {
+		return items, nil
 	}
 	items, err := client.GetProjectItems(projectID, nil)
 	if err != nil {

@@ -592,6 +592,7 @@ func TestViewCommand_ParsesIssueNumber(t *testing.T) {
 }
 
 func TestViewCommand_ParsesIssueReference(t *testing.T) {
+	const badIssueRef = "invalid issue reference format: expected owner/repo"
 	tests := []struct {
 		name       string
 		arg        string
@@ -599,17 +600,28 @@ func TestViewCommand_ParsesIssueReference(t *testing.T) {
 		wantRepo   string
 		wantNumber int
 		wantErr    bool
+		errText    string // text the error must hold, "" for any error
 	}{
-		{"number only", "123", "", "", 123, false},
-		{"with hash", "#123", "", "", 123, false},
-		{"full reference", "owner/repo#123", "owner", "repo", 123, false},
-		{"invalid", "invalid", "", "", 0, true},
+		{"number only", "123", "", "", 123, false, ""},
+		{"with hash", "#123", "", "", 123, false, ""},
+		{"full reference", "owner/repo#123", "owner", "repo", 123, false, ""},
+		{"invalid", "invalid", "", "", 0, true, ""},
 		// URL formats
-		{"https URL", "https://github.com/owner/repo/issues/123", "owner", "repo", 123, false},
-		{"http URL", "http://github.com/owner/repo/issues/123", "owner", "repo", 123, false},
-		{"URL with anchor", "https://github.com/owner/repo/issues/123#issuecomment-456", "owner", "repo", 123, false},
-		{"invalid URL - not issues", "https://github.com/owner/repo/pulls/123", "", "", 0, true},
-		{"invalid URL - too short", "https://github.com/owner", "", "", 0, true},
+		{"https URL", "https://github.com/owner/repo/issues/123", "owner", "repo", 123, false, ""},
+		{"http URL", "http://github.com/owner/repo/issues/123", "owner", "repo", 123, false, ""},
+		{"URL with anchor", "https://github.com/owner/repo/issues/123#issuecomment-456", "owner", "repo", 123, false, ""},
+		{"invalid URL - not issues", "https://github.com/owner/repo/pulls/123", "", "", 0, true, ""},
+		{"invalid URL - too short", "https://github.com/owner", "", "", 0, true, ""},
+		{"URL with empty repo", "https://github.com/owner//issues/5", "", "", 0, true, badIssueRef},
+		{"URL with empty owner", "https://github.com//repo/issues/5", "", "", 0, true, badIssueRef},
+		// A half-typed repository before "#" is not a request for the default one.
+		{"empty repo", "owner/#5", "", "", 0, true, badIssueRef},
+		{"empty owner", "/repo#5", "", "", 0, true, badIssueRef},
+		{"extra component", "owner/repo/extra#5", "", "", 0, true, badIssueRef},
+		{"missing component", "owner#5", "", "", 0, true, badIssueRef},
+		{"space in owner", "own er/repo#5", "", "", 0, true, badIssueRef},
+		{"space before the hash", "owner/repo #5", "", "", 0, true, badIssueRef},
+		{"tab in repo", "owner/re\tpo#5", "", "", 0, true, badIssueRef},
 	}
 
 	for _, tt := range tests {
@@ -618,6 +630,9 @@ func TestViewCommand_ParsesIssueReference(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Errorf("parseIssueReference(%q) error = %v, wantErr %v", tt.arg, err, tt.wantErr)
 				return
+			}
+			if err != nil && !strings.Contains(err.Error(), tt.errText) {
+				t.Errorf("parseIssueReference(%q) error = %v, want one holding %q", tt.arg, err, tt.errText)
 			}
 			if !tt.wantErr {
 				if owner != tt.wantOwner {
@@ -629,6 +644,41 @@ func TestViewCommand_ParsesIssueReference(t *testing.T) {
 				if number != tt.wantNumber {
 					t.Errorf("parseIssueReference(%q) number = %v, want %v", tt.arg, number, tt.wantNumber)
 				}
+			}
+		})
+	}
+}
+
+// An argument list with no valid reference is refused before the first
+// request, reads included (#1134).
+func TestIssueReference_RejectedMakesNoAPICall(t *testing.T) {
+	const emptyRepo = "https://github.com/owner//issues/5"
+	const emptyOwner = "https://github.com//repo/issues/5"
+	tests := [][]string{
+		{"view", emptyRepo},
+		{"view", emptyOwner},
+		{"view", "owner/#5"},
+		{"view", "owner/#5", "/repo#6"},
+		{"move", emptyRepo, "--status", "done"},
+		{"move", emptyOwner, "--status", "done"},
+		{"sub", "add", emptyRepo, "6"},
+		{"sub", "create", "--parent", emptyRepo, "--title", "x"},
+		{"sub", "list", emptyRepo},
+		{"sub", "remove", emptyRepo, "6"},
+		{"sub", "remove", "1", emptyRepo},
+		{"sub", "remove", "1", "owner/#5"},
+		{"sub", "remove", "1", "2", "owner/#5"},
+	}
+
+	for _, args := range tests {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			requests, err := runRecorded(t, baseConfig(), args...)
+
+			if err == nil || !strings.Contains(err.Error(), "invalid issue reference format") {
+				t.Errorf("error = %v, want one naming the issue reference", err)
+			}
+			if len(requests) != 0 {
+				t.Errorf("made API requests for a rejected reference: %v", requests)
 			}
 		})
 	}
