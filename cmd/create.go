@@ -3,14 +3,17 @@ package cmd
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
+	ghapi "github.com/cli/go-gh/v2/pkg/api"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -876,7 +879,7 @@ func loadIssueTemplate(owner, repo, templateName string) (string, error) {
 	// Fall back to fetching from GitHub via go-gh REST client
 	restClient, err := newTemplateClient()
 	if err != nil {
-		return "", fmt.Errorf("template '%s' not found (failed to create REST client: %w)", templateName, err)
+		return "", fmt.Errorf("failed to fetch template '%s': failed to create REST client: %w", templateName, err)
 	}
 
 	var fileContent struct {
@@ -885,7 +888,11 @@ func loadIssueTemplate(owner, repo, templateName string) (string, error) {
 	endpoint := fmt.Sprintf("repos/%s/%s/contents/.github/ISSUE_TEMPLATE/%s.md", owner, repo, url.PathEscape(templateName))
 	err = restClient.Get(endpoint, &fileContent)
 	if err != nil {
-		return "", fmt.Errorf("template '%s' not found", templateName)
+		var httpErr *ghapi.HTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+			return "", fmt.Errorf("template '%s' not found: %w", templateName, err)
+		}
+		return "", fmt.Errorf("failed to fetch template '%s' from %s/%s: %w", templateName, owner, repo, err)
 	}
 
 	// Decode base64 content

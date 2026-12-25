@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	ghapi "github.com/cli/go-gh/v2/pkg/api"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 )
@@ -2837,20 +2839,20 @@ func TestLoadIssueTemplate_LocalFile(t *testing.T) {
 }
 
 func TestLoadIssueTemplate_NotFoundReturnsError(t *testing.T) {
-	// In a dir without templates, the function should try REST and fail
-	dir := t.TempDir()
-	orig, _ := os.Getwd()
-	defer func() { _ = os.Chdir(orig) }()
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
+	chdirTemp(t, t.TempDir())
+	cause := restError(404, "Not Found")
+	stubTemplateClient(t, &fakeTemplateClient{err: cause})
 
-	_, err := loadIssueTemplate("nonexistent-owner", "nonexistent-repo", "nonexistent-template")
+	_, err := loadIssueTemplate("owner", "repo", "nonexistent-template")
+
 	if err == nil {
 		t.Fatal("expected error for nonexistent template")
 	}
-	if !strings.Contains(err.Error(), "not found") {
+	if !strings.Contains(err.Error(), "template 'nonexistent-template' not found") {
 		t.Errorf("expected 'not found' error, got: %v", err)
+	}
+	if !errors.Is(err, cause) {
+		t.Errorf("expected the error to wrap the 404, got: %v", err)
 	}
 }
 
@@ -2953,6 +2955,55 @@ func TestLoadIssueTemplate_NameWithSpaceIsEscapedInRequest(t *testing.T) {
 	want := []string{"repos/owner/repo/contents/.github/ISSUE_TEMPLATE/bug%20report.md"}
 	if !reflect.DeepEqual(fake.paths, want) {
 		t.Errorf("requested %v, want %v", fake.paths, want)
+	}
+}
+
+func restError(status int, message string) error {
+	return &ghapi.HTTPError{
+		StatusCode: status,
+		Message:    message,
+		RequestURL: &url.URL{Scheme: "https", Host: "api.github.com"},
+	}
+}
+
+func TestLoadIssueTemplate_RESTFailureReportsItsCause(t *testing.T) {
+	causes := map[string]error{
+		"authentication": restError(401, "Bad credentials"),
+		"rate limit":     restError(403, "API rate limit exceeded"),
+		"server":         restError(502, "Server Error"),
+		"network":        errors.New("dial tcp: connection refused"),
+	}
+	for name, cause := range causes {
+		t.Run(name, func(t *testing.T) {
+			chdirTemp(t, t.TempDir())
+			stubTemplateClient(t, &fakeTemplateClient{err: cause})
+
+			_, err := loadIssueTemplate("owner", "repo", "bug")
+
+			if !errors.Is(err, cause) || !strings.Contains(err.Error(), cause.Error()) {
+				t.Fatalf("expected the error to wrap %q, got: %v", cause, err)
+			}
+			if strings.Contains(err.Error(), "template 'bug' not found") {
+				t.Errorf("a non-404 failure was reported as not found: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadIssueTemplate_RESTClientFailureIsNotReportedAsNotFound(t *testing.T) {
+	chdirTemp(t, t.TempDir())
+	cause := errors.New("authentication token not found for host")
+	orig := newTemplateClient
+	newTemplateClient = func() (templateFetcher, error) { return nil, cause }
+	t.Cleanup(func() { newTemplateClient = orig })
+
+	_, err := loadIssueTemplate("owner", "repo", "bug")
+
+	if !errors.Is(err, cause) {
+		t.Fatalf("expected the error to wrap %q, got: %v", cause, err)
+	}
+	if strings.Contains(err.Error(), "template 'bug' not found") {
+		t.Errorf("a client failure was reported as not found: %v", err)
 	}
 }
 
