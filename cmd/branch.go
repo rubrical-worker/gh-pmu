@@ -1056,7 +1056,7 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	// What has been written, so that a step that stops the close can name it
 	// (#1133). An issue counts in partlyMoved when only one of its two field
 	// writes succeeded.
-	movedCount, partlyMoved, unlabeledCount := 0, 0, 0
+	movedCount, partlyMoved, unlabeledCount, maybeUnlabeled := 0, 0, 0, 0
 	tag := ""
 	written := func() []string {
 		var done []string
@@ -1068,6 +1068,9 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		}
 		if unlabeledCount > 0 {
 			done = append(done, fmt.Sprintf("removed the 'assigned' label from %d issue(s)", unlabeledCount))
+		}
+		if maybeUnlabeled > 0 {
+			done = append(done, fmt.Sprintf("may have removed the 'assigned' label from %d issue(s)", maybeUnlabeled))
 		}
 		if tag != "" {
 			done = append(done, "created tag "+tag)
@@ -1287,12 +1290,26 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		return fmt.Errorf("use --yes to confirm branch close")
 	}
 
-	// Remove 'assigned' label from all open branch issues
+	// Remove 'assigned' label from all open branch issues. The removal succeeds
+	// whether or not an issue has the label, so the issues that do are read
+	// first: only those are named as changed if a later step fails (#1133).
+	// assigned stays nil when they cannot be read.
+	var assigned map[string]bool
+	if len(incompleteIssues) > 0 {
+		if labeled, err := client.GetOpenIssuesByLabel(owner, repo, "assigned"); err == nil {
+			assigned = make(map[string]bool, len(labeled))
+			for _, issue := range labeled {
+				assigned[issue.ID] = true
+			}
+		}
+	}
 	for _, issue := range incompleteIssues {
 		if err := client.RemoveLabelFromIssue(owner, repo, issue.ID, "assigned"); err != nil {
 			_, _ = fmt.Fprintf(errOut, "Warning: failed to remove 'assigned' label from #%d: %v\n", issue.Number, err)
 			closeFailures.add(fmt.Sprintf("remove 'assigned' label from #%d", issue.Number), err)
-		} else {
+		} else if assigned == nil {
+			maybeUnlabeled++
+		} else if assigned[issue.ID] {
 			unlabeledCount++
 		}
 	}

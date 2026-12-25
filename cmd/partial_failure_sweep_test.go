@@ -172,8 +172,18 @@ type sweepBranchRefusal struct {
 	*mockBranchClient
 	tagErr   error
 	closeErr error
+	// assigned answers the query for the issues carrying the 'assigned'
+	// label, which mockBranchClient answers with its trackers.
+	assigned    []api.Issue
+	assignedErr error
+	noStatus    bool // the Status field cannot be set
+}
 
-	noStatus bool // the Status field cannot be set
+func (c sweepBranchRefusal) GetOpenIssuesByLabel(owner, repo, label string) ([]api.Issue, error) {
+	if label == "assigned" {
+		return c.assigned, c.assignedErr
+	}
+	return c.mockBranchClient.GetOpenIssuesByLabel(owner, repo, label)
 }
 
 func (c sweepBranchRefusal) SetProjectItemField(projectID, itemID, fieldName, value string) error {
@@ -275,7 +285,8 @@ func branchPartialCases() []partialCase {
 			command: "branch close", variant: "failed tag after the moves",
 			done: []string{"moved 1 issue(s) to backlog", "removed the 'assigned' label from 1 issue(s)", "create git tag"},
 			run: closeBranch(func() branchClient {
-				return sweepBranchRefusal{mockBranchClient: active(), tagErr: errSweepStep}
+				return sweepBranchRefusal{mockBranchClient: active(), tagErr: errSweepStep,
+					assigned: []api.Issue{{ID: "I5", Number: 5}}}
 			}),
 		},
 		{
@@ -424,6 +435,51 @@ func movePartialCases() []partialCase {
 				m.addLabelErr = errSweepStep
 			}),
 		},
+	}
+}
+
+// A removal of the 'assigned' label succeeds whether or not the issue had it,
+// so branch close names a removal only for an issue that carried the label. The
+// one issue here is in the Parking Lot: the label is all the close can change
+// before the tracker.
+func TestPartialFailureSweep_BranchCloseNamesOnlyRemovedLabels(t *testing.T) {
+	cases := []struct {
+		name     string
+		assigned []api.Issue
+		lookup   error
+		done     string // empty: nothing was changed, so the error is plain
+	}{
+		{name: "carried the label", assigned: []api.Issue{{ID: "I5", Number: 5}},
+			done: "partial success: removed the 'assigned' label from 1 issue(s), but"},
+		{name: "did not carry the label"},
+		{name: "label lookup failed", lookup: errors.New("lookup refused"),
+			done: "partial success: may have removed the 'assigned' label from 1 issue(s), but"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := captureSweep(t, func(t *testing.T, cmd *cobra.Command) error {
+				mock := setupMockForBranch()
+				mock.openIssues = []api.Issue{{ID: "T1", Number: 9, Title: "Branch: v1"}}
+				mock.subIssues = []api.SubIssue{{ID: "I5", Number: 5, State: "OPEN"}}
+				mock.projectItemID = "ITEM_5"
+				mock.projectItemFieldValue = "Parking Lot"
+				client := sweepBranchRefusal{mockBranchClient: mock, closeErr: errSweepStep,
+					assigned: c.assigned, assignedErr: c.lookup}
+				return runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1", yes: true}, testBranchConfig(), client)
+			})
+			if !errors.Is(err, errSweepStep) {
+				t.Fatalf("expected the tracker close to fail, got: %v", err)
+			}
+			if c.done == "" {
+				if api.IsPartialSuccess(err) || strings.Contains(err.Error(), "label") {
+					t.Errorf("nothing was changed, so the error must be plain, got: %v", err)
+				}
+				return
+			}
+			if !api.IsPartialSuccess(err) || !strings.HasPrefix(err.Error(), c.done) {
+				t.Errorf("expected %q, got: %v", c.done, err)
+			}
+		})
 	}
 }
 
