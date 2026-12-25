@@ -1928,3 +1928,79 @@ func TestConfigVerify_DefaultOptionsAlert_NewlineInFieldNameAddsNoLine(t *testin
 		t.Errorf("expected the field name shown escaped, got:\n%s", got)
 	}
 }
+
+// commitAndPush commits content as .gh-pmu.json, pushes it to a new origin/main
+// and returns the working directory.
+func commitAndPush(t *testing.T, content string) string {
+	t.Helper()
+	remote := t.TempDir()
+	runGit(t, remote, "init", "--bare")
+	dir := commitConfig(t, content)
+	runGit(t, dir, "branch", "-M", "main")
+	runGit(t, dir, "remote", "add", "origin", remote)
+	runGit(t, dir, "push", "-u", "origin", "main")
+	return dir
+}
+
+// runAdvisedRestore runs the git command the alert in output advises and returns
+// the content .gh-pmu.json then has.
+func runAdvisedRestore(t *testing.T, dir, output string) string {
+	t.Helper()
+	for _, line := range boxLines(output) {
+		command := strings.TrimSpace(strings.Trim(line, "│"))
+		if args, ok := strings.CutPrefix(command, "git "); ok {
+			runGit(t, dir, strings.Fields(args)...)
+			content, err := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(content)
+		}
+	}
+	t.Fatalf("the alert advises no git command:\n%s", output)
+	return ""
+}
+
+// Local matches HEAD and differs from origin/main only: the alert names
+// origin/main, and its restore command restores that version.
+func TestConfigVerify_Remote_CriticalAlert_NamesOriginMain(t *testing.T) {
+	upstream := identityConfig(t, "upstream-owner")
+	dir := commitAndPush(t, upstream)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "new-owner")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "commit", "-am", "local change")
+
+	_, stderr, err := runVerifyIn(t, dir, "--remote")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(stderr, "differ from origin/main:") || strings.Contains(stderr, "HEAD") {
+		t.Errorf("expected the alert to name origin/main and not HEAD, got:\n%s", stderr)
+	}
+	if got := runAdvisedRestore(t, dir, stderr); got != upstream {
+		t.Errorf("the advised command left %s, want %s", got, upstream)
+	}
+}
+
+// A change from HEAD names HEAD, and the restore command undoes it even when the
+// change is staged.
+func TestConfigVerify_CriticalAlert_NamesHEADAndRestoresStagedChange(t *testing.T) {
+	committed := identityConfig(t, "test")
+	dir := commitConfig(t, committed)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "other")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".gh-pmu.json")
+
+	_, stderr, err := runVerifyIn(t, dir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(stderr, "differ from HEAD:") || strings.Contains(stderr, "origin/main") {
+		t.Errorf("expected the alert to name HEAD only, got:\n%s", stderr)
+	}
+	if got := runAdvisedRestore(t, dir, stderr); got != committed {
+		t.Errorf("the advised command left %s, want %s", got, committed)
+	}
+}

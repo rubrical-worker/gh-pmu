@@ -274,7 +274,7 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 		criticalChanges := compareCriticalFields(localContent, committedContent)
 		if len(criticalChanges) > 0 {
 			hasCriticalDrift = true
-			writeCriticalAlert(errOut, criticalChanges)
+			writeCriticalAlert(errOut, "HEAD", criticalChanges)
 		}
 	}
 
@@ -306,7 +306,7 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 				remoteCritical := compareCriticalFields(localContent, remoteContent)
 				if len(remoteCritical) > 0 {
 					hasCriticalDrift = true
-					writeCriticalAlert(errOut, remoteCritical)
+					writeCriticalAlert(errOut, "origin/main", remoteCritical)
 				}
 			}
 		}
@@ -990,8 +990,10 @@ func writeMissingStatusAlert(w io.Writer, missing []string) {
 	_, _ = fmt.Fprintf(w, "└─%s─┘\n", border)
 }
 
-// writeCriticalAlert writes a boxed warning to the given writer for critical field changes.
-func writeCriticalAlert(w io.Writer, changes []criticalFieldChange) {
+// writeCriticalAlert writes a boxed warning to the given writer for critical
+// field changes. reference is the git ref the local config was compared with:
+// the alert names it and advises restoring the file from it.
+func writeCriticalAlert(w io.Writer, reference string, changes []criticalFieldChange) {
 	border := strings.Repeat("─", alertWidth)
 	row := func(text string) { writeAlertRow(w, text) }
 
@@ -999,15 +1001,15 @@ func writeCriticalAlert(w io.Writer, changes []criticalFieldChange) {
 	row("  ⚠ CRITICAL CONFIG CHANGE DETECTED")
 	_, _ = fmt.Fprintf(w, "├─%s─┤\n", border)
 	row("")
-	row("  The following identity fields have changed from HEAD:")
+	row(fmt.Sprintf("  The following identity fields differ from %s:", reference))
 	row("")
 	for _, c := range changes {
 		row(fmt.Sprintf("    %s:  %s  →  %s", c.Field, c.OldValue, c.NewValue))
 	}
 	row("")
-	row("  All gh pmu commands will now target the NEW values.")
+	row("  All gh pmu commands target the local values, right of the →.")
 	row("  If this is unintentional, restore with:")
-	row("    git checkout -- .gh-pmu.json")
+	row(fmt.Sprintf("    git checkout %s -- .gh-pmu.json", reference))
 	row("")
 	_, _ = fmt.Fprintf(w, "└─%s─┘\n", border)
 }

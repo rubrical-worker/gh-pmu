@@ -472,7 +472,7 @@ func TestControlCharacterSweep_ColumnsLineUp(t *testing.T) {
 			return func(t *testing.T, cmd *cobra.Command) error {
 				// config verify passes a writer that strips, so the box must
 				// be measured from the stripped line.
-				writeCriticalAlert(controlStripper{cmd.OutOrStdout()}, []criticalFieldChange{
+				writeCriticalAlert(controlStripper{cmd.OutOrStdout()}, "HEAD", []criticalFieldChange{
 					{Field: "project.owner", OldValue: value("owner"), NewValue: value("owner")},
 				})
 				return nil
