@@ -137,10 +137,11 @@ func validateCreateFlags(opts *createOptions) error {
 // parseIssueFromFile reads and parses a YAML/JSON issue definition file. It is the
 // single parse implementation shared by pre-flight validation and execution.
 func parseIssueFromFile(path string) (*issueFromFile, error) {
-	data, err := os.ReadFile(path)
+	content, err := readLimitedFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read file %s: %w", path, err)
 	}
+	data := []byte(content)
 
 	var issueData issueFromFile
 	if strings.HasSuffix(path, ".json") {
@@ -812,29 +813,37 @@ const maxBodyFileSize = 1 * 1024 * 1024
 
 // readBodyFile reads the body content from a file or stdin with a 1MB size limit.
 func readBodyFile(path string) (string, error) {
-	var content []byte
-	var err error
-
-	if path == "-" {
-		content, err = io.ReadAll(io.LimitReader(os.Stdin, maxBodyFileSize+1))
-	} else {
-		info, statErr := os.Stat(path)
-		if statErr != nil {
-			return "", statErr
-		}
-		if info.Size() > maxBodyFileSize {
-			return "", fmt.Errorf("file %s exceeds maximum size of 1MB", path)
-		}
-		content, err = os.ReadFile(path)
+	if path != "-" {
+		return readLimitedFile(path)
 	}
 
+	content, err := io.ReadAll(io.LimitReader(os.Stdin, maxBodyFileSize+1))
 	if err != nil {
 		return "", err
 	}
 	if int64(len(content)) > maxBodyFileSize {
 		return "", fmt.Errorf("input exceeds maximum size of 1MB")
 	}
+	return string(content), nil
+}
 
+// readLimitedFile reads a file, refusing one over maxBodyFileSize.
+func readLimitedFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if info.Size() > maxBodyFileSize {
+		return "", fmt.Errorf("file %s exceeds maximum size of 1MB", path)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	// The stat size of a pipe is 0, so the content is checked as well.
+	if int64(len(content)) > maxBodyFileSize {
+		return "", fmt.Errorf("input exceeds maximum size of 1MB")
+	}
 	return string(content), nil
 }
 
@@ -880,7 +889,7 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 			if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
-			content, err := readBodyFile(path)
+			content, err := readLimitedFile(path)
 			if err != nil {
 				return "", fmt.Errorf("cannot use local template %s: %w", path, err)
 			}

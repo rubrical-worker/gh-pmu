@@ -3101,6 +3101,44 @@ func TestRunCreate_UnusableLocalTemplateIsNotReplacedByRemote(t *testing.T) {
 	}
 }
 
+// issueFileOfSize writes a YAML issue file of exactly size bytes.
+func issueFileOfSize(t *testing.T, size int) string {
+	t.Helper()
+	head := "title: Big\nbody: "
+	dir := t.TempDir()
+	writeFileAt(t, dir, "issue.yaml", head+strings.Repeat("a", size-len(head)))
+	return filepath.Join(dir, "issue.yaml")
+}
+
+func TestRunCreate_FromFileOverSizeLimitIsRefused(t *testing.T) {
+	path := issueFileOfSize(t, int(maxBodyFileSize)+1)
+	mock := newMockCreateClient()
+	cfg := &config.Config{Project: config.Project{Owner: "owner", Number: 1}}
+
+	err := runCreateWithDeps(newCreateCommand(), &createOptions{fromFile: path}, cfg, mock, "owner", "repo")
+
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") || !strings.Contains(err.Error(), path) {
+		t.Fatalf("expected a size limit error naming %s, got %v", path, err)
+	}
+	if mock.createCalls != 0 {
+		t.Errorf("expected no issue to be created, got %d", mock.createCalls)
+	}
+	// Pre-flight validation reads the file first and must refuse it too.
+	if err := validateCreateFlags(&createOptions{fromFile: path}); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Errorf("expected pre-flight to refuse the file, got %v", err)
+	}
+}
+
+func TestParseIssueFromFile_AtSizeLimit(t *testing.T) {
+	data, err := parseIssueFromFile(issueFileOfSize(t, int(maxBodyFileSize)))
+	if err != nil {
+		t.Fatalf("a file at the limit should be read, got: %v", err)
+	}
+	if data.Title != "Big" {
+		t.Errorf("title = %q, want Big", data.Title)
+	}
+}
+
 // ============================================================================
 // readBodyFile size limit tests
 // ============================================================================
