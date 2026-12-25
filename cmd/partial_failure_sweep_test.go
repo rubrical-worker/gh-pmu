@@ -4,14 +4,26 @@ package cmd
 // function that takes its dependencies, with one step of its work failing: one
 // of several targets, or a step after a write. The command must return an
 // error.
+//
+// A command added to the root command needs a case here, or an entry in
+// partialExemptions: TestPartialFailureSweep_ListsEveryCommand fails without
+// one.
+//
+// A case covers one failing step. These other steps are best effort by design,
+// warn and leave the exit code at 0, so no case fails them: a checksum refresh,
+// view's project lookup, list's sub-issue counts, branch remove's unlink and
+// label removal, and the repository link, labels and optional fields of init.
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
+	"github.com/rubrical-works/gh-pmu/internal/defaults"
+	"github.com/rubrical-works/gh-pmu/internal/ui"
 	"github.com/spf13/cobra"
 )
 
@@ -57,13 +69,90 @@ func TestPartialFailureSweep(t *testing.T) {
 	}
 }
 
+// partialExemptions names the commands the sweep does not run, each with the
+// reason.
+var partialExemptions = map[string]string{
+	"accept":         "one write, the acceptance; the checksum refresh after it warns and is best effort",
+	"board":          "reads only: every read is needed for the board, so a failed one fails the command",
+	"branch current": "reads only",
+	"branch list":    "reads only",
+	"branch remove": "the steps after its write, unlinking the sub-issue and removing the 'assigned' label, " +
+		"are best effort by design: each warns and the command succeeds",
+	"branch reopen": "one write",
+	"comment":       "one write",
+	"field list":    "reads only",
+	"filter":        "reads only",
+	"label add":     "one write",
+	"label delete":  "one write",
+	"label list":    "reads only",
+	"label update":  "one write",
+	"list": "reads only; when the sub-issue counts of --has-sub-issues cannot be read, " +
+		"the items are shown unfiltered with a warning, by design",
+	"sub list": "reads only",
+}
+
+func TestPartialFailureSweep_ListsEveryCommand(t *testing.T) {
+	swept := make(map[string]bool)
+	for _, c := range partialCases() {
+		swept[c.command] = true
+	}
+	var missing []string
+	known := make(map[string]bool)
+	var walk func(c *cobra.Command)
+	walk = func(c *cobra.Command) {
+		for _, sub := range c.Commands() {
+			walk(sub)
+			// A command that only groups others does no work of its own.
+			if !sub.Runnable() {
+				continue
+			}
+			path := strings.TrimPrefix(sub.CommandPath(), c.Root().CommandPath()+" ")
+			known[path] = true
+			if !swept[path] && partialExemptions[path] == "" {
+				missing = append(missing, path)
+			}
+		}
+	}
+	walk(NewRootCommand())
+
+	if len(missing) > 0 {
+		t.Errorf("no sweep case and no stated reason for: %s", strings.Join(missing, ", "))
+	}
+	for path := range swept {
+		if !known[path] {
+			t.Errorf("the sweep has a case for %q, which is not a command", path)
+		}
+	}
+	for path, reason := range partialExemptions {
+		switch {
+		case !known[path]:
+			t.Errorf("the sweep exempts %q, which is not a command", path)
+		case swept[path]:
+			t.Errorf("%q has both a case and an exemption", path)
+		case reason == "":
+			t.Errorf("the exemption of %q states no reason", path)
+		}
+	}
+}
+
 // partialCases lists every case of the sweep.
 func partialCases() []partialCase {
 	var cases []partialCase
 	for _, group := range [][]partialCase{
 		branchPartialCases(),
+		closePartialCases(),
+		configPartialCases(),
+		createPartialCases(),
 		editPartialCases(),
+		fieldPartialCases(),
+		historyPartialCases(),
+		initPartialCases(),
+		intakePartialCases(),
+		labelPartialCases(),
 		movePartialCases(),
+		splitPartialCases(),
+		statusPartialCases(),
+		subPartialCases(),
 		triagePartialCases(),
 		viewPartialCases(),
 	} {
@@ -287,6 +376,246 @@ func movePartialCases() []partialCase {
 			cause: "not in project",
 			done:  []string{"previewed 1 issue(s)"},
 			run:   move(moveOptions{status: "in_progress", dryRun: true}, []string{"42", "43"}, nil),
+		},
+		{
+			command: "move", variant: "one unresolved argument",
+			cause: `parse "abc"`,
+			done:  []string{"updated 1 issue(s)"},
+			run:   move(moveOptions{status: "in_progress", yes: true}, []string{"42", "abc"}, nil),
+		},
+		{
+			command: "move", variant: "failed label after the field writes",
+			done: []string{"updated 1 issue(s)", "add 'assigned' label to #42"},
+			run: move(moveOptions{branch: "release/v1"}, []string{"42"}, func(m *mockMoveClient) {
+				m.projectItems[0].Issue.ID = "issue-42"
+				m.addLabelErr = errSweepStep
+			}),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// close
+// ----------------------------------------------------------------------------
+
+func closePartialCases() []partialCase {
+	closeIssue := func(updateStatus func() error, setup func(*mockCloseClient)) sweepRun {
+		return func(t *testing.T, cmd *cobra.Command) error {
+			mock := newMockCloseClient()
+			if setup != nil {
+				setup(mock)
+			}
+			return runCloseWithDeps(cmd, mock, "owner", "repo", 42, "completed", "", updateStatus)
+		}
+	}
+	return []partialCase{
+		{
+			command: "close", variant: "failed status update",
+			done: []string{"closed issue #42", "move #42 to done"},
+			run:  closeIssue(func() error { return errSweepStep }, nil),
+		},
+		{
+			// A failed close is a plain error that names the move, by design
+			// (#980).
+			command: "close", variant: "failed close after the status update",
+			run: closeIssue(func() error { return nil }, func(m *mockCloseClient) {
+				m.closeIssueErr = errSweepStep
+			}),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// config verify
+// ----------------------------------------------------------------------------
+
+func configPartialCases() []partialCase {
+	plain := func(marker string) string { return marker }
+	return []partialCase{{
+		// The option is added before the board is read again.
+		command: "config verify", variant: "failed read after a fix",
+		run: sweepVerify(configVerifyOptions{fix: true}, plain, nil, func(c *fakeConfigFixClient) {
+			c.fieldsErr, c.fieldsErrOnCall = errSweepStep, 2
+		}),
+	}}
+}
+
+// ----------------------------------------------------------------------------
+// create
+// ----------------------------------------------------------------------------
+
+func createPartialCases() []partialCase {
+	return []partialCase{{
+		command: "create", variant: "failed field write",
+		done: []string{"created issue #42", "set status"},
+		run: func(t *testing.T, cmd *cobra.Command) error {
+			mock := newMockCreateClient()
+			mock.setProjectItemFieldErr = errSweepStep
+			return runCreateWithDeps(sweepOn(newCreateCommand(), cmd), &createOptions{title: "Title", status: "ready"},
+				baseConfig(), mock, "owner", "repo")
+		},
+	}}
+}
+
+// ----------------------------------------------------------------------------
+// field create
+// ----------------------------------------------------------------------------
+
+func fieldPartialCases() []partialCase {
+	return []partialCase{{
+		// There is no config file to record the created field in.
+		command: "field create", variant: "failed config update",
+		cause: "update .gh-pmu.json metadata",
+		done:  []string{`created field "Estimate"`},
+		run: func(t *testing.T, cmd *cobra.Command) error {
+			chdirTemp(t, t.TempDir())
+			mock := &mockFieldClient{
+				project:      &api.Project{ID: "PVT_1"},
+				createdField: &api.ProjectField{ID: "F2", Name: "Estimate", DataType: "TEXT"},
+			}
+			return runFieldCreateWithDeps(cmd, "Estimate", &fieldCreateOptions{fieldType: "text", yes: true}, baseConfig(), mock)
+		},
+	}}
+}
+
+// ----------------------------------------------------------------------------
+// history
+// ----------------------------------------------------------------------------
+
+func historyPartialCases() []partialCase {
+	return []partialCase{{
+		command: "history", variant: "failed comments",
+		done: []string{"showed 1 commits"},
+		run:  sweepHistory(historyOptions{}, "src/file.txt", errSweepStep),
+	}}
+}
+
+// ----------------------------------------------------------------------------
+// init
+// ----------------------------------------------------------------------------
+
+func initPartialCases() []partialCase {
+	return []partialCase{{
+		command: "init", variant: "failed field refetch after the project is created",
+		done: []string{"created project #9"},
+		run: sweepInit(initOptions{sourceProject: 5}, func(t *testing.T, c *sweepInitClient) {
+			c.getFieldsResult = sweepInitFields(t)
+			c.refetchFieldsErr = errSweepStep
+		}),
+	}}
+}
+
+// ----------------------------------------------------------------------------
+// intake
+// ----------------------------------------------------------------------------
+
+func intakePartialCases() []partialCase {
+	plain := func(marker string) string { return marker }
+	return []partialCase{{
+		command: "intake", variant: "one of two issues not added",
+		done: []string{"added 1 issue(s) to project", "add #2"},
+		run: sweepIntake(intakeOptions{}, "status:x", plain, func(m *mockIntakeClient) {
+			m.repositoryIssues = append(m.repositoryIssues, api.Issue{ID: "I2", Number: 2, Title: "Two", State: "OPEN"})
+			m.addFailures = map[string]string{"I2": errSweepStep.Error()}
+		}),
+	}}
+}
+
+// ----------------------------------------------------------------------------
+// label sync
+// ----------------------------------------------------------------------------
+
+func labelPartialCases() []partialCase {
+	return []partialCase{{
+		command: "label sync", variant: "one of several labels not created",
+		done: []string{"synced 1 label(s)", "create two label"},
+		run: func(t *testing.T, cmd *cobra.Command) error {
+			mock := newMockLabelClient()
+			mock.createErrFor = map[string]error{"two": errSweepStep}
+			return SyncLabels(cmd.OutOrStdout(), ui.New(cmd.OutOrStdout()), mock, "owner", "repo",
+				[]defaults.LabelDef{{Name: "one"}, {Name: "two"}}, false, false)
+		},
+	}}
+}
+
+// ----------------------------------------------------------------------------
+// split
+// ----------------------------------------------------------------------------
+
+func splitPartialCases() []partialCase {
+	split := func(setup func(*mockSplitClient)) sweepRun {
+		return func(t *testing.T, cmd *cobra.Command) error {
+			mock := newMockSplitClient()
+			setup(mock)
+			return runSplitWithDeps(sweepOn(newSplitCommand(), cmd), []string{"42"}, &splitOptions{from: "body"}, mock, "owner", "repo", 42)
+		}
+	}
+	return []partialCase{
+		{
+			command: "split", variant: "one of several issues not created",
+			done: []string{"created 1 sub-issue(s) under #42", `create sub-issue "Task 2"`},
+			run: split(func(m *mockSplitClient) {
+				m.createErrFor = map[string]error{"Task 2": errSweepStep}
+			}),
+		},
+		{
+			command: "split", variant: "failed link after the create",
+			done: []string{"created 2 sub-issue(s) under #42", "link #100 to #42"},
+			run:  split(func(m *mockSplitClient) { m.addSubIssueErr = errSweepStep }),
+		},
+	}
+}
+
+// ----------------------------------------------------------------------------
+// status
+// ----------------------------------------------------------------------------
+
+func statusPartialCases() []partialCase {
+	return []partialCase{{
+		// The options are written before the config, whose directory is missing.
+		// The error is plain and names the write.
+		command: "status", variant: "failed config save after the field update",
+		cause: "status field updated but .gh-pmu.json could not be saved",
+		run: func(t *testing.T, cmd *cobra.Command) error {
+			cfg := baseConfig()
+			cfg.Fields = map[string]config.Field{"status": {Field: "Status"}}
+			mock := &mockStatusClient{fields: []api.ProjectField{{ID: "F1", Name: "Status", DataType: "SINGLE_SELECT"}}}
+			return runStatusUpdateWithDeps(cmd, cfg, filepath.Join(t.TempDir(), "missing"), mock)
+		},
+	}}
+}
+
+// ----------------------------------------------------------------------------
+// sub
+// ----------------------------------------------------------------------------
+
+func subPartialCases() []partialCase {
+	unresolved := sweepSubClient{getErr: map[int]error{16: errSweepStep}}
+	create := subCreateOptions{title: "Title", project: "7"}
+	return []partialCase{
+		{
+			// The error is plain and counts the failures; the lines printed
+			// before it say which were linked.
+			command: "sub add", variant: "one of several unresolved",
+			cause: "1 of 2 links failed",
+			run:   sweepSubAdd(unresolved, "10", "15", "16"),
+		},
+		{
+			// As for sub add.
+			command: "sub remove", variant: "one of several unresolved",
+			cause: "1 of 2 removals failed",
+			run:   sweepSubRemove(unresolved, "10", "15", "16"),
+		},
+		{
+			command: "sub create", variant: "failed project add",
+			done: []string{"created sub-issue #13", "add to project 7"},
+			run:  sweepSubCreate(create, sweepSubClient{itemErr: errSweepStep}),
+		},
+		{
+			// The error is plain and names the issue that was created.
+			command: "sub create", variant: "failed link",
+			cause: "issue #13 created but failed to link as sub-issue",
+			run:   sweepSubCreate(create, sweepSubClient{addErr: errSweepStep}),
 		},
 	}
 }
