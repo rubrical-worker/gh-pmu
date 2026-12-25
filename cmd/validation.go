@@ -19,16 +19,19 @@ const listMarker = `(?:[-*+]|\d+[.)])`
 // it is wider, which errs toward blocking (#1128).
 const boxPadding = `[ \t]{1,4}`
 
+// taskItemLead matches a task item line up to its box.
+const taskItemLead = `(?m)^\s*` + listMarker + boxPadding
+
 // Regex patterns for checkbox detection.
 // GitHub renders task-list items in bulleted and ordered lists alike and
 // treats [x] and [X] as checked; these patterns match all of those forms.
 var (
-	checkedBoxRegex   = regexp.MustCompile(`(?m)^\s*` + listMarker + ` \[[xX]\]`)
-	uncheckedBoxRegex = regexp.MustCompile(`(?m)^\s*` + listMarker + boxPadding + `\[ \]`)
+	checkedBoxRegex   = regexp.MustCompile(taskItemLead + `\[[xX]\]`)
+	uncheckedBoxRegex = regexp.MustCompile(taskItemLead + `\[ \]`)
 	// uncheckedItemRegex matches every line uncheckedBoxRegex matches, with
 	// the (possibly empty) text after the box, so a bare "- [ ]" is still an
 	// item and still blocks (#948).
-	uncheckedItemRegex = regexp.MustCompile(`(?m)^\s*` + listMarker + boxPadding + `\[ \](.*)$`)
+	uncheckedItemRegex = regexp.MustCompile(taskItemLead + `\[ \](.*)$`)
 )
 
 // ValidationError represents a validation failure with actionable message

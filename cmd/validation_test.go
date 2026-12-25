@@ -688,12 +688,29 @@ func TestValidateStatusTransition_BlocksUncheckedBoxAfterWiderPadding(t *testing
 	}
 }
 
+func TestCountCheckedBoxes_WiderPadding(t *testing.T) {
+	for _, marker := range taskItemMarkers {
+		for _, padding := range taskItemPaddings {
+			t.Run(marker+" "+padding.name, func(t *testing.T) {
+				body := marker + padding.text + "[x] Lower\r\n" + marker + padding.text + "[X] Upper\r\n"
+
+				if got := countCheckedBoxes(body); got != 2 {
+					t.Errorf("countCheckedBoxes(%q) = %d, want 2", body, got)
+				}
+				if got := countUncheckedBoxes(body); got != 0 {
+					t.Errorf("countUncheckedBoxes(%q) = %d, want 0", body, got)
+				}
+			})
+		}
+	}
+}
+
 // Five or more columns after the marker make the box indented code inside the
 // item, which GitHub does not render as a task item.
-func TestCountUncheckedBoxes_FiveSpacesBeforeBoxIsNotATaskItem(t *testing.T) {
-	for _, body := range []string{"-     [ ] code", "1.     [ ] code"} {
-		if got := countUncheckedBoxes(body); got != 0 {
-			t.Errorf("countUncheckedBoxes(%q) = %d, want 0", body, got)
+func TestCountBoxes_FiveSpacesBeforeBoxIsNotATaskItem(t *testing.T) {
+	for _, body := range []string{"-     [ ] code", "1.     [ ] code", "-     [x] code"} {
+		if got := countUncheckedBoxes(body) + countCheckedBoxes(body); got != 0 {
+			t.Errorf("boxes counted in %q = %d, want 0", body, got)
 		}
 	}
 }
