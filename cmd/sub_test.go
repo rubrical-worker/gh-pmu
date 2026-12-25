@@ -556,6 +556,22 @@ func TestSubList_SiblingsOfCrossRepoParentAreThatParentsChildren(t *testing.T) {
 	}
 }
 
+func TestSubList_SiblingsExcludeOnlyTheCurrentIssue(t *testing.T) {
+	// The parent's children include the current issue itself and an issue of
+	// another repository that happens to share its number.
+	_, out := runCrossRepoSiblings(t,
+		siblingNode("issue-15", 15, "Child", "test-org", "test-repo"),
+		siblingNode("epic-15", 15, "Same-number sibling", "other-org", "epics"),
+	)
+
+	if !strings.Contains(out, "other-org/epics#15 - Same-number sibling") {
+		t.Errorf("expected the other repository's #15 to be kept as a sibling:\n%s", out)
+	}
+	if strings.Contains(out, "test-repo#15") || strings.Contains(out, "#15 - Child") {
+		t.Errorf("the current issue must not be listed as its own sibling:\n%s", out)
+	}
+}
+
 func TestSubListCommand_Exists(t *testing.T) {
 	cmd := NewRootCommand()
 	cmd.SetArgs([]string{"sub", "list", "--help"})
