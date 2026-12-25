@@ -132,46 +132,73 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 	}
 
 	// Search for issues matching the query
-	matchingIssues, err := searchIssuesForTriage(client, cfg, triageCfg.Query, opts.repo)
+	matchingIssues, failures, searchDone, err := searchTriageTargets(client, cfg, triageCfg.Query, opts.repo)
 	if err != nil {
-		return fmt.Errorf("failed to search issues: %w", err)
+		return err
 	}
 
 	if len(matchingIssues) == 0 {
 		if opts.json {
-			return outputTriageJSON(cmd, nil, "no-matches", configName)
+			if err := outputTriageJSON(cmd, nil, "no-matches", configName); err != nil {
+				return err
+			}
+		} else {
+			cmd.Printf("No issues match the triage query for %q\n", configName)
 		}
-		cmd.Printf("No issues match the triage query for %q\n", configName)
-		return nil
+		return failures.err(searchDone)
 	}
 
 	// Dry run - just show what would be changed
 	if opts.dryRun {
 		if opts.json {
-			return outputTriageJSON(cmd, matchingIssues, "dry-run", configName)
+			if err := outputTriageJSON(cmd, matchingIssues, "dry-run", configName); err != nil {
+				return err
+			}
+		} else {
+			cmd.Printf("Would process %d issue(s) with triage config %q:\n\n", len(matchingIssues), configName)
+			_ = outputTriageTable(cmd, matchingIssues)
+			cmd.Println()
+			describeTriageActions(cmd, cfg, &triageCfg)
 		}
-		cmd.Printf("Would process %d issue(s) with triage config %q:\n\n", len(matchingIssues), configName)
-		_ = outputTriageTable(cmd, matchingIssues)
-		cmd.Println()
-		describeTriageActions(cmd, cfg, &triageCfg)
-		return nil
+		return failures.err(searchDone)
 	}
 
-	return processTriageIssues(cmd, opts, cfg, client, project, matchingIssues, configName, &triageCfg)
+	return processTriageIssues(cmd, opts, cfg, client, project, matchingIssues, configName, &triageCfg, failures)
+}
+
+// searchTriageTargets is searchIssuesForTriage for a command run. It returns
+// the repositories that could not be searched as failures, to be reported once
+// the rest of the work is done (#1133), with searchDone naming what was
+// searched. Its error is one that leaves no work to do.
+func searchTriageTargets(client triageClient, cfg *config.Config, query, targetRepo string) (issues []api.Issue, failures partialFailures, searchDone string, err error) {
+	issues, err = searchIssuesForTriage(client, cfg, query, targetRepo)
+	var partial *api.PartialSuccessError
+	if errors.As(err, &partial) {
+		return issues, partialFailures{steps: partial.Steps, first: partial.Err}, partial.Done, nil
+	}
+	if err != nil {
+		return nil, failures, "", fmt.Errorf("failed to search issues: %w", err)
+	}
+	return issues, failures, "", nil
 }
 
 // processTriageIssues applies tc to each issue and writes the summary, for a
 // named triage config and for ad-hoc triage alike (configName "ad-hoc").
-// Per-issue failures are reported as they happen and returned at the end, so
-// the exit code reflects them (#980). An issue is either processed or failed:
-// there is no third outcome to count.
-func processTriageIssues(cmd *cobra.Command, opts *triageOptions, cfg *config.Config, client triageClient, project *api.Project, issues []api.Issue, configName string, tc *config.Triage) error {
+// Per-issue failures are reported as they happen and returned at the end, with
+// those in searchFailures, so the exit code reflects them (#980). An issue is
+// either processed or failed: there is no third outcome to count. A processed
+// issue may still lack a label, which is a failure of its own (#1133).
+func processTriageIssues(cmd *cobra.Command, opts *triageOptions, cfg *config.Config, client triageClient, project *api.Project, issues []api.Issue, configName string, tc *config.Triage, searchFailures ...partialFailures) error {
+	// At most one: the repositories the search for these issues could not reach.
 	var failures partialFailures
+	for _, f := range searchFailures {
+		failures = f
+	}
 	var processedIssues []api.Issue
 	var failedNumbers []int
 
 	for _, issue := range issues {
-		if err := applyTriageRules(client, cfg, project, &issue, tc); err != nil {
+		if err := applyTriageRules(client, cfg, project, &issue, tc, &failures); err != nil {
 			_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Failed to process #%d: %v\n", issue.Number, err)
 			failures.add(fmt.Sprintf("triage #%d", issue.Number), err)
 			failedNumbers = append(failedNumbers, issue.Number)
@@ -189,7 +216,7 @@ func processTriageIssues(cmd *cobra.Command, opts *triageOptions, cfg *config.Co
 
 	// Summary
 	if opts.json {
-		if err := outputTriageCompletionJSON(cmd, processedIssues, failedNumbers, configName); err != nil {
+		if err := outputTriageCompletionJSON(cmd, processedIssues, failedNumbers, len(failures.steps) > 0, configName); err != nil {
 			return err
 		}
 	} else {
@@ -485,6 +512,7 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 	// returning an empty result (which reads as "no issues match").
 	attempted := 0
 	failed := 0
+	var searches partialFailures
 
 	for _, repoFullName := range repos {
 		attempted++
@@ -514,6 +542,7 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 				// Using the listing here would select issues the query
 				// excludes, so this repository is a failure instead.
 				failed++
+				searches.add("search "+repoFullName, err)
 				continue
 			}
 
@@ -523,6 +552,7 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 			if err != nil {
 				_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to fetch issues from %s/%s: %v\n", owner, repo, err)
 				failed++
+				searches.add("search "+repoFullName, err)
 				continue
 			}
 		}
@@ -543,7 +573,9 @@ func searchIssuesForTriage(client triageClient, cfg *config.Config, query string
 		return nil, fmt.Errorf("failed to query all %d targeted repositories", attempted)
 	}
 
-	return allIssues, nil
+	// Some failed: the issues of the others are returned with a
+	// PartialSuccessError naming the ones that did (#1133).
+	return allIssues, searches.err(fmt.Sprintf("searched %d of %d repositories", attempted-failed, attempted))
 }
 
 func matchesTriageQuery(issue api.Issue, query string) bool {
@@ -589,7 +621,10 @@ func matchesTriageQuery(issue api.Issue, query string) bool {
 	return true
 }
 
-func applyTriageRules(client triageClient, cfg *config.Config, project *api.Project, issue *api.Issue, tc *config.Triage) error {
+// applyTriageRules adds the issue to the project and applies tc's labels and
+// fields to it. A label that cannot be added does not stop the rest: it is
+// warned about and added to each of labelFailures.
+func applyTriageRules(client triageClient, cfg *config.Config, project *api.Project, issue *api.Issue, tc *config.Triage, labelFailures ...*partialFailures) error {
 	// First, ensure issue is in the project
 	itemID, err := ensureIssueInProject(client, project.ID, issue.ID)
 	if err != nil {
@@ -602,10 +637,12 @@ func applyTriageRules(client triageClient, cfg *config.Config, project *api.Proj
 			if err := api.WithRetry(func() error {
 				return client.AddLabelToIssue(issue.Repository.Owner, issue.Repository.Name, issue.ID, label)
 			}, 3); err != nil {
-				// Warn but don't fail — the label might already exist, but a genuine
-				// failure (undefined label, permissions, rate limit) must not be silent.
+				// Warn and carry on: the issue's other updates still apply. The
+				// command fails once they have (#1133).
 				_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to apply label %q to #%d after retries: %v\n", label, issue.Number, err)
-				continue
+				for _, failures := range labelFailures {
+					failures.add(fmt.Sprintf("add label %q to #%d", label, issue.Number), err)
+				}
 			}
 		}
 	}
@@ -689,16 +726,16 @@ func outputTriageJSON(cmd *cobra.Command, issues []api.Issue, status, configName
 }
 
 // outputTriageCompletionJSON writes the post-run summary. issues lists only
-// the issues that were processed; failed names the issues that were not. The
-// status agrees with the exit code failures.result returns (#1004):
-// "completed" when nothing failed, "partial" when some failed, "failed" when
-// every issue failed.
-func outputTriageCompletionJSON(cmd *cobra.Command, processed []api.Issue, failed []int, configName string) error {
+// the issues that were processed; failed names the issues that were not, and
+// incomplete says that some step of the run failed. The status agrees with the
+// exit code failures.result returns (#1004): "completed" when nothing failed,
+// "failed" when every issue failed, "partial" when anything else did.
+func outputTriageCompletionJSON(cmd *cobra.Command, processed []api.Issue, failed []int, incomplete bool, configName string) error {
 	status := "completed"
 	switch {
 	case len(failed) > 0 && len(processed) == 0:
 		status = "failed"
-	case len(failed) > 0:
+	case incomplete:
 		status = "partial"
 	}
 	if failed == nil {
@@ -753,17 +790,20 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 	}
 
 	// Search for issues matching the ad-hoc query
-	matchingIssues, err := searchIssuesForTriage(client, cfg, opts.query, opts.repo)
+	matchingIssues, failures, searchDone, err := searchTriageTargets(client, cfg, opts.query, opts.repo)
 	if err != nil {
-		return fmt.Errorf("failed to search issues: %w", err)
+		return err
 	}
 
 	if len(matchingIssues) == 0 {
 		if opts.json {
-			return outputTriageJSON(cmd, nil, "no-matches", "ad-hoc")
+			if err := outputTriageJSON(cmd, nil, "no-matches", "ad-hoc"); err != nil {
+				return err
+			}
+		} else {
+			cmd.Println("No issues match the query")
 		}
-		cmd.Println("No issues match the query")
-		return nil
+		return failures.err(searchDone)
 	}
 
 	// Ad-hoc triage is a triage config with only fields to apply: --apply
@@ -776,18 +816,21 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 	// Dry run - show what would be changed
 	if opts.dryRun {
 		if opts.json {
-			return outputTriageJSON(cmd, matchingIssues, "dry-run", "ad-hoc")
+			if err := outputTriageJSON(cmd, matchingIssues, "dry-run", "ad-hoc"); err != nil {
+				return err
+			}
+		} else {
+			cmd.Printf("Would process %d issue(s) with query %q:\n\n", len(matchingIssues), opts.query)
+			_ = outputTriageTable(cmd, matchingIssues)
+			cmd.Println()
+			if len(adHocCfg.Apply.Fields) > 0 {
+				describeTriageActions(cmd, cfg, &adHocCfg)
+			}
 		}
-		cmd.Printf("Would process %d issue(s) with query %q:\n\n", len(matchingIssues), opts.query)
-		_ = outputTriageTable(cmd, matchingIssues)
-		cmd.Println()
-		if len(adHocCfg.Apply.Fields) > 0 {
-			describeTriageActions(cmd, cfg, &adHocCfg)
-		}
-		return nil
+		return failures.err(searchDone)
 	}
 
-	return processTriageIssues(cmd, opts, cfg, client, project, matchingIssues, "ad-hoc", &adHocCfg)
+	return processTriageIssues(cmd, opts, cfg, client, project, matchingIssues, "ad-hoc", &adHocCfg, failures)
 }
 
 // parseTriageApplyFields parses a comma-separated list of key:value pairs

@@ -222,12 +222,12 @@ func runViewWithConfig(cmd *cobra.Command, args []string, opts *viewOptions, cfg
 
 	// Parse all issue references
 	var refs []viewIssueRef
-	var parseErrors []string
+	var parseErrors []viewParseError
 
 	for _, arg := range args {
 		owner, repo, number, err := parseIssueReference(arg)
 		if err != nil {
-			parseErrors = append(parseErrors, fmt.Sprintf("%s: %v", arg, err))
+			parseErrors = append(parseErrors, viewParseError{arg, err})
 			continue
 		}
 		if owner == "" || repo == "" {
@@ -271,8 +271,14 @@ func runViewWithConfig(cmd *cobra.Command, args []string, opts *viewOptions, cfg
 	return runViewMulti(cmd, opts, client, refs, parseErrors)
 }
 
+// viewParseError is an argument view could not read as an issue reference.
+type viewParseError struct {
+	arg string
+	err error
+}
+
 // runViewMulti handles viewing multiple issues with batch API calls
-func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs []viewIssueRef, parseErrors []string) error {
+func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs []viewIssueRef, parseErrors []viewParseError) error {
 	// Validate single-issue-only flags
 	if opts.bodyFile {
 		return fmt.Errorf("--body-file is only supported for single issue")
@@ -290,9 +296,14 @@ func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs
 		return fmt.Errorf("cannot use --json with --comments; use --json comments instead")
 	}
 
+	// Arguments, issues, sub-issues, parents or comments that fail are reported
+	// once the rest are printed (#938, #939, #1133).
+	var loadFailures partialFailures
+
 	// Report parse errors to stderr
 	for _, pe := range parseErrors {
-		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: %s\n", pe)
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: %s: %v\n", pe.arg, pe.err)
+		loadFailures.add(fmt.Sprintf("parse %q", pe.arg), pe.err)
 	}
 
 	if len(refs) == 0 {
@@ -310,10 +321,6 @@ func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs
 		grouped[key] = append(grouped[key], ref.number)
 		refOrder = append(refOrder, issueKey(ref))
 	}
-
-	// Issues, sub-issues, parents or comments that fail to load are reported
-	// once the rest are printed (#938, #939).
-	var loadFailures partialFailures
 
 	// Fetch all data with batch calls
 	allIssues := make(map[issueKey]*api.Issue)
@@ -432,7 +439,7 @@ func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs
 	if outErr != nil {
 		return outErr
 	}
-	return loadFailures.err(fmt.Sprintf("showed %d of %d issues", len(results), len(refOrder)))
+	return loadFailures.err(fmt.Sprintf("showed %d of %d issues", len(results), len(refOrder)+len(parseErrors)))
 }
 
 // outputViewMultiJSON outputs multiple issues as a JSON array
