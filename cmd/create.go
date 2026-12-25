@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -827,8 +828,30 @@ func readBodyFile(path string) (string, error) {
 	return string(content), nil
 }
 
+// templateFetcher is the REST call loadIssueTemplate makes.
+type templateFetcher interface {
+	Get(path string, response interface{}) error
+}
+
+var newTemplateClient = func() (templateFetcher, error) {
+	return api.NewRESTClient()
+}
+
+// validateTemplateName rejects a --template value that could leave the template
+// directory or alter the REST request built from it.
+func validateTemplateName(name string) error {
+	if strings.ContainsAny(name, `/\?#%`) || strings.Contains(name, "..") {
+		return fmt.Errorf("invalid --template %q: a template name cannot contain /, \\, .., ?, # or %%", name)
+	}
+	return nil
+}
+
 // loadIssueTemplate loads an issue template from the repository
 func loadIssueTemplate(owner, repo, templateName string) (string, error) {
+	if err := validateTemplateName(templateName); err != nil {
+		return "", err
+	}
+
 	// First, try to find it locally in .github/ISSUE_TEMPLATE/
 	localPaths := []string{
 		filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".md"),
@@ -851,7 +874,7 @@ func loadIssueTemplate(owner, repo, templateName string) (string, error) {
 	}
 
 	// Fall back to fetching from GitHub via go-gh REST client
-	restClient, err := api.NewRESTClient()
+	restClient, err := newTemplateClient()
 	if err != nil {
 		return "", fmt.Errorf("template '%s' not found (failed to create REST client: %w)", templateName, err)
 	}
@@ -859,7 +882,7 @@ func loadIssueTemplate(owner, repo, templateName string) (string, error) {
 	var fileContent struct {
 		Content string `json:"content"`
 	}
-	endpoint := fmt.Sprintf("repos/%s/%s/contents/.github/ISSUE_TEMPLATE/%s.md", owner, repo, templateName)
+	endpoint := fmt.Sprintf("repos/%s/%s/contents/.github/ISSUE_TEMPLATE/%s.md", owner, repo, url.PathEscape(templateName))
 	err = restClient.Get(endpoint, &fileContent)
 	if err != nil {
 		return "", fmt.Errorf("template '%s' not found", templateName)

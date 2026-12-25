@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2850,6 +2851,108 @@ func TestLoadIssueTemplate_NotFoundReturnsError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "not found") {
 		t.Errorf("expected 'not found' error, got: %v", err)
+	}
+}
+
+// ============================================================================
+// #1130: create --template validation and template loading
+// ============================================================================
+
+// fakeTemplateClient implements templateFetcher and records the requested paths.
+type fakeTemplateClient struct {
+	content string
+	err     error
+	paths   []string
+}
+
+func (f *fakeTemplateClient) Get(path string, response interface{}) error {
+	f.paths = append(f.paths, path)
+	if f.err != nil {
+		return f.err
+	}
+	data, err := json.Marshal(map[string]string{"content": base64.StdEncoding.EncodeToString([]byte(f.content))})
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, response)
+}
+
+// stubTemplateClient replaces the template REST client for the test.
+func stubTemplateClient(t *testing.T, fake *fakeTemplateClient) {
+	t.Helper()
+	orig := newTemplateClient
+	newTemplateClient = func() (templateFetcher, error) { return fake, nil }
+	t.Cleanup(func() { newTemplateClient = orig })
+}
+
+// writeFileAt writes content to dir/name, creating parent directories.
+func writeFileAt(t *testing.T, dir, name, content string) {
+	t.Helper()
+	path := filepath.Join(dir, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// createFromTemplate runs create --template against a config whose only
+// repository is owner/repo, targeting targetRepo under the same owner.
+func createFromTemplate(t *testing.T, mock *mockCreateClient, targetRepo, template string) error {
+	t.Helper()
+	cfg := &config.Config{Project: config.Project{Owner: "owner", Number: 1}, Repositories: []string{"owner/repo"}}
+	opts := &createOptions{title: "From Template", template: template}
+	return runCreateWithDeps(newCreateCommand(), opts, cfg, mock, "owner", targetRepo)
+}
+
+func TestRunCreate_TemplateNameWithPathOrURLCharactersIsRefused(t *testing.T) {
+	names := []string{"../../secret", "sub/bug", `sub\bug`, "..", "bug?ref=x", "bug#x", "bug%2F"}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			// Bait: the files the unchecked name would read. Some names are not
+			// valid file names on every platform, so a failed write is ignored.
+			writeFileAt(t, dir, "secret.md", "SECRET")
+			templates := filepath.Join(dir, ".github", "ISSUE_TEMPLATE")
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/sub/bug.md", "SECRET")
+			_ = os.WriteFile(filepath.Join(templates, name+".md"), []byte("SECRET"), 0644)
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote"}
+			stubTemplateClient(t, fake)
+			mock := newMockCreateClient()
+
+			err := createFromTemplate(t, mock, "repo", name)
+
+			if err == nil || !strings.Contains(err.Error(), "invalid --template") {
+				t.Fatalf("expected an invalid --template error, got %v (body %q)", err, mock.lastBody)
+			}
+			if len(fake.paths) != 0 {
+				t.Errorf("expected no REST request, got %v", fake.paths)
+			}
+			if mock.createCalls != 0 {
+				t.Errorf("expected no issue to be created, got %d", mock.createCalls)
+			}
+		})
+	}
+}
+
+func TestLoadIssueTemplate_NameWithSpaceIsEscapedInRequest(t *testing.T) {
+	chdirTemp(t, t.TempDir())
+	fake := &fakeTemplateClient{content: "remote body"}
+	stubTemplateClient(t, fake)
+
+	content, err := loadIssueTemplate("owner", "repo", "bug report")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if content != "remote body" {
+		t.Errorf("unexpected content: %q", content)
+	}
+	want := []string{"repos/owner/repo/contents/.github/ISSUE_TEMPLATE/bug%20report.md"}
+	if !reflect.DeepEqual(fake.paths, want) {
+		t.Errorf("requested %v, want %v", fake.paths, want)
 	}
 }
 
