@@ -601,28 +601,28 @@ func TestRunBranchStartWithDeps_TrackerFailureIncludesRecoveryGuidance(t *testin
 		{
 			name:    "creating the tracker issue",
 			fail:    func(m *mockBranchClient, err error) { m.createIssueErr = err },
-			wantErr: "failed to create tracker issue: boom",
+			wantErr: "partial success: created git branch release/v1.2.0, but create the tracker issue failed: boom",
 			wantHint: `Partial state: git branch "release/v1.2.0" was created but has no tracker. ` +
 				"Delete it with 'git branch -D release/v1.2.0' and retry, or create the tracker manually.\n",
 		},
 		{
 			name:    "getting the project",
 			fail:    func(m *mockBranchClient, err error) { m.getProjectErr = err },
-			wantErr: "failed to get project: boom",
+			wantErr: "partial success: created git branch release/v1.2.0 and tracker issue #100, but get the project failed: boom",
 			wantHint: `Partial state: git branch "release/v1.2.0" and tracker issue #100 exist but project setup did not complete. ` +
 				"Fix the problem and re-run, or use 'gh pmu branch reopen release/v1.2.0'.\n",
 		},
 		{
 			name:    "adding the issue to the project",
 			fail:    func(m *mockBranchClient, err error) { m.addToProjectErr = err },
-			wantErr: "failed to add issue to project: boom",
+			wantErr: "partial success: created git branch release/v1.2.0 and tracker issue #100, but add the tracker to the project failed: boom",
 			wantHint: `Partial state: git branch "release/v1.2.0" and tracker issue #100 exist but the tracker is not on the project board. ` +
 				"Add it manually or delete #100 and retry.\n",
 		},
 		{
 			name:    "setting the status",
 			fail:    func(m *mockBranchClient, err error) { m.setFieldErr = err },
-			wantErr: "failed to set status: boom",
+			wantErr: "partial success: created git branch release/v1.2.0 and tracker issue #100 on the project, but set the status failed: boom",
 			wantHint: `Partial state: git branch "release/v1.2.0" and tracker issue #100 exist and are on the board but the status was not set. ` +
 				"Set it manually with 'gh pmu move 100 --status in_progress'.\n",
 		},

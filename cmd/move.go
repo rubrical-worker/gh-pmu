@@ -220,8 +220,13 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 	multiIssueMode := len(args) > 1 || opts.recursive
 	if multiIssueMode || opts.dryRun {
 		proceed, err := previewMove(w, opts, issuesToUpdate, plan, validation)
-		if err != nil || !proceed {
+		if err != nil {
 			return err
+		}
+		if !proceed {
+			// A dry run stops here. An argument or sub-issue tree it could not
+			// resolve is missing from the preview, so it still fails (#1133).
+			return moveFailures.err(fmt.Sprintf("previewed %d issue(s)", len(issuesToUpdate)))
 		}
 	}
 
