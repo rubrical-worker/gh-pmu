@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 
 	ghapi "github.com/cli/go-gh/v2/pkg/api"
@@ -3073,8 +3075,13 @@ func TestRunCreate_UnusableLocalTemplateIsNotReplacedByRemote(t *testing.T) {
 			if err := os.MkdirAll(templates, 0755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Symlink("missing", filepath.Join(templates, "bug.md")); err != nil {
+			link := filepath.Join(templates, "bug.md")
+			if err := os.Symlink("missing", link); err != nil {
 				t.Skipf("cannot create a symlink here: %v", err)
+			}
+			// Some Windows environments report success and create nothing.
+			if _, err := os.Lstat(link); err != nil {
+				t.Skipf("the symlink was not created: %v", err)
 			}
 		}, "cannot use local template"},
 	}
@@ -3098,6 +3105,64 @@ func TestRunCreate_UnusableLocalTemplateIsNotReplacedByRemote(t *testing.T) {
 			}
 			if mock.createCalls != 0 {
 				t.Errorf("expected no issue to be created, got %d", mock.createCalls)
+			}
+		})
+	}
+}
+
+// A name that no file can have is not a local template that cannot be used.
+// Windows refuses *, <, >, | and " in a file name with its own error, and
+// reads : as a stream separator; every platform refuses an over-long name.
+func TestLoadIssueTemplate_NameNoLocalFileCanHaveUsesRemote(t *testing.T) {
+	names := map[string]string{
+		"over-long":     strings.Repeat("a", 300),
+		"colon":         "Bug: crash",
+		"asterisk":      "a*b",
+		"less than":     "a<b",
+		"greater than":  "a>b",
+		"pipe":          "a|b",
+		"double quotes": `a"b`,
+	}
+	for label, name := range names {
+		t.Run(label, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local")
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+
+			content, err := loadIssueTemplate("owner", "repo", name, true)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if content != "remote body" || len(fake.paths) != 1 {
+				t.Errorf("content = %q after %d requests, want the remote template", content, len(fake.paths))
+			}
+		})
+	}
+}
+
+func TestNoSuchFile(t *testing.T) {
+	lstat := func(err error) error { return &fs.PathError{Op: "lstat", Path: "x", Err: err} }
+	cases := []struct {
+		name string
+		goos string
+		err  error
+		want bool
+	}{
+		{"no error", "linux", nil, false},
+		{"does not exist", "linux", lstat(fs.ErrNotExist), true},
+		{"name too long", "linux", lstat(syscall.ENAMETOOLONG), true},
+		{"invalid name on Windows", "windows", lstat(syscall.Errno(123)), true},
+		{"the same number elsewhere", "linux", lstat(syscall.Errno(123)), false},
+		{"permission denied", "linux", lstat(fs.ErrPermission), false},
+		{"permission denied on Windows", "windows", lstat(fs.ErrPermission), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := noSuchFile(tc.goos, tc.err); got != tc.want {
+				t.Errorf("noSuchFile(%q, %v) = %v, want %v", tc.goos, tc.err, got, tc.want)
 			}
 		})
 	}

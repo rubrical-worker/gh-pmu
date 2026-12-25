@@ -11,8 +11,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 
 	ghapi "github.com/cli/go-gh/v2/pkg/api"
 	"github.com/rubrical-works/gh-pmu/internal/api"
@@ -865,6 +867,21 @@ func validateTemplateName(name string) error {
 	return nil
 }
 
+// errWindowsInvalidName is ERROR_INVALID_NAME, which syscall names on no
+// platform and does not count as fs.ErrNotExist.
+const errWindowsInvalidName = syscall.Errno(123)
+
+// noSuchFile reports whether a stat error on goos means that no file has the
+// name: none exists, or none can, the name being too long or, on Windows,
+// holding a character it forbids.
+func noSuchFile(goos string, err error) bool {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENAMETOOLONG) {
+		return true
+	}
+	// 123 is a different error elsewhere.
+	return goos == "windows" && errors.Is(err, errWindowsInvalidName)
+}
+
 // loadIssueTemplate loads an issue template from owner/repo. useLocal reads the
 // working directory's .github/ISSUE_TEMPLATE first, so it is only for the
 // repository that directory belongs to.
@@ -886,7 +903,7 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 		// an error, not a reason to take the remote template instead. Lstat, so
 		// a dangling link counts as existing.
 		for _, path := range localPaths {
-			if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+			if _, err := os.Lstat(path); noSuchFile(runtime.GOOS, err) {
 				continue
 			}
 			content, err := readLimitedFile(path)
