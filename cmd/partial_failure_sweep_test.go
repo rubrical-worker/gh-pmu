@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -171,6 +172,14 @@ type sweepBranchRefusal struct {
 	*mockBranchClient
 	tagErr   error
 	closeErr error
+	noStatus bool // the Status field cannot be set
+}
+
+func (c sweepBranchRefusal) SetProjectItemField(projectID, itemID, fieldName, value string) error {
+	if c.noStatus && fieldName == "Status" {
+		return errSweepStep
+	}
+	return c.mockBranchClient.SetProjectItemField(projectID, itemID, fieldName, value)
 }
 
 func (c sweepBranchRefusal) GitTag(tag, message string) error {
@@ -251,6 +260,13 @@ func branchPartialCases() []partialCase {
 			}),
 		},
 		{
+			command: "branch close", variant: "failed tracker close after half a move",
+			done: []string{"updated 1 issue(s) in part", "move #5 to backlog", "close tracker issue #9"},
+			run: closeBranch(func() branchClient {
+				return sweepBranchRefusal{mockBranchClient: active(), closeErr: errSweepStep, noStatus: true}
+			}),
+		},
+		{
 			command: "branch close", variant: "failed tag after the moves",
 			done: []string{"moved 1 issue(s) to backlog", "removed the 'assigned' label from 1 issue(s)", "create git tag"},
 			run: closeBranch(func() branchClient {
@@ -325,6 +341,18 @@ func editPartialCases() []partialCase {
 			cause: "failed to read body file",
 			done:  []string{"updated issue #123: title"},
 			run:   edit(editOptions{title: "New", bodyFile: "no-such-file.md"}, "", nil),
+		},
+		{
+			command: "edit", variant: "empty body file after the title",
+			cause: "produced empty content",
+			done:  []string{"updated issue #123: title"},
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				path := filepath.Join(t.TempDir(), "body.md")
+				if err := os.WriteFile(path, nil, 0o600); err != nil {
+					t.Fatalf("failed to write the body file: %v", err)
+				}
+				return edit(editOptions{title: "New", bodyFile: path}, "", nil)(t, cmd)
+			},
 		},
 		{
 			command: "edit", variant: "failed label after the body",
@@ -708,10 +736,39 @@ func triagePartialCases() []partialCase {
 			run:   sweepTriageRun(adHoc, nil, "two", noMatch),
 		},
 		{
+			// A query of state alone falls back to listing the repository.
+			command: "triage", variant: "failed search and listing of one repository",
+			cause: "search owner/two",
+			done:  []string{"triaged 1 issue(s)"},
+			run: sweepTriageRun(triageOptions{query: "is:open", apply: "status:backlog"}, nil, "two",
+				func(m *mockTriageClient) { m.issuesError = errSweepStep }),
+		},
+		{
 			command: "triage", variant: "failed label",
 			done: []string{"triaged 2 issue(s)"},
 			run:  sweepTriageRun(triageOptions{}, mine, "", refuseLabel),
 		},
+	}
+}
+
+// The --json summary of a run that failed a step no issue failed on says
+// "partial", as the exit code does (#1004).
+func TestPartialFailureSweep_TriageJSONStatus(t *testing.T) {
+	cases := map[string]sweepRun{
+		"failed label": sweepTriageRun(triageOptions{json: true}, []string{"mine"}, "",
+			func(m *mockTriageClient) { m.addLabelError = errSweepStep }),
+		"failed search": sweepTriageRun(triageOptions{json: true}, []string{"mine"}, "two", nil),
+	}
+	for name, run := range cases {
+		t.Run(name, func(t *testing.T) {
+			streams, err := captureSweep(t, run)
+			if !api.IsPartialSuccess(err) {
+				t.Fatalf("expected a PartialSuccessError, got: %v", err)
+			}
+			if out := streams["the command's writer"]; !strings.Contains(out, `"status": "partial"`) {
+				t.Errorf("expected the status partial, got: %s", out)
+			}
+		})
 	}
 }
 
