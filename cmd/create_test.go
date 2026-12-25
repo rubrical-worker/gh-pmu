@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -3136,6 +3138,60 @@ func TestParseIssueFromFile_AtSizeLimit(t *testing.T) {
 	}
 	if data.Title != "Big" {
 		t.Errorf("title = %q, want Big", data.Title)
+	}
+}
+
+// roundTripFunc serves HTTP requests from a function.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// The fakes above stand in for go-gh; this checks what loadIssueTemplate relies
+// on in the real client: the path it sends and the error a status returns.
+func TestLoadIssueTemplate_GoGHClientContract(t *testing.T) {
+	cases := []struct {
+		status       int
+		wantNotFound bool
+	}{
+		{http.StatusNotFound, true},
+		{http.StatusUnauthorized, false},
+	}
+	for _, tc := range cases {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			chdirTemp(t, t.TempDir())
+			var requested string
+			client, err := ghapi.NewRESTClient(ghapi.ClientOptions{
+				Host:      "github.com",
+				AuthToken: "test-token",
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					requested = req.URL.EscapedPath()
+					return &http.Response{
+						StatusCode: tc.status,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"message":"from the server"}`)),
+						Request:    req,
+					}, nil
+				}),
+			})
+			if err != nil {
+				t.Fatalf("NewRESTClient: %v", err)
+			}
+			orig := newTemplateClient
+			newTemplateClient = func() (templateFetcher, error) { return client, nil }
+			t.Cleanup(func() { newTemplateClient = orig })
+
+			_, err = loadIssueTemplate("owner", "repo", "bug report", true)
+
+			if want := "/repos/owner/repo/contents/.github/ISSUE_TEMPLATE/bug%20report.md"; requested != want {
+				t.Errorf("requested %q, want %q", requested, want)
+			}
+			if err == nil || !strings.Contains(err.Error(), "from the server") {
+				t.Fatalf("expected the server's message, got: %v", err)
+			}
+			if got := strings.Contains(err.Error(), "template 'bug report' not found"); got != tc.wantNotFound {
+				t.Errorf("not-found wording = %v, want %v: %v", got, tc.wantNotFound, err)
+			}
+		})
 	}
 }
 
