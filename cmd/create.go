@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -872,17 +873,18 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 			filepath.Join(".github", "ISSUE_TEMPLATE", templateName),
 		}
 
+		// A candidate that exists is the template: one that cannot be used is
+		// an error, not a reason to take the remote template instead. Lstat, so
+		// a dangling link counts as existing.
 		for _, path := range localPaths {
-			info, statErr := os.Stat(path)
-			if statErr != nil {
+			if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
-			if info.Size() > maxBodyFileSize {
-				continue
+			content, err := readBodyFile(path)
+			if err != nil {
+				return "", fmt.Errorf("cannot use local template %s: %w", path, err)
 			}
-			if content, err := os.ReadFile(path); err == nil {
-				return extractTemplateBody(string(content)), nil
-			}
+			return extractTemplateBody(content), nil
 		}
 	}
 

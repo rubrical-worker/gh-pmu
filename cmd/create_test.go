@@ -3050,6 +3050,57 @@ func TestRunCreate_TemplateSourceFollowsTargetRepository(t *testing.T) {
 	}
 }
 
+func TestRunCreate_UnusableLocalTemplateIsNotReplacedByRemote(t *testing.T) {
+	cases := []struct {
+		name    string
+		file    string
+		prepare func(t *testing.T, dir string)
+		wantErr string
+	}{
+		{"over the size limit", "bug.md", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.md", strings.Repeat("a", int(maxBodyFileSize)+1))
+		}, "exceeds maximum size"},
+		// A directory in the file's place cannot be read on any platform.
+		{"cannot be read", "bug.yml", func(t *testing.T, dir string) {
+			if err := os.MkdirAll(filepath.Join(dir, ".github", "ISSUE_TEMPLATE", "bug.yml"), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}, "cannot use local template"},
+		{"is a dangling link", "bug.md", func(t *testing.T, dir string) {
+			templates := filepath.Join(dir, ".github", "ISSUE_TEMPLATE")
+			if err := os.MkdirAll(templates, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("missing", filepath.Join(templates, "bug.md")); err != nil {
+				t.Skipf("cannot create a symlink here: %v", err)
+			}
+		}, "cannot use local template"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tc.prepare(t, dir)
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote"}
+			stubTemplateClient(t, fake)
+			mock := newMockCreateClient()
+
+			err := createFromTemplate(t, mock, "repo", "bug")
+
+			file := filepath.Join(".github", "ISSUE_TEMPLATE", tc.file)
+			if err == nil || !strings.Contains(err.Error(), file) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected an error naming %s with %q, got %v", file, tc.wantErr, err)
+			}
+			if len(fake.paths) != 0 {
+				t.Errorf("expected the remote template not to be requested, got %v", fake.paths)
+			}
+			if mock.createCalls != 0 {
+				t.Errorf("expected no issue to be created, got %d", mock.createCalls)
+			}
+		})
+	}
+}
+
 // ============================================================================
 // readBodyFile size limit tests
 // ============================================================================
