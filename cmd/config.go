@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
@@ -214,11 +215,11 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 
 	// Read committed config via git show (cwd-relative pathspec — correct in a
 	// monorepo subdirectory, not just at the repo root)
-	committedContent, err := gitShowFile(configDir, configPathspec("HEAD", configName))
-	if err != nil {
+	committedContent, committedErr := gitShowFile(configDir, configPathspec("HEAD", configName))
+	if committedErr != nil {
 		// git's reason is on stderr; the error alone says only "exit status 128"
 		// (#1059) — the same rendering the startup integrity warning uses.
-		_, _ = fmt.Fprintf(out, "Warning: could not read committed config: %s\n", readFailureReason(err))
+		_, _ = fmt.Fprintf(out, "Warning: could not read committed config: %s\n", readFailureReason(committedErr))
 		committedContent = nil
 	}
 
@@ -267,14 +268,11 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 		}
 	}
 
-	// Critical field check against HEAD
+	// Critical field check against HEAD. It runs on whatever git read, an empty
+	// file included, so an unusable committed version is reported.
 	var hasCriticalDrift bool
-	if committedContent != nil {
-		criticalChanges := compareCriticalFields(localContent, committedContent)
-		if len(criticalChanges) > 0 {
-			hasCriticalDrift = true
-			writeCriticalAlert(errOut, criticalChanges)
-		}
+	if committedErr == nil {
+		hasCriticalDrift = checkCriticalFields(errOut, "HEAD", localContent, committedContent)
 	}
 
 	// Remote comparison
@@ -302,10 +300,8 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 				}
 
 				// Critical field check against remote
-				remoteCritical := compareCriticalFields(localContent, remoteContent)
-				if len(remoteCritical) > 0 {
+				if checkCriticalFields(errOut, "origin/main", localContent, remoteContent) {
 					hasCriticalDrift = true
-					writeCriticalAlert(errOut, remoteCritical)
 				}
 			}
 		}
@@ -689,9 +685,27 @@ type criticalFieldChange struct {
 	NewValue string
 }
 
-// compareCriticalFields compares identity fields between local and reference configs.
-// Returns nil if no critical fields changed.
-func compareCriticalFields(local, reference []byte) []criticalFieldChange {
+// checkCriticalFields compares the identity fields of local with content, the
+// config at the git ref reference. It writes the critical-change alert when one
+// differs, or a warning when the comparison could not run, and reports whether
+// one differs.
+func checkCriticalFields(w io.Writer, reference string, local, content []byte) bool {
+	changes, err := compareCriticalFields(local, content)
+	if err != nil {
+		_, _ = fmt.Fprintf(w, "Warning: critical-field check against %s could not run: %v\n", reference, err)
+		return false
+	}
+	if len(changes) == 0 {
+		return false
+	}
+	writeCriticalAlert(w, reference, changes)
+	return true
+}
+
+// compareCriticalFields compares identity fields between local and reference
+// configs. It returns no changes when no critical field differs, and an error
+// when either config cannot be parsed, so nothing was compared.
+func compareCriticalFields(local, reference []byte) ([]criticalFieldChange, error) {
 	type configShape struct {
 		Project struct {
 			Owner  string `json:"owner"`
@@ -701,11 +715,11 @@ func compareCriticalFields(local, reference []byte) []criticalFieldChange {
 	}
 
 	var localCfg, refCfg configShape
-	if err := json.Unmarshal(local, &localCfg); err != nil {
-		return nil
-	}
 	if err := json.Unmarshal(reference, &refCfg); err != nil {
-		return nil
+		return nil, fmt.Errorf("the reference config cannot be parsed: %w", err)
+	}
+	if err := json.Unmarshal(local, &localCfg); err != nil {
+		return nil, fmt.Errorf("the local config cannot be parsed: %w", err)
 	}
 
 	var changes []criticalFieldChange
@@ -741,7 +755,7 @@ func compareCriticalFields(local, reference []byte) []criticalFieldChange {
 		})
 	}
 
-	return changes
+	return changes, nil
 }
 
 // missingRequiredStatusValues returns the required Status values from the
@@ -900,21 +914,49 @@ func remedyManualAlias(options []string) string {
 	return fmt.Sprintf("add an alias for %s to fields.priority.values by hand (the derived alias is taken)", strings.Join(options, ", "))
 }
 
+// alertWidth is the length of the rules of config verify's boxed alerts. A row
+// holds alertWidth+2 columns between its sides.
+const alertWidth = 63
+
+// alertContinuation indents the further rows of a wrapped alert row, deeper
+// than any row starts, so the rest of a long value cannot pass as a row of its
+// own.
+const alertContinuation = "        "
+
+// maxAlertRowBytes ends a row of characters that take no columns, which would
+// otherwise never fill one and be measured again for each one added.
+const maxAlertRowBytes = 1024
+
+// alertEscaper shows newline and tab as \n and \t.
+var alertEscaper = strings.NewReplacer("\n", `\n`, "\t", `\t`)
+
+// writeAlertRow writes text as one row of an alert box, or as several when it
+// is too wide for one. Values in text come from .gh-pmu.json: newline and tab
+// are shown escaped, so a value cannot add a line of its own, and other control
+// characters are removed. Width is measured in terminal columns, and one column
+// stays free before the right side.
+func writeAlertRow(w io.Writer, text string) {
+	// Escaped and stripped before measuring, so the box keeps its right edge.
+	text = alertEscaper.Replace(stripControlChars(text))
+	writeLine := func(line string) {
+		_, _ = fmt.Fprintf(w, "│%s%s│\n", line, strings.Repeat(" ", alertWidth+2-lipgloss.Width(line)))
+	}
+	line := ""
+	for _, r := range text {
+		if len(line) >= maxAlertRowBytes || lipgloss.Width(line+string(r)) > alertWidth+1 {
+			writeLine(line)
+			line = alertContinuation
+		}
+		line += string(r)
+	}
+	writeLine(line)
+}
+
 // writeMissingDefaultOptionsAlert writes a boxed advisory naming each missing
 // default option and its remedy. Same box as writeMissingStatusAlert.
 func writeMissingDefaultOptionsAlert(w io.Writer, advisories []defaultOptionAdvisory) {
-	const width = 63
-	border := strings.Repeat("─", width)
-	row := func(text string) {
-		// The field name comes from .gh-pmu.json: stripped before padding, so
-		// the box keeps its right edge.
-		text = stripControlChars(text)
-		padding := width + 2 - len([]rune(text))
-		if padding < 1 {
-			padding = 1
-		}
-		_, _ = fmt.Fprintf(w, "│%s%s│\n", text, strings.Repeat(" ", padding))
-	}
+	border := strings.Repeat("─", alertWidth)
+	row := func(text string) { writeAlertRow(w, text) }
 
 	_, _ = fmt.Fprintf(w, "\n┌─%s─┐\n", border)
 	row("  ⚠ DEFAULT FIELD OPTIONS MISSING")
@@ -946,15 +988,8 @@ func writeMissingDefaultOptionsAlert(w io.Writer, advisories []defaultOptionAdvi
 // writeMissingStatusAlert writes a boxed warning naming each missing required
 // Status value and the command that adds them. Same box as writeCriticalAlert.
 func writeMissingStatusAlert(w io.Writer, missing []string) {
-	const width = 63
-	border := strings.Repeat("─", width)
-	row := func(text string) {
-		padding := width + 2 - len([]rune(text))
-		if padding < 1 {
-			padding = 1
-		}
-		_, _ = fmt.Fprintf(w, "│%s%s│\n", text, strings.Repeat(" ", padding))
-	}
+	border := strings.Repeat("─", alertWidth)
+	row := func(text string) { writeAlertRow(w, text) }
 
 	_, _ = fmt.Fprintf(w, "\n┌─%s─┐\n", border)
 	row("  ⚠ REQUIRED STATUS VALUES MISSING")
@@ -972,33 +1007,27 @@ func writeMissingStatusAlert(w io.Writer, missing []string) {
 	_, _ = fmt.Fprintf(w, "└─%s─┘\n", border)
 }
 
-// writeCriticalAlert writes a boxed warning to the given writer for critical field changes.
-func writeCriticalAlert(w io.Writer, changes []criticalFieldChange) {
-	const width = 63
-	border := strings.Repeat("─", width)
+// writeCriticalAlert writes a boxed warning to the given writer for critical
+// field changes. reference is the git ref the local config was compared with:
+// the alert names it and advises restoring the file from it.
+func writeCriticalAlert(w io.Writer, reference string, changes []criticalFieldChange) {
+	border := strings.Repeat("─", alertWidth)
+	row := func(text string) { writeAlertRow(w, text) }
 
 	_, _ = fmt.Fprintf(w, "\n┌─%s─┐\n", border)
-	_, _ = fmt.Fprintf(w, "│  ⚠ CRITICAL CONFIG CHANGE DETECTED%s│\n", strings.Repeat(" ", width-35))
+	row("  ⚠ CRITICAL CONFIG CHANGE DETECTED")
 	_, _ = fmt.Fprintf(w, "├─%s─┤\n", border)
-	_, _ = fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
-	_, _ = fmt.Fprintf(w, "│  The following identity fields have changed from HEAD:%s│\n", strings.Repeat(" ", width-55))
-	_, _ = fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
-
+	row("")
+	row(fmt.Sprintf("  The following identity fields differ from %s:", reference))
+	row("")
 	for _, c := range changes {
-		// Stripped before padding, so the box keeps its right edge.
-		line := stripControlChars(fmt.Sprintf("    %s:  %s  →  %s", c.Field, c.OldValue, c.NewValue))
-		padding := width + 2 - len([]rune(line))
-		if padding < 1 {
-			padding = 1
-		}
-		_, _ = fmt.Fprintf(w, "│%s%s│\n", line, strings.Repeat(" ", padding))
+		row(fmt.Sprintf("    %s:  %s  →  %s", c.Field, c.OldValue, c.NewValue))
 	}
-
-	_, _ = fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
-	_, _ = fmt.Fprintf(w, "│  All gh pmu commands will now target the NEW values.%s│\n", strings.Repeat(" ", width-53))
-	_, _ = fmt.Fprintf(w, "│  If this is unintentional, restore with:%s│\n", strings.Repeat(" ", width-41))
-	_, _ = fmt.Fprintf(w, "│    git checkout -- .gh-pmu.json%s│\n", strings.Repeat(" ", width-31))
-	_, _ = fmt.Fprintf(w, "│%s│\n", strings.Repeat(" ", width+2))
+	row("")
+	row("  All gh pmu commands target the local values, right of the →.")
+	row("  If this is unintentional, restore with:")
+	row(fmt.Sprintf("    git checkout %s -- .gh-pmu.json", reference))
+	row("")
 	_, _ = fmt.Fprintf(w, "└─%s─┘\n", border)
 }
 

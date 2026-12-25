@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/integrity"
@@ -1756,5 +1757,309 @@ func TestConfigVerify_TakenAlias_AdvisoryNamesManualEdit(t *testing.T) {
 	}
 	if a := advisories[0]; a.Repairable || strings.Contains(a.Remedy, "--fix") {
 		t.Errorf("--json must not mark the taken-alias advisory --fix-repairable; got %+v", a)
+	}
+}
+
+// ============================================================================
+// Boxed alerts (#1131)
+// ============================================================================
+
+// identityConfig is a .gh-pmu.json body naming owner as the project owner.
+func identityConfig(t *testing.T, owner string) string {
+	t.Helper()
+	encoded, err := json.Marshal(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return `{"project":{"owner":` + string(encoded) + `,"number":1},"repositories":["test/repo"]}`
+}
+
+// verifyWithLocalConfig commits committed as .gh-pmu.json, overwrites it with
+// local and runs `config verify`, returning stdout and stderr.
+func verifyWithLocalConfig(t *testing.T, committed, local string) (string, string) {
+	t.Helper()
+	dir := commitConfig(t, committed)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(local), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err := runVerifyIn(t, dir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return stdout, stderr
+}
+
+// boxLines returns the non-blank lines of output: the lines of its alert boxes,
+// borders included.
+func boxLines(output string) []string {
+	var lines []string
+	for _, line := range strings.Split(output, "\n") {
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// boxText joins the text of the rows in output, without their sides and the
+// spaces around them, so a value continued over several rows reads whole.
+func boxText(output string) string {
+	var b strings.Builder
+	for _, line := range boxLines(output) {
+		b.WriteString(strings.TrimSpace(strings.Trim(line, "│")))
+	}
+	return b.String()
+}
+
+// assertOneRowWidth fails when a line of an alert box differs in display width
+// from the box's top border, or is not closed by a box character.
+func assertOneRowWidth(t *testing.T, output string) {
+	t.Helper()
+	lines := boxLines(output)
+	if len(lines) == 0 {
+		t.Fatal("expected an alert box, got no output")
+	}
+	const want = 67 // two corners, the 63-column rule and a column inside each
+	for _, line := range lines {
+		last := []rune(line)[len([]rune(line))-1]
+		if got := lipgloss.Width(line); got != want || !strings.ContainsRune("│┐┤┘", last) {
+			t.Errorf("line is %d columns, want %d: %q", got, want, line)
+		}
+	}
+}
+
+func TestConfigVerify_CriticalAlert_RowsShareOneWidth(t *testing.T) {
+	cases := map[string]string{
+		"short value":     "other",
+		"long value":      strings.Repeat("o", 200),
+		"wide characters": strings.Repeat("所", 60),
+	}
+	for name, owner := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, stderr := verifyWithLocalConfig(t, identityConfig(t, "test"), identityConfig(t, owner))
+			assertOneRowWidth(t, stderr)
+			if !strings.Contains(boxText(stderr), owner) {
+				t.Errorf("the whole value must be shown, got:\n%s", stderr)
+			}
+		})
+	}
+}
+
+func TestWriteAlerts_LongValuesKeepTheRowWidth(t *testing.T) {
+	long := strings.Repeat("v", 150)
+	cases := map[string]func(*bytes.Buffer){
+		"missing default options": func(buf *bytes.Buffer) {
+			writeMissingDefaultOptionsAlert(buf, []defaultOptionAdvisory{
+				{Field: long, Missing: []string{"P3"}, Repairable: true, Remedy: remedyConfigVerifyFix},
+				{Field: long, Missing: []string{"P3"}, Remedy: remedyOrgSettings},
+				{Field: "Priority", Missing: []string{long}, Remedy: remedyManualAlias([]string{long})},
+			})
+		},
+		"missing status values": func(buf *bytes.Buffer) {
+			writeMissingStatusAlert(buf, []string{long})
+		},
+	}
+	for name, write := range cases {
+		t.Run(name, func(t *testing.T) {
+			buf := new(bytes.Buffer)
+			write(buf)
+			assertOneRowWidth(t, buf.String())
+			if !strings.Contains(boxText(buf.String()), long) {
+				t.Errorf("the whole value must be shown, got:\n%s", buf.String())
+			}
+		})
+	}
+}
+
+// A value padded with spaces so that it wraps must not put its own text where a
+// field row starts.
+func TestWriteAlertRow_ContinuationRowCannotPassAsFieldRow(t *testing.T) {
+	forged := "project.number:  1  →  1"
+	for pad := 1; pad <= 80; pad++ {
+		buf := new(bytes.Buffer)
+		writeAlertRow(buf, "    project.owner:  test  →  x"+strings.Repeat(" ", pad)+forged)
+		for _, line := range boxLines(buf.String()) {
+			if strings.HasPrefix(line, "│    project.number") || strings.HasPrefix(line, "│  project.number") {
+				t.Fatalf("padding %d put value text at a field row's indent:\n%s", pad, buf.String())
+			}
+		}
+	}
+}
+
+// An owner holding a newline or tab is shown escaped: it adds no line to the
+// box, where it could forge a row of the alert.
+func TestConfigVerify_CriticalAlert_NewlineOrTabAddsNoLine(t *testing.T) {
+	committed := identityConfig(t, "test")
+	_, plain := verifyWithLocalConfig(t, committed, identityConfig(t, "evil"))
+	cases := map[string]struct{ owner, shown string }{
+		"newline": {"ev\nil", `ev\nil`},
+		"tab":     {"ev\til", `ev\til`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, stderr := verifyWithLocalConfig(t, committed, identityConfig(t, tc.owner))
+			if got, want := strings.Count(stderr, "\n"), strings.Count(plain, "\n"); got != want {
+				t.Errorf("alert has %d lines, want %d:\n%s", got, want, stderr)
+			}
+			if strings.Contains(stderr, "\t") || !strings.Contains(stderr, tc.shown) {
+				t.Errorf("expected the owner shown as %s, got:\n%q", tc.shown, stderr)
+			}
+			assertOneRowWidth(t, stderr)
+		})
+	}
+}
+
+// The priority field name, from .gh-pmu.json, goes into the default options box.
+func TestConfigVerify_DefaultOptionsAlert_NewlineInFieldNameAddsNoLine(t *testing.T) {
+	stderrFor := func(field string) string {
+		content := `{"project":{"owner":"test","number":1},"repositories":["test/repo"],` +
+			`"fields":{"priority":{"field":"` + field + `","values":` + p0ToP2Values + `}}}`
+		_, stderr, err := runVerifyOnCommittedConfig(t, content)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return stderr
+	}
+	plain, got := stderrFor("Pri-ority"), stderrFor(`Pri\nority`)
+	if strings.Count(got, "\n") != strings.Count(plain, "\n") {
+		t.Errorf("the field name added a line:\n%s", got)
+	}
+	if !strings.Contains(got, `• Pri\nority: P3`) {
+		t.Errorf("expected the field name shown escaped, got:\n%s", got)
+	}
+}
+
+// commitAndPush commits content as .gh-pmu.json, pushes it to a new origin/main
+// and returns the working directory.
+func commitAndPush(t *testing.T, content string) string {
+	t.Helper()
+	remote := t.TempDir()
+	runGit(t, remote, "init", "--bare")
+	dir := commitConfig(t, content)
+	runGit(t, dir, "branch", "-M", "main")
+	runGit(t, dir, "remote", "add", "origin", remote)
+	runGit(t, dir, "push", "-u", "origin", "main")
+	return dir
+}
+
+// runAdvisedRestore runs the git command the alert in output advises and returns
+// the content .gh-pmu.json then has.
+func runAdvisedRestore(t *testing.T, dir, output string) string {
+	t.Helper()
+	for _, line := range boxLines(output) {
+		command := strings.TrimSpace(strings.Trim(line, "│"))
+		if args, ok := strings.CutPrefix(command, "git "); ok {
+			runGit(t, dir, strings.Fields(args)...)
+			content, err := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(content)
+		}
+	}
+	t.Fatalf("the alert advises no git command:\n%s", output)
+	return ""
+}
+
+// Local matches HEAD and differs from origin/main only: the alert names
+// origin/main, and its restore command restores that version.
+func TestConfigVerify_Remote_CriticalAlert_NamesOriginMain(t *testing.T) {
+	upstream := identityConfig(t, "upstream-owner")
+	dir := commitAndPush(t, upstream)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "new-owner")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "commit", "-am", "local change")
+
+	_, stderr, err := runVerifyIn(t, dir, "--remote")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(stderr, "differ from origin/main:") || strings.Contains(stderr, "HEAD") {
+		t.Errorf("expected the alert to name origin/main and not HEAD, got:\n%s", stderr)
+	}
+	if got := runAdvisedRestore(t, dir, stderr); got != upstream {
+		t.Errorf("the advised command left %s, want %s", got, upstream)
+	}
+}
+
+// A change from HEAD names HEAD, and the restore command undoes it even when the
+// change is staged.
+func TestConfigVerify_CriticalAlert_NamesHEADAndRestoresStagedChange(t *testing.T) {
+	committed := identityConfig(t, "test")
+	dir := commitConfig(t, committed)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "other")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".gh-pmu.json")
+
+	_, stderr, err := runVerifyIn(t, dir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(stderr, "differ from HEAD:") || strings.Contains(stderr, "origin/main") {
+		t.Errorf("expected the alert to name HEAD only, got:\n%s", stderr)
+	}
+	if got := runAdvisedRestore(t, dir, stderr); got != committed {
+		t.Errorf("the advised command left %s, want %s", got, committed)
+	}
+}
+
+// #1131: a config that cannot be parsed leaves the identity fields uncompared,
+// and verify says so instead of showing no alert.
+func TestConfigVerify_UnparsableConfig_SaysCriticalCheckDidNotRun(t *testing.T) {
+	valid := identityConfig(t, "test")
+	cases := map[string]struct{ committed, local, want string }{
+		"HEAD is not JSON": {"{not json", valid, "the reference config cannot be parsed"},
+		"HEAD is empty":    {"", valid, "the reference config cannot be parsed"},
+		"HEAD has a string project number": {`{"project":{"number":"1"}}`, valid,
+			"the reference config cannot be parsed"},
+		"local is not JSON": {valid, "{not json", "the local config cannot be parsed"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, stderr := verifyWithLocalConfig(t, tc.committed, tc.local)
+			want := "critical-field check against HEAD could not run: " + tc.want
+			if !strings.Contains(stderr, want) {
+				t.Errorf("expected %q, got:\n%s", want, stderr)
+			}
+		})
+	}
+}
+
+func TestConfigVerify_Remote_UnparsableOriginMain_SaysCriticalCheckDidNotRun(t *testing.T) {
+	dir := commitAndPush(t, "{not json")
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "test")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "commit", "-am", "repair")
+
+	_, stderr, err := runVerifyIn(t, dir, "--remote")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(stderr, "critical-field check against origin/main could not run: the reference config cannot be parsed") {
+		t.Errorf("expected the origin/main check to say it did not run, got:\n%s", stderr)
+	}
+	if strings.Contains(stderr, "against HEAD could not run") {
+		t.Errorf("HEAD parses, so its check ran; got:\n%s", stderr)
+	}
+}
+
+// A run of characters that take no columns never fills a row by width, so a row
+// also ends at a length: without that, measuring it costs the square of the run.
+func TestWriteAlertRow_ZeroWidthRunIsSplitIntoBoundedRows(t *testing.T) {
+	value := strings.Repeat("\u0301", 3000)
+	buf := new(bytes.Buffer)
+	writeAlertRow(buf, "  x"+value)
+
+	assertOneRowWidth(t, buf.String())
+	for _, line := range boxLines(buf.String()) {
+		if len(line) > 1200 {
+			t.Errorf("row is %d bytes, want at most 1200", len(line))
+		}
+	}
+	if got := strings.Count(buf.String(), "\u0301"); got != 3000 {
+		t.Errorf("rows hold %d of the value's 3000 characters", got)
 	}
 }
