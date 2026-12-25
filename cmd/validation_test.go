@@ -644,6 +644,78 @@ func TestValidateStatusTransition_UppercaseXCountsAsChecked(t *testing.T) {
 }
 
 // =============================================================================
+// #1128: More than one space, or a tab, between list marker and box
+// =============================================================================
+
+// taskItemMarkers and taskItemPaddings cross into the bulleted and ordered task
+// items GitHub renders with more than one column before the box.
+var (
+	taskItemMarkers  = []string{"-", "*", "+", "1.", "12)"}
+	taskItemPaddings = []struct{ name, text string }{
+		{"two spaces", "  "},
+		{"three spaces", "   "},
+		{"four spaces", "    "},
+		{"tab", "\t"},
+		{"space and tab", " \t"},
+	}
+)
+
+func TestValidateStatusTransition_BlocksUncheckedBoxAfterWiderPadding(t *testing.T) {
+	cfg := &config.Config{Framework: "IDPF-Agile"}
+
+	for _, marker := range taskItemMarkers {
+		for _, padding := range taskItemPaddings {
+			t.Run(marker+" "+padding.name, func(t *testing.T) {
+				ctx := &issueValidationContext{
+					Number:        1128,
+					CurrentStatus: "In progress",
+					Body:          "## Acceptance Criteria\r\n" + marker + padding.text + "[ ] Not done yet\r\n",
+				}
+
+				err := validateStatusTransition(cfg, ctx, "done", "", false)
+				if err == nil {
+					t.Fatalf("expected %q to block the move, got nil", ctx.Body)
+				}
+				want := "Has 1 unchecked checkbox(es):\n  [ ] Not done yet"
+				if err.Message != want {
+					t.Errorf("Message = %q, want %q", err.Message, want)
+				}
+				if got := countUncheckedBoxes(ctx.Body); got != 1 {
+					t.Errorf("countUncheckedBoxes() = %d, want 1", got)
+				}
+			})
+		}
+	}
+}
+
+func TestCountCheckedBoxes_WiderPadding(t *testing.T) {
+	for _, marker := range taskItemMarkers {
+		for _, padding := range taskItemPaddings {
+			t.Run(marker+" "+padding.name, func(t *testing.T) {
+				body := marker + padding.text + "[x] Lower\r\n" + marker + padding.text + "[X] Upper\r\n"
+
+				if got := countCheckedBoxes(body); got != 2 {
+					t.Errorf("countCheckedBoxes(%q) = %d, want 2", body, got)
+				}
+				if got := countUncheckedBoxes(body); got != 0 {
+					t.Errorf("countUncheckedBoxes(%q) = %d, want 0", body, got)
+				}
+			})
+		}
+	}
+}
+
+// Five or more columns after the marker make the box indented code inside the
+// item, which GitHub does not render as a task item.
+func TestCountBoxes_FiveSpacesBeforeBoxIsNotATaskItem(t *testing.T) {
+	for _, body := range []string{"-     [ ] code", "1.     [ ] code", "-     [x] code"} {
+		if got := countUncheckedBoxes(body) + countCheckedBoxes(body); got != 0 {
+			t.Errorf("boxes counted in %q = %d, want 0", body, got)
+		}
+	}
+}
+
+// =============================================================================
 // REQ-419: Code Block Checkbox Exclusion Tests
 // =============================================================================
 
