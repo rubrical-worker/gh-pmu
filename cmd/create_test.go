@@ -2829,7 +2829,7 @@ func TestLoadIssueTemplate_LocalFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	content, err := loadIssueTemplate("owner", "repo", "bug")
+	content, err := loadIssueTemplate("owner", "repo", "bug", true)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -2843,7 +2843,7 @@ func TestLoadIssueTemplate_NotFoundReturnsError(t *testing.T) {
 	cause := restError(404, "Not Found")
 	stubTemplateClient(t, &fakeTemplateClient{err: cause})
 
-	_, err := loadIssueTemplate("owner", "repo", "nonexistent-template")
+	_, err := loadIssueTemplate("owner", "repo", "nonexistent-template", true)
 
 	if err == nil {
 		t.Fatal("expected error for nonexistent template")
@@ -2944,7 +2944,7 @@ func TestLoadIssueTemplate_NameWithSpaceIsEscapedInRequest(t *testing.T) {
 	fake := &fakeTemplateClient{content: "remote body"}
 	stubTemplateClient(t, fake)
 
-	content, err := loadIssueTemplate("owner", "repo", "bug report")
+	content, err := loadIssueTemplate("owner", "repo", "bug report", true)
 
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -2978,7 +2978,7 @@ func TestLoadIssueTemplate_RESTFailureReportsItsCause(t *testing.T) {
 			chdirTemp(t, t.TempDir())
 			stubTemplateClient(t, &fakeTemplateClient{err: cause})
 
-			_, err := loadIssueTemplate("owner", "repo", "bug")
+			_, err := loadIssueTemplate("owner", "repo", "bug", true)
 
 			if !errors.Is(err, cause) || !strings.Contains(err.Error(), cause.Error()) {
 				t.Fatalf("expected the error to wrap %q, got: %v", cause, err)
@@ -2997,13 +2997,56 @@ func TestLoadIssueTemplate_RESTClientFailureIsNotReportedAsNotFound(t *testing.T
 	newTemplateClient = func() (templateFetcher, error) { return nil, cause }
 	t.Cleanup(func() { newTemplateClient = orig })
 
-	_, err := loadIssueTemplate("owner", "repo", "bug")
+	_, err := loadIssueTemplate("owner", "repo", "bug", true)
 
 	if !errors.Is(err, cause) {
 		t.Fatalf("expected the error to wrap %q, got: %v", cause, err)
 	}
 	if strings.Contains(err.Error(), "template 'bug' not found") {
 		t.Errorf("a client failure was reported as not found: %v", err)
+	}
+}
+
+func TestRunCreate_TemplateSourceFollowsTargetRepository(t *testing.T) {
+	cases := []struct {
+		name      string
+		repos     []string
+		target    string
+		wantBody  string
+		wantPaths []string
+	}{
+		{"first configured repository uses the local template", []string{"owner/repo"}, "repo", "local body", nil},
+		{"repository names compare without case", []string{"Owner/Repo"}, "repo", "local body", nil},
+		{"another repository uses its own template", []string{"owner/repo"}, "other", "remote body",
+			[]string{"repos/owner/other/contents/.github/ISSUE_TEMPLATE/bug.md"}},
+		{"a later configured repository uses its own template", []string{"owner/repo", "owner/other"}, "other", "remote body",
+			[]string{"repos/owner/other/contents/.github/ISSUE_TEMPLATE/bug.md"}},
+		{"no configured repository uses the remote template", nil, "repo", "remote body",
+			[]string{"repos/owner/repo/contents/.github/ISSUE_TEMPLATE/bug.md"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.md", "local body")
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+			mock := newMockCreateClient()
+			cfg := &config.Config{Project: config.Project{Owner: "owner", Number: 1}, Repositories: tc.repos}
+			// --project lets a --repo that the config does not list through (#924).
+			opts := &createOptions{title: "From Template", template: "bug", repo: "owner/" + tc.target, project: "owner/1"}
+
+			if err := runCreateWithDeps(newCreateCommand(), opts, cfg, mock, "owner", tc.target); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if mock.lastBody != tc.wantBody {
+				t.Errorf("body = %q, want %q", mock.lastBody, tc.wantBody)
+			}
+			if !reflect.DeepEqual(fake.paths, tc.wantPaths) {
+				t.Errorf("requested %v, want %v", fake.paths, tc.wantPaths)
+			}
+		})
 	}
 }
 

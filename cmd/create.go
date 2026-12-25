@@ -279,7 +279,7 @@ func runCreateWithDeps(cmd *cobra.Command, opts *createOptions, cfg *config.Conf
 		if body != "" {
 			return fmt.Errorf("cannot use --template with --body or --body-file")
 		}
-		content, err := loadIssueTemplate(owner, repo, opts.template)
+		content, err := loadIssueTemplate(owner, repo, opts.template, isPrimaryRepo(cfg, owner, repo))
 		if err != nil {
 			return fmt.Errorf("failed to load template: %w", err)
 		}
@@ -677,6 +677,12 @@ func isConfiguredRepo(cfg *config.Config, owner, repo string) bool {
 	return false
 }
 
+// isPrimaryRepo reports whether owner/repo is the first configured repository,
+// the one whose local files describe it.
+func isPrimaryRepo(cfg *config.Config, owner, repo string) bool {
+	return len(cfg.Repositories) > 0 && strings.EqualFold(cfg.Repositories[0], owner+"/"+repo)
+}
+
 // checkCreateProjectTarget refuses a --repo naming a repository the config does
 // not list unless --project names the board. Without it, the issue would be
 // added to the local project — the wrong board, silently (#924). It also
@@ -849,30 +855,34 @@ func validateTemplateName(name string) error {
 	return nil
 }
 
-// loadIssueTemplate loads an issue template from the repository
-func loadIssueTemplate(owner, repo, templateName string) (string, error) {
+// loadIssueTemplate loads an issue template from owner/repo. useLocal reads the
+// working directory's .github/ISSUE_TEMPLATE first, so it is only for the
+// repository that directory belongs to.
+func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string, error) {
 	if err := validateTemplateName(templateName); err != nil {
 		return "", err
 	}
 
-	// First, try to find it locally in .github/ISSUE_TEMPLATE/
-	localPaths := []string{
-		filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".md"),
-		filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yml"),
-		filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yaml"),
-		filepath.Join(".github", "ISSUE_TEMPLATE", templateName),
-	}
+	if useLocal {
+		// First, try to find it locally in .github/ISSUE_TEMPLATE/
+		localPaths := []string{
+			filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".md"),
+			filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yml"),
+			filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yaml"),
+			filepath.Join(".github", "ISSUE_TEMPLATE", templateName),
+		}
 
-	for _, path := range localPaths {
-		info, statErr := os.Stat(path)
-		if statErr != nil {
-			continue
-		}
-		if info.Size() > maxBodyFileSize {
-			continue
-		}
-		if content, err := os.ReadFile(path); err == nil {
-			return extractTemplateBody(string(content)), nil
+		for _, path := range localPaths {
+			info, statErr := os.Stat(path)
+			if statErr != nil {
+				continue
+			}
+			if info.Size() > maxBodyFileSize {
+				continue
+			}
+			if content, err := os.ReadFile(path); err == nil {
+				return extractTemplateBody(string(content)), nil
+			}
 		}
 	}
 
