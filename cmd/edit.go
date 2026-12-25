@@ -149,7 +149,19 @@ func runEditWithDeps(cmd *cobra.Command, opts *editOptions, cfg *config.Config, 
 		return fmt.Errorf("failed to get issue #%d: %w", opts.issueNumber, err)
 	}
 
+	// updates names what has been written. A step that fails once something has
+	// been is a partial success naming it (#1133); before that the failure is
+	// the plain error.
 	var updates []string
+	stopped := func(plain error, failed partialFailures) error {
+		if len(updates) == 0 {
+			return plain
+		}
+		return failed.err(fmt.Sprintf("updated issue #%d: %s", opts.issueNumber, strings.Join(updates, ", ")))
+	}
+	stoppedAt := func(step string, plain, cause error) error {
+		return stopped(plain, partialFailures{steps: []string{step}, first: cause})
+	}
 
 	// Update title if provided
 	if opts.title != "" {
@@ -170,14 +182,16 @@ func runEditWithDeps(cmd *cobra.Command, opts *editOptions, cfg *config.Config, 
 	if opts.bodyFile != "" {
 		content, err := readBodyFile(opts.bodyFile)
 		if err != nil {
-			return fmt.Errorf("failed to read body file: %w", err)
+			plain := fmt.Errorf("failed to read body file: %w", err)
+			return stoppedAt("update body", plain, plain)
 		}
 		if content == "" {
 			source := "--body-file"
 			if opts.bodyStdin || opts.bodyFile == "-" {
 				source = "--body-stdin"
 			}
-			return fmt.Errorf("%s produced empty content; refusing to clear the issue body", source)
+			plain := fmt.Errorf("%s produced empty content; refusing to clear the issue body", source)
+			return stoppedAt("update body", plain, plain)
 		}
 		body = content
 	}
@@ -185,7 +199,7 @@ func runEditWithDeps(cmd *cobra.Command, opts *editOptions, cfg *config.Config, 
 	// source's empty content was refused above), never a request to clear it.
 	if body != "" {
 		if err := client.UpdateIssueBody(issue.ID, body); err != nil {
-			return fmt.Errorf("failed to update body: %w", err)
+			return stoppedAt("update body", fmt.Errorf("failed to update body: %w", err), err)
 		}
 		updates = append(updates, "body")
 	}
@@ -193,29 +207,37 @@ func runEditWithDeps(cmd *cobra.Command, opts *editOptions, cfg *config.Config, 
 	// Add labels if provided
 	if len(opts.addLabels) > 0 {
 		var labelErrors []string
+		var failed partialFailures
 		for _, label := range opts.addLabels {
 			if err := client.AddLabelToIssue(owner, repo, issue.ID, label); err != nil {
 				labelErrors = append(labelErrors, fmt.Sprintf("add '%s': %v", label, err))
+				failed.add(fmt.Sprintf("add label %q", label), err)
 			}
 		}
-		if len(labelErrors) > 0 {
-			return fmt.Errorf("failed to apply labels: %s", strings.Join(labelErrors, "; "))
+		if added := len(opts.addLabels) - len(labelErrors); added > 0 {
+			updates = append(updates, fmt.Sprintf("%d label(s) added", added))
 		}
-		updates = append(updates, fmt.Sprintf("%d label(s) added", len(opts.addLabels)))
+		if len(labelErrors) > 0 {
+			return stopped(fmt.Errorf("failed to apply labels: %s", strings.Join(labelErrors, "; ")), failed)
+		}
 	}
 
 	// Remove labels if provided
 	if len(opts.removeLabels) > 0 {
 		var labelErrors []string
+		var failed partialFailures
 		for _, label := range opts.removeLabels {
 			if err := client.RemoveLabelFromIssue(owner, repo, issue.ID, label); err != nil {
 				labelErrors = append(labelErrors, fmt.Sprintf("remove '%s': %v", label, err))
+				failed.add(fmt.Sprintf("remove label %q", label), err)
 			}
 		}
-		if len(labelErrors) > 0 {
-			return fmt.Errorf("failed to apply labels: %s", strings.Join(labelErrors, "; "))
+		if removed := len(opts.removeLabels) - len(labelErrors); removed > 0 {
+			updates = append(updates, fmt.Sprintf("%d label(s) removed", removed))
 		}
-		updates = append(updates, fmt.Sprintf("%d label(s) removed", len(opts.removeLabels)))
+		if len(labelErrors) > 0 {
+			return stopped(fmt.Errorf("failed to apply labels: %s", strings.Join(labelErrors, "; ")), failed)
+		}
 	}
 
 	// Output confirmation

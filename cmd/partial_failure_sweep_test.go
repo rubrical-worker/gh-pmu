@@ -61,6 +61,7 @@ func TestPartialFailureSweep(t *testing.T) {
 func partialCases() []partialCase {
 	var cases []partialCase
 	for _, group := range [][]partialCase{
+		editPartialCases(),
 		movePartialCases(),
 		triagePartialCases(),
 		viewPartialCases(),
@@ -68,6 +69,79 @@ func partialCases() []partialCase {
 		cases = append(cases, group...)
 	}
 	return cases
+}
+
+// ----------------------------------------------------------------------------
+// edit
+// ----------------------------------------------------------------------------
+
+// sweepEditLabel is an edit client that refuses one label.
+type sweepEditLabel struct {
+	*mockEditClient
+	refuse string
+}
+
+func (c sweepEditLabel) AddLabelToIssue(owner, repo, issueID, labelName string) error {
+	if labelName == c.refuse {
+		return errSweepStep
+	}
+	return c.mockEditClient.AddLabelToIssue(owner, repo, issueID, labelName)
+}
+
+func (c sweepEditLabel) RemoveLabelFromIssue(owner, repo, issueID, labelName string) error {
+	if labelName == c.refuse {
+		return errSweepStep
+	}
+	return c.mockEditClient.RemoveLabelFromIssue(owner, repo, issueID, labelName)
+}
+
+func editPartialCases() []partialCase {
+	edit := func(opts editOptions, refuse string, setup func(*mockEditClient)) sweepRun {
+		return func(t *testing.T, cmd *cobra.Command) error {
+			mock := setupMockForEdit()
+			if setup != nil {
+				setup(mock)
+			}
+			run := opts
+			run.issueNumber = 123
+			return runEditWithDeps(cmd, &run, testEditConfig(), sweepEditLabel{mock, refuse}, "owner", "repo")
+		}
+	}
+	refuseBody := func(m *mockEditClient) { m.updateBodyErr = errSweepStep }
+
+	return []partialCase{
+		{
+			command: "edit", variant: "failed body after the title",
+			done: []string{"updated issue #123: title", "update body"},
+			run:  edit(editOptions{title: "New", body: "Text"}, "", refuseBody),
+		},
+		{
+			command: "edit", variant: "unreadable body file after the title",
+			cause: "failed to read body file",
+			done:  []string{"updated issue #123: title"},
+			run:   edit(editOptions{title: "New", bodyFile: "no-such-file.md"}, "", nil),
+		},
+		{
+			command: "edit", variant: "failed label after the body",
+			done: []string{"updated issue #123: body", `add label "bug"`},
+			run:  edit(editOptions{body: "Text", addLabels: []string{"bug"}}, "bug", nil),
+		},
+		{
+			command: "edit", variant: "one of several labels failing",
+			done: []string{"updated issue #123: 1 label(s) added", `add label "bug"`},
+			run:  edit(editOptions{addLabels: []string{"docs", "bug"}}, "bug", nil),
+		},
+		{
+			command: "edit", variant: "failed label removal after a label",
+			done: []string{"updated issue #123: 1 label(s) added", `remove label "bug"`},
+			run:  edit(editOptions{addLabels: []string{"docs"}, removeLabels: []string{"bug"}}, "bug", nil),
+		},
+		{
+			command: "edit", variant: "one of several label removals failing",
+			done: []string{"updated issue #123: 1 label(s) removed", `remove label "bug"`},
+			run:  edit(editOptions{removeLabels: []string{"docs", "bug"}}, "bug", nil),
+		},
+	}
 }
 
 // ----------------------------------------------------------------------------
