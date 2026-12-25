@@ -4338,3 +4338,16 @@ func TestRunMoveWithDeps_RealRunGateWaiverReportStripsControlChars(t *testing.T)
 	}
 	assertStrippedOutput(t, buf.String(), "\n    "+hostileTitleStripped+" → QA: #11\n")
 }
+
+// A half-typed repository must not reach an issue of the configured one, and
+// an argument list with no valid reference has nothing to read (#1134).
+func TestMoveCommand_RejectedReferenceMakesNoAPICall(t *testing.T) {
+	requests, err := runRecorded(t, baseConfig(), "move", "owner/#5", "--status", "done")
+
+	if err == nil || !strings.Contains(err.Error(), `invalid issue reference format: expected owner/repo, got "owner/"`) {
+		t.Errorf("error = %v, want the one naming the issue reference", err)
+	}
+	if len(requests) != 0 {
+		t.Errorf("made API requests for a rejected reference: %v", requests)
+	}
+}
