@@ -168,11 +168,7 @@ func runCloseWithDeps(cmd *cobra.Command, client closeClient, owner, repo string
 // resolveCloseRepo determines the owner/repo from the --repo flag or config.
 func resolveCloseRepo(repoOverride string) (string, string, error) {
 	if repoOverride != "" {
-		parts := strings.Split(repoOverride, "/")
-		if len(parts) != 2 {
-			return "", "", fmt.Errorf("invalid --repo format: expected owner/repo, got %s", repoOverride)
-		}
-		return parts[0], parts[1], nil
+		return splitOwnerRepo(repoOverride, "--repo")
 	}
 
 	// Fall back to config
@@ -269,11 +265,10 @@ func updateStatusToDoneWithDeps(issueNum int, repoOverride string, cfg *config.C
 	// Determine repository (--repo flag takes precedence over config)
 	var owner, repo string
 	if repoOverride != "" {
-		parts := strings.Split(repoOverride, "/")
-		if len(parts) != 2 {
-			return fmt.Errorf("invalid --repo format: expected owner/repo, got %s", repoOverride)
+		var err error
+		if owner, repo, err = splitOwnerRepo(repoOverride, "--repo"); err != nil {
+			return err
 		}
-		owner, repo = parts[0], parts[1]
 	} else if len(cfg.Repositories) > 0 {
 		parts := strings.Split(cfg.Repositories[0], "/")
 		if len(parts) != 2 {

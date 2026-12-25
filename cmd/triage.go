@@ -104,6 +104,13 @@ func runTriage(cmd *cobra.Command, args []string, opts *triageOptions) error {
 
 // runTriageWithDeps is the testable implementation of runTriage
 func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, cfg *config.Config, client triageClient) error {
+	// A malformed --repo is rejected before any API call, in every mode.
+	if opts.repo != "" {
+		if err := checkTriageRepo(opts.repo, "--repo"); err != nil {
+			return err
+		}
+	}
+
 	// List mode
 	if opts.list {
 		return listTriageConfigs(cmd, cfg, opts.json)
@@ -477,13 +484,21 @@ func parseTriageQuery(query string) triageQueryFilters {
 	return filters
 }
 
+// checkTriageRepo rejects a malformed repository. It is rejected input, so the
+// error also matches api.ErrInvalidInput (#1071).
+func checkTriageRepo(value, source string) error {
+	if _, _, err := splitOwnerRepo(value, source); err != nil {
+		return fmt.Errorf("%w: %w", err, api.ErrInvalidInput)
+	}
+	return nil
+}
+
 func searchIssuesForTriage(client triageClient, cfg *config.Config, query string, targetRepo string) ([]api.Issue, error) {
 	// Determine which repositories to search
 	repos := cfg.Repositories
 	if targetRepo != "" {
-		// Validate format
-		if !strings.Contains(targetRepo, "/") {
-			return nil, fmt.Errorf("invalid repository format %q: expected owner/repo: %w", targetRepo, api.ErrInvalidInput)
+		if err := checkTriageRepo(targetRepo, "--repo"); err != nil {
+			return nil, err
 		}
 		repos = []string{targetRepo}
 	}

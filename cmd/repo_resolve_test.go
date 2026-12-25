@@ -1,9 +1,16 @@
 package cmd
 
 import (
+	"bytes"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
+	"github.com/spf13/cobra"
 )
 
 func TestResolveRepoDefaults(t *testing.T) {
@@ -56,5 +63,109 @@ func TestApplyRepoDefaults(t *testing.T) {
 				t.Errorf("applyRepoDefaults() = %s/%s, want %s/%s", owner, repo, tt.wantOwner, tt.wantRepo)
 			}
 		})
+	}
+}
+
+// malformedRepos are the shapes every command refuses: an empty owner, an empty
+// name and an extra component.
+var malformedRepos = []string{"owner/", "/repo", "owner/repo/extra"}
+
+// repoFlagCommands holds, for each command that takes --repo, arguments that
+// are otherwise complete enough to reach the API.
+var repoFlagCommands = map[string][]string{
+	"board":        {"board"},
+	"close":        {"close", "1"},
+	"comment":      {"comment", "1", "--body", "x"},
+	"create":       {"create", "--title", "x"},
+	"edit":         {"edit", "1", "--title", "x"},
+	"init":         {"init", "--source-project", "1", "--yes", "--force"},
+	"label add":    {"label", "add", "bug", "--color", "ff0000"},
+	"label delete": {"label", "delete", "bug"},
+	"label list":   {"label", "list"},
+	"label sync":   {"label", "sync"},
+	"label update": {"label", "update", "bug", "--color", "ff0000"},
+	"list":         {"list", "--assignee", "@me"},
+	"move":         {"move", "1", "--status", "done"},
+	"split":        {"split", "1", "task"},
+	"sub add":      {"sub", "add", "1", "2"},
+	"sub create":   {"sub", "create", "--parent", "o/r#1", "--title", "x"},
+	"sub list":     {"sub", "list", "1"},
+	"sub remove":   {"sub", "remove", "1", "2"},
+	"triage":       {"triage", "--query", "is:open"},
+	"view":         {"view", "1"},
+}
+
+// recordingTransport counts the API requests a command makes and refuses each.
+type recordingTransport struct{ requests []string }
+
+func (r *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.requests = append(r.requests, req.Method+" "+req.URL.String())
+	return nil, errors.New("the test makes no API calls")
+}
+
+// runRecorded runs args through the root command in a directory holding cfg and
+// returns the API requests it made and the command's error.
+func runRecorded(t *testing.T, cfg *config.Config, args ...string) ([]string, error) {
+	t.Helper()
+	dir := t.TempDir()
+	writeTestConfig(t, dir, cfg)
+	chdirTemp(t, dir)
+
+	transport := &recordingTransport{}
+	api.SetTestTransport(transport)
+	api.SetTestAuthToken("test-token")
+	t.Cleanup(func() {
+		api.SetTestTransport(nil)
+		api.SetTestAuthToken("")
+	})
+
+	root := NewRootCommand()
+	root.SetOut(&bytes.Buffer{})
+	root.SetErr(&bytes.Buffer{})
+	root.SetArgs(args)
+	err := root.Execute()
+	return transport.requests, err
+}
+
+// A command that gains --repo has to join the table above, so that it is held
+// to the same rejection as the rest.
+func TestRepoFlagCommands_ListsEveryCommandWithTheFlag(t *testing.T) {
+	var found []string
+	var walk func(c *cobra.Command)
+	walk = func(c *cobra.Command) {
+		if c.Flags().Lookup("repo") != nil {
+			found = append(found, strings.TrimPrefix(c.CommandPath(), c.Root().CommandPath()+" "))
+		}
+		for _, sub := range c.Commands() {
+			walk(sub)
+		}
+	}
+	walk(NewRootCommand())
+
+	for _, name := range found {
+		if _, ok := repoFlagCommands[name]; !ok {
+			t.Errorf("%q takes --repo and is missing from repoFlagCommands", name)
+		}
+	}
+	for name := range repoFlagCommands {
+		if !slices.Contains(found, name) {
+			t.Errorf("repoFlagCommands lists %q, which takes no --repo flag", name)
+		}
+	}
+}
+
+func TestRepoFlag_MalformedValueIsRejectedBeforeAnyAPICall(t *testing.T) {
+	for name, args := range repoFlagCommands {
+		for _, value := range malformedRepos {
+			t.Run(name+" "+value, func(t *testing.T) {
+				requests, err := runRecorded(t, baseConfig(), append(slices.Clone(args), "--repo", value)...)
+				if err == nil || !strings.Contains(err.Error(), "invalid --repo format") {
+					t.Errorf("error = %v, want one naming --repo", err)
+				}
+				if len(requests) != 0 {
+					t.Errorf("made API requests before rejecting --repo: %v", requests)
+				}
+			})
+		}
 	}
 }

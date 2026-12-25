@@ -144,6 +144,13 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 		return fmt.Errorf("invalid --state %q: must be one of open, closed, all", opts.state)
 	}
 
+	// A malformed --repo is rejected before any API call.
+	if opts.repo != "" {
+		if _, _, err := splitOwnerRepo(opts.repo, "--repo"); err != nil {
+			return err
+		}
+	}
+
 	// Get project
 	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
 	if err != nil {
@@ -153,11 +160,6 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 	// Determine repository filter (--repo flag takes precedence over config)
 	repoFilter := ""
 	if opts.repo != "" {
-		// Validate repo format
-		parts := strings.Split(opts.repo, "/")
-		if len(parts) != 2 {
-			return fmt.Errorf("invalid --repo format: expected owner/repo, got %s", opts.repo)
-		}
 		repoFilter = opts.repo
 	} else if len(cfg.Repositories) > 0 {
 		repoFilter = cfg.Repositories[0]

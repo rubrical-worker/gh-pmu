@@ -136,6 +136,13 @@ func runList(cmd *cobra.Command, opts *listOptions) error {
 
 // runListWithDeps is the testable implementation of runList
 func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, client listClient) error {
+	// A malformed --repo is rejected before any API call.
+	if opts.repo != "" {
+		if _, _, err := splitOwnerRepo(opts.repo, "--repo"); err != nil {
+			return err
+		}
+	}
+
 	// Resolve --assignee before either consumer sees it. The search path passes
 	// it to GitHub as an "assignee:" qualifier and the fallback compares it
 	// literally against issue logins, so an unresolved @me worked in one and
@@ -163,13 +170,9 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 	}
 
 	// Determine repository filter (--repo flag takes precedence over config).
-	// repoFilter stays as an "owner/repo" string; --repo is validated via the
-	// shared helper (uniform empty-component rejection).
+	// repoFilter stays as an "owner/repo" string.
 	repoFilter := ""
 	if opts.repo != "" {
-		if _, _, err := splitOwnerRepo(opts.repo, "--repo"); err != nil {
-			return err
-		}
 		repoFilter = opts.repo
 	} else if len(cfg.Repositories) > 0 {
 		repoFilter = cfg.Repositories[0]

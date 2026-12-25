@@ -130,11 +130,9 @@ func runEdit(cmd *cobra.Command, opts *editOptions) error {
 	var owner, repo string
 	if opts.repo != "" {
 		// Use --repo flag
-		repoParts := strings.Split(opts.repo, "/")
-		if len(repoParts) != 2 {
-			return fmt.Errorf("invalid --repo format: expected owner/repo, got %s", opts.repo)
+		if owner, repo, err = splitOwnerRepo(opts.repo, "--repo"); err != nil {
+			return err
 		}
-		owner, repo = repoParts[0], repoParts[1]
 	} else {
 		// Use config
 		if len(cfg.Repositories) == 0 {

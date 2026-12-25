@@ -146,9 +146,9 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions, newClient func
 	}
 
 	// Validate repo format
-	repoOwner, repoName := splitRepository(opts.repo)
-	if repoOwner == "" || repoName == "" {
-		return fmt.Errorf("invalid repo format: %s (--repo must be in owner/repo format)", opts.repo)
+	repoOwner, repoName, err := splitOwnerRepo(opts.repo, "--repo")
+	if err != nil {
+		return err
 	}
 
 	// Determine owner (from --owner flag or infer from repo)
@@ -281,9 +281,9 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions, newClient fun
 	}
 
 	// Validate repo format
-	repoOwner, repoName := splitRepository(opts.repo)
-	if repoOwner == "" || repoName == "" {
-		return fmt.Errorf("invalid repo format: %s (--repo must be in owner/repo format)", opts.repo)
+	repoOwner, repoName, err := splitOwnerRepo(opts.repo, "--repo")
+	if err != nil {
+		return err
 	}
 
 	// Determine owner
@@ -596,15 +596,6 @@ func probeReplaceable(path string) error {
 		return err
 	}
 	return f.Close()
-}
-
-// splitRepository splits "owner/repo" into owner and repo parts.
-func splitRepository(repo string) (owner, name string) {
-	parts := strings.SplitN(repo, "/", 2)
-	if len(parts) == 2 {
-		return parts[0], parts[1]
-	}
-	return "", ""
 }
 
 // deriveProjectTitle returns the project title for a given repository name.

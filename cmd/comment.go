@@ -95,11 +95,9 @@ func runComment(cmd *cobra.Command, opts *commentOptions) error {
 	// Determine repository
 	var owner, repo string
 	if opts.repo != "" {
-		repoParts := strings.Split(opts.repo, "/")
-		if len(repoParts) != 2 {
-			return fmt.Errorf("invalid --repo format: expected owner/repo, got %s", opts.repo)
+		if owner, repo, err = splitOwnerRepo(opts.repo, "--repo"); err != nil {
+			return err
 		}
-		owner, repo = repoParts[0], repoParts[1]
 	} else {
 		if len(cfg.Repositories) == 0 {
 			return fmt.Errorf("no repository configured")
