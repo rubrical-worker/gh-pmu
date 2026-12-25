@@ -534,7 +534,12 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 
 	// Create tracker issue with branch label. From here on the git branch already
 	// exists, so failures leave partial state — print recovery guidance naming
-	// the branch to stderr, then return the cause.
+	// the branch to stderr, then return a partial success naming what was
+	// created (#1133).
+	created := "created git branch " + stripControlChars(opts.branchName)
+	stopped := func(step string, err error) error {
+		return &api.PartialSuccessError{Done: created, Steps: []string{step}, Err: err}
+	}
 	labels := []string{"branch"}
 	issue, err := client.CreateIssue(owner, repo, title, body, labels)
 	if err != nil {
@@ -542,8 +547,9 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 			"Partial state: git branch %q was created but has no tracker. "+
 				"Delete it with 'git branch -D %s' and retry, or create the tracker manually.\n",
 			opts.branchName, opts.branchName)
-		return fmt.Errorf("failed to create tracker issue: %w", err)
+		return stopped("create the tracker issue", err)
 	}
+	created += fmt.Sprintf(" and tracker issue #%d", issue.Number)
 
 	// Get project
 	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
@@ -552,7 +558,7 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 			"Partial state: git branch %q and tracker issue #%d exist but project setup did not complete. "+
 				"Fix the problem and re-run, or use 'gh pmu branch reopen %s'.\n",
 			opts.branchName, issue.Number, opts.branchName)
-		return fmt.Errorf("failed to get project: %w", err)
+		return stopped("get the project", err)
 	}
 
 	// Add issue to project
@@ -562,8 +568,9 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 			"Partial state: git branch %q and tracker issue #%d exist but the tracker is not on the project board. "+
 				"Add it manually or delete #%d and retry.\n",
 			opts.branchName, issue.Number, issue.Number)
-		return fmt.Errorf("failed to add issue to project: %w", err)
+		return stopped("add the tracker to the project", err)
 	}
+	created += " on the project"
 
 	// Set status to In Progress
 	statusField, ok := cfg.Fields["status"]
@@ -578,7 +585,7 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 				"Partial state: git branch %q and tracker issue #%d exist and are on the board but the status was not set. "+
 					"Set it manually with 'gh pmu move %d --status in_progress'.\n",
 				opts.branchName, issue.Number, issue.Number)
-			return fmt.Errorf("failed to set status: %w", err)
+			return stopped("set the status", err)
 		}
 	}
 

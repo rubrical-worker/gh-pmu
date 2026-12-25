@@ -227,19 +227,23 @@ func branchPartialCases() []partialCase {
 	return []partialCase{
 		{
 			command: "branch start", variant: "failed tracker",
-			run: start(func(m *mockBranchClient) { m.createIssueErr = errSweepStep }),
+			done: []string{"created git branch next", "create the tracker issue"},
+			run:  start(func(m *mockBranchClient) { m.createIssueErr = errSweepStep }),
 		},
 		{
 			command: "branch start", variant: "failed project lookup",
-			run: start(func(m *mockBranchClient) { m.getProjectErr = errSweepStep }),
+			done: []string{"created git branch next and tracker issue #100", "get the project"},
+			run:  start(func(m *mockBranchClient) { m.getProjectErr = errSweepStep }),
 		},
 		{
 			command: "branch start", variant: "failed project add",
-			run: start(func(m *mockBranchClient) { m.addToProjectErr = errSweepStep }),
+			done: []string{"created git branch next and tracker issue #100", "add the tracker to the project"},
+			run:  start(func(m *mockBranchClient) { m.addToProjectErr = errSweepStep }),
 		},
 		{
 			command: "branch start", variant: "failed status",
-			run: start(func(m *mockBranchClient) { m.setFieldErr = errSweepStep }),
+			done: []string{"created git branch next and tracker issue #100 on the project", "set the status"},
+			run:  start(func(m *mockBranchClient) { m.setFieldErr = errSweepStep }),
 		},
 		{
 			command: "branch add", variant: "failed sub-issue link",
