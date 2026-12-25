@@ -2,16 +2,23 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 
+	ghapi "github.com/cli/go-gh/v2/pkg/api"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 )
@@ -2826,7 +2833,7 @@ func TestLoadIssueTemplate_LocalFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	content, err := loadIssueTemplate("owner", "repo", "bug")
+	content, err := loadIssueTemplate("owner", "repo", "bug", true)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -2836,20 +2843,467 @@ func TestLoadIssueTemplate_LocalFile(t *testing.T) {
 }
 
 func TestLoadIssueTemplate_NotFoundReturnsError(t *testing.T) {
-	// In a dir without templates, the function should try REST and fail
-	dir := t.TempDir()
-	orig, _ := os.Getwd()
-	defer func() { _ = os.Chdir(orig) }()
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
+	chdirTemp(t, t.TempDir())
+	cause := restError(404, "Not Found")
+	stubTemplateClient(t, &fakeTemplateClient{err: cause})
 
-	_, err := loadIssueTemplate("nonexistent-owner", "nonexistent-repo", "nonexistent-template")
+	_, err := loadIssueTemplate("owner", "repo", "nonexistent-template", true)
+
 	if err == nil {
 		t.Fatal("expected error for nonexistent template")
 	}
-	if !strings.Contains(err.Error(), "not found") {
+	if !strings.Contains(err.Error(), "template 'nonexistent-template' not found") {
 		t.Errorf("expected 'not found' error, got: %v", err)
+	}
+	if !errors.Is(err, cause) {
+		t.Errorf("expected the error to wrap the 404, got: %v", err)
+	}
+}
+
+// ============================================================================
+// #1130: create --template validation and template loading
+// ============================================================================
+
+// fakeTemplateClient implements templateFetcher and records the requested paths.
+type fakeTemplateClient struct {
+	content string
+	err     error
+	paths   []string
+}
+
+func (f *fakeTemplateClient) Get(path string, response interface{}) error {
+	f.paths = append(f.paths, path)
+	if f.err != nil {
+		return f.err
+	}
+	data, err := json.Marshal(map[string]string{"content": base64.StdEncoding.EncodeToString([]byte(f.content))})
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, response)
+}
+
+// stubTemplateClient replaces the template REST client for the test.
+func stubTemplateClient(t *testing.T, fake *fakeTemplateClient) {
+	t.Helper()
+	orig := newTemplateClient
+	newTemplateClient = func() (templateFetcher, error) { return fake, nil }
+	t.Cleanup(func() { newTemplateClient = orig })
+}
+
+// writeFileAt writes content to dir/name, creating parent directories.
+func writeFileAt(t *testing.T, dir, name, content string) {
+	t.Helper()
+	path := filepath.Join(dir, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// createFromTemplate runs create --template against a config whose only
+// repository is owner/repo, targeting targetRepo under the same owner.
+func createFromTemplate(t *testing.T, mock *mockCreateClient, targetRepo, template string) error {
+	t.Helper()
+	cfg := &config.Config{Project: config.Project{Owner: "owner", Number: 1}, Repositories: []string{"owner/repo"}}
+	opts := &createOptions{title: "From Template", template: template}
+	return runCreateWithDeps(newCreateCommand(), opts, cfg, mock, "owner", targetRepo)
+}
+
+func TestRunCreate_TemplateNameWithPathOrURLCharactersIsRefused(t *testing.T) {
+	names := []string{"../../secret", "sub/bug", `sub\bug`, "..", "bug?ref=x", "bug#x", "bug%2F"}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			// Bait: the files the unchecked name would read. Some names are not
+			// valid file names on every platform, so a failed write is ignored.
+			writeFileAt(t, dir, "secret.md", "SECRET")
+			templates := filepath.Join(dir, ".github", "ISSUE_TEMPLATE")
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/sub/bug.md", "SECRET")
+			_ = os.WriteFile(filepath.Join(templates, name+".md"), []byte("SECRET"), 0644)
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote"}
+			stubTemplateClient(t, fake)
+			mock := newMockCreateClient()
+
+			err := createFromTemplate(t, mock, "repo", name)
+
+			if err == nil || !strings.Contains(err.Error(), "invalid --template") {
+				t.Fatalf("expected an invalid --template error, got %v (body %q)", err, mock.lastBody)
+			}
+			if len(fake.paths) != 0 {
+				t.Errorf("expected no REST request, got %v", fake.paths)
+			}
+			if mock.createCalls != 0 {
+				t.Errorf("expected no issue to be created, got %d", mock.createCalls)
+			}
+		})
+	}
+}
+
+func TestLoadIssueTemplate_NameWithSpaceIsEscapedInRequest(t *testing.T) {
+	chdirTemp(t, t.TempDir())
+	fake := &fakeTemplateClient{content: "remote body"}
+	stubTemplateClient(t, fake)
+
+	content, err := loadIssueTemplate("owner", "repo", "bug report", true)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if content != "remote body" {
+		t.Errorf("unexpected content: %q", content)
+	}
+	want := []string{"repos/owner/repo/contents/.github/ISSUE_TEMPLATE/bug%20report.md"}
+	if !reflect.DeepEqual(fake.paths, want) {
+		t.Errorf("requested %v, want %v", fake.paths, want)
+	}
+}
+
+func restError(status int, message string) error {
+	return &ghapi.HTTPError{
+		StatusCode: status,
+		Message:    message,
+		RequestURL: &url.URL{Scheme: "https", Host: "api.github.com"},
+	}
+}
+
+func TestLoadIssueTemplate_RESTFailureReportsItsCause(t *testing.T) {
+	causes := map[string]error{
+		"authentication": restError(401, "Bad credentials"),
+		"rate limit":     restError(403, "API rate limit exceeded"),
+		"server":         restError(502, "Server Error"),
+		"network":        errors.New("dial tcp: connection refused"),
+	}
+	for name, cause := range causes {
+		t.Run(name, func(t *testing.T) {
+			chdirTemp(t, t.TempDir())
+			stubTemplateClient(t, &fakeTemplateClient{err: cause})
+
+			_, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+			if !errors.Is(err, cause) || !strings.Contains(err.Error(), cause.Error()) {
+				t.Fatalf("expected the error to wrap %q, got: %v", cause, err)
+			}
+			if strings.Contains(err.Error(), "template 'bug' not found") {
+				t.Errorf("a non-404 failure was reported as not found: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadIssueTemplate_RESTClientFailureIsNotReportedAsNotFound(t *testing.T) {
+	chdirTemp(t, t.TempDir())
+	cause := errors.New("authentication token not found for host")
+	orig := newTemplateClient
+	newTemplateClient = func() (templateFetcher, error) { return nil, cause }
+	t.Cleanup(func() { newTemplateClient = orig })
+
+	_, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+	if !errors.Is(err, cause) {
+		t.Fatalf("expected the error to wrap %q, got: %v", cause, err)
+	}
+	if strings.Contains(err.Error(), "template 'bug' not found") {
+		t.Errorf("a client failure was reported as not found: %v", err)
+	}
+}
+
+func TestRunCreate_TemplateSourceFollowsTargetRepository(t *testing.T) {
+	cases := []struct {
+		name      string
+		repos     []string
+		target    string
+		wantBody  string
+		wantPaths []string
+	}{
+		{"first configured repository uses the local template", []string{"owner/repo"}, "repo", "local body", nil},
+		{"repository names compare without case", []string{"Owner/Repo"}, "repo", "local body", nil},
+		{"another repository uses its own template", []string{"owner/repo"}, "other", "remote body",
+			[]string{"repos/owner/other/contents/.github/ISSUE_TEMPLATE/bug.md"}},
+		{"a later configured repository uses its own template", []string{"owner/repo", "owner/other"}, "other", "remote body",
+			[]string{"repos/owner/other/contents/.github/ISSUE_TEMPLATE/bug.md"}},
+		{"no configured repository uses the remote template", nil, "repo", "remote body",
+			[]string{"repos/owner/repo/contents/.github/ISSUE_TEMPLATE/bug.md"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.md", "local body")
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+			mock := newMockCreateClient()
+			cfg := &config.Config{Project: config.Project{Owner: "owner", Number: 1}, Repositories: tc.repos}
+			// --project lets a --repo that the config does not list through (#924).
+			opts := &createOptions{title: "From Template", template: "bug", repo: "owner/" + tc.target, project: "owner/1"}
+
+			if err := runCreateWithDeps(newCreateCommand(), opts, cfg, mock, "owner", tc.target); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if mock.lastBody != tc.wantBody {
+				t.Errorf("body = %q, want %q", mock.lastBody, tc.wantBody)
+			}
+			if !reflect.DeepEqual(fake.paths, tc.wantPaths) {
+				t.Errorf("requested %v, want %v", fake.paths, tc.wantPaths)
+			}
+		})
+	}
+}
+
+func TestRunCreate_UnusableLocalTemplateIsNotReplacedByRemote(t *testing.T) {
+	cases := []struct {
+		name    string
+		file    string
+		prepare func(t *testing.T, dir string)
+		wantErr string
+	}{
+		{"over the size limit", "bug.md", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.md", strings.Repeat("a", int(maxBodyFileSize)+1))
+		}, "exceeds maximum size"},
+		// A directory in the file's place cannot be read on any platform.
+		{"cannot be read", "bug.yml", func(t *testing.T, dir string) {
+			if err := os.MkdirAll(filepath.Join(dir, ".github", "ISSUE_TEMPLATE", "bug.yml"), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}, "cannot use local template"},
+		{"is a dangling link", "bug.md", func(t *testing.T, dir string) {
+			templates := filepath.Join(dir, ".github", "ISSUE_TEMPLATE")
+			if err := os.MkdirAll(templates, 0755); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(templates, "bug.md")
+			if err := os.Symlink("missing", link); err != nil {
+				t.Skipf("cannot create a symlink here: %v", err)
+			}
+			// Some Windows environments report success and create nothing.
+			if _, err := os.Lstat(link); err != nil {
+				t.Skipf("the symlink was not created: %v", err)
+			}
+		}, "cannot use local template"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tc.prepare(t, dir)
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote"}
+			stubTemplateClient(t, fake)
+			mock := newMockCreateClient()
+
+			err := createFromTemplate(t, mock, "repo", "bug")
+
+			file := filepath.Join(".github", "ISSUE_TEMPLATE", tc.file)
+			if err == nil || !strings.Contains(err.Error(), file) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected an error naming %s with %q, got %v", file, tc.wantErr, err)
+			}
+			if len(fake.paths) != 0 {
+				t.Errorf("expected the remote template not to be requested, got %v", fake.paths)
+			}
+			if mock.createCalls != 0 {
+				t.Errorf("expected no issue to be created, got %d", mock.createCalls)
+			}
+		})
+	}
+}
+
+// A name that no file can have is not a local template that cannot be used.
+// Windows refuses *, <, >, | and " in a file name with its own error, and
+// reads : as a stream separator; every platform refuses an over-long name.
+func TestLoadIssueTemplate_NameNoLocalFileCanHaveUsesRemote(t *testing.T) {
+	names := map[string]string{
+		"over-long":     strings.Repeat("a", 300),
+		"colon":         "Bug: crash",
+		"asterisk":      "a*b",
+		"less than":     "a<b",
+		"greater than":  "a>b",
+		"pipe":          "a|b",
+		"double quotes": `a"b`,
+	}
+	for label, name := range names {
+		t.Run(label, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local")
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+
+			content, err := loadIssueTemplate("owner", "repo", name, true)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if content != "remote body" || len(fake.paths) != 1 {
+				t.Errorf("content = %q after %d requests, want the remote template", content, len(fake.paths))
+			}
+		})
+	}
+}
+
+// A regular file where a directory of the template path should be means no
+// template is there.
+func TestLoadIssueTemplate_FileInPlaceOfTemplateDirectoryUsesRemote(t *testing.T) {
+	for _, file := range []string{".github", ".github/ISSUE_TEMPLATE"} {
+		t.Run(file, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, file, "not a directory")
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+
+			content, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if content != "remote body" || len(fake.paths) != 1 {
+				t.Errorf("content = %q after %d requests, want the remote template", content, len(fake.paths))
+			}
+		})
+	}
+}
+
+// A folder at the bare-name path is not a template.
+func TestLoadIssueTemplate_FolderNamedLikeTemplateUsesRemote(t *testing.T) {
+	for _, name := range []string{"bug", "."} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug/notes.txt", "not a template")
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+
+			content, err := loadIssueTemplate("owner", "repo", name, true)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if content != "remote body" || len(fake.paths) != 1 {
+				t.Errorf("content = %q after %d requests, want the remote template", content, len(fake.paths))
+			}
+		})
+	}
+}
+
+func TestNoSuchFile(t *testing.T) {
+	lstat := func(err error) error { return &fs.PathError{Op: "lstat", Path: "x", Err: err} }
+	cases := []struct {
+		name string
+		goos string
+		err  error
+		want bool
+	}{
+		{"no error", "linux", nil, false},
+		{"does not exist", "linux", lstat(fs.ErrNotExist), true},
+		{"name too long", "linux", lstat(syscall.ENAMETOOLONG), true},
+		{"parent is a file", "linux", lstat(syscall.ENOTDIR), true},
+		{"symlink loop", "linux", lstat(syscall.ELOOP), false},
+		{"invalid name on Windows", "windows", lstat(syscall.Errno(123)), true},
+		{"the same number elsewhere", "linux", lstat(syscall.Errno(123)), false},
+		{"permission denied", "linux", lstat(fs.ErrPermission), false},
+		{"permission denied on Windows", "windows", lstat(fs.ErrPermission), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := noSuchFile(tc.goos, tc.err); got != tc.want {
+				t.Errorf("noSuchFile(%q, %v) = %v, want %v", tc.goos, tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// issueFileOfSize writes a YAML issue file of exactly size bytes.
+func issueFileOfSize(t *testing.T, size int) string {
+	t.Helper()
+	head := "title: Big\nbody: "
+	dir := t.TempDir()
+	writeFileAt(t, dir, "issue.yaml", head+strings.Repeat("a", size-len(head)))
+	return filepath.Join(dir, "issue.yaml")
+}
+
+func TestRunCreate_FromFileOverSizeLimitIsRefused(t *testing.T) {
+	path := issueFileOfSize(t, int(maxBodyFileSize)+1)
+	mock := newMockCreateClient()
+	cfg := &config.Config{Project: config.Project{Owner: "owner", Number: 1}}
+
+	err := runCreateWithDeps(newCreateCommand(), &createOptions{fromFile: path}, cfg, mock, "owner", "repo")
+
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") || !strings.Contains(err.Error(), path) {
+		t.Fatalf("expected a size limit error naming %s, got %v", path, err)
+	}
+	if mock.createCalls != 0 {
+		t.Errorf("expected no issue to be created, got %d", mock.createCalls)
+	}
+	// Pre-flight validation reads the file first and must refuse it too.
+	if err := validateCreateFlags(&createOptions{fromFile: path}); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Errorf("expected pre-flight to refuse the file, got %v", err)
+	}
+}
+
+func TestParseIssueFromFile_AtSizeLimit(t *testing.T) {
+	data, err := parseIssueFromFile(issueFileOfSize(t, int(maxBodyFileSize)))
+	if err != nil {
+		t.Fatalf("a file at the limit should be read, got: %v", err)
+	}
+	if data.Title != "Big" {
+		t.Errorf("title = %q, want Big", data.Title)
+	}
+}
+
+// roundTripFunc serves HTTP requests from a function.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// The fakes above stand in for go-gh; this checks what loadIssueTemplate relies
+// on in the real client: the path it sends and the error a status returns.
+func TestLoadIssueTemplate_GoGHClientContract(t *testing.T) {
+	cases := []struct {
+		status       int
+		wantNotFound bool
+	}{
+		{http.StatusNotFound, true},
+		{http.StatusUnauthorized, false},
+	}
+	for _, tc := range cases {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			chdirTemp(t, t.TempDir())
+			var requested string
+			client, err := ghapi.NewRESTClient(ghapi.ClientOptions{
+				Host:      "github.com",
+				AuthToken: "test-token",
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					requested = req.URL.EscapedPath()
+					return &http.Response{
+						StatusCode: tc.status,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"message":"from the server"}`)),
+						Request:    req,
+					}, nil
+				}),
+			})
+			if err != nil {
+				t.Fatalf("NewRESTClient: %v", err)
+			}
+			orig := newTemplateClient
+			newTemplateClient = func() (templateFetcher, error) { return client, nil }
+			t.Cleanup(func() { newTemplateClient = orig })
+
+			_, err = loadIssueTemplate("owner", "repo", "bug report", true)
+
+			if want := "/repos/owner/repo/contents/.github/ISSUE_TEMPLATE/bug%20report.md"; requested != want {
+				t.Errorf("requested %q, want %q", requested, want)
+			}
+			if err == nil || !strings.Contains(err.Error(), "from the server") {
+				t.Fatalf("expected the server's message, got: %v", err)
+			}
+			if got := strings.Contains(err.Error(), "template 'bug report' not found"); got != tc.wantNotFound {
+				t.Errorf("not-found wording = %v, want %v: %v", got, tc.wantNotFound, err)
+			}
+		})
 	}
 }
 

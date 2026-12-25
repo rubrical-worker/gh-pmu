@@ -3,13 +3,20 @@ package cmd
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 
+	ghapi "github.com/cli/go-gh/v2/pkg/api"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -132,10 +139,11 @@ func validateCreateFlags(opts *createOptions) error {
 // parseIssueFromFile reads and parses a YAML/JSON issue definition file. It is the
 // single parse implementation shared by pre-flight validation and execution.
 func parseIssueFromFile(path string) (*issueFromFile, error) {
-	data, err := os.ReadFile(path)
+	content, err := readLimitedFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read file %s: %w", path, err)
 	}
+	data := []byte(content)
 
 	var issueData issueFromFile
 	if strings.HasSuffix(path, ".json") {
@@ -275,7 +283,7 @@ func runCreateWithDeps(cmd *cobra.Command, opts *createOptions, cfg *config.Conf
 		if body != "" {
 			return fmt.Errorf("cannot use --template with --body or --body-file")
 		}
-		content, err := loadIssueTemplate(owner, repo, opts.template)
+		content, err := loadIssueTemplate(owner, repo, opts.template, isPrimaryRepo(cfg, owner, repo))
 		if err != nil {
 			return fmt.Errorf("failed to load template: %w", err)
 		}
@@ -673,6 +681,12 @@ func isConfiguredRepo(cfg *config.Config, owner, repo string) bool {
 	return false
 }
 
+// isPrimaryRepo reports whether owner/repo is the first configured repository,
+// the one whose local files describe it.
+func isPrimaryRepo(cfg *config.Config, owner, repo string) bool {
+	return len(cfg.Repositories) > 0 && strings.EqualFold(cfg.Repositories[0], owner+"/"+repo)
+}
+
 // checkCreateProjectTarget refuses a --repo naming a repository the config does
 // not list unless --project names the board. Without it, the issue would be
 // added to the local project — the wrong board, silently (#924). It also
@@ -801,68 +815,128 @@ const maxBodyFileSize = 1 * 1024 * 1024
 
 // readBodyFile reads the body content from a file or stdin with a 1MB size limit.
 func readBodyFile(path string) (string, error) {
-	var content []byte
-	var err error
-
-	if path == "-" {
-		content, err = io.ReadAll(io.LimitReader(os.Stdin, maxBodyFileSize+1))
-	} else {
-		info, statErr := os.Stat(path)
-		if statErr != nil {
-			return "", statErr
-		}
-		if info.Size() > maxBodyFileSize {
-			return "", fmt.Errorf("file %s exceeds maximum size of 1MB", path)
-		}
-		content, err = os.ReadFile(path)
+	if path != "-" {
+		return readLimitedFile(path)
 	}
 
+	content, err := io.ReadAll(io.LimitReader(os.Stdin, maxBodyFileSize+1))
 	if err != nil {
 		return "", err
 	}
 	if int64(len(content)) > maxBodyFileSize {
 		return "", fmt.Errorf("input exceeds maximum size of 1MB")
 	}
-
 	return string(content), nil
 }
 
-// loadIssueTemplate loads an issue template from the repository
-func loadIssueTemplate(owner, repo, templateName string) (string, error) {
-	// First, try to find it locally in .github/ISSUE_TEMPLATE/
-	localPaths := []string{
-		filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".md"),
-		filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yml"),
-		filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yaml"),
-		filepath.Join(".github", "ISSUE_TEMPLATE", templateName),
+// readLimitedFile reads a file, refusing one over maxBodyFileSize.
+func readLimitedFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if info.Size() > maxBodyFileSize {
+		return "", fmt.Errorf("file %s exceeds maximum size of 1MB", path)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	// The stat size of a pipe is 0, so the content is checked as well.
+	if int64(len(content)) > maxBodyFileSize {
+		return "", fmt.Errorf("input exceeds maximum size of 1MB")
+	}
+	return string(content), nil
+}
+
+// templateFetcher is the REST call loadIssueTemplate makes.
+type templateFetcher interface {
+	Get(path string, response interface{}) error
+}
+
+var newTemplateClient = func() (templateFetcher, error) {
+	return api.NewRESTClient()
+}
+
+// validateTemplateName rejects a --template value that could leave the template
+// directory or alter the REST request built from it.
+func validateTemplateName(name string) error {
+	if strings.ContainsAny(name, `/\?#%`) || strings.Contains(name, "..") {
+		return fmt.Errorf("invalid --template %q: a template name cannot contain /, \\, .., ?, # or %%", name)
+	}
+	return nil
+}
+
+// errWindowsInvalidName is ERROR_INVALID_NAME, which syscall names on no
+// platform and does not count as fs.ErrNotExist.
+const errWindowsInvalidName = syscall.Errno(123)
+
+// noSuchFile reports whether a stat error on goos means that no file has the
+// name: none exists, or none can, a parent being a file, the name too long or,
+// on Windows, holding a character it forbids. Any other error leaves that
+// unknown.
+func noSuchFile(goos string, err error) bool {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENAMETOOLONG) {
+		return true
+	}
+	// 123 is a different error elsewhere.
+	return goos == "windows" && errors.Is(err, errWindowsInvalidName)
+}
+
+// loadIssueTemplate loads an issue template from owner/repo. useLocal reads the
+// working directory's .github/ISSUE_TEMPLATE first, so it is only for the
+// repository that directory belongs to.
+func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string, error) {
+	if err := validateTemplateName(templateName); err != nil {
+		return "", err
 	}
 
-	for _, path := range localPaths {
-		info, statErr := os.Stat(path)
-		if statErr != nil {
-			continue
+	if useLocal {
+		// First, try to find it locally in .github/ISSUE_TEMPLATE/
+		bare := filepath.Join(".github", "ISSUE_TEMPLATE", templateName)
+		localPaths := []string{
+			filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".md"),
+			filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yml"),
+			filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yaml"),
+			bare,
 		}
-		if info.Size() > maxBodyFileSize {
-			continue
-		}
-		if content, err := os.ReadFile(path); err == nil {
-			return extractTemplateBody(string(content)), nil
+
+		// A candidate that exists is the template: one that cannot be used is
+		// an error, not a reason to take the remote template instead. Lstat, so
+		// a dangling link counts as existing.
+		for _, path := range localPaths {
+			if _, err := os.Lstat(path); noSuchFile(runtime.GOOS, err) {
+				continue
+			}
+			// A folder with the bare name is not a template.
+			if info, err := os.Stat(path); path == bare && err == nil && info.IsDir() {
+				continue
+			}
+			content, err := readLimitedFile(path)
+			if err != nil {
+				return "", fmt.Errorf("cannot use local template %s: %w", path, err)
+			}
+			return extractTemplateBody(content), nil
 		}
 	}
 
 	// Fall back to fetching from GitHub via go-gh REST client
-	restClient, err := api.NewRESTClient()
+	restClient, err := newTemplateClient()
 	if err != nil {
-		return "", fmt.Errorf("template '%s' not found (failed to create REST client: %w)", templateName, err)
+		return "", fmt.Errorf("failed to fetch template '%s': failed to create REST client: %w", templateName, err)
 	}
 
 	var fileContent struct {
 		Content string `json:"content"`
 	}
-	endpoint := fmt.Sprintf("repos/%s/%s/contents/.github/ISSUE_TEMPLATE/%s.md", owner, repo, templateName)
+	endpoint := fmt.Sprintf("repos/%s/%s/contents/.github/ISSUE_TEMPLATE/%s.md", owner, repo, url.PathEscape(templateName))
 	err = restClient.Get(endpoint, &fileContent)
 	if err != nil {
-		return "", fmt.Errorf("template '%s' not found", templateName)
+		var httpErr *ghapi.HTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+			return "", fmt.Errorf("template '%s' not found: %w", templateName, err)
+		}
+		return "", fmt.Errorf("failed to fetch template '%s' from %s/%s: %w", templateName, owner, repo, err)
 	}
 
 	// Decode base64 content
