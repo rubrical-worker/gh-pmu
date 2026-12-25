@@ -923,6 +923,10 @@ const alertWidth = 63
 // own.
 const alertContinuation = "        "
 
+// maxAlertRowBytes ends a row of characters that take no columns, which would
+// otherwise never fill one and be measured again for each one added.
+const maxAlertRowBytes = 1024
+
 // alertEscaper shows newline and tab as \n and \t.
 var alertEscaper = strings.NewReplacer("\n", `\n`, "\t", `\t`)
 
@@ -939,7 +943,7 @@ func writeAlertRow(w io.Writer, text string) {
 	}
 	line := ""
 	for _, r := range text {
-		if lipgloss.Width(line+string(r)) > alertWidth+1 {
+		if len(line) >= maxAlertRowBytes || lipgloss.Width(line+string(r)) > alertWidth+1 {
 			writeLine(line)
 			line = alertContinuation
 		}

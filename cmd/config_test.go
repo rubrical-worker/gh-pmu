@@ -1873,7 +1873,7 @@ func TestWriteAlerts_LongValuesKeepTheRowWidth(t *testing.T) {
 
 // A value padded with spaces so that it wraps must not put its own text where a
 // field row starts.
-func TestConfigVerify_CriticalAlert_ContinuationRowCannotPassAsFieldRow(t *testing.T) {
+func TestWriteAlertRow_ContinuationRowCannotPassAsFieldRow(t *testing.T) {
 	forged := "project.number:  1  →  1"
 	for pad := 1; pad <= 80; pad++ {
 		buf := new(bytes.Buffer)
@@ -2043,5 +2043,23 @@ func TestConfigVerify_Remote_UnparsableOriginMain_SaysCriticalCheckDidNotRun(t *
 	}
 	if strings.Contains(stderr, "against HEAD could not run") {
 		t.Errorf("HEAD parses, so its check ran; got:\n%s", stderr)
+	}
+}
+
+// A run of characters that take no columns never fills a row by width, so a row
+// also ends at a length: without that, measuring it costs the square of the run.
+func TestWriteAlertRow_ZeroWidthRunIsSplitIntoBoundedRows(t *testing.T) {
+	value := strings.Repeat("\u0301", 3000)
+	buf := new(bytes.Buffer)
+	writeAlertRow(buf, "  x"+value)
+
+	assertOneRowWidth(t, buf.String())
+	for _, line := range boxLines(buf.String()) {
+		if len(line) > 1200 {
+			t.Errorf("row is %d bytes, want at most 1200", len(line))
+		}
+	}
+	if got := strings.Count(buf.String(), "\u0301"); got != 3000 {
+		t.Errorf("rows hold %d of the value's 3000 characters", got)
 	}
 }
