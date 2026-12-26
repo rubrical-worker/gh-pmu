@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode"
@@ -3139,5 +3140,118 @@ func TestViewJSON_EscapesDELAndC1Controls(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// runJQToFile runs applyJQFilter with os.Stdout set to a file and returns what
+// the file holds. A file is not a terminal.
+func runJQToFile(t *testing.T, input, expr string) (string, error) {
+	t.Helper()
+	f, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
+	if err != nil {
+		t.Fatalf("failed to create capture file: %v", err)
+	}
+	oldOut := os.Stdout
+	os.Stdout = f
+	defer func() { os.Stdout = oldOut }()
+	runErr := applyJQFilter([]byte(input), expr)
+	if err := f.Close(); err != nil {
+		t.Fatalf("failed to close capture file: %v", err)
+	}
+	written, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatalf("failed to read capture file: %v", err)
+	}
+	return string(written), runErr
+}
+
+func forceStdoutTerminal(t *testing.T) {
+	t.Helper()
+	orig := stdoutIsTerminal
+	stdoutIsTerminal = func() bool { return true }
+	t.Cleanup(func() { stdoutIsTerminal = orig })
+}
+
+// fakeJQ puts a jq on PATH that prints output and exits with code, for bytes the
+// real jq escapes.
+func fakeJQ(t *testing.T, output string, code int) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Skipping: the stand-in jq is a shell script")
+	}
+	dir := t.TempDir()
+	data := filepath.Join(dir, "output")
+	if err := os.WriteFile(data, []byte(output), 0o600); err != nil {
+		t.Fatalf("failed to write output: %v", err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\n/bin/cat %q\nexit %d\n", data, code)
+	if err := os.WriteFile(filepath.Join(dir, "jq"), []byte(script), 0o700); err != nil {
+		t.Fatalf("failed to write jq: %v", err)
+	}
+	t.Setenv("PATH", dir)
+}
+
+const hostileJQOutput = hostileText + "\nsecond\tline\n"
+
+func TestApplyJQFilter_StripsControlCharactersOnTerminal(t *testing.T) {
+	forceStdoutTerminal(t)
+	fakeJQ(t, hostileJQOutput, 0)
+
+	output, err := runJQToFile(t, `{}`, ".")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertNoControlChars(t, output)
+	if want := stripControlChars(hostileText) + "\nsecond\tline\n"; output != want {
+		t.Errorf("want the text around the controls, newlines and tabs, got %q, want %q", output, want)
+	}
+}
+
+// What jq printed before it failed is stripped and shown, and the failure is
+// still returned.
+func TestApplyJQFilter_FailedRunOnTerminal(t *testing.T) {
+	forceStdoutTerminal(t)
+	fakeJQ(t, "partial\x1b[31m\n", 5)
+
+	output, err := runJQToFile(t, `{}`, ".")
+
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 5 {
+		t.Errorf("want jq's exit status 5, got: %v", err)
+	}
+	if want := "partial[31m\n"; output != want {
+		t.Errorf("got %q, want %q", output, want)
+	}
+}
+
+func TestApplyJQFilter_KeepsBytesWhenNotTerminal(t *testing.T) {
+	fakeJQ(t, hostileJQOutput, 0)
+
+	output, err := runJQToFile(t, `{}`, ".")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if output != hostileJQOutput {
+		t.Errorf("jq's output should be unchanged, got %q, want %q", output, hostileJQOutput)
+	}
+}
+
+// The real jq writes a C1 control in a string as is.
+func TestApplyJQFilter_StripsRealJQOutputOnTerminal(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("Skipping: jq not on PATH")
+	}
+	forceStdoutTerminal(t)
+
+	output, err := runJQToFile(t, `{"title":"a\u009b2J\u007fb"}`, ".title")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertNoControlChars(t, output)
+	if !strings.Contains(output, "a2J") {
+		t.Errorf("want the title, got %q", output)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/mattn/go-isatty"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -1266,6 +1267,13 @@ func parseJSONFields(input string, available []string) []string {
 	return result
 }
 
+// stdoutIsTerminal reports whether os.Stdout is a terminal. It is a variable so
+// that tests can force one.
+var stdoutIsTerminal = func() bool {
+	fd := os.Stdout.Fd()
+	return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
+}
+
 // applyJQFilter applies a jq expression to JSON input and outputs the result
 func applyJQFilter(jsonBytes []byte, jqExpr string) error {
 	if err := validateJQFilter(jqExpr); err != nil {
@@ -1275,13 +1283,26 @@ func applyJQFilter(jsonBytes []byte, jqExpr string) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "jq", jqExpr)
 	cmd.Stdin = strings.NewReader(string(jsonBytes))
+	// jq writes the C1 controls in remote text as is, so what a terminal would
+	// read is held until jq exits and stripped; jq then does not color it.
+	// Output that goes elsewhere is data and keeps its bytes.
 	cmd.Stdout = os.Stdout
+	var stdout bytes.Buffer
+	terminal := stdoutIsTerminal()
+	if terminal {
+		cmd.Stdout = &stdout
+	}
 	// jq's error messages quote the values it could not work with, which are
 	// remote text. Held until jq exits, so that no character is split between
 	// two writes.
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if terminal {
+		if _, writeErr := io.WriteString(controlStripper{os.Stdout}, stdout.String()); writeErr != nil && err == nil {
+			err = fmt.Errorf("failed to write jq output: %w", writeErr)
+		}
+	}
 	_, _ = io.WriteString(controlStripper{os.Stderr}, stderr.String())
 	return err
 }
