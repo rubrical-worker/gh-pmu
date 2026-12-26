@@ -886,6 +886,43 @@ func noSuchFile(goos string, err error) bool {
 	return goos == "windows" && errors.Is(err, errWindowsInvalidName)
 }
 
+// pathInside reports whether path is base or lies under it. Both are resolved.
+func pathInside(base, path string) bool {
+	rel, err := filepath.Rel(base, path)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+// resolveLocalTemplate returns the file that path, a candidate in
+// .github/ISSUE_TEMPLATE, leads to. A cloned repository can ship links, so the
+// directory must resolve to one below the working directory and the candidate to
+// a path inside that directory.
+func resolveLocalTemplate(path string) (string, error) {
+	workDir, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	root, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		return "", err
+	}
+	dir, err := filepath.EvalSymlinks(filepath.Join(root, ".github", "ISSUE_TEMPLATE"))
+	if err != nil {
+		return "", err
+	}
+	// The working directory itself would let a link reach any file in it.
+	if dir == root || !pathInside(root, dir) {
+		return "", errors.New(".github/ISSUE_TEMPLATE does not resolve to a directory inside the working directory")
+	}
+	target, err := filepath.EvalSymlinks(filepath.Join(root, path))
+	if err != nil {
+		return "", err
+	}
+	if !pathInside(dir, target) {
+		return "", errors.New("it resolves outside .github/ISSUE_TEMPLATE")
+	}
+	return target, nil
+}
+
 // loadIssueTemplate loads an issue template from owner/repo. useLocal reads the
 // working directory's .github/ISSUE_TEMPLATE first, so it is only for the
 // repository that directory belongs to.
@@ -911,11 +948,15 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 			if _, err := os.Lstat(path); noSuchFile(runtime.GOOS, err) {
 				continue
 			}
+			target, err := resolveLocalTemplate(path)
+			if err != nil {
+				return "", fmt.Errorf("cannot use local template %s: %w", path, err)
+			}
 			// A folder with the bare name is not a template.
-			if info, err := os.Stat(path); path == bare && err == nil && info.IsDir() {
+			if info, err := os.Stat(target); path == bare && err == nil && info.IsDir() {
 				continue
 			}
-			content, err := readLimitedFile(path)
+			content, err := readLimitedFile(target)
 			if err != nil {
 				return "", fmt.Errorf("cannot use local template %s: %w", path, err)
 			}
