@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/mattn/go-isatty"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -471,6 +472,7 @@ func outputViewMultiJSON(cmd *cobra.Command, opts *viewOptions, results []viewRe
 	if err != nil {
 		return fmt.Errorf("failed to encode JSON: %w", err)
 	}
+	jsonBytes = escapeJSONControls(jsonBytes)
 
 	if opts.jq != "" {
 		return applyJQFilter(jsonBytes, opts.jq)
@@ -652,6 +654,7 @@ func outputViewJSON(cmd *cobra.Command, opts *viewOptions, issue *api.Issue, fie
 	if err != nil {
 		return fmt.Errorf("failed to encode JSON: %w", err)
 	}
+	jsonBytes = escapeJSONControls(jsonBytes)
 
 	// Apply jq filter if specified
 	if opts.jq != "" {
@@ -868,6 +871,21 @@ func (c controlStripper) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+// escapeJSONControls writes DEL and the C1 controls in marshalled JSON as \u00XX
+// escapes. encoding/json escapes the C0 controls but leaves these raw. They can
+// stand only inside a JSON string, so the result parses to the same values.
+func escapeJSONControls(jsonBytes []byte) []byte {
+	var escaped bytes.Buffer
+	for _, r := range string(jsonBytes) {
+		if r >= 0x7f && r <= 0x9f {
+			fmt.Fprintf(&escaped, `\u%04x`, r)
+			continue
+		}
+		escaped.WriteRune(r)
+	}
+	return escaped.Bytes()
 }
 
 func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.FieldValue, subIssues []api.SubIssue, parentIssue *api.Issue, comments []api.Comment) error {
@@ -1249,6 +1267,13 @@ func parseJSONFields(input string, available []string) []string {
 	return result
 }
 
+// stdoutIsTerminal reports whether os.Stdout is a terminal. It is a variable so
+// that tests can force one.
+var stdoutIsTerminal = func() bool {
+	fd := os.Stdout.Fd()
+	return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
+}
+
 // applyJQFilter applies a jq expression to JSON input and outputs the result
 func applyJQFilter(jsonBytes []byte, jqExpr string) error {
 	if err := validateJQFilter(jqExpr); err != nil {
@@ -1258,13 +1283,26 @@ func applyJQFilter(jsonBytes []byte, jqExpr string) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "jq", jqExpr)
 	cmd.Stdin = strings.NewReader(string(jsonBytes))
+	// jq writes the C1 controls in remote text as is, so what a terminal would
+	// read is held until jq exits and stripped; jq then does not color it.
+	// Output that goes elsewhere is data and keeps its bytes.
 	cmd.Stdout = os.Stdout
+	var stdout bytes.Buffer
+	terminal := stdoutIsTerminal()
+	if terminal {
+		cmd.Stdout = &stdout
+	}
 	// jq's error messages quote the values it could not work with, which are
 	// remote text. Held until jq exits, so that no character is split between
 	// two writes.
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if terminal {
+		if _, writeErr := io.WriteString(controlStripper{os.Stdout}, stdout.String()); writeErr != nil && err == nil {
+			err = fmt.Errorf("failed to write jq output: %w", writeErr)
+		}
+	}
 	_, _ = io.WriteString(controlStripper{os.Stderr}, stderr.String())
 	return err
 }

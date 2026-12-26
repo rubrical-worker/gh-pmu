@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode"
@@ -3076,7 +3077,7 @@ func TestViewBodyFile_LeavesControlCharactersRaw(t *testing.T) {
 	}
 }
 
-func TestViewJSON_LeavesControlCharactersRaw(t *testing.T) {
+func TestViewJSON_KeepsControlCharacterValues(t *testing.T) {
 	mock := hostileViewClient()
 	// JSON cannot carry the byte that is not valid UTF-8, so leave it out.
 	mock.issue.Title = "\x1b]0;t\x07\u009b2J"
@@ -3094,5 +3095,187 @@ func TestViewJSON_LeavesControlCharactersRaw(t *testing.T) {
 	}
 	if got["title"] != mock.issue.Title {
 		t.Errorf("--json should keep the title as is, got %q, want %q", got["title"], mock.issue.Title)
+	}
+}
+
+// encoding/json escapes the C0 controls but leaves DEL and the C1 controls raw,
+// and a terminal acts on them.
+func TestViewJSON_EscapesDELAndC1Controls(t *testing.T) {
+	const title = "t\x7f\u0080\u009b2J\u009f\u00a0é"
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "one issue", args: []string{"42"}},
+		{name: "several issues", args: []string{"42", "43"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := hostileViewClient()
+			mock.issue.Title = title
+			mock.issues = map[int]*api.Issue{42: mock.issue, 43: {Number: 43, Title: title}}
+			cmd := &cobra.Command{}
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			err := runViewWithConfig(cmd, tc.args, &viewOptions{jsonFields: "title"}, baseConfig(), func() (viewProjectClient, error) {
+				return sweepViewClient{mockViewClient: mock}, nil
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			output := buf.String()
+
+			want := `"t\u007f\u0080\u009b2J\u009f` + "\u00a0é\""
+			if got := strings.Count(output, want); got != len(tc.args) {
+				t.Errorf("want %d escaped titles %s, got %d in: %q", len(tc.args), want, got, output)
+			}
+			values := jsonStrings(t, output)
+			if len(values) != len(tc.args) {
+				t.Fatalf("want %d values, got %q", len(tc.args), values)
+			}
+			for _, value := range values {
+				if value != title {
+					t.Errorf("the value should parse unchanged, got %q, want %q", value, title)
+				}
+			}
+		})
+	}
+}
+
+// runJQToFile runs applyJQFilter with os.Stdout set to a file and returns what
+// the file holds. A file is not a terminal.
+func runJQToFile(t *testing.T, input, expr string) (string, error) {
+	t.Helper()
+	f, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
+	if err != nil {
+		t.Fatalf("failed to create capture file: %v", err)
+	}
+	oldOut := os.Stdout
+	os.Stdout = f
+	defer func() { os.Stdout = oldOut }()
+	runErr := applyJQFilter([]byte(input), expr)
+	if err := f.Close(); err != nil {
+		t.Fatalf("failed to close capture file: %v", err)
+	}
+	written, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatalf("failed to read capture file: %v", err)
+	}
+	return string(written), runErr
+}
+
+func forceStdoutTerminal(t *testing.T) {
+	t.Helper()
+	orig := stdoutIsTerminal
+	stdoutIsTerminal = func() bool { return true }
+	t.Cleanup(func() { stdoutIsTerminal = orig })
+}
+
+// fakeJQ puts a jq on PATH that prints output and exits with code, for bytes the
+// real jq escapes.
+func fakeJQ(t *testing.T, output string, code int) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Skipping: the stand-in jq is a shell script")
+	}
+	dir := t.TempDir()
+	data := filepath.Join(dir, "output")
+	if err := os.WriteFile(data, []byte(output), 0o600); err != nil {
+		t.Fatalf("failed to write output: %v", err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\n/bin/cat %q\nexit %d\n", data, code)
+	if err := os.WriteFile(filepath.Join(dir, "jq"), []byte(script), 0o700); err != nil {
+		t.Fatalf("failed to write jq: %v", err)
+	}
+	t.Setenv("PATH", dir)
+}
+
+const hostileJQOutput = hostileText + "\nsecond\tline\n"
+
+func TestApplyJQFilter_StripsControlCharactersOnTerminal(t *testing.T) {
+	forceStdoutTerminal(t)
+	fakeJQ(t, hostileJQOutput, 0)
+
+	output, err := runJQToFile(t, `{}`, ".")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertNoControlChars(t, output)
+	// The byte that is not valid UTF-8 becomes U+FFFD.
+	if want := "a[31mb]52;c;ZXZpbA==c2Jd0;te\ufffd1mfgh\nsecond\tline\n"; output != want {
+		t.Errorf("want the text around the controls, newlines and tabs, got %q, want %q", output, want)
+	}
+}
+
+// What jq printed before it failed is stripped and shown, and the failure is
+// still returned.
+func TestApplyJQFilter_FailedRunOnTerminal(t *testing.T) {
+	forceStdoutTerminal(t)
+	fakeJQ(t, "partial\x1b[31m\n", 5)
+
+	output, err := runJQToFile(t, `{}`, ".")
+
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 5 {
+		t.Errorf("want jq's exit status 5, got: %v", err)
+	}
+	if want := "partial[31m\n"; output != want {
+		t.Errorf("got %q, want %q", output, want)
+	}
+}
+
+func TestApplyJQFilter_KeepsBytesWhenNotTerminal(t *testing.T) {
+	fakeJQ(t, hostileJQOutput, 0)
+
+	output, err := runJQToFile(t, `{}`, ".")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if output != hostileJQOutput {
+		t.Errorf("jq's output should be unchanged, got %q, want %q", output, hostileJQOutput)
+	}
+}
+
+// The real jq writes a C1 control in a string as is.
+func TestApplyJQFilter_StripsRealJQOutputOnTerminal(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("Skipping: jq not on PATH")
+	}
+	forceStdoutTerminal(t)
+
+	output, err := runJQToFile(t, `{"title":"a\u009b2J\u007fb"}`, ".title")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertNoControlChars(t, output)
+	if !strings.Contains(output, "a2J") {
+		t.Errorf("want the title, got %q", output)
+	}
+}
+
+func TestApplyJQFilter_ReportsFailedWriteOnTerminal(t *testing.T) {
+	forceStdoutTerminal(t)
+	fakeJQ(t, "3\n", 0)
+	path := filepath.Join(t.TempDir(), "stdout")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatalf("failed to create file: %v", err)
+	}
+	readOnly, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("failed to open file: %v", err)
+	}
+	defer func() { _ = readOnly.Close() }()
+	oldOut := os.Stdout
+	os.Stdout = readOnly
+	defer func() { os.Stdout = oldOut }()
+
+	err = applyJQFilter([]byte(`{}`), ".")
+
+	if err == nil || !strings.Contains(err.Error(), "failed to write jq output") {
+		t.Errorf("want the failed write to be returned, got: %v", err)
 	}
 }

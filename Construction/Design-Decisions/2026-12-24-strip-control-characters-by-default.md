@@ -1,13 +1,14 @@
 # Design Decision: Stripping Control Characters Stays at the Print Site, Enforced by a Sweep Test
 **Date:** 2026-12-24
 **Status:** Accepted
+**Amended:** 2026-12-25, Issue #1139 -- `view --jq` output on a terminal is stripped; `view --json` escapes DEL and the C1 controls
 **Context:** Issue #1118 -- Enforce control-character stripping of remote text in every command with a hostile-fixture sweep test
 
 ## Decision
 **Where text is stripped.** A value from the API, git or `.gh-pmu.json` is stripped where it is printed, with one of two helpers in `cmd/view.go`:
 
 - `stripControlChars(value)`, for output that carries the tool's own styling, such as `history`'s colored screen output. A column that is padded or truncated strips before it measures.
-- `controlStripper{writer}`, for a writer that receives no control sequence of the tool's own, such as a warning stream or a plain report. Each write must hold whole characters; a subprocess's output is therefore buffered before it goes through (`applyJQFilter` holds jq's stderr until jq exits).
+- `controlStripper{writer}`, for a writer that receives no control sequence of the tool's own, such as a warning stream or a plain report. Each write must hold whole characters; a subprocess's output is therefore buffered before it goes through (`applyJQFilter` holds jq's stderr, and on a terminal its stdout, until jq exits).
 
 Both remove the C0 and C1 controls and DEL, keep newline and tab, and turn a byte that is not valid UTF-8 into U+FFFD.
 
@@ -15,9 +16,14 @@ A value printed with `%q` needs neither: Go's quoting escapes every control char
 
 **Output the root command prints.** `stripErrorText` (`cmd/root.go`) wraps every command's `PersistentPreRunE`, `PreRunE` and `RunE`, and sets the flag error function, so the text of an error that cobra prints holds no control characters. The wrapper unwraps to the original error, so `errors.Is`, `errors.As` and the exit code are unchanged. The pre-run hooks that print values from `.gh-pmu.json`, the missing-option hint and the drift warning, write through `controlStripper`.
 
-**What keeps its bytes.** `--json` output, with or without `--jq`, and the body `view --body-stdout` writes are data for another program and are not stripped.
+**What keeps its values.** `--json` output, `--jq` output that does not go to a terminal, and the body `view --body-stdout` writes are data for another program and are not stripped. Piped `--json` and `--jq` output keeps its values: a program reading it gets the text GitHub holds.
 
-**Enforcement.** `cmd/control_sweep_test.go` runs each command through the function that takes its dependencies, with hostile text (ESC, OSC, C1, DEL) in the values it reads and with color off. It captures the command's writers and the process's `os.Stdout` and `os.Stderr`. With color off and no terminal the tool adds no control sequences of its own, so any control character but newline and tab came from a value, and the test fails.
+- `view --json` writes DEL and the C1 controls as `\u00XX` escapes (`escapeJSONControls`, `cmd/view.go`), because `encoding/json` escapes only the C0 controls. The escaped output parses to the same values. The other commands with `--json` do not do this: they write DEL and the C1 controls as `encoding/json` does, unescaped.
+- `--jq` output that does not go to a terminal is the bytes jq wrote.
+
+**jq output on a terminal is stripped** for `view --jq`. When stdout is a terminal, `applyJQFilter` holds jq's stdout until jq exits and writes it through `controlStripper`. This is needed because jq writes a C1 control in a string as it is. `list --jq` runs jq through its own `applyListJQFilter` (`cmd/list.go`), which does not strip.
+
+**Enforcement.** `cmd/control_sweep_test.go` runs each command through the function that takes its dependencies, with hostile text (ESC, OSC, C1, DEL) in the values it reads and with color off. It captures the command's writers and the process's `os.Stdout` and `os.Stderr`. With color off and no terminal the tool adds no control sequences of its own, so any control character but newline and tab came from a value, and the test fails. The sweep has no terminal, so the tests of jq output on a terminal are in `cmd/view_test.go`, where `stdoutIsTerminal` is forced.
 
 - `TestControlCharacterSweep_ListsEveryCommand` walks the command tree and fails for a runnable command with neither a sweep case nor an entry in `sweepExemptions`. A command is exempt only when it prints no API, git or `.gh-pmu.json` value, and the entry states that.
 - `TestControlCharacterSweep_JSONKeepsValues` fails for a command with `--json` that has no JSON case.
@@ -47,6 +53,8 @@ The warnings `internal/api` writes itself are outside this decision.
 ## Consequences
 - A new command needs a sweep case before the tests pass.
 - A command's print logic must be reachable through a function that takes its dependencies; `sub add`, `sub create`, `sub list`, `sub remove`, `history`, `init` and `config verify` gained one.
+- jq does not color its `view --jq` output on a terminal, because its stdout is a buffer there.
+- On a terminal, `view --jq` output appears when jq exits rather than as jq produces it.
 
 ## Issues Encountered
 - A parse error from `time.Parse` quotes its input and keeps DEL, so printing an error needs stripping even when it looks escaped.
