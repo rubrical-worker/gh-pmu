@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"strings"
 
@@ -19,6 +20,7 @@ type filterClient interface {
 	GetProject(owner string, number int) (*api.Project, error)
 	GetProjectItems(projectID string, filter *api.ProjectItemsFilter) ([]api.ProjectItem, error)
 	GetProjectItemsByIssues(projectID string, refs []api.IssueRef) ([]api.ProjectItem, error)
+	GetIssue(owner, repo string, number int) (*api.Issue, error)
 }
 
 type filterOptions struct {
@@ -184,6 +186,10 @@ func runFilterWithDeps(cmd *cobra.Command, opts *filterOptions, cfg *config.Conf
 		}
 	}
 
+	if err := indexRenamedRepos(client, refs, itemsByIssue); err != nil {
+		return err
+	}
+
 	// The board fields holding status and priority, as the config maps them —
 	// the same fields list filters on (#1027, #1056).
 	statusFieldName := cfg.GetFieldNameOr("status", "Status")
@@ -304,6 +310,61 @@ func outputFilterTable(cmd *cobra.Command, issues []FilterInput) error {
 // GitHub compares both ignoring case.
 func foldedIssueKey(owner, repo string, number int) issueKey {
 	return issueKey{owner: strings.ToLower(owner), repo: strings.ToLower(repo), number: number}
+}
+
+// indexRenamedRepos also indexes items under the repository name the input
+// uses when that is not the name they carry. A renamed or transferred
+// repository still answers to its old name, while its items carry the current
+// one. Only a repository that no item carries is looked up.
+func indexRenamedRepos(client filterClient, refs []api.IssueRef, itemsByIssue map[issueKey]api.ProjectItem) error {
+	// Repositories are keyed as issue number 0.
+	carried := make(map[issueKey]bool)
+	for key := range itemsByIssue {
+		carried[foldedIssueKey(key.owner, key.repo, 0)] = true
+	}
+
+	currentNames := make(map[issueKey]issueKey)
+	for _, ref := range refs {
+		asked := foldedIssueKey(ref.Owner, ref.Repo, 0)
+		if carried[asked] {
+			continue
+		}
+		current, known := currentNames[asked]
+		if !known {
+			owner, repo, err := currentRepoName(client, ref)
+			if api.IsNotFound(err) {
+				continue // no such issue there; another number may exist
+			}
+			if err != nil {
+				return fmt.Errorf("failed to check whether %s/%s was renamed: %w", ref.Owner, ref.Repo, err)
+			}
+			current = foldedIssueKey(owner, repo, 0)
+			currentNames[asked] = current
+		}
+		if item, ok := itemsByIssue[foldedIssueKey(current.owner, current.repo, ref.Number)]; ok {
+			itemsByIssue[foldedIssueKey(ref.Owner, ref.Repo, ref.Number)] = item
+		}
+	}
+	return nil
+}
+
+// currentRepoName reads a repository's present name from the URL of one of its
+// issues. GetIssue's Repository field only echoes the name asked for. Only the
+// URL's path is read, so that a GitHub Enterprise host is accepted too.
+func currentRepoName(client filterClient, ref api.IssueRef) (owner, repo string, err error) {
+	issue, err := client.GetIssue(ref.Owner, ref.Repo, ref.Number)
+	if err != nil {
+		return "", "", err
+	}
+	u, err := url.Parse(issue.URL)
+	if err != nil {
+		return "", "", fmt.Errorf("unreadable issue URL: %w", err)
+	}
+	owner, repo = parseRepoFromURL("github.com" + u.Path)
+	if owner == "" || repo == "" {
+		return "", "", fmt.Errorf("unexpected issue URL %q", issue.URL)
+	}
+	return owner, repo, nil
 }
 
 // inputIssueRepo returns the repository an input issue belongs to: the one its

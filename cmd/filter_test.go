@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -34,6 +35,38 @@ type mockFilterClient struct {
 	getProjectErr              error
 	getProjectItemsErr         error
 	getProjectItemsByIssuesErr error
+	getIssueErr                error
+
+	// GetIssue answers: renamedTo maps an "owner/repo" asked for to the name
+	// its issue URLs carry, missing marks numbers that are no issue there.
+	getIssueCalls int
+	renamedTo     map[string]string
+	missing       map[int]bool
+	urlHost       string
+}
+
+func (m *mockFilterClient) GetIssue(owner, repo string, number int) (*api.Issue, error) {
+	m.getIssueCalls++
+	if m.getIssueErr != nil {
+		return nil, m.getIssueErr
+	}
+	if m.missing[number] {
+		return nil, fmt.Errorf("Could not resolve to an Issue with the number of %d.", number)
+	}
+	name := owner + "/" + repo
+	if current, ok := m.renamedTo[name]; ok {
+		name = current
+	}
+	host := m.urlHost
+	if host == "" {
+		host = "github.com"
+	}
+	// As api.Client.GetIssue does, Repository echoes the name asked for.
+	return &api.Issue{
+		Number:     number,
+		URL:        fmt.Sprintf("https://%s/%s/issues/%d", host, name, number),
+		Repository: api.Repository{Owner: owner, Name: repo},
+	}, nil
 }
 
 func newMockFilterClient() *mockFilterClient {
@@ -1460,6 +1493,163 @@ func TestRunFilterWithDeps_MatchesIssuesByRepositoryAndNumber(t *testing.T) {
 			cmd.SetOut(&buf)
 			opts := &filterOptions{status: "Ready", json: true}
 			if err := runFilterWithDeps(cmd, opts, cfg, mock, stdin); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var got []FilterInput
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatalf("invalid JSON: %v: %q", err, buf.String())
+			}
+			var titles []string
+			for _, issue := range got {
+				titles = append(titles, issue.Title)
+			}
+			if strings.Join(titles, ",") != strings.Join(tt.want, ",") {
+				t.Errorf("kept %v, want %v", titles, tt.want)
+			}
+		})
+	}
+}
+
+// A renamed or transferred repository answers to its old name, while its items
+// carry the current one (#1137).
+func TestRunFilterWithDeps_RepositoryKnownByAnOldName(t *testing.T) {
+	const oldNameInput = `[{"number": 1, "title": "a1"}]`
+	board := []api.ProjectItem{boardItem("owner", "new", 1, "Ready"), boardItem("owner", "new", 2, "Ready")}
+
+	tests := []struct {
+		name        string
+		input       string
+		items       []api.ProjectItem
+		renamedTo   map[string]string
+		missing     map[int]bool
+		urlHost     string
+		fullFetch   bool
+		getIssueErr error
+		want        []string // titles of the issues kept
+		wantLookups int
+		wantErr     string
+	}{
+		{
+			name:        "configured under its old name",
+			input:       oldNameInput,
+			items:       board,
+			renamedTo:   map[string]string{"owner/old": "owner/new"},
+			want:        []string{"a1"},
+			wantLookups: 1,
+		},
+		{
+			name:        "full fetch",
+			input:       oldNameInput,
+			items:       board,
+			renamedTo:   map[string]string{"owner/old": "owner/new"},
+			fullFetch:   true,
+			want:        []string{"a1"},
+			wantLookups: 1,
+		},
+		{
+			name:        "input URL under the old name",
+			input:       `[{"number": 1, "title": "a1", "url": "https://github.com/Owner/Old/issues/1"}]`,
+			items:       board,
+			renamedTo:   map[string]string{"Owner/Old": "owner/new"},
+			want:        []string{"a1"},
+			wantLookups: 1,
+		},
+		{
+			name:        "one lookup serves every issue of the repository",
+			input:       `[{"number": 1, "title": "a1"}, {"number": 2, "title": "a2"}]`,
+			items:       board,
+			renamedTo:   map[string]string{"owner/old": "owner/new"},
+			want:        []string{"a1", "a2"},
+			wantLookups: 1,
+		},
+		{
+			name:        "first number is no issue there",
+			input:       `[{"number": 9, "title": "gone"}, {"number": 1, "title": "a1"}]`,
+			items:       board,
+			renamedTo:   map[string]string{"owner/old": "owner/new"},
+			missing:     map[int]bool{9: true},
+			fullFetch:   true,
+			want:        []string{"a1"},
+			wantLookups: 2,
+		},
+		{
+			name:        "GitHub Enterprise issue URL",
+			input:       oldNameInput,
+			items:       board,
+			renamedTo:   map[string]string{"owner/old": "owner/new"},
+			urlHost:     "ghe.example.com",
+			want:        []string{"a1"},
+			wantLookups: 1,
+		},
+		{
+			name:        "not renamed and not on the board",
+			input:       oldNameInput,
+			items:       board,
+			fullFetch:   true,
+			want:        nil,
+			wantLookups: 1,
+		},
+		{
+			name:  "no lookup when the items carry the name",
+			input: `[{"number": 1, "title": "a1"}, {"number": 3, "title": "off board"}]`,
+			items: []api.ProjectItem{boardItem("owner", "old", 1, "Ready")},
+			want:  []string{"a1"},
+		},
+		{
+			name:        "failed lookup is reported",
+			input:       oldNameInput,
+			items:       board,
+			fullFetch:   true,
+			getIssueErr: errors.New("connection reset"),
+			wantLookups: 1,
+			wantErr:     "failed to check whether owner/old was renamed: connection reset",
+		},
+		{
+			name:        "issue URL naming no repository is reported",
+			input:       oldNameInput,
+			items:       board,
+			renamedTo:   map[string]string{"owner/old": ""},
+			wantLookups: 1,
+			wantErr:     `failed to check whether owner/old was renamed: unexpected issue URL "https://github.com//issues/1"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockFilterClient()
+			mock.projectItems = tt.items
+			mock.renamedTo = tt.renamedTo
+			mock.missing = tt.missing
+			mock.urlHost = tt.urlHost
+			mock.getIssueErr = tt.getIssueErr
+			if tt.fullFetch {
+				mock.getProjectItemsByIssuesErr = errors.New("targeted query failed")
+			}
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "owner", Number: 1},
+				Repositories: []string{"owner/old"},
+			}
+
+			stdin := createTempStdin(t, tt.input)
+			defer func() { _ = os.Remove(stdin.Name()) }()
+			defer func() { _ = stdin.Close() }()
+
+			cmd := newFilterCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			err := runFilterWithDeps(cmd, &filterOptions{status: "Ready", json: true}, cfg, mock, stdin)
+
+			if mock.getIssueCalls != tt.wantLookups {
+				t.Errorf("GetIssue calls = %d, want %d", mock.getIssueCalls, tt.wantLookups)
+			}
+			if tt.wantErr != "" {
+				if err == nil || err.Error() != tt.wantErr {
+					t.Fatalf("error = %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
