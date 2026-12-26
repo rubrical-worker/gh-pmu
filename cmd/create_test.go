@@ -3345,6 +3345,46 @@ func TestReadBodyFile_OverLimit(t *testing.T) {
 	}
 }
 
+// A pipe or device has a stat size of 0, so only the read itself can bound it.
+// The source here is finite, so an unbounded read fails the test rather than
+// running out of memory.
+func TestReadBodyFile_PipeIsNotReadPastLimit(t *testing.T) {
+	if _, err := os.Stat("/dev/fd"); err != nil {
+		t.Skipf("no /dev/fd to name a pipe by path: %v", err)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	offered := 8 * int(maxBodyFileSize)
+	taken := make(chan int, 1)
+	go func() {
+		defer func() { _ = w.Close() }()
+		chunk := bytes.Repeat([]byte("a"), 64*1024)
+		total := 0
+		for total < offered {
+			n, err := w.Write(chunk)
+			total += n
+			if err != nil {
+				break
+			}
+		}
+		taken <- total
+	}()
+
+	_, err = readBodyFile(fmt.Sprintf("/dev/fd/%d", r.Fd()))
+	// Closing the last reader releases a writer blocked on a full pipe.
+	_ = r.Close()
+
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Errorf("expected 'exceeds maximum size' error, got: %v", err)
+	}
+	// The writer can be ahead of the reader by the pipe's own buffer.
+	if got := <-taken; got > 2*int(maxBodyFileSize) {
+		t.Errorf("%d bytes were taken from the pipe, want no more than the limit plus its buffer", got)
+	}
+}
+
 func TestReadBodyFile_EmptyInput(t *testing.T) {
 	tmpDir := t.TempDir()
 	path := filepath.Join(tmpDir, "empty.txt")
