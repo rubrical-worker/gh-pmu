@@ -22,6 +22,7 @@
 {
   "drifted": true,
   "criticalDrift": false,
+  "criticalCheckSkipped": [],
   "strict": false,
   "advisories": [
     { "id": "missing-default-option", "field": "Priority", "missing": ["P3"],
@@ -33,9 +34,11 @@
 ```
 
 - stdout carries exactly one JSON object. The human report moves to stderr, beside the boxed alerts.
+- `criticalDrift` is a boolean, true only when a critical-field check ran and found a differing field (`project.owner`, `project.number` or `repositories[0]`).
+- `criticalCheckSkipped` (#1135) is always an array. It names each reference, `HEAD` or `origin/main` (the latter only under `--remote`), whose critical-field check could not run because the local or the reference config could not be parsed, and is empty when every attempted check ran. A reference git could not read is reported in the human report, as before, and is not listed. So `criticalDrift: false` means no difference was found, and only an empty `criticalCheckSkipped` means that every attempted check ran.
 - `advisories` is always an array, possibly empty. For an org issue field, `repairable` is `false` and `remedy` is `manage the field's options in the organization settings`. For default options whose derived alias is taken, a separate advisory with the same `id` and `field` has `repairable: false` and the remedy `add an alias for <options> to fields.priority.values by hand (the derived alias is taken)`.
 - `fixed` and `skipped` appear only under `--fix`, as arrays that may be empty. `fixed[].action` is `added-option`, `added-alias` (value `alias: Option`) or `refreshed-metadata`. `skipped[].reason` is `org-issue-field`, `cached-metadata`, `unclassified`, `not-single-select`, `invalid-options` or `alias-taken` (an option whose derived alias already maps to another value; the detail names the alias, its current value and the option).
-- Exit codes match a run without `--json`: 1 only for drift in strict mode, and non-zero for a `--fix` failure. In strict mode the object is still written before the failure. A `--fix` API failure writes no object.
+- Exit codes match a run without `--json`: 1 only in strict mode, for drift or a non-empty `criticalCheckSkipped` (the error names each reference), and non-zero for a `--fix` failure. In strict mode the object is still written before the failure. A `--fix` API failure writes no object.
 
 ## Rationale
 - **Detection from contents, not version.** `RefreshVersion` overwrites the stored version on the first command after an upgrade. That command is usually the IDPF startup hook's `config verify`, whose output is discarded on exit 0. A version-based trigger would therefore fire once, unseen. The content check fires on every run until the gap is repaired. The version stamp only adds a one-time hint.

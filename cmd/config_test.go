@@ -2279,6 +2279,14 @@ func TestConfigVerifyJSON_UnreadableReference_IsNotListedAsSkipped(t *testing.T)
 	})
 }
 
+func TestConfigVerifyHelp_DescribesCriticalCheckSkipped(t *testing.T) {
+	help := newConfigVerifyCommand().Long
+	_, jsonHelp, found := strings.Cut(help, "\n--json writes")
+	if !found || !strings.Contains(jsonHelp, "criticalCheckSkipped[]") {
+		t.Errorf("the --json help must describe criticalCheckSkipped[], got:\n%s", help)
+	}
+}
+
 // A run of characters that take no columns never fills a row by width, so a row
 // also ends at a length: without that, measuring it costs the square of the run.
 func TestWriteAlertRow_ZeroWidthRunIsSplitIntoBoundedRows(t *testing.T) {

@@ -97,7 +97,9 @@ Compares the local config against the last committed version (git HEAD)
 and reports any differences. Optionally compares against origin/main.
 
 In strict mode (configIntegrity: "strict" in .gh-pmu.json), returns
-a non-zero exit code when drift is detected.
+a non-zero exit code when drift is detected, or when the critical-field check
+(project.owner, project.number, repositories[0]) could not run because a
+config could not be parsed.
 
 Verification is read-only and offline unless asked otherwise. It reports
 default field options (such as Priority P3) missing from .gh-pmu.json as an
@@ -114,9 +116,13 @@ Two flags write, and only when given:
                   non-zero. Both run before the comparison, so the rewritten
                   file shows as drift until it is committed.
 
---json writes one JSON object to stdout — drifted, criticalDrift, strict and
-advisories[], plus fixed[] and skipped[] under --fix — and moves the human
-report to stderr. Exit codes are the same as without it.`,
+--json writes one JSON object to stdout — drifted, criticalDrift,
+criticalCheckSkipped[], strict and advisories[], plus fixed[] and skipped[]
+under --fix — and moves the human report to stderr. Exit codes are the same as
+without it. criticalDrift is true only when a check ran and found a differing
+critical field. criticalCheckSkipped[] names each reference (HEAD, origin/main)
+whose check could not run because a config could not be parsed; it is empty
+when every attempted check ran. A config that could not be read is not listed.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runConfigVerify(cmd, opts)
 		},
