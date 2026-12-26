@@ -2046,6 +2046,132 @@ func TestConfigVerify_Remote_UnparsableOriginMain_SaysCriticalCheckDidNotRun(t *
 	}
 }
 
+// ============================================================================
+// config verify --json criticalCheckSkipped (#1135)
+// ============================================================================
+
+// repairedAfterUnparsableOrigin returns a repo whose origin/main config cannot
+// be parsed while HEAD and the local file both hold local.
+func repairedAfterUnparsableOrigin(t *testing.T, local string) string {
+	t.Helper()
+	dir := commitAndPush(t, "{not json")
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(local), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "commit", "-am", "repair")
+	return dir
+}
+
+// skippedChecks returns criticalCheckSkipped from the report in stdout, failing
+// when it is absent or not an array.
+func skippedChecks(t *testing.T, stdout string) []string {
+	t.Helper()
+	raw, ok := decodeVerifyJSON(t, stdout)["criticalCheckSkipped"]
+	if !ok {
+		t.Fatalf("missing key criticalCheckSkipped in %s", stdout)
+	}
+	var skipped []string
+	if err := json.Unmarshal(raw, &skipped); err != nil || skipped == nil {
+		t.Fatalf("criticalCheckSkipped must be an array, got %s (%v)", raw, err)
+	}
+	return skipped
+}
+
+func TestConfigVerifyJSON_Remote_UnparsableOriginMain_ListsSkippedCheck(t *testing.T) {
+	dir := repairedAfterUnparsableOrigin(t, identityConfig(t, "test"))
+
+	stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := strings.Join(skippedChecks(t, stdout), ","); got != "origin/main" {
+		t.Errorf("criticalCheckSkipped = %q, want origin/main", got)
+	}
+}
+
+func TestConfigVerifyJSON_UnparsableConfig_ListsEachSkippedReference(t *testing.T) {
+	valid := identityConfig(t, "test")
+	cases := map[string]struct{ committed, local, want string }{
+		"HEAD is not JSON":  {"{not json", valid, "HEAD"},
+		"HEAD is empty":     {"", valid, "HEAD"},
+		"local is not JSON": {valid, "{not json", "HEAD,origin/main"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			// origin/main holds the valid config, so it is skipped only when
+			// the local file is the one that cannot be parsed.
+			dir := commitAndPush(t, valid)
+			for _, step := range []struct {
+				content string
+				commit  bool
+			}{{tc.committed, true}, {tc.local, false}} {
+				if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(step.content), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if step.commit && step.content != valid {
+					runGit(t, dir, "commit", "-am", "change")
+				}
+			}
+
+			stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := strings.Join(skippedChecks(t, stdout), ","); got != tc.want {
+				t.Errorf("criticalCheckSkipped = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// criticalDrift speaks only for checks that ran: a skipped check does not set
+// it, and it stays true for a difference another check found.
+func TestConfigVerifyJSON_CriticalDriftIsTrueOnlyForARunCheck(t *testing.T) {
+	t.Run("checks ran and found nothing", func(t *testing.T) {
+		dir := commitAndPush(t, identityConfig(t, "test"))
+		stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		obj := decodeVerifyJSON(t, stdout)
+		if got := string(obj["criticalCheckSkipped"]); got != "[]" {
+			t.Errorf("criticalCheckSkipped = %s, want []", got)
+		}
+		if got := string(obj["criticalDrift"]); got != "false" {
+			t.Errorf("criticalDrift = %s, want false", got)
+		}
+	})
+	t.Run("the only attempted check was skipped", func(t *testing.T) {
+		dir := commitConfig(t, "{not json")
+		if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "test")), 0644); err != nil {
+			t.Fatal(err)
+		}
+		stdout, _, err := runVerifyIn(t, dir, "--json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := string(decodeVerifyJSON(t, stdout)["criticalDrift"]); got != "false" {
+			t.Errorf("criticalDrift = %s, want false", got)
+		}
+	})
+	t.Run("HEAD differs while origin/main is skipped", func(t *testing.T) {
+		dir := repairedAfterUnparsableOrigin(t, identityConfig(t, "test"))
+		if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "other")), 0644); err != nil {
+			t.Fatal(err)
+		}
+		stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := string(decodeVerifyJSON(t, stdout)["criticalDrift"]); got != "true" {
+			t.Errorf("criticalDrift = %s, want true", got)
+		}
+		if got := strings.Join(skippedChecks(t, stdout), ","); got != "origin/main" {
+			t.Errorf("criticalCheckSkipped = %q, want origin/main", got)
+		}
+	})
+}
+
 // A run of characters that take no columns never fills a row by width, so a row
 // also ends at a length: without that, measuring it costs the square of the run.
 func TestWriteAlertRow_ZeroWidthRunIsSplitIntoBoundedRows(t *testing.T) {
