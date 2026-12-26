@@ -818,8 +818,13 @@ func readBodyFile(path string) (string, error) {
 	if path != "-" {
 		return readLimitedFile(path)
 	}
+	return readBounded(os.Stdin)
+}
 
-	content, err := io.ReadAll(io.LimitReader(os.Stdin, maxBodyFileSize+1))
+// readBounded reads r to its end, refusing more than maxBodyFileSize without
+// reading the rest.
+func readBounded(r io.Reader) (string, error) {
+	content, err := io.ReadAll(io.LimitReader(r, maxBodyFileSize+1))
 	if err != nil {
 		return "", err
 	}
@@ -838,15 +843,13 @@ func readLimitedFile(path string) (string, error) {
 	if info.Size() > maxBodyFileSize {
 		return "", fmt.Errorf("file %s exceeds maximum size of 1MB", path)
 	}
-	content, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
-	// The stat size of a pipe is 0, so the content is checked as well.
-	if int64(len(content)) > maxBodyFileSize {
-		return "", fmt.Errorf("input exceeds maximum size of 1MB")
-	}
-	return string(content), nil
+	defer func() { _ = f.Close() }()
+	// The stat size of a pipe or device is 0, so the read is bounded as well.
+	return readBounded(f)
 }
 
 // templateFetcher is the REST call loadIssueTemplate makes.
