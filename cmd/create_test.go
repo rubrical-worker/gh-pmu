@@ -3187,6 +3187,64 @@ func TestRunCreate_LocalTemplateLeadingOutOfTemplateDirectoryIsRefused(t *testin
 	}
 }
 
+func TestLoadIssueTemplate_TemplatesInsideTemplateDirectoryAreLoaded(t *testing.T) {
+	cases := []struct {
+		name     string
+		template string
+		prepare  func(t *testing.T, dir string)
+	}{
+		{"regular file with the bare name", "bug", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug", "local body")
+		}},
+		{"link to another template", "bug", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local body")
+			symlinkAt(t, dir, "other.md", ".github/ISSUE_TEMPLATE/bug.md")
+		}},
+		{"link into a folder of the template directory", "bug", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/shared/bug.md", "local body")
+			symlinkAt(t, dir, "shared/bug.md", ".github/ISSUE_TEMPLATE/bug.md")
+		}},
+		{"template directory linked to a directory in the repository", "bug", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, "docs/templates/bug.md", "local body")
+			symlinkAt(t, dir, "../docs/templates", ".github/ISSUE_TEMPLATE")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tc.prepare(t, dir)
+			chdirTemp(t, dir)
+			stubTemplateClient(t, &fakeTemplateClient{content: "remote body"})
+
+			content, err := loadIssueTemplate("owner", "repo", tc.template, true)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if content != "local body" {
+				t.Errorf("content = %q, want the local template", content)
+			}
+		})
+	}
+}
+
+// The shell's $PWD can name the working directory through a link, and os.Getwd
+// then returns that name.
+func TestLoadIssueTemplate_WorkingDirectoryReachedThroughLinkLoadsTemplate(t *testing.T) {
+	dir, links := t.TempDir(), t.TempDir()
+	writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.md", "local body")
+	symlinkAt(t, links, dir, "repo")
+	link := filepath.Join(links, "repo")
+	chdirTemp(t, link)
+	t.Setenv("PWD", link)
+
+	content, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+	if err != nil || content != "local body" {
+		t.Fatalf("content = %q, err = %v, want the local template", content, err)
+	}
+}
+
 // The refusal is decided from where the link leads, before the target is read:
 // a target over the size limit is refused for its place, not its size.
 func TestLoadIssueTemplate_RefusedTargetIsNotRead(t *testing.T) {
