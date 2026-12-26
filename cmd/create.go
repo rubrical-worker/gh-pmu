@@ -892,10 +892,31 @@ func pathInside(base, path string) bool {
 	return err == nil && filepath.IsLocal(rel)
 }
 
+// hasTemplateDir reports whether the working directory holds
+// .github/ISSUE_TEMPLATE. A cloned repository can ship links, and one at either
+// level could move the directory anywhere (.git included), so a link there is an
+// error, whatever it leads to.
+func hasTemplateDir() (bool, error) {
+	for _, dir := range []string{".github", filepath.Join(".github", "ISSUE_TEMPLATE")} {
+		info, err := os.Lstat(dir)
+		switch {
+		case noSuchFile(runtime.GOOS, err):
+			return false, nil
+		case err != nil:
+			return false, err
+		case info.IsDir():
+		// To Go a Windows junction is irregular rather than a symlink.
+		case info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0:
+			return false, errors.New(".github/ISSUE_TEMPLATE is reached through a link")
+		default:
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // resolveLocalTemplate returns the file that path, a candidate in
-// .github/ISSUE_TEMPLATE, leads to. A cloned repository can ship links, so
-// neither .github nor ISSUE_TEMPLATE may be one, which could move the directory
-// anywhere (.git included), and the candidate must lead to a path inside it.
+// .github/ISSUE_TEMPLATE, leads to, and refuses one outside that directory.
 func resolveLocalTemplate(path string) (string, error) {
 	workDir, err := os.Getwd()
 	if err != nil {
@@ -905,19 +926,8 @@ func resolveLocalTemplate(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir := root
-	for _, name := range []string{".github", "ISSUE_TEMPLATE"} {
-		dir = filepath.Join(dir, name)
-		info, err := os.Lstat(dir)
-		if err != nil {
-			return "", err
-		}
-		if !info.IsDir() {
-			return "", errors.New(".github/ISSUE_TEMPLATE is not a directory, or is reached through a link")
-		}
-	}
 	// Resolved like the target, so that the two compare.
-	dir, err = filepath.EvalSymlinks(dir)
+	dir, err := filepath.EvalSymlinks(filepath.Join(root, ".github", "ISSUE_TEMPLATE"))
 	if err != nil {
 		return "", err
 	}
@@ -942,11 +952,18 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 	if useLocal {
 		// First, try to find it locally in .github/ISSUE_TEMPLATE/
 		bare := filepath.Join(".github", "ISSUE_TEMPLATE", templateName)
-		localPaths := []string{
-			filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".md"),
-			filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yml"),
-			filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yaml"),
-			bare,
+		found, err := hasTemplateDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot use local template %s: %w", bare, err)
+		}
+		var localPaths []string
+		if found {
+			localPaths = []string{
+				filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".md"),
+				filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yml"),
+				filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yaml"),
+				bare,
+			}
 		}
 
 		// A candidate that exists is the template: one that cannot be used is

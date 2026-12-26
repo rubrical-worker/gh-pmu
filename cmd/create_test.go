@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -3120,7 +3122,7 @@ func TestRunCreate_UnusableLocalTemplateIsNotReplacedByRemote(t *testing.T) {
 // .github/ISSUE_TEMPLATE would put another file into the issue body (#1138).
 func TestRunCreate_LocalTemplateLeadingOutOfTemplateDirectoryIsRefused(t *testing.T) {
 	const fileOutside = "it resolves outside .github/ISSUE_TEMPLATE"
-	const linkedDir = ".github/ISSUE_TEMPLATE is not a directory, or is reached through a link"
+	const linkedDir = ".github/ISSUE_TEMPLATE is reached through a link"
 	cases := []struct {
 		name    string
 		file    string
@@ -3150,26 +3152,44 @@ func TestRunCreate_LocalTemplateLeadingOutOfTemplateDirectoryIsRefused(t *testin
 		{"bare name linked to a folder outside", "bug", func(t *testing.T, dir, outside string) {
 			symlinkAt(t, dir, outside, ".github/ISSUE_TEMPLATE/bug")
 		}, fileOutside},
-		{"template directory linked outside the repository", "bug.md", func(t *testing.T, dir, outside string) {
+		{"template directory linked outside the repository", "bug", func(t *testing.T, dir, outside string) {
 			writeFileAt(t, outside, "bug.md", "SECRET")
 			symlinkAt(t, dir, outside, ".github/ISSUE_TEMPLATE")
 		}, linkedDir},
-		{"template directory linked to the repository root", "bug.md", func(t *testing.T, dir, _ string) {
+		{"template directory linked to the repository root", "bug", func(t *testing.T, dir, _ string) {
 			writeFileAt(t, dir, ".env", "SECRET")
 			symlinkAt(t, dir, ".env", "bug.md")
 			symlinkAt(t, dir, "..", ".github/ISSUE_TEMPLATE")
 		}, linkedDir},
-		{"template directory linked to a directory in the repository", "bug.md", func(t *testing.T, dir, _ string) {
+		{"template directory linked to a directory in the repository", "bug", func(t *testing.T, dir, _ string) {
 			writeFileAt(t, dir, "docs/templates/bug.md", "SECRET")
 			symlinkAt(t, dir, "../docs/templates", ".github/ISSUE_TEMPLATE")
 		}, linkedDir},
-		{".github linked to a directory in the repository", "bug.md", func(t *testing.T, dir, _ string) {
+		{".github linked to a directory in the repository", "bug", func(t *testing.T, dir, _ string) {
 			writeFileAt(t, dir, "docs/ISSUE_TEMPLATE/bug.md", "SECRET")
 			symlinkAt(t, dir, "docs", ".github")
 		}, linkedDir},
-		{".github linked outside the repository", "bug.md", func(t *testing.T, dir, outside string) {
+		{".github linked outside the repository", "bug", func(t *testing.T, dir, outside string) {
 			writeFileAt(t, outside, "ISSUE_TEMPLATE/bug.md", "SECRET")
 			symlinkAt(t, dir, outside, ".github")
+		}, linkedDir},
+		{"template directory linked to one without the template", "bug", func(t *testing.T, dir, _ string) {
+			writeFileAt(t, dir, "docs/templates/other.md", "other")
+			symlinkAt(t, dir, "../docs/templates", ".github/ISSUE_TEMPLATE")
+		}, linkedDir},
+		{".github linked to a directory without the template", "bug", func(t *testing.T, dir, _ string) {
+			writeFileAt(t, dir, "docs/notes.txt", "notes")
+			symlinkAt(t, dir, "docs", ".github")
+		}, linkedDir},
+		{"dangling template directory link", "bug", func(t *testing.T, dir, _ string) {
+			symlinkAt(t, dir, "missing", ".github/ISSUE_TEMPLATE")
+		}, linkedDir},
+		{"template directory linked to a file", "bug", func(t *testing.T, dir, _ string) {
+			writeFileAt(t, dir, ".env", "SECRET")
+			symlinkAt(t, dir, "../.env", ".github/ISSUE_TEMPLATE")
+		}, linkedDir},
+		{"dangling .github link", "bug", func(t *testing.T, dir, _ string) {
+			symlinkAt(t, dir, "missing", ".github")
 		}, linkedDir},
 	}
 	for _, tc := range cases {
@@ -3253,6 +3273,61 @@ func TestLoadIssueTemplate_WorkingDirectoryReachedThroughLinkLoadsTemplate(t *te
 	}
 }
 
+// denySearch takes away search permission on dir for the test, and skips where
+// that has no effect (Windows, or running as root).
+func denySearch(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0755) })
+	if _, err := os.Lstat(filepath.Join(dir, "probe")); !errors.Is(err, fs.ErrPermission) {
+		t.Skip("permissions do not restrict this process")
+	}
+}
+
+func TestLoadIssueTemplate_UnreadableTemplateDirectoryIsNotReplacedByRemote(t *testing.T) {
+	dir := t.TempDir()
+	writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.md", "local body")
+	chdirTemp(t, dir)
+	fake := &fakeTemplateClient{content: "remote body"}
+	stubTemplateClient(t, fake)
+	denySearch(t, filepath.Join(dir, ".github"))
+
+	_, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+	if !errors.Is(err, fs.ErrPermission) || len(fake.paths) != 0 {
+		t.Fatalf("expected a permission error and no request, got %v and %v", err, fake.paths)
+	}
+}
+
+// junctionAt makes link a Windows junction to the directory target.
+func junctionAt(t *testing.T, target, link string) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		t.Skip("junctions are a Windows feature")
+	}
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v: %s", err, out)
+	}
+}
+
+func TestLoadIssueTemplate_JunctionTemplateDirectoryIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	writeFileAt(t, dir, "docs/bug.md", "SECRET")
+	if err := os.MkdirAll(filepath.Join(dir, ".github"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	junctionAt(t, filepath.Join(dir, "docs"), filepath.Join(dir, ".github", "ISSUE_TEMPLATE"))
+	chdirTemp(t, dir)
+
+	_, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+	if err == nil || !strings.Contains(err.Error(), "is reached through a link") {
+		t.Fatalf("expected the junction to be refused, got %v", err)
+	}
+}
+
 // The name "." makes the template directory's own path a candidate.
 func TestLoadIssueTemplate_TemplateDirectoryLinkedToFileIsRefused(t *testing.T) {
 	dir := t.TempDir()
@@ -3262,7 +3337,7 @@ func TestLoadIssueTemplate_TemplateDirectoryLinkedToFileIsRefused(t *testing.T) 
 
 	content, err := loadIssueTemplate("owner", "repo", ".", true)
 
-	if err == nil || !strings.Contains(err.Error(), "is not a directory") {
+	if err == nil || !strings.Contains(err.Error(), "is reached through a link") {
 		t.Fatalf("expected the template directory to be refused, got %v", err)
 	}
 	if content != "" {
