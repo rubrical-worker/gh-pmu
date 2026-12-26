@@ -3485,3 +3485,44 @@ func TestList_JSONKeepsTitleAsReceived(t *testing.T) {
 		t.Errorf("JSON title changed: %q", out)
 	}
 }
+
+// #1140: jq writes a C1 control in a string as is, so what list --jq sends to a
+// terminal is stripped.
+func TestList_JQOutputStripsControlCharsOnTerminal(t *testing.T) {
+	forceStdoutTerminal(t)
+	fakeJQ(t, hostileJQOutput, 0)
+
+	out := runListWithTitle(t, "title", &listOptions{jsonFields: "title", jq: "."})
+
+	assertNoControlChars(t, out)
+	// The byte that is not valid UTF-8 becomes U+FFFD.
+	if want := "a[31mb]52;c;ZXZpbA==c2Jd0;te\ufffd1mfgh\nsecond\tline\n\n"; out != want {
+		t.Errorf("want the text around the controls, newlines and tabs, got %q, want %q", out, want)
+	}
+}
+
+// Output that does not go to a terminal is data for another program.
+func TestList_JQOutputKeepsBytesWhenNotTerminal(t *testing.T) {
+	fakeJQ(t, hostileJQOutput, 0)
+
+	out := runListWithTitle(t, "title", &listOptions{jsonFields: "title", jq: "."})
+
+	if want := hostileJQOutput + "\n"; out != want {
+		t.Errorf("jq's output should be unchanged, got %q, want %q", out, want)
+	}
+}
+
+// The real jq decodes the escapes list wrote and writes the C1 control raw.
+func TestList_RealJQOutputStripsC1OnTerminal(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("Skipping: jq not on PATH")
+	}
+	forceStdoutTerminal(t)
+
+	out := runListWithTitle(t, "a\u009b2J\x7fb", &listOptions{jsonFields: "title", jq: ".items[].title"})
+
+	assertNoControlChars(t, out)
+	if !strings.Contains(out, "a2J") {
+		t.Errorf("want the title, got %q", out)
+	}
+}

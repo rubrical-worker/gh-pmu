@@ -1021,15 +1021,22 @@ func outputListJSON(cmd *cobra.Command, items []api.ProjectItem, opts *listOptio
 	}
 	data = escapeJSONControls(data)
 
+	out := cmd.OutOrStdout()
+
 	// Apply jq filter if specified
 	if opts.jq != "" {
 		data, err = applyListJQFilter(data, opts.jq)
 		if err != nil {
 			return err
 		}
+		// jq writes the C1 controls in remote text as is, so what a terminal
+		// would read is stripped. Output that goes elsewhere keeps its bytes.
+		if stdoutIsTerminal() {
+			out = controlStripper{out}
+		}
 	}
 
-	if _, err := fmt.Fprintln(cmd.OutOrStdout(), string(data)); err != nil {
+	if _, err := fmt.Fprintln(out, string(data)); err != nil {
 		return fmt.Errorf("failed to write JSON: %w", err)
 	}
 	return nil
