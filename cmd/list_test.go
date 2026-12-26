@@ -3447,6 +3447,29 @@ func TestList_TableTruncationLeavesNoPartialRune(t *testing.T) {
 	}
 }
 
+// encoding/json escapes the C0 controls but leaves DEL and the C1 controls raw,
+// and a terminal acts on them. U+00A0 and é are past the range and stay as is.
+func TestList_JSONEscapesDELAndC1Controls(t *testing.T) {
+	const title = "t\x7f\u0080\u009b2J\u009f\u00a0é"
+
+	out := runListWithTitle(t, title, &listOptions{jsonFields: "title"})
+
+	if want := `"t\u007f\u0080\u009b2J\u009f` + "\u00a0é\""; !strings.Contains(out, want) {
+		t.Errorf("want the escaped title %s in: %q", want, out)
+	}
+	var got struct {
+		Items []struct {
+			Title string `json:"title"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("invalid JSON: %v: %q", err, out)
+	}
+	if len(got.Items) != 1 || got.Items[0].Title != title {
+		t.Errorf("the title should parse unchanged, got %q", out)
+	}
+}
+
 func TestList_JSONKeepsTitleAsReceived(t *testing.T) {
 	out := runListWithTitle(t, hostileTitle, &listOptions{jsonFields: "title"})
 
