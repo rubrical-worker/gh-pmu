@@ -3120,7 +3120,7 @@ func TestRunCreate_UnusableLocalTemplateIsNotReplacedByRemote(t *testing.T) {
 // .github/ISSUE_TEMPLATE would put another file into the issue body (#1138).
 func TestRunCreate_LocalTemplateLeadingOutOfTemplateDirectoryIsRefused(t *testing.T) {
 	const fileOutside = "it resolves outside .github/ISSUE_TEMPLATE"
-	const dirOutside = ".github/ISSUE_TEMPLATE does not resolve to a directory inside the working directory"
+	const linkedDir = ".github/ISSUE_TEMPLATE is not a directory, or is reached through a link"
 	cases := []struct {
 		name    string
 		file    string
@@ -3153,12 +3153,24 @@ func TestRunCreate_LocalTemplateLeadingOutOfTemplateDirectoryIsRefused(t *testin
 		{"template directory linked outside the repository", "bug.md", func(t *testing.T, dir, outside string) {
 			writeFileAt(t, outside, "bug.md", "SECRET")
 			symlinkAt(t, dir, outside, ".github/ISSUE_TEMPLATE")
-		}, dirOutside},
+		}, linkedDir},
 		{"template directory linked to the repository root", "bug.md", func(t *testing.T, dir, _ string) {
 			writeFileAt(t, dir, ".env", "SECRET")
 			symlinkAt(t, dir, ".env", "bug.md")
 			symlinkAt(t, dir, "..", ".github/ISSUE_TEMPLATE")
-		}, dirOutside},
+		}, linkedDir},
+		{"template directory linked to a directory in the repository", "bug.md", func(t *testing.T, dir, _ string) {
+			writeFileAt(t, dir, "docs/templates/bug.md", "SECRET")
+			symlinkAt(t, dir, "../docs/templates", ".github/ISSUE_TEMPLATE")
+		}, linkedDir},
+		{".github linked to a directory in the repository", "bug.md", func(t *testing.T, dir, _ string) {
+			writeFileAt(t, dir, "docs/ISSUE_TEMPLATE/bug.md", "SECRET")
+			symlinkAt(t, dir, "docs", ".github")
+		}, linkedDir},
+		{".github linked outside the repository", "bug.md", func(t *testing.T, dir, outside string) {
+			writeFileAt(t, outside, "ISSUE_TEMPLATE/bug.md", "SECRET")
+			symlinkAt(t, dir, outside, ".github")
+		}, linkedDir},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3203,10 +3215,6 @@ func TestLoadIssueTemplate_TemplatesInsideTemplateDirectoryAreLoaded(t *testing.
 		{"link into a folder of the template directory", "bug", func(t *testing.T, dir string) {
 			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/shared/bug.md", "local body")
 			symlinkAt(t, dir, "shared/bug.md", ".github/ISSUE_TEMPLATE/bug.md")
-		}},
-		{"template directory linked to a directory in the repository", "bug", func(t *testing.T, dir string) {
-			writeFileAt(t, dir, "docs/templates/bug.md", "local body")
-			symlinkAt(t, dir, "../docs/templates", ".github/ISSUE_TEMPLATE")
 		}},
 	}
 	for _, tc := range cases {
@@ -3254,11 +3262,33 @@ func TestLoadIssueTemplate_TemplateDirectoryLinkedToFileIsRefused(t *testing.T) 
 
 	content, err := loadIssueTemplate("owner", "repo", ".", true)
 
-	if err == nil || !strings.Contains(err.Error(), "does not resolve to a directory") {
+	if err == nil || !strings.Contains(err.Error(), "is not a directory") {
 		t.Fatalf("expected the template directory to be refused, got %v", err)
 	}
 	if content != "" {
 		t.Errorf("expected no content, got %q", content)
+	}
+}
+
+// A link to .git would make its files templates, so "config" would put
+// .git/config into the issue body.
+func TestRunCreate_TemplateDirectoryLinkedToGitDirectoryIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	writeFileAt(t, dir, ".git/config", "SECRET")
+	symlinkAt(t, dir, "../.git", ".github/ISSUE_TEMPLATE")
+	chdirTemp(t, dir)
+	fake := &fakeTemplateClient{content: "remote"}
+	stubTemplateClient(t, fake)
+	mock := newMockCreateClient()
+
+	err := createFromTemplate(t, mock, "repo", "config")
+
+	file := filepath.Join(".github", "ISSUE_TEMPLATE", "config")
+	if err == nil || !strings.Contains(err.Error(), "cannot use local template "+file) {
+		t.Fatalf("expected an error naming %s, got %v (body %q)", file, err, mock.lastBody)
+	}
+	if len(fake.paths) != 0 || mock.createCalls != 0 {
+		t.Errorf("expected no request and no issue, got %v and %d", fake.paths, mock.createCalls)
 	}
 }
 

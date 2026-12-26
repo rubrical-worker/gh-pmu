@@ -893,9 +893,9 @@ func pathInside(base, path string) bool {
 }
 
 // resolveLocalTemplate returns the file that path, a candidate in
-// .github/ISSUE_TEMPLATE, leads to. A cloned repository can ship links, so the
-// directory must resolve to one below the working directory and the candidate to
-// a path inside that directory.
+// .github/ISSUE_TEMPLATE, leads to. A cloned repository can ship links, so
+// neither .github nor ISSUE_TEMPLATE may be one, which could move the directory
+// anywhere (.git included), and the candidate must lead to a path inside it.
 func resolveLocalTemplate(path string) (string, error) {
 	workDir, err := os.Getwd()
 	if err != nil {
@@ -905,17 +905,21 @@ func resolveLocalTemplate(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir, err := filepath.EvalSymlinks(filepath.Join(root, ".github", "ISSUE_TEMPLATE"))
+	dir := root
+	for _, name := range []string{".github", "ISSUE_TEMPLATE"} {
+		dir = filepath.Join(dir, name)
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", errors.New(".github/ISSUE_TEMPLATE is not a directory, or is reached through a link")
+		}
+	}
+	// Resolved like the target, so that the two compare.
+	dir, err = filepath.EvalSymlinks(dir)
 	if err != nil {
 		return "", err
-	}
-	info, err := os.Stat(dir)
-	if err != nil {
-		return "", err
-	}
-	// The working directory itself would let a link reach any file in it.
-	if !info.IsDir() || dir == root || !pathInside(root, dir) {
-		return "", errors.New(".github/ISSUE_TEMPLATE does not resolve to a directory inside the working directory")
 	}
 	target, err := filepath.EvalSymlinks(filepath.Join(root, path))
 	if err != nil {
