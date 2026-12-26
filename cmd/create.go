@@ -974,18 +974,21 @@ func followLinks(path string) (string, error) {
 func hasTemplateDir() (bool, error) {
 	for _, dir := range []string{".github", filepath.Join(".github", "ISSUE_TEMPLATE")} {
 		info, err := templateLstat(dir)
-		switch {
-		case noSuchFile(runtime.GOOS, err):
-			return false, nil
-		case err != nil:
-			return false, err
-		case info.IsDir():
-		// To Go a Windows junction is irregular rather than a symlink.
-		case info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0:
-			return false, errors.New(".github/ISSUE_TEMPLATE is reached through a link")
-		default:
+		if noSuchFile(runtime.GOOS, err) {
 			return false, nil
 		}
+		if err != nil {
+			return false, err
+		}
+		if info.IsDir() {
+			continue
+		}
+		// A link, or a file in the directory's place: no templates are there.
+		_, isLink, err := readLink(dir, info)
+		if isLink {
+			err = errors.New(".github/ISSUE_TEMPLATE is reached through a link")
+		}
+		return false, err
 	}
 	return true, nil
 }

@@ -3475,6 +3475,30 @@ func TestLoadIssueTemplate_JunctionLeadingOutOfTemplateDirectoryIsRefused(t *tes
 	}
 }
 
+func TestLoadIssueTemplate_JunctionAtTemplateDirectoryIsRefused(t *testing.T) {
+	for _, junction := range []string{".github", ".github/ISSUE_TEMPLATE"} {
+		t.Run(junction, func(t *testing.T) {
+			dir, outside := t.TempDir(), t.TempDir()
+			if junction != ".github" {
+				if err := os.Mkdir(filepath.Join(dir, ".github"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			symlinkAt(t, dir, outside, junction)
+			seenAsIrregular(t, filepath.Join(dir, filepath.FromSlash(junction)))
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+
+			_, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+			if err == nil || !strings.Contains(err.Error(), "is reached through a link") || len(fake.paths) != 0 {
+				t.Fatalf("expected the junction to be refused with no request, got %v and %v", err, fake.paths)
+			}
+		})
+	}
+}
+
 // Readlink answers ENOENT for a reparse point that is neither a symlink nor a
 // junction, such as a cloud placeholder: that file is read as it is.
 func TestLoadIssueTemplate_IrregularFileThatIsNoLinkIsLoaded(t *testing.T) {
