@@ -284,8 +284,8 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 
 	// Critical field check against each reference git read, an empty file
 	// included, so an unusable version is reported. skippedChecks names the
-	// references whose check could not run; one git could not read is reported
-	// above or below and is not listed (#1135).
+	// references whose check could not run. A reference git could not read gets
+	// its own warning and is not listed (#1135).
 	var hasCriticalDrift bool
 	var skippedChecks []string
 	checkReference := func(reference string, content []byte) {

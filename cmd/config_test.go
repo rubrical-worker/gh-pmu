@@ -2101,16 +2101,15 @@ func TestConfigVerifyJSON_UnparsableConfig_ListsEachSkippedReference(t *testing.
 			// origin/main holds the valid config, so it is skipped only when
 			// the local file is the one that cannot be parsed.
 			dir := commitAndPush(t, valid)
-			for _, step := range []struct {
-				content string
-				commit  bool
-			}{{tc.committed, true}, {tc.local, false}} {
-				if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(step.content), 0644); err != nil {
+			path := filepath.Join(dir, ".gh-pmu.json")
+			if tc.committed != valid {
+				if err := os.WriteFile(path, []byte(tc.committed), 0644); err != nil {
 					t.Fatal(err)
 				}
-				if step.commit && step.content != valid {
-					runGit(t, dir, "commit", "-am", "change")
-				}
+				runGit(t, dir, "commit", "-am", "change")
+			}
+			if err := os.WriteFile(path, []byte(tc.local), 0644); err != nil {
+				t.Fatal(err)
 			}
 
 			stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
