@@ -318,7 +318,8 @@ func foldedIssueKey(owner, repo string, number int) issueKey {
 //
 // That repository(owner, name) still answers for an old name, with the same ID,
 // rests on the checked-in schema (followRenames defaults to true,
-// testdata/graphql/schema.docs.graphql), not on a recorded response; the tests
+// testdata/graphql/schema.docs.graphql), not on a recorded response. The schema
+// speaks of renames only, so the same for a transfer is assumed. The tests
 // stand a mock in for GitHub.
 //
 // Each repository name is looked up at most once, and only when another
