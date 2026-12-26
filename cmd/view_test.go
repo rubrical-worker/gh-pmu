@@ -3203,7 +3203,8 @@ func TestApplyJQFilter_StripsControlCharactersOnTerminal(t *testing.T) {
 	}
 
 	assertNoControlChars(t, output)
-	if want := stripControlChars(hostileText) + "\nsecond\tline\n"; output != want {
+	// The byte that is not valid UTF-8 becomes U+FFFD.
+	if want := "a[31mb]52;c;ZXZpbA==c2Jd0;te\ufffd1mfgh\nsecond\tline\n"; output != want {
 		t.Errorf("want the text around the controls, newlines and tabs, got %q, want %q", output, want)
 	}
 }
@@ -3253,5 +3254,28 @@ func TestApplyJQFilter_StripsRealJQOutputOnTerminal(t *testing.T) {
 	assertNoControlChars(t, output)
 	if !strings.Contains(output, "a2J") {
 		t.Errorf("want the title, got %q", output)
+	}
+}
+
+func TestApplyJQFilter_ReportsFailedWriteOnTerminal(t *testing.T) {
+	forceStdoutTerminal(t)
+	fakeJQ(t, "3\n", 0)
+	path := filepath.Join(t.TempDir(), "stdout")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatalf("failed to create file: %v", err)
+	}
+	readOnly, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("failed to open file: %v", err)
+	}
+	defer func() { _ = readOnly.Close() }()
+	oldOut := os.Stdout
+	os.Stdout = readOnly
+	defer func() { os.Stdout = oldOut }()
+
+	err = applyJQFilter([]byte(`{}`), ".")
+
+	if err == nil || !strings.Contains(err.Error(), "failed to write jq output") {
+		t.Errorf("want the failed write to be returned, got: %v", err)
 	}
 }
