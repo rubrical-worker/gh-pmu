@@ -2172,6 +2172,58 @@ func TestConfigVerifyJSON_CriticalDriftIsTrueOnlyForARunCheck(t *testing.T) {
 	})
 }
 
+const strictIdentityConfig = `{"project":{"owner":"test","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`
+
+// A strict config fails on a check that could not run, though nothing drifted,
+// after the report is written.
+func TestConfigVerifyJSON_Strict_UnparsableOriginMain_ExitsNonZero(t *testing.T) {
+	dir := repairedAfterUnparsableOrigin(t, strictIdentityConfig)
+
+	stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+	if err == nil {
+		t.Fatalf("expected a strict config to exit non-zero, report: %s", stdout)
+	}
+	if !strings.Contains(err.Error(), "could not run against origin/main") {
+		t.Errorf("the error must name origin/main, got: %v", err)
+	}
+	obj := decodeVerifyJSON(t, stdout)
+	if string(obj["drifted"]) != "false" || string(obj["criticalDrift"]) != "false" {
+		t.Errorf("local matches HEAD, got %s", stdout)
+	}
+	if got := strings.Join(skippedChecks(t, stdout), ","); got != "origin/main" {
+		t.Errorf("criticalCheckSkipped = %q, want origin/main", got)
+	}
+}
+
+// Both checks are skipped when the local file cannot be parsed; the error names
+// both, though the same run also finds drift.
+func TestConfigVerify_Strict_UnparsableLocal_ErrorNamesEachReference(t *testing.T) {
+	dir := commitAndPush(t, strictIdentityConfig)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte("{not json"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := runVerifyIn(t, dir, "--remote")
+	if err == nil {
+		t.Fatal("expected a strict config to exit non-zero")
+	}
+	if !strings.Contains(err.Error(), "could not run against HEAD and origin/main") {
+		t.Errorf("the error must name each reference, got: %v", err)
+	}
+}
+
+func TestConfigVerifyJSON_Strict_ChecksRanAndFoundNothing_ExitsZero(t *testing.T) {
+	dir := commitAndPush(t, strictIdentityConfig)
+
+	stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := skippedChecks(t, stdout); len(got) != 0 {
+		t.Errorf("criticalCheckSkipped = %v, want empty", got)
+	}
+}
+
 // A run of characters that take no columns never fills a row by width, so a row
 // also ends at a length: without that, measuring it costs the square of the run.
 func TestWriteAlertRow_ZeroWidthRunIsSplitIntoBoundedRows(t *testing.T) {

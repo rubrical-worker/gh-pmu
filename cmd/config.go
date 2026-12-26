@@ -351,7 +351,11 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 	}
 
 	// Strict mode check — decided from HEAD-or-local so removing the strict key
-	// locally cannot disable enforcement while HEAD still declares it.
+	// locally cannot disable enforcement while HEAD still declares it. A check
+	// that could not run fails too: the identity fields were not verified.
+	if strict && len(skippedChecks) > 0 {
+		return fmt.Errorf("config integrity check failed (strict mode): the critical-field check could not run against %s — repair the config that cannot be parsed", strings.Join(skippedChecks, " and "))
+	}
 	if (result.Drifted || hasCriticalDrift) && strict {
 		return fmt.Errorf("config integrity check failed (strict mode) — resolve drift before continuing")
 	}
