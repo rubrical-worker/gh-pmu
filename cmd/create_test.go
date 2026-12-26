@@ -3152,6 +3152,14 @@ func TestRunCreate_LocalTemplateLeadingOutOfTemplateDirectoryIsRefused(t *testin
 		{"bare name linked to a folder outside", "bug", func(t *testing.T, dir, outside string) {
 			symlinkAt(t, dir, outside, ".github/ISSUE_TEMPLATE/bug")
 		}, fileOutside},
+		{"link that loops", "bug.md", func(t *testing.T, dir, _ string) {
+			symlinkAt(t, dir, "other.md", ".github/ISSUE_TEMPLATE/bug.md")
+			symlinkAt(t, dir, "bug.md", ".github/ISSUE_TEMPLATE/other.md")
+		}, "too many levels of links"},
+		{"link through a file", "bug.md", func(t *testing.T, dir, _ string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "other")
+			symlinkAt(t, dir, "other.md/bug.md", ".github/ISSUE_TEMPLATE/bug.md")
+		}, "not a directory"},
 		{"template directory linked outside the repository", "bug", func(t *testing.T, dir, outside string) {
 			writeFileAt(t, outside, "bug.md", "SECRET")
 			symlinkAt(t, dir, outside, ".github/ISSUE_TEMPLATE")
@@ -3235,6 +3243,15 @@ func TestLoadIssueTemplate_TemplatesInsideTemplateDirectoryAreLoaded(t *testing.
 		{"link into a folder of the template directory", "bug", func(t *testing.T, dir string) {
 			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/shared/bug.md", "local body")
 			symlinkAt(t, dir, "shared/bug.md", ".github/ISSUE_TEMPLATE/bug.md")
+		}},
+		{"link that climbs out of the template directory and back", "bug", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local body")
+			symlinkAt(t, dir, "../ISSUE_TEMPLATE/other.md", ".github/ISSUE_TEMPLATE/bug.md")
+		}},
+		{"link through a linked folder of the template directory", "bug", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/shared/bug.md", "local body")
+			symlinkAt(t, dir, "shared", ".github/ISSUE_TEMPLATE/alias")
+			symlinkAt(t, dir, "alias/bug.md", ".github/ISSUE_TEMPLATE/bug.md")
 		}},
 		{"absolute link to another template", "bug", func(t *testing.T, dir string) {
 			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local body")
@@ -3352,6 +3369,38 @@ func TestLoadIssueTemplate_WorkingDirectoryReachedThroughJunctionLoadsTemplate(t
 	}
 }
 
+func TestLoadIssueTemplate_AbsoluteLinkThroughRealJunctionLoadsTemplate(t *testing.T) {
+	dir, links := t.TempDir(), t.TempDir()
+	writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local body")
+	junction := filepath.Join(links, "junction")
+	junctionAt(t, dir, junction)
+	symlinkAt(t, dir, filepath.Join(junction, ".github", "ISSUE_TEMPLATE", "other.md"), ".github/ISSUE_TEMPLATE/bug.md")
+	chdirTemp(t, junction)
+
+	content, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+	if err != nil || content != "local body" {
+		t.Fatalf("content = %q, err = %v, want the local template", content, err)
+	}
+}
+
+func TestLoadIssueTemplate_RealJunctionLeadingOutOfTemplateDirectoryIsRefused(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".github", "ISSUE_TEMPLATE"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	junctionAt(t, outside, filepath.Join(dir, ".github", "ISSUE_TEMPLATE", "bug"))
+	chdirTemp(t, dir)
+	fake := &fakeTemplateClient{content: "remote body"}
+	stubTemplateClient(t, fake)
+
+	_, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+	if err == nil || !strings.Contains(err.Error(), "resolves outside") || len(fake.paths) != 0 {
+		t.Fatalf("expected the junction to be refused with no request, got %v and %v", err, fake.paths)
+	}
+}
+
 func TestLoadIssueTemplate_JunctionTemplateDirectoryIsRefused(t *testing.T) {
 	dir := t.TempDir()
 	writeFileAt(t, dir, "docs/bug.md", "SECRET")
@@ -3365,6 +3414,82 @@ func TestLoadIssueTemplate_JunctionTemplateDirectoryIsRefused(t *testing.T) {
 
 	if err == nil || !strings.Contains(err.Error(), "is reached through a link") {
 		t.Fatalf("expected the junction to be refused, got %v", err)
+	}
+}
+
+// irregularFile reports a file as Go reports a Windows junction, and a cloud
+// placeholder file: irregular, and not a directory.
+type irregularFile struct{ fs.FileInfo }
+
+func (irregularFile) Mode() fs.FileMode { return fs.ModeIrregular | 0666 }
+func (irregularFile) IsDir() bool       { return false }
+
+// seenAsIrregular makes the file at path look irregular to the template code.
+func seenAsIrregular(t *testing.T, path string) {
+	t.Helper()
+	marked, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := templateLstat
+	templateLstat = func(name string) (fs.FileInfo, error) {
+		info, err := orig(name)
+		if err == nil && os.SameFile(info, marked) {
+			return irregularFile{info}, nil
+		}
+		return info, err
+	}
+	t.Cleanup(func() { templateLstat = orig })
+}
+
+// A symlink seen as irregular is to the template code what a junction is, on
+// every platform: Readlink reads it, and Lstat does not call it a symlink.
+func TestLoadIssueTemplate_AbsoluteLinkThroughJunctionLoadsTemplate(t *testing.T) {
+	dir, links := t.TempDir(), t.TempDir()
+	writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local body")
+	junction := filepath.Join(links, "junction")
+	symlinkAt(t, links, dir, "junction")
+	symlinkAt(t, dir, filepath.Join(junction, ".github", "ISSUE_TEMPLATE", "other.md"), ".github/ISSUE_TEMPLATE/bug.md")
+	seenAsIrregular(t, junction)
+	chdirTemp(t, dir)
+
+	content, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+	if err != nil || content != "local body" {
+		t.Fatalf("content = %q, err = %v, want the local template", content, err)
+	}
+}
+
+func TestLoadIssueTemplate_JunctionLeadingOutOfTemplateDirectoryIsRefused(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	symlinkAt(t, dir, outside, ".github/ISSUE_TEMPLATE/bug")
+	seenAsIrregular(t, filepath.Join(dir, ".github", "ISSUE_TEMPLATE", "bug"))
+	chdirTemp(t, dir)
+	fake := &fakeTemplateClient{content: "remote body"}
+	stubTemplateClient(t, fake)
+
+	_, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+	if err == nil || !strings.Contains(err.Error(), "resolves outside") || len(fake.paths) != 0 {
+		t.Fatalf("expected the junction to be refused with no request, got %v and %v", err, fake.paths)
+	}
+}
+
+// Readlink answers ENOENT for a reparse point that is neither a symlink nor a
+// junction, such as a cloud placeholder: that file is read as it is.
+func TestLoadIssueTemplate_IrregularFileThatIsNoLinkIsLoaded(t *testing.T) {
+	dir := t.TempDir()
+	writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.md", "local body")
+	seenAsIrregular(t, filepath.Join(dir, ".github", "ISSUE_TEMPLATE", "bug.md"))
+	orig := templateReadlink
+	templateReadlink = func(string) (string, error) { return "", syscall.ENOENT }
+	t.Cleanup(func() { templateReadlink = orig })
+	chdirTemp(t, dir)
+
+	content, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+	if err != nil || content != "local body" {
+		t.Fatalf("content = %q, err = %v, want the local template", content, err)
 	}
 }
 

@@ -886,13 +886,94 @@ func noSuchFile(goos string, err error) bool {
 	return goos == "windows" && errors.Is(err, errWindowsInvalidName)
 }
 
+// templateLstat and templateReadlink are how local template links are seen.
+// Tests replace them to stand in for a Windows junction.
+var (
+	templateLstat    = os.Lstat
+	templateReadlink = os.Readlink
+)
+
+// maxTemplateLinks bounds the links followed for one template, so that a cycle
+// ends in an error.
+const maxTemplateLinks = 40
+
+// readLink returns where path, whose Lstat gave info, leads, and whether it is a
+// link. To Go a Windows junction is not a symlink but an irregular file that is
+// not a directory. Readlink answers ENOENT for any other kind of reparse point,
+// such as a cloud placeholder, which is no link.
+func readLink(path string, info fs.FileInfo) (string, bool, error) {
+	symlink := info.Mode()&fs.ModeSymlink != 0
+	if !symlink && (info.Mode()&fs.ModeIrregular == 0 || info.IsDir()) {
+		return "", false, nil
+	}
+	target, err := templateReadlink(path)
+	if !symlink && errors.Is(err, syscall.ENOENT) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return target, true, nil
+}
+
+// splitRoot separates path into its root, empty for a relative path, and the
+// rest.
+func splitRoot(path string) (root, rest string) {
+	path = filepath.FromSlash(path)
+	root = filepath.VolumeName(path)
+	rest = path[len(root):]
+	if strings.HasPrefix(rest, string(filepath.Separator)) {
+		root, rest = root+string(filepath.Separator), rest[1:]
+	}
+	return root, rest
+}
+
+// followLinks returns path with every link on it followed. It stands in for
+// filepath.EvalSymlinks, which fails on a junction inside a path and returns one
+// at its end unchanged.
+func followLinks(path string) (string, error) {
+	resolved, rest := splitRoot(path)
+	for links := 0; rest != ""; {
+		var name string
+		name, rest, _ = strings.Cut(rest, string(filepath.Separator))
+		// resolved holds no links, so joining "." or ".." to it is exact.
+		next := filepath.Join(resolved, name)
+		info, err := templateLstat(next)
+		if err != nil {
+			return "", err
+		}
+		target, isLink, err := readLink(next, info)
+		if err != nil {
+			return "", err
+		}
+		if !isLink {
+			if rest != "" && !info.IsDir() {
+				return "", syscall.ENOTDIR
+			}
+			resolved = next
+			continue
+		}
+		if links++; links > maxTemplateLinks {
+			return "", errors.New("too many levels of links")
+		}
+		if rest != "" {
+			target += string(filepath.Separator) + rest
+		}
+		var root string
+		if root, rest = splitRoot(target); root != "" {
+			resolved = root
+		}
+	}
+	return filepath.Clean(resolved), nil
+}
+
 // hasTemplateDir reports whether the working directory holds
 // .github/ISSUE_TEMPLATE. A cloned repository can ship links, and one at either
 // level could move the directory anywhere (.git included), so a link there is an
 // error, whatever it leads to.
 func hasTemplateDir() (bool, error) {
 	for _, dir := range []string{".github", filepath.Join(".github", "ISSUE_TEMPLATE")} {
-		info, err := os.Lstat(dir)
+		info, err := templateLstat(dir)
 		switch {
 		case noSuchFile(runtime.GOOS, err):
 			return false, nil
@@ -926,10 +1007,10 @@ func liesIn(dir os.FileInfo, path string) bool {
 
 // resolveLocalTemplate returns the file that path, a candidate in
 // .github/ISSUE_TEMPLATE, leads to, and refuses one outside that directory. path
-// stays relative so that the working directory's own path is not walked:
-// EvalSymlinks fails on a Windows junction.
+// stays relative, so the path above the working directory is walked only for an
+// absolute link.
 func resolveLocalTemplate(path string) (string, error) {
-	target, err := filepath.EvalSymlinks(path)
+	target, err := followLinks(path)
 	if err != nil {
 		return "", err
 	}
