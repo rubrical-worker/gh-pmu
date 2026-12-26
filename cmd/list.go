@@ -1019,6 +1019,7 @@ func outputListJSON(cmd *cobra.Command, items []api.ProjectItem, opts *listOptio
 	if err != nil {
 		return fmt.Errorf("failed to encode JSON: %w", err)
 	}
+	data = escapeJSONControls(data)
 
 	// Apply jq filter if specified
 	if opts.jq != "" {
