@@ -3245,6 +3245,23 @@ func TestLoadIssueTemplate_WorkingDirectoryReachedThroughLinkLoadsTemplate(t *te
 	}
 }
 
+// The name "." makes the template directory's own path a candidate.
+func TestLoadIssueTemplate_TemplateDirectoryLinkedToFileIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	writeFileAt(t, dir, ".env", "SECRET")
+	symlinkAt(t, dir, "../.env", ".github/ISSUE_TEMPLATE")
+	chdirTemp(t, dir)
+
+	content, err := loadIssueTemplate("owner", "repo", ".", true)
+
+	if err == nil || !strings.Contains(err.Error(), "does not resolve to a directory") {
+		t.Fatalf("expected the template directory to be refused, got %v", err)
+	}
+	if content != "" {
+		t.Errorf("expected no content, got %q", content)
+	}
+}
+
 // The refusal is decided from where the link leads, before the target is read:
 // a target over the size limit is refused for its place, not its size.
 func TestLoadIssueTemplate_RefusedTargetIsNotRead(t *testing.T) {

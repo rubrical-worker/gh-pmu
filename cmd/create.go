@@ -909,8 +909,12 @@ func resolveLocalTemplate(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", err
+	}
 	// The working directory itself would let a link reach any file in it.
-	if dir == root || !pathInside(root, dir) {
+	if !info.IsDir() || dir == root || !pathInside(root, dir) {
 		return "", errors.New(".github/ISSUE_TEMPLATE does not resolve to a directory inside the working directory")
 	}
 	target, err := filepath.EvalSymlinks(filepath.Join(root, path))
