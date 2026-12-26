@@ -2,6 +2,7 @@
 **Date:** 2026-12-24
 **Status:** Accepted
 **Amended:** 2026-12-25, Issue #1139 -- `view --jq` output on a terminal is stripped; `view --json` escapes DEL and the C1 controls
+**Amended:** 2026-12-25, Issue #1141 -- `list --json` escapes DEL and the C1 controls
 **Context:** Issue #1118 -- Enforce control-character stripping of remote text in every command with a hostile-fixture sweep test
 
 ## Decision
@@ -18,7 +19,7 @@ A value printed with `%q` needs neither: Go's quoting escapes every control char
 
 **What keeps its values.** `--json` output, `--jq` output that does not go to a terminal, and the body `view --body-stdout` writes are data for another program and are not stripped. Piped `--json` and `--jq` output keeps its values: a program reading it gets the text GitHub holds.
 
-- `view --json` writes DEL and the C1 controls as `\u00XX` escapes (`escapeJSONControls`, `cmd/view.go`), because `encoding/json` escapes only the C0 controls. The escaped output parses to the same values. The other commands with `--json` do not do this: they write DEL and the C1 controls as `encoding/json` does, unescaped.
+- `view --json` and `list --json` write DEL and the C1 controls as `\u00XX` escapes (`escapeJSONControls`, `cmd/view.go`), because `encoding/json` escapes only the C0 controls. The escaped output parses to the same values. The other commands with `--json` do not do this: they write DEL and the C1 controls as `encoding/json` does, unescaped.
 - `--jq` output that does not go to a terminal is the bytes jq wrote.
 
 **jq output on a terminal is stripped** for `view --jq`. When stdout is a terminal, `applyJQFilter` holds jq's stdout until jq exits and writes it through `controlStripper`. This is needed because jq writes a C1 control in a string as it is. `list --jq` runs jq through its own `applyListJQFilter` (`cmd/list.go`), which does not strip.
