@@ -2046,6 +2046,246 @@ func TestConfigVerify_Remote_UnparsableOriginMain_SaysCriticalCheckDidNotRun(t *
 	}
 }
 
+// ============================================================================
+// config verify --json criticalCheckSkipped (#1135)
+// ============================================================================
+
+// repairedAfterUnparsableOrigin returns a repo whose origin/main config cannot
+// be parsed while HEAD and the local file both hold local.
+func repairedAfterUnparsableOrigin(t *testing.T, local string) string {
+	t.Helper()
+	dir := commitAndPush(t, "{not json")
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(local), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "commit", "-am", "repair")
+	return dir
+}
+
+// skippedChecks returns criticalCheckSkipped from the report in stdout, failing
+// when it is absent or not an array.
+func skippedChecks(t *testing.T, stdout string) []string {
+	t.Helper()
+	raw, ok := decodeVerifyJSON(t, stdout)["criticalCheckSkipped"]
+	if !ok {
+		t.Fatalf("missing key criticalCheckSkipped in %s", stdout)
+	}
+	var skipped []string
+	if err := json.Unmarshal(raw, &skipped); err != nil || skipped == nil {
+		t.Fatalf("criticalCheckSkipped must be an array, got %s (%v)", raw, err)
+	}
+	return skipped
+}
+
+func TestConfigVerifyJSON_Remote_UnparsableOriginMain_ListsSkippedCheck(t *testing.T) {
+	dir := repairedAfterUnparsableOrigin(t, identityConfig(t, "test"))
+
+	stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := strings.Join(skippedChecks(t, stdout), ","); got != "origin/main" {
+		t.Errorf("criticalCheckSkipped = %q, want origin/main", got)
+	}
+}
+
+func TestConfigVerifyJSON_UnparsableConfig_ListsEachSkippedReference(t *testing.T) {
+	valid := identityConfig(t, "test")
+	cases := map[string]struct{ committed, local, want string }{
+		"HEAD is not JSON":  {"{not json", valid, "HEAD"},
+		"HEAD is empty":     {"", valid, "HEAD"},
+		"local is not JSON": {valid, "{not json", "HEAD,origin/main"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			// origin/main holds the valid config, so it is skipped only when
+			// the local file is the one that cannot be parsed.
+			dir := commitAndPush(t, valid)
+			path := filepath.Join(dir, ".gh-pmu.json")
+			if tc.committed != valid {
+				if err := os.WriteFile(path, []byte(tc.committed), 0644); err != nil {
+					t.Fatal(err)
+				}
+				runGit(t, dir, "commit", "-am", "change")
+			}
+			if err := os.WriteFile(path, []byte(tc.local), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := strings.Join(skippedChecks(t, stdout), ","); got != tc.want {
+				t.Errorf("criticalCheckSkipped = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// criticalDrift speaks only for checks that ran: a skipped check does not set
+// it, and it stays true for a difference another check found.
+func TestConfigVerifyJSON_CriticalDriftIsTrueOnlyForARunCheck(t *testing.T) {
+	t.Run("checks ran and found nothing", func(t *testing.T) {
+		dir := commitAndPush(t, identityConfig(t, "test"))
+		stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		obj := decodeVerifyJSON(t, stdout)
+		if got := string(obj["criticalCheckSkipped"]); got != "[]" {
+			t.Errorf("criticalCheckSkipped = %s, want []", got)
+		}
+		if got := string(obj["criticalDrift"]); got != "false" {
+			t.Errorf("criticalDrift = %s, want false", got)
+		}
+	})
+	t.Run("the only attempted check was skipped", func(t *testing.T) {
+		dir := commitConfig(t, "{not json")
+		if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "test")), 0644); err != nil {
+			t.Fatal(err)
+		}
+		stdout, _, err := runVerifyIn(t, dir, "--json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := string(decodeVerifyJSON(t, stdout)["criticalDrift"]); got != "false" {
+			t.Errorf("criticalDrift = %s, want false", got)
+		}
+	})
+	t.Run("HEAD differs while origin/main is skipped", func(t *testing.T) {
+		dir := repairedAfterUnparsableOrigin(t, identityConfig(t, "test"))
+		if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "other")), 0644); err != nil {
+			t.Fatal(err)
+		}
+		stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := string(decodeVerifyJSON(t, stdout)["criticalDrift"]); got != "true" {
+			t.Errorf("criticalDrift = %s, want true", got)
+		}
+		if got := strings.Join(skippedChecks(t, stdout), ","); got != "origin/main" {
+			t.Errorf("criticalCheckSkipped = %q, want origin/main", got)
+		}
+	})
+}
+
+const strictIdentityConfig = `{"project":{"owner":"test","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`
+
+// A strict config fails on a check that could not run, though nothing drifted,
+// after the report is written.
+func TestConfigVerifyJSON_Strict_UnparsableOriginMain_ExitsNonZero(t *testing.T) {
+	dir := repairedAfterUnparsableOrigin(t, strictIdentityConfig)
+
+	stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+	if err == nil {
+		t.Fatalf("expected a strict config to exit non-zero, report: %s", stdout)
+	}
+	if !strings.Contains(err.Error(), "could not run against origin/main") {
+		t.Errorf("the error must name origin/main, got: %v", err)
+	}
+	obj := decodeVerifyJSON(t, stdout)
+	if string(obj["drifted"]) != "false" || string(obj["criticalDrift"]) != "false" {
+		t.Errorf("local matches HEAD, got %s", stdout)
+	}
+	if got := strings.Join(skippedChecks(t, stdout), ","); got != "origin/main" {
+		t.Errorf("criticalCheckSkipped = %q, want origin/main", got)
+	}
+}
+
+// Both checks are skipped when the local file cannot be parsed; the error names
+// both, though the same run also finds drift.
+func TestConfigVerify_Strict_UnparsableLocal_ErrorNamesEachReference(t *testing.T) {
+	dir := commitAndPush(t, strictIdentityConfig)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte("{not json"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := runVerifyIn(t, dir, "--remote")
+	if err == nil {
+		t.Fatal("expected a strict config to exit non-zero")
+	}
+	if !strings.Contains(err.Error(), "could not run against HEAD and origin/main") {
+		t.Errorf("the error must name each reference, got: %v", err)
+	}
+}
+
+func TestConfigVerifyJSON_Strict_ChecksRanAndFoundNothing_ExitsZero(t *testing.T) {
+	dir := commitAndPush(t, strictIdentityConfig)
+
+	stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := skippedChecks(t, stdout); len(got) != 0 {
+		t.Errorf("criticalCheckSkipped = %v, want empty", got)
+	}
+}
+
+// uncommittedConfig writes content as .gh-pmu.json in a repo with no commit and
+// no origin, so neither HEAD nor origin/main can be read.
+func uncommittedConfig(t *testing.T, content string) string {
+	t.Helper()
+	dir := t.TempDir()
+	runGit(t, dir, "init")
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A config git cannot read is reported as before and is not a skipped check,
+// even when the local file cannot be parsed either.
+func TestConfigVerifyJSON_UnreadableReference_IsNotListedAsSkipped(t *testing.T) {
+	t.Run("neither reference can be read", func(t *testing.T) {
+		dir := uncommittedConfig(t, "{not json")
+		stdout, stderr, err := runVerifyIn(t, dir, "--remote", "--json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := skippedChecks(t, stdout); len(got) != 0 {
+			t.Errorf("criticalCheckSkipped = %v, want empty", got)
+		}
+		for _, want := range []string{"could not read committed config", "could not read origin/main config"} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("expected %q, got:\n%s", want, stderr)
+			}
+		}
+	})
+	t.Run("only origin/main cannot be read", func(t *testing.T) {
+		dir := commitConfig(t, identityConfig(t, "test"))
+		if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte("{not json"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := strings.Join(skippedChecks(t, stdout), ","); got != "HEAD" {
+			t.Errorf("criticalCheckSkipped = %q, want HEAD", got)
+		}
+	})
+	t.Run("strict config with no committed version fails on drift", func(t *testing.T) {
+		dir := uncommittedConfig(t, strictIdentityConfig)
+		stdout, _, err := runVerifyIn(t, dir, "--json")
+		if err == nil || !strings.Contains(err.Error(), "resolve drift") {
+			t.Errorf("expected the drift failure, got: %v", err)
+		}
+		if got := skippedChecks(t, stdout); len(got) != 0 {
+			t.Errorf("criticalCheckSkipped = %v, want empty", got)
+		}
+	})
+}
+
+func TestConfigVerifyHelp_DescribesCriticalCheckSkipped(t *testing.T) {
+	help := newConfigVerifyCommand().Long
+	_, jsonHelp, found := strings.Cut(help, "\n--json writes")
+	if !found || !strings.Contains(jsonHelp, "criticalCheckSkipped[]") {
+		t.Errorf("the --json help must describe criticalCheckSkipped[], got:\n%s", help)
+	}
+}
+
 // A run of characters that take no columns never fills a row by width, so a row
 // also ends at a length: without that, measuring it costs the square of the run.
 func TestWriteAlertRow_ZeroWidthRunIsSplitIntoBoundedRows(t *testing.T) {

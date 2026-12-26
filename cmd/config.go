@@ -27,23 +27,31 @@ type configVerifyOptions struct {
 
 // configVerifyJSON is the object `config verify --json` writes to stdout, the
 // contract idpf-praxis-dev consumes (#958). Fixed and Skipped are present —
-// as arrays, possibly empty — only under --fix; Advisories is always an array.
+// as arrays, possibly empty — only under --fix; CriticalCheckSkipped and
+// Advisories are always arrays. CriticalDrift is true only for a difference a
+// check found, so CriticalCheckSkipped names the references it could not
+// compare (#1135).
 type configVerifyJSON struct {
-	Drifted       bool                    `json:"drifted"`
-	CriticalDrift bool                    `json:"criticalDrift"`
-	Strict        bool                    `json:"strict"`
-	Advisories    []defaultOptionAdvisory `json:"advisories"`
-	Fixed         *[]configFixChange      `json:"fixed,omitempty"`
-	Skipped       *[]configFixSkip        `json:"skipped,omitempty"`
+	Drifted              bool                    `json:"drifted"`
+	CriticalDrift        bool                    `json:"criticalDrift"`
+	CriticalCheckSkipped []string                `json:"criticalCheckSkipped"`
+	Strict               bool                    `json:"strict"`
+	Advisories           []defaultOptionAdvisory `json:"advisories"`
+	Fixed                *[]configFixChange      `json:"fixed,omitempty"`
+	Skipped              *[]configFixSkip        `json:"skipped,omitempty"`
 }
 
 // writeConfigVerifyJSON writes the --json report as one indented object.
-func writeConfigVerifyJSON(w io.Writer, drifted, criticalDrift, strict bool, advisories []defaultOptionAdvisory, fix *configFixReport) error {
+func writeConfigVerifyJSON(w io.Writer, drifted, criticalDrift bool, criticalCheckSkipped []string, strict bool, advisories []defaultOptionAdvisory, fix *configFixReport) error {
 	report := configVerifyJSON{
-		Drifted:       drifted,
-		CriticalDrift: criticalDrift,
-		Strict:        strict,
-		Advisories:    advisories,
+		Drifted:              drifted,
+		CriticalDrift:        criticalDrift,
+		CriticalCheckSkipped: criticalCheckSkipped,
+		Strict:               strict,
+		Advisories:           advisories,
+	}
+	if report.CriticalCheckSkipped == nil {
+		report.CriticalCheckSkipped = []string{}
 	}
 	if report.Advisories == nil {
 		report.Advisories = []defaultOptionAdvisory{}
@@ -89,7 +97,9 @@ Compares the local config against the last committed version (git HEAD)
 and reports any differences. Optionally compares against origin/main.
 
 In strict mode (configIntegrity: "strict" in .gh-pmu.json), returns
-a non-zero exit code when drift is detected.
+a non-zero exit code when drift is detected, or when the critical-field check
+(project.owner, project.number, repositories[0]) could not run because a
+config could not be parsed.
 
 Verification is read-only and offline unless asked otherwise. It reports
 default field options (such as Priority P3) missing from .gh-pmu.json as an
@@ -106,9 +116,13 @@ Two flags write, and only when given:
                   non-zero. Both run before the comparison, so the rewritten
                   file shows as drift until it is committed.
 
---json writes one JSON object to stdout — drifted, criticalDrift, strict and
-advisories[], plus fixed[] and skipped[] under --fix — and moves the human
-report to stderr. Exit codes are the same as without it.`,
+--json writes one JSON object to stdout — drifted, criticalDrift,
+criticalCheckSkipped[], strict and advisories[], plus fixed[] and skipped[]
+under --fix — and moves the human report to stderr. Exit codes are the same as
+without it. criticalDrift is true only when a check ran and found a differing
+critical field. criticalCheckSkipped[] names each reference (HEAD, origin/main)
+whose check could not run because a config could not be parsed; it is empty
+when every attempted check ran. A config that could not be read is not listed.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runConfigVerify(cmd, opts)
 		},
@@ -268,11 +282,21 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 		}
 	}
 
-	// Critical field check against HEAD. It runs on whatever git read, an empty
-	// file included, so an unusable committed version is reported.
+	// Critical field check against each reference git read, an empty file
+	// included, so an unusable version is reported. skippedChecks names the
+	// references whose check could not run. A reference git could not read gets
+	// its own warning and is not listed (#1135).
 	var hasCriticalDrift bool
+	var skippedChecks []string
+	checkReference := func(reference string, content []byte) {
+		differs, ran := checkCriticalFields(errOut, reference, localContent, content)
+		hasCriticalDrift = hasCriticalDrift || differs
+		if !ran {
+			skippedChecks = append(skippedChecks, reference)
+		}
+	}
 	if committedErr == nil {
-		hasCriticalDrift = checkCriticalFields(errOut, "HEAD", localContent, committedContent)
+		checkReference("HEAD", committedContent)
 	}
 
 	// Remote comparison
@@ -300,9 +324,7 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 				}
 
 				// Critical field check against remote
-				if checkCriticalFields(errOut, "origin/main", localContent, remoteContent) {
-					hasCriticalDrift = true
-				}
+				checkReference("origin/main", remoteContent)
 			}
 		}
 	}
@@ -329,13 +351,17 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 
 	strict := isStrictModeEither(localContent, committedContent)
 	if opts.json {
-		if err := writeConfigVerifyJSON(cmd.OutOrStdout(), result.Drifted, hasCriticalDrift, strict, advisories, fixReport); err != nil {
+		if err := writeConfigVerifyJSON(cmd.OutOrStdout(), result.Drifted, hasCriticalDrift, skippedChecks, strict, advisories, fixReport); err != nil {
 			return err
 		}
 	}
 
 	// Strict mode check — decided from HEAD-or-local so removing the strict key
-	// locally cannot disable enforcement while HEAD still declares it.
+	// locally cannot disable enforcement while HEAD still declares it. A check
+	// that could not run fails too: the identity fields were not verified.
+	if strict && len(skippedChecks) > 0 {
+		return fmt.Errorf("config integrity check failed (strict mode): the critical-field check could not run against %s — repair the config that cannot be parsed", strings.Join(skippedChecks, " and "))
+	}
 	if (result.Drifted || hasCriticalDrift) && strict {
 		return fmt.Errorf("config integrity check failed (strict mode) — resolve drift before continuing")
 	}
@@ -687,19 +713,19 @@ type criticalFieldChange struct {
 
 // checkCriticalFields compares the identity fields of local with content, the
 // config at the git ref reference. It writes the critical-change alert when one
-// differs, or a warning when the comparison could not run, and reports whether
-// one differs.
-func checkCriticalFields(w io.Writer, reference string, local, content []byte) bool {
+// differs, or a warning when the comparison could not run. differs reports
+// whether a field differs; ran is false when nothing was compared.
+func checkCriticalFields(w io.Writer, reference string, local, content []byte) (differs, ran bool) {
 	changes, err := compareCriticalFields(local, content)
 	if err != nil {
 		_, _ = fmt.Fprintf(w, "Warning: critical-field check against %s could not run: %v\n", reference, err)
-		return false
+		return false, false
 	}
 	if len(changes) == 0 {
-		return false
+		return false, true
 	}
 	writeCriticalAlert(w, reference, changes)
-	return true
+	return true, true
 }
 
 // compareCriticalFields compares identity fields between local and reference
