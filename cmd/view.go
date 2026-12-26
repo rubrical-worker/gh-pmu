@@ -471,6 +471,7 @@ func outputViewMultiJSON(cmd *cobra.Command, opts *viewOptions, results []viewRe
 	if err != nil {
 		return fmt.Errorf("failed to encode JSON: %w", err)
 	}
+	jsonBytes = escapeJSONControls(jsonBytes)
 
 	if opts.jq != "" {
 		return applyJQFilter(jsonBytes, opts.jq)
@@ -652,6 +653,7 @@ func outputViewJSON(cmd *cobra.Command, opts *viewOptions, issue *api.Issue, fie
 	if err != nil {
 		return fmt.Errorf("failed to encode JSON: %w", err)
 	}
+	jsonBytes = escapeJSONControls(jsonBytes)
 
 	// Apply jq filter if specified
 	if opts.jq != "" {
@@ -868,6 +870,21 @@ func (c controlStripper) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+// escapeJSONControls writes DEL and the C1 controls in marshalled JSON as \u00XX
+// escapes. encoding/json escapes the C0 controls but leaves these raw. They can
+// stand only inside a JSON string, so the result parses to the same values.
+func escapeJSONControls(jsonBytes []byte) []byte {
+	var escaped bytes.Buffer
+	for _, r := range string(jsonBytes) {
+		if r >= 0x7f && r <= 0x9f {
+			fmt.Fprintf(&escaped, `\u%04x`, r)
+			continue
+		}
+		escaped.WriteRune(r)
+	}
+	return escaped.Bytes()
 }
 
 func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.FieldValue, subIssues []api.SubIssue, parentIssue *api.Issue, comments []api.Comment) error {

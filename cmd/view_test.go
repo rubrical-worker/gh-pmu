@@ -3076,7 +3076,7 @@ func TestViewBodyFile_LeavesControlCharactersRaw(t *testing.T) {
 	}
 }
 
-func TestViewJSON_LeavesControlCharactersRaw(t *testing.T) {
+func TestViewJSON_KeepsControlCharacterValues(t *testing.T) {
 	mock := hostileViewClient()
 	// JSON cannot carry the byte that is not valid UTF-8, so leave it out.
 	mock.issue.Title = "\x1b]0;t\x07\u009b2J"
@@ -3094,5 +3094,50 @@ func TestViewJSON_LeavesControlCharactersRaw(t *testing.T) {
 	}
 	if got["title"] != mock.issue.Title {
 		t.Errorf("--json should keep the title as is, got %q, want %q", got["title"], mock.issue.Title)
+	}
+}
+
+// encoding/json escapes the C0 controls but leaves DEL and the C1 controls raw,
+// and a terminal acts on them.
+func TestViewJSON_EscapesDELAndC1Controls(t *testing.T) {
+	const title = "t\x7f\u0080\u009b2J\u009f\u00a0é"
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "one issue", args: []string{"42"}},
+		{name: "several issues", args: []string{"42", "43"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := hostileViewClient()
+			mock.issue.Title = title
+			mock.issues = map[int]*api.Issue{42: mock.issue, 43: {Number: 43, Title: title}}
+			cmd := &cobra.Command{}
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			err := runViewWithConfig(cmd, tc.args, &viewOptions{jsonFields: "title"}, baseConfig(), func() (viewProjectClient, error) {
+				return sweepViewClient{mockViewClient: mock}, nil
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			output := buf.String()
+
+			want := `"t\u007f\u0080\u009b2J\u009f` + "\u00a0é\""
+			if got := strings.Count(output, want); got != len(tc.args) {
+				t.Errorf("want %d escaped titles %s, got %d in: %q", len(tc.args), want, got, output)
+			}
+			values := jsonStrings(t, output)
+			if len(values) != len(tc.args) {
+				t.Fatalf("want %d values, got %q", len(tc.args), values)
+			}
+			for _, value := range values {
+				if value != title {
+					t.Errorf("the value should parse unchanged, got %q, want %q", value, title)
+				}
+			}
+		})
 	}
 }
