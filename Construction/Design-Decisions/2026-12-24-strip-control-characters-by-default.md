@@ -3,13 +3,14 @@
 **Status:** Accepted
 **Amended:** 2026-12-25, Issue #1139 -- `view --jq` output on a terminal is stripped; `view --json` escapes DEL and the C1 controls
 **Amended:** 2026-12-25, Issue #1141 -- `list --json` escapes DEL and the C1 controls
+**Amended:** 2026-12-25, Issue #1140 -- `list --jq` output on a terminal is stripped
 **Context:** Issue #1118 -- Enforce control-character stripping of remote text in every command with a hostile-fixture sweep test
 
 ## Decision
 **Where text is stripped.** A value from the API, git or `.gh-pmu.json` is stripped where it is printed, with one of two helpers in `cmd/view.go`:
 
 - `stripControlChars(value)`, for output that carries the tool's own styling, such as `history`'s colored screen output. A column that is padded or truncated strips before it measures.
-- `controlStripper{writer}`, for a writer that receives no control sequence of the tool's own, such as a warning stream or a plain report. Each write must hold whole characters; a subprocess's output is therefore buffered before it goes through (`applyJQFilter` holds jq's stderr, and on a terminal its stdout, until jq exits).
+- `controlStripper{writer}`, for a writer that receives no control sequence of the tool's own, such as a warning stream or a plain report. Each write must hold whole characters; a subprocess's output is therefore buffered before it goes through (`applyJQFilter` holds jq's stderr, and on a terminal its stdout, until jq exits; `applyListJQFilter` returns jq's output whole).
 
 Both remove the C0 and C1 controls and DEL, keep newline and tab, and turn a byte that is not valid UTF-8 into U+FFFD.
 
@@ -22,9 +23,9 @@ A value printed with `%q` needs neither: Go's quoting escapes every control char
 - `view --json` and `list --json` write DEL and the C1 controls as `\u00XX` escapes (`escapeJSONControls`, `cmd/view.go`), because `encoding/json` escapes only the C0 controls. The escaped output parses to the same values. The other commands with `--json` do not do this: they write DEL and the C1 controls as `encoding/json` does, unescaped.
 - `--jq` output that does not go to a terminal is the bytes jq wrote.
 
-**jq output on a terminal is stripped** for `view --jq`. When stdout is a terminal, `applyJQFilter` holds jq's stdout until jq exits and writes it through `controlStripper`. This is needed because jq writes a C1 control in a string as it is. `list --jq` runs jq through its own `applyListJQFilter` (`cmd/list.go`), which does not strip.
+**jq output on a terminal is stripped** for `view --jq` and `list --jq`. This is needed because jq writes a C1 control in a string as it is. When stdout is a terminal, `applyJQFilter` holds jq's stdout until jq exits and writes it through `controlStripper`. `list --jq` runs jq through its own `applyListJQFilter`; `outputListJSON` (`cmd/list.go`) writes what it returns through `controlStripper`.
 
-**Enforcement.** `cmd/control_sweep_test.go` runs each command through the function that takes its dependencies, with hostile text (ESC, OSC, C1, DEL) in the values it reads and with color off. It captures the command's writers and the process's `os.Stdout` and `os.Stderr`. With color off and no terminal the tool adds no control sequences of its own, so any control character but newline and tab came from a value, and the test fails. The sweep has no terminal, so the tests of jq output on a terminal are in `cmd/view_test.go`, where `stdoutIsTerminal` is forced.
+**Enforcement.** `cmd/control_sweep_test.go` runs each command through the function that takes its dependencies, with hostile text (ESC, OSC, C1, DEL) in the values it reads and with color off. It captures the command's writers and the process's `os.Stdout` and `os.Stderr`. With color off and no terminal the tool adds no control sequences of its own, so any control character but newline and tab came from a value, and the test fails. The sweep has no terminal, so the tests of jq output on a terminal are in `cmd/view_test.go` and `cmd/list_test.go`, where `stdoutIsTerminal` is forced.
 
 - `TestControlCharacterSweep_ListsEveryCommand` walks the command tree and fails for a runnable command with neither a sweep case nor an entry in `sweepExemptions`. A command is exempt only when it prints no API, git or `.gh-pmu.json` value, and the entry states that.
 - `TestControlCharacterSweep_JSONKeepsValues` fails for a command with `--json` that has no JSON case.
