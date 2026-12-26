@@ -19,6 +19,7 @@ type filterClient interface {
 	GetProject(owner string, number int) (*api.Project, error)
 	GetProjectItems(projectID string, filter *api.ProjectItemsFilter) ([]api.ProjectItem, error)
 	GetProjectItemsByIssues(projectID string, refs []api.IssueRef) ([]api.ProjectItem, error)
+	GetRepositoryID(owner, repo string) (string, error)
 }
 
 type filterOptions struct {
@@ -173,12 +174,19 @@ func runFilterWithDeps(cmd *cobra.Command, opts *filterOptions, cfg *config.Conf
 		}
 	}
 
-	// Build a map of issue number -> project item for quick lookup
-	itemsByNumber := make(map[int]api.ProjectItem)
+	// Index the items by repository and number: the input can name several
+	// repositories and the full fetch returns the whole board, so a number
+	// alone does not identify an issue (#1137).
+	itemsByIssue := make(map[issueKey]api.ProjectItem)
 	for _, item := range items {
 		if item.Issue != nil {
-			itemsByNumber[item.Issue.Number] = item
+			repo := item.Issue.Repository
+			itemsByIssue[foldedIssueKey(repo.Owner, repo.Name, item.Issue.Number)] = item
 		}
+	}
+
+	if err := indexRenamedRepos(client, refs, itemsByIssue); err != nil {
+		return err
 	}
 
 	// The board fields holding status and priority, as the config maps them —
@@ -189,7 +197,12 @@ func runFilterWithDeps(cmd *cobra.Command, opts *filterOptions, cfg *config.Conf
 	// Filter issues based on project field values
 	var filtered []FilterInput
 	for _, issue := range issues {
-		item, exists := itemsByNumber[issue.Number]
+		owner, repo, ok := inputIssueRepo(issue, cfg)
+		if !ok {
+			// No repository to look the issue up in, skip
+			continue
+		}
+		item, exists := itemsByIssue[foldedIssueKey(owner, repo, issue.Number)]
 		if !exists {
 			// Issue not in project, skip
 			continue
@@ -292,8 +305,98 @@ func outputFilterTable(cmd *cobra.Command, issues []FilterInput) error {
 	return nil
 }
 
-// buildIssueRefsFromInput builds IssueRef slice from input issues.
-// Attempts to parse repo from URL fields, falls back to config repositories.
+// foldedIssueKey is the issueKey with owner and repository lowercased, since
+// GitHub compares both ignoring case.
+func foldedIssueKey(owner, repo string, number int) issueKey {
+	return issueKey{owner: strings.ToLower(owner), repo: strings.ToLower(repo), number: number}
+}
+
+// indexRenamedRepos also indexes items under the repository name the input
+// uses when that is not the name they carry, as after a rename or transfer of
+// the repository. Two names are taken to be one repository only when both give
+// the same repository ID, so an issue moved on its own proves nothing.
+//
+// That repository(owner, name) still answers for an old name, with the same ID,
+// rests on the checked-in schema (followRenames defaults to true,
+// testdata/graphql/schema.docs.graphql), not on a recorded response. The schema
+// speaks of renames only, so the same for a transfer is assumed. The tests
+// stand a mock in for GitHub.
+//
+// Each repository name is looked up at most once, and only when another
+// repository's items include a number the input asks of it, so the requests do
+// not grow with the number of input issues.
+func indexRenamedRepos(client filterClient, refs []api.IssueRef, itemsByIssue map[issueKey]api.ProjectItem) error {
+	// A repository is keyed as issue number 0.
+	carried := make(map[issueKey]bool)
+	byNumber := make(map[int][]issueKey)
+	for key := range itemsByIssue {
+		if key.owner != "" && key.repo != "" {
+			carried[foldedIssueKey(key.owner, key.repo, 0)] = true
+			byNumber[key.number] = append(byNumber[key.number], key)
+		}
+	}
+
+	// The ID of each repository looked up, empty when no repository answers.
+	ids := make(map[issueKey]string)
+	repositoryID := func(repository issueKey) (string, error) {
+		if id, known := ids[repository]; known {
+			return id, nil
+		}
+		id, err := client.GetRepositoryID(repository.owner, repository.repo)
+		if api.IsNotFound(err) {
+			id, err = "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		ids[repository] = id
+		return id, nil
+	}
+
+	for _, ref := range refs {
+		asked := foldedIssueKey(ref.Owner, ref.Repo, 0)
+		if carried[asked] {
+			continue // the items use this name, so it is the current one
+		}
+		for _, key := range byNumber[ref.Number] {
+			askedID, err := repositoryID(asked)
+			var itemsID string
+			if err == nil && askedID != "" {
+				itemsID, err = repositoryID(foldedIssueKey(key.owner, key.repo, 0))
+			}
+			if err != nil {
+				return fmt.Errorf("failed to check whether %s/%s was renamed: %w", asked.owner, asked.repo, err)
+			}
+			if askedID != "" && itemsID == askedID {
+				itemsByIssue[foldedIssueKey(ref.Owner, ref.Repo, ref.Number)] = itemsByIssue[key]
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// inputIssueRepo returns the repository an input issue belongs to: the one its
+// URL names, otherwise the first configured repository. ok is false when
+// neither gives one.
+func inputIssueRepo(issue FilterInput, cfg *config.Config) (owner, repo string, ok bool) {
+	// Try to parse repo from URL (format: https://github.com/owner/repo/issues/123)
+	owner, repo = parseRepoFromURL(issue.URL)
+
+	// Fall back to first configured repository if URL parsing fails
+	if owner == "" || repo == "" {
+		if len(cfg.Repositories) > 0 {
+			if o, r, err := splitOwnerRepo(cfg.Repositories[0], "configured repository"); err == nil {
+				owner, repo = o, r
+			}
+		}
+	}
+
+	return owner, repo, owner != "" && repo != ""
+}
+
+// buildIssueRefsFromInput builds IssueRef slice from input issues, resolving
+// each one's repository with inputIssueRepo.
 func buildIssueRefsFromInput(issues []FilterInput, cfg *config.Config) []api.IssueRef {
 	var refs []api.IssueRef
 
@@ -302,19 +405,7 @@ func buildIssueRefsFromInput(issues []FilterInput, cfg *config.Config) []api.Iss
 			continue
 		}
 
-		// Try to parse repo from URL (format: https://github.com/owner/repo/issues/123)
-		owner, repo := parseRepoFromURL(issue.URL)
-
-		// Fall back to first configured repository if URL parsing fails
-		if owner == "" || repo == "" {
-			if len(cfg.Repositories) > 0 {
-				if o, r, err := splitOwnerRepo(cfg.Repositories[0], "configured repository"); err == nil {
-					owner, repo = o, r
-				}
-			}
-		}
-
-		if owner != "" && repo != "" {
+		if owner, repo, ok := inputIssueRepo(issue, cfg); ok {
 			refs = append(refs, api.IssueRef{
 				Owner:  owner,
 				Repo:   repo,
