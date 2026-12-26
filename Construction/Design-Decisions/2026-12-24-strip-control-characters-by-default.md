@@ -1,7 +1,7 @@
 # Design Decision: Stripping Control Characters Stays at the Print Site, Enforced by a Sweep Test
 **Date:** 2026-12-24
 **Status:** Accepted
-**Amended:** 2026-12-25, Issue #1139 -- jq output on a terminal is stripped; `view --json` escapes DEL and the C1 controls
+**Amended:** 2026-12-25, Issue #1139 -- `view --jq` output on a terminal is stripped; `view --json` escapes DEL and the C1 controls
 **Context:** Issue #1118 -- Enforce control-character stripping of remote text in every command with a hostile-fixture sweep test
 
 ## Decision
@@ -21,7 +21,7 @@ A value printed with `%q` needs neither: Go's quoting escapes every control char
 - `view --json` writes DEL and the C1 controls as `\u00XX` escapes (`escapeJSONControls`, `cmd/view.go`), because `encoding/json` escapes only the C0 controls. The escaped output parses to the same values. The other commands with `--json` do not do this: they write DEL and the C1 controls as `encoding/json` does, unescaped.
 - `--jq` output that does not go to a terminal is the bytes jq wrote.
 
-**jq output on a terminal is stripped.** When stdout is a terminal, `applyJQFilter`, which `view --jq` and `list --jq` use, holds jq's stdout until jq exits and writes it through `controlStripper`. This is needed because jq writes a C1 control in a string as it is.
+**jq output on a terminal is stripped** for `view --jq`. When stdout is a terminal, `applyJQFilter` holds jq's stdout until jq exits and writes it through `controlStripper`. This is needed because jq writes a C1 control in a string as it is. `list --jq` runs jq through its own `applyListJQFilter` (`cmd/list.go`), which does not strip.
 
 **Enforcement.** `cmd/control_sweep_test.go` runs each command through the function that takes its dependencies, with hostile text (ESC, OSC, C1, DEL) in the values it reads and with color off. It captures the command's writers and the process's `os.Stdout` and `os.Stderr`. With color off and no terminal the tool adds no control sequences of its own, so any control character but newline and tab came from a value, and the test fails. The sweep has no terminal, so the tests of jq output on a terminal are in `cmd/view_test.go`, where `stdoutIsTerminal` is forced.
 
@@ -53,8 +53,8 @@ The warnings `internal/api` writes itself are outside this decision.
 ## Consequences
 - A new command needs a sweep case before the tests pass.
 - A command's print logic must be reachable through a function that takes its dependencies; `sub add`, `sub create`, `sub list`, `sub remove`, `history`, `init` and `config verify` gained one.
-- jq does not color its output on a terminal, because its stdout is a buffer there.
-- On a terminal, jq's output appears when jq exits rather than as jq produces it.
+- jq does not color its `view --jq` output on a terminal, because its stdout is a buffer there.
+- On a terminal, `view --jq` output appears when jq exits rather than as jq produces it.
 
 ## Issues Encountered
 - A parse error from `time.Parse` quotes its input and keeps DEL, so printing an error needs stripping even when it looks escaped.
