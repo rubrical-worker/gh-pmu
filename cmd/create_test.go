@@ -3236,6 +3236,10 @@ func TestLoadIssueTemplate_TemplatesInsideTemplateDirectoryAreLoaded(t *testing.
 			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/shared/bug.md", "local body")
 			symlinkAt(t, dir, "shared/bug.md", ".github/ISSUE_TEMPLATE/bug.md")
 		}},
+		{"absolute link to another template", "bug", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local body")
+			symlinkAt(t, dir, filepath.Join(dir, ".github", "ISSUE_TEMPLATE", "other.md"), ".github/ISSUE_TEMPLATE/bug.md")
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3286,6 +3290,23 @@ func denySearch(t *testing.T, dir string) {
 	}
 }
 
+// Only the path below the working directory is walked: the one above it can
+// hold what cannot be resolved, such as a Windows junction.
+func TestLoadIssueTemplate_PathAboveWorkingDirectoryIsNotWalked(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "parent")
+	dir := filepath.Join(parent, "repo")
+	writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local body")
+	symlinkAt(t, dir, "other.md", ".github/ISSUE_TEMPLATE/bug.md")
+	chdirTemp(t, dir)
+	denySearch(t, parent)
+
+	content, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+	if err != nil || content != "local body" {
+		t.Fatalf("content = %q, err = %v, want the local template", content, err)
+	}
+}
+
 func TestLoadIssueTemplate_UnreadableTemplateDirectoryIsNotReplacedByRemote(t *testing.T) {
 	dir := t.TempDir()
 	writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.md", "local body")
@@ -3309,6 +3330,25 @@ func junctionAt(t *testing.T, target, link string) {
 	}
 	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
 		t.Fatalf("mklink /J: %v: %s", err, out)
+	}
+}
+
+func TestLoadIssueTemplate_WorkingDirectoryReachedThroughJunctionLoadsTemplate(t *testing.T) {
+	// The junction is the working directory itself, or lies above it.
+	for name, below := range map[string]string{"is the junction": "", "is below the junction": "repo"} {
+		t.Run(name, func(t *testing.T) {
+			dir, links := t.TempDir(), t.TempDir()
+			writeFileAt(t, filepath.Join(dir, below), ".github/ISSUE_TEMPLATE/bug.md", "local body")
+			junction := filepath.Join(links, "junction")
+			junctionAt(t, dir, junction)
+			chdirTemp(t, filepath.Join(junction, below))
+
+			content, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+			if err != nil || content != "local body" {
+				t.Fatalf("content = %q, err = %v, want the local template", content, err)
+			}
+		})
 	}
 }
 

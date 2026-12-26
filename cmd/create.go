@@ -886,12 +886,6 @@ func noSuchFile(goos string, err error) bool {
 	return goos == "windows" && errors.Is(err, errWindowsInvalidName)
 }
 
-// pathInside reports whether path is base or lies under it. Both are resolved.
-func pathInside(base, path string) bool {
-	rel, err := filepath.Rel(base, path)
-	return err == nil && filepath.IsLocal(rel)
-}
-
 // hasTemplateDir reports whether the working directory holds
 // .github/ISSUE_TEMPLATE. A cloned repository can ship links, and one at either
 // level could move the directory anywhere (.git included), so a link there is an
@@ -915,27 +909,35 @@ func hasTemplateDir() (bool, error) {
 	return true, nil
 }
 
+// liesIn reports whether path, which holds no links, is dir or lies under it.
+// Directories are compared by identity, so a path may be relative or absolute.
+func liesIn(dir os.FileInfo, path string) bool {
+	for {
+		if info, err := os.Stat(path); err == nil && os.SameFile(dir, info) {
+			return true
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return false
+		}
+		path = parent
+	}
+}
+
 // resolveLocalTemplate returns the file that path, a candidate in
-// .github/ISSUE_TEMPLATE, leads to, and refuses one outside that directory.
+// .github/ISSUE_TEMPLATE, leads to, and refuses one outside that directory. path
+// stays relative so that the working directory's own path is not walked:
+// EvalSymlinks fails on a Windows junction.
 func resolveLocalTemplate(path string) (string, error) {
-	workDir, err := os.Getwd()
+	target, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return "", err
 	}
-	root, err := filepath.EvalSymlinks(workDir)
+	dir, err := os.Stat(filepath.Join(".github", "ISSUE_TEMPLATE"))
 	if err != nil {
 		return "", err
 	}
-	// Resolved like the target, so that the two compare.
-	dir, err := filepath.EvalSymlinks(filepath.Join(root, ".github", "ISSUE_TEMPLATE"))
-	if err != nil {
-		return "", err
-	}
-	target, err := filepath.EvalSymlinks(filepath.Join(root, path))
-	if err != nil {
-		return "", err
-	}
-	if !pathInside(dir, target) {
+	if !liesIn(dir, target) {
 		return "", errors.New("it resolves outside .github/ISSUE_TEMPLATE")
 	}
 	return target, nil
