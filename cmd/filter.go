@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"strings"
 
@@ -20,7 +19,7 @@ type filterClient interface {
 	GetProject(owner string, number int) (*api.Project, error)
 	GetProjectItems(projectID string, filter *api.ProjectItemsFilter) ([]api.ProjectItem, error)
 	GetProjectItemsByIssues(projectID string, refs []api.IssueRef) ([]api.ProjectItem, error)
-	GetIssue(owner, repo string, number int) (*api.Issue, error)
+	GetRepositoryID(owner, repo string) (string, error)
 }
 
 type filterOptions struct {
@@ -313,58 +312,67 @@ func foldedIssueKey(owner, repo string, number int) issueKey {
 }
 
 // indexRenamedRepos also indexes items under the repository name the input
-// uses when that is not the name they carry. A renamed or transferred
-// repository still answers to its old name, while its items carry the current
-// one. Only a repository that no item carries is looked up.
+// uses when that is not the name they carry, as after a rename or transfer of
+// the repository. Two names are taken to be one repository only when both give
+// the same repository ID, so an issue moved on its own proves nothing.
+//
+// That repository(owner, name) still answers for an old name, with the same ID,
+// rests on the checked-in schema (followRenames defaults to true,
+// testdata/graphql/schema.docs.graphql), not on a recorded response; the tests
+// stand a mock in for GitHub.
+//
+// Each repository name is looked up at most once, and only when another
+// repository's items include a number the input asks of it, so the requests do
+// not grow with the number of input issues.
 func indexRenamedRepos(client filterClient, refs []api.IssueRef, itemsByIssue map[issueKey]api.ProjectItem) error {
-	// Repositories are keyed as issue number 0.
+	// A repository is keyed as issue number 0.
 	carried := make(map[issueKey]bool)
+	byNumber := make(map[int][]issueKey)
 	for key := range itemsByIssue {
-		carried[foldedIssueKey(key.owner, key.repo, 0)] = true
+		if key.owner != "" && key.repo != "" {
+			carried[foldedIssueKey(key.owner, key.repo, 0)] = true
+			byNumber[key.number] = append(byNumber[key.number], key)
+		}
 	}
 
-	currentNames := make(map[issueKey]issueKey)
+	// The ID of each repository looked up, empty when no repository answers.
+	ids := make(map[issueKey]string)
+	repositoryID := func(repository issueKey) (string, error) {
+		if id, known := ids[repository]; known {
+			return id, nil
+		}
+		id, err := client.GetRepositoryID(repository.owner, repository.repo)
+		if api.IsNotFound(err) {
+			id, err = "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		ids[repository] = id
+		return id, nil
+	}
+
 	for _, ref := range refs {
 		asked := foldedIssueKey(ref.Owner, ref.Repo, 0)
 		if carried[asked] {
-			continue
+			continue // the items use this name, so it is the current one
 		}
-		current, known := currentNames[asked]
-		if !known {
-			owner, repo, err := currentRepoName(client, ref)
-			if api.IsNotFound(err) {
-				continue // no such issue there; another number may exist
+		for _, key := range byNumber[ref.Number] {
+			askedID, err := repositoryID(asked)
+			var itemsID string
+			if err == nil && askedID != "" {
+				itemsID, err = repositoryID(foldedIssueKey(key.owner, key.repo, 0))
 			}
 			if err != nil {
-				return fmt.Errorf("failed to check whether %s/%s was renamed: %w", ref.Owner, ref.Repo, err)
+				return fmt.Errorf("failed to check whether %s/%s was renamed: %w", asked.owner, asked.repo, err)
 			}
-			current = foldedIssueKey(owner, repo, 0)
-			currentNames[asked] = current
-		}
-		if item, ok := itemsByIssue[foldedIssueKey(current.owner, current.repo, ref.Number)]; ok {
-			itemsByIssue[foldedIssueKey(ref.Owner, ref.Repo, ref.Number)] = item
+			if askedID != "" && itemsID == askedID {
+				itemsByIssue[foldedIssueKey(ref.Owner, ref.Repo, ref.Number)] = itemsByIssue[key]
+				break
+			}
 		}
 	}
 	return nil
-}
-
-// currentRepoName reads a repository's present name from the URL of one of its
-// issues. GetIssue's Repository field only echoes the name asked for. Only the
-// URL's path is read, so that a GitHub Enterprise host is accepted too.
-func currentRepoName(client filterClient, ref api.IssueRef) (owner, repo string, err error) {
-	issue, err := client.GetIssue(ref.Owner, ref.Repo, ref.Number)
-	if err != nil {
-		return "", "", err
-	}
-	u, err := url.Parse(issue.URL)
-	if err != nil {
-		return "", "", fmt.Errorf("unreadable issue URL: %w", err)
-	}
-	owner, repo = parseRepoFromURL("github.com" + u.Path)
-	if owner == "" || repo == "" {
-		return "", "", fmt.Errorf("unexpected issue URL %q", issue.URL)
-	}
-	return owner, repo, nil
 }
 
 // inputIssueRepo returns the repository an input issue belongs to: the one its

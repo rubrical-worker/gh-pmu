@@ -35,38 +35,29 @@ type mockFilterClient struct {
 	getProjectErr              error
 	getProjectItemsErr         error
 	getProjectItemsByIssuesErr error
-	getIssueErr                error
 
-	// GetIssue answers: renamedTo maps an "owner/repo" asked for to the name
-	// its issue URLs carry, missing marks numbers that are no issue there.
-	getIssueCalls int
-	renamedTo     map[string]string
-	missing       map[int]bool
-	urlHost       string
+	// GetRepositoryID answers: renamedTo maps an old "owner/repo" to the name
+	// the repository has now, so both get one ID. missingRepo marks names no
+	// repository answers to, repoIDErr names whose lookup fails.
+	getRepoIDCalls int
+	renamedTo      map[string]string
+	missingRepo    map[string]bool
+	repoIDErr      map[string]error
 }
 
-func (m *mockFilterClient) GetIssue(owner, repo string, number int) (*api.Issue, error) {
-	m.getIssueCalls++
-	if m.getIssueErr != nil {
-		return nil, m.getIssueErr
+func (m *mockFilterClient) GetRepositoryID(owner, repo string) (string, error) {
+	m.getRepoIDCalls++
+	name := strings.ToLower(owner + "/" + repo)
+	if err := m.repoIDErr[name]; err != nil {
+		return "", err
 	}
-	if m.missing[number] {
-		return nil, fmt.Errorf("Could not resolve to an Issue with the number of %d.", number)
+	if m.missingRepo[name] {
+		return "", fmt.Errorf("failed to get repository ID: Could not resolve to a Repository with the name '%s'.", name)
 	}
-	name := owner + "/" + repo
 	if current, ok := m.renamedTo[name]; ok {
 		name = current
 	}
-	host := m.urlHost
-	if host == "" {
-		host = "github.com"
-	}
-	// As api.Client.GetIssue does, Repository echoes the name asked for.
-	return &api.Issue{
-		Number:     number,
-		URL:        fmt.Sprintf("https://%s/%s/issues/%d", host, name, number),
-		Repository: api.Repository{Owner: owner, Name: repo},
-	}, nil
+	return "R_" + name, nil
 }
 
 func newMockFilterClient() *mockFilterClient {
@@ -1512,20 +1503,22 @@ func TestRunFilterWithDeps_MatchesIssuesByRepositoryAndNumber(t *testing.T) {
 }
 
 // A renamed or transferred repository answers to its old name, while its items
-// carry the current one (#1137).
+// carry the current one (#1137). Two names are one repository when they have
+// one ID; lookups are per repository, never per input issue.
 func TestRunFilterWithDeps_RepositoryKnownByAnOldName(t *testing.T) {
 	const oldNameInput = `[{"number": 1, "title": "a1"}]`
+	const threeIssues = `[{"number": 1, "title": "a1"}, {"number": 2, "title": "a2"}, {"number": 3, "title": "a3"}]`
 	board := []api.ProjectItem{boardItem("owner", "new", 1, "Ready"), boardItem("owner", "new", 2, "Ready")}
+	renamed := map[string]string{"owner/old": "owner/new"}
 
 	tests := []struct {
 		name        string
 		input       string
 		items       []api.ProjectItem
 		renamedTo   map[string]string
-		missing     map[int]bool
-		urlHost     string
+		missingRepo map[string]bool
+		repoIDErr   map[string]error
 		fullFetch   bool
-		getIssueErr error
 		want        []string // titles of the issues kept
 		wantLookups int
 		wantErr     string
@@ -1534,58 +1527,57 @@ func TestRunFilterWithDeps_RepositoryKnownByAnOldName(t *testing.T) {
 			name:        "configured under its old name",
 			input:       oldNameInput,
 			items:       board,
-			renamedTo:   map[string]string{"owner/old": "owner/new"},
+			renamedTo:   renamed,
 			want:        []string{"a1"},
-			wantLookups: 1,
+			wantLookups: 2,
 		},
 		{
 			name:        "full fetch",
 			input:       oldNameInput,
 			items:       board,
-			renamedTo:   map[string]string{"owner/old": "owner/new"},
-			fullFetch:   true,
-			want:        []string{"a1"},
-			wantLookups: 1,
-		},
-		{
-			name:        "input URL under the old name",
-			input:       `[{"number": 1, "title": "a1", "url": "https://github.com/Owner/Old/issues/1"}]`,
-			items:       board,
-			renamedTo:   map[string]string{"Owner/Old": "owner/new"},
-			want:        []string{"a1"},
-			wantLookups: 1,
-		},
-		{
-			name:        "one lookup serves every issue of the repository",
-			input:       `[{"number": 1, "title": "a1"}, {"number": 2, "title": "a2"}]`,
-			items:       board,
-			renamedTo:   map[string]string{"owner/old": "owner/new"},
-			want:        []string{"a1", "a2"},
-			wantLookups: 1,
-		},
-		{
-			name:        "first number is no issue there",
-			input:       `[{"number": 9, "title": "gone"}, {"number": 1, "title": "a1"}]`,
-			items:       board,
-			renamedTo:   map[string]string{"owner/old": "owner/new"},
-			missing:     map[int]bool{9: true},
+			renamedTo:   renamed,
 			fullFetch:   true,
 			want:        []string{"a1"},
 			wantLookups: 2,
 		},
 		{
-			name:        "GitHub Enterprise issue URL",
-			input:       oldNameInput,
+			name:        "input URL under the old name",
+			input:       `[{"number": 1, "title": "a1", "url": "https://github.com/Owner/Old/issues/1"}]`,
 			items:       board,
-			renamedTo:   map[string]string{"owner/old": "owner/new"},
-			urlHost:     "ghe.example.com",
+			renamedTo:   renamed,
 			want:        []string{"a1"},
-			wantLookups: 1,
+			wantLookups: 2,
 		},
 		{
-			name:        "not renamed and not on the board",
+			name:        "lookups do not grow with the input",
+			input:       threeIssues,
+			items:       board,
+			renamedTo:   renamed,
+			want:        []string{"a1", "a2"},
+			wantLookups: 2,
+		},
+		{
+			name:        "same number in a different repository",
 			input:       oldNameInput,
 			items:       board,
+			fullFetch:   true,
+			want:        nil,
+			wantLookups: 2,
+		},
+		{
+			// As when one issue was moved out of a repository that remains.
+			name:        "one lookup pair for every number in a different repository",
+			input:       threeIssues,
+			items:       board,
+			fullFetch:   true,
+			want:        nil,
+			wantLookups: 2,
+		},
+		{
+			name:        "mistyped configured repository",
+			input:       threeIssues,
+			items:       board,
+			missingRepo: map[string]bool{"owner/old": true},
 			fullFetch:   true,
 			want:        nil,
 			wantLookups: 1,
@@ -1597,21 +1589,27 @@ func TestRunFilterWithDeps_RepositoryKnownByAnOldName(t *testing.T) {
 			want:  []string{"a1"},
 		},
 		{
-			name:        "failed lookup is reported",
+			name:  "no lookup when no other repository has the number",
+			input: `[{"number": 7, "title": "off board"}]`,
+			items: board,
+		},
+		{
+			name:        "failed lookup of the input repository is reported",
 			input:       oldNameInput,
 			items:       board,
+			repoIDErr:   map[string]error{"owner/old": errors.New("connection reset")},
 			fullFetch:   true,
-			getIssueErr: errors.New("connection reset"),
 			wantLookups: 1,
 			wantErr:     "failed to check whether owner/old was renamed: connection reset",
 		},
 		{
-			name:        "issue URL naming no repository is reported",
+			name:        "failed lookup of the items' repository is reported",
 			input:       oldNameInput,
 			items:       board,
-			renamedTo:   map[string]string{"owner/old": ""},
-			wantLookups: 1,
-			wantErr:     `failed to check whether owner/old was renamed: unexpected issue URL "https://github.com//issues/1"`,
+			repoIDErr:   map[string]error{"owner/new": errors.New("connection reset")},
+			fullFetch:   true,
+			wantLookups: 2,
+			wantErr:     "failed to check whether owner/old was renamed: connection reset",
 		},
 	}
 
@@ -1620,9 +1618,8 @@ func TestRunFilterWithDeps_RepositoryKnownByAnOldName(t *testing.T) {
 			mock := newMockFilterClient()
 			mock.projectItems = tt.items
 			mock.renamedTo = tt.renamedTo
-			mock.missing = tt.missing
-			mock.urlHost = tt.urlHost
-			mock.getIssueErr = tt.getIssueErr
+			mock.missingRepo = tt.missingRepo
+			mock.repoIDErr = tt.repoIDErr
 			if tt.fullFetch {
 				mock.getProjectItemsByIssuesErr = errors.New("targeted query failed")
 			}
@@ -1640,8 +1637,8 @@ func TestRunFilterWithDeps_RepositoryKnownByAnOldName(t *testing.T) {
 			cmd.SetOut(&buf)
 			err := runFilterWithDeps(cmd, &filterOptions{status: "Ready", json: true}, cfg, mock, stdin)
 
-			if mock.getIssueCalls != tt.wantLookups {
-				t.Errorf("GetIssue calls = %d, want %d", mock.getIssueCalls, tt.wantLookups)
+			if calls := mock.getRepoIDCalls; calls != tt.wantLookups {
+				t.Errorf("lookups = %d, want %d", calls, tt.wantLookups)
 			}
 			if tt.wantErr != "" {
 				if err == nil || err.Error() != tt.wantErr {
@@ -1665,5 +1662,41 @@ func TestRunFilterWithDeps_RepositoryKnownByAnOldName(t *testing.T) {
 				t.Errorf("kept %v, want %v", titles, tt.want)
 			}
 		})
+	}
+}
+
+// Several repositories can hold the number; only the one the old name leads to
+// decides.
+func TestRunFilterWithDeps_RenamedRepositoryTakesItsOwnItem(t *testing.T) {
+	for _, tt := range []struct{ own, other, want string }{
+		{own: "Ready", other: "Done", want: "#1"},
+		{own: "Done", other: "Ready", want: "No matching issues found"},
+	} {
+		mock := newMockFilterClient()
+		mock.renamedTo = map[string]string{"owner/old": "owner/new"}
+		mock.projectItems = []api.ProjectItem{
+			boardItem("owner", "first", 1, tt.other),
+			boardItem("owner", "new", 1, tt.own),
+			boardItem("owner", "last", 1, tt.other),
+		}
+		mock.getProjectItemsByIssuesErr = errors.New("targeted query failed")
+		cfg := &config.Config{
+			Project:      config.Project{Owner: "owner", Number: 1},
+			Repositories: []string{"owner/old"},
+		}
+
+		stdin := createTempStdin(t, `[{"number": 1, "title": "a1"}]`)
+		defer func() { _ = os.Remove(stdin.Name()) }()
+		defer func() { _ = stdin.Close() }()
+
+		cmd := newFilterCommand()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		if err := runFilterWithDeps(cmd, &filterOptions{status: "Ready"}, cfg, mock, stdin); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(buf.String(), tt.want) {
+			t.Errorf("own status %s: got %q, want %q", tt.own, buf.String(), tt.want)
+		}
 	}
 }
