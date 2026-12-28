@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/mattn/go-runewidth"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -1679,5 +1680,77 @@ func TestOutputBoardJSON_LeavesControlCharactersInStatusAndPriority(t *testing.T
 	}
 	if got[0].Issues[0].Priority != jsonHostileText {
 		t.Errorf("--json should keep the priority as is, got %q, want %q", got[0].Issues[0].Priority, jsonHostileText)
+	}
+}
+
+// boardLines returns the lines of a one-column box, 30 columns inside its
+// borders, holding the given header and rows. Each is written with its padding,
+// so every line takes the 32 columns of the borders.
+func boardLines(header string, rows ...string) string {
+	rule := strings.Repeat("─", 30)
+	lines := []string{"┌" + rule + "┐", "│" + header + "│", "├" + rule + "┤"}
+	for _, row := range rows {
+		lines = append(lines, "│"+row+"│")
+	}
+	return strings.Join(append(lines, "└"+rule+"┘"), "\n") + "\n"
+}
+
+// #1160: a CJK character or an emoji takes two columns, so box rows are cut and
+// padded by display width, not rune count.
+func TestOutputBoardBox_KeepsRowsAsWideAsTheBordersWithWideTitles(t *testing.T) {
+	output := printBoard(t, boxLayout,
+		api.BoardItem{Number: 1, Title: "漢字🚀"},
+		api.BoardItem{Number: 2, Title: strings.Repeat("漢", 40)},
+		api.BoardItem{Number: 10, Title: strings.Repeat("漢", 40)},
+		api.BoardItem{Number: 3, Title: "a\tb"},
+	)
+
+	want := boardLines(" Backlog (4)"+strings.Repeat(" ", 18),
+		" #1 漢字🚀"+strings.Repeat(" ", 20),
+		" #2 "+strings.Repeat("漢", 11)+"... ",
+		// One column short: the next character would take two.
+		" #10 "+strings.Repeat("漢", 10)+"...  ",
+		" #3 a b"+strings.Repeat(" ", 23),
+	)
+	if output != want {
+		t.Errorf("got:\n%s\nwant:\n%s", output, want)
+	}
+}
+
+func TestOutputBoardBox_KeepsTheHeaderAsWideAsTheBordersWithWideStatuses(t *testing.T) {
+	tests := []struct{ name, status, header string }{
+		{"within the limit", "進行中", " 進行中 (0)" + strings.Repeat(" ", 19)},
+		{"over the limit", strings.Repeat("漢", 20), " " + strings.Repeat("漢", 12) + "...  "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := newBoardCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			err := boxLayout(cmd, nil, []statusColumn{{alias: tt.status, value: tt.status}})
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got, want := buf.String(), boardLines(tt.header); got != want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+}
+
+// The box-drawing borders are counted one column each, so an ambiguous-width
+// character is too, even where the locale would make it two.
+func TestOutputBoardBox_CountsAmbiguousWidthAsOneInAnEastAsianLocale(t *testing.T) {
+	eastAsian := runewidth.DefaultCondition.EastAsianWidth
+	runewidth.DefaultCondition.EastAsianWidth = true
+	t.Cleanup(func() { runewidth.DefaultCondition.EastAsianWidth = eastAsian })
+
+	output := printBoard(t, boxLayout, api.BoardItem{Number: 1, Title: "é±α"})
+
+	want := boardLines(" Backlog (1)"+strings.Repeat(" ", 18), " #1 é±α"+strings.Repeat(" ", 23))
+	if output != want {
+		t.Errorf("got:\n%s\nwant:\n%s", output, want)
 	}
 }

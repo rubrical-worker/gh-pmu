@@ -7,7 +7,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/mattn/go-runewidth"
 	"github.com/rubrical-works/gh-pmu/internal/api"
@@ -631,11 +630,7 @@ func outputBoardBox(cmd *cobra.Command, grouped map[string][]api.BoardItem, colu
 		// titles below, before truncating and padding.
 		header := fmt.Sprintf("%s (%d)", stripControlChars(col.value), len(items))
 		header = truncateString(header, colWidth-2)
-		padding := colWidth - utf8.RuneCountInString(header) - 1
-		if padding < 0 {
-			padding = 0
-		}
-		_, _ = fmt.Fprintf(out, " %s%s", header, strings.Repeat(" ", padding))
+		_, _ = fmt.Fprintf(out, " %s", padRight(header, colWidth-1))
 		_, _ = fmt.Fprint(out, boardVertical)
 	}
 	_, _ = fmt.Fprintln(out)
@@ -658,15 +653,11 @@ func outputBoardBox(cmd *cobra.Command, grouped map[string][]api.BoardItem, colu
 			var cell string
 			if row < len(items) {
 				item := items[row]
-				// Stripped before truncating and padding, which count runes.
+				// Stripped before truncating and padding, which measure it.
 				cell = fmt.Sprintf("#%d %s", item.Number, stripControlChars(item.Title))
 			}
 			cell = truncateString(cell, colWidth-2)
-			padding := colWidth - utf8.RuneCountInString(cell) - 1
-			if padding < 0 {
-				padding = 0
-			}
-			_, _ = fmt.Fprintf(out, " %s%s", cell, strings.Repeat(" ", padding))
+			_, _ = fmt.Fprintf(out, " %s", padRight(cell, colWidth-1))
 			_, _ = fmt.Fprint(out, boardVertical)
 		}
 		_, _ = fmt.Fprintln(out)
