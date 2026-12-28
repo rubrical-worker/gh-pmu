@@ -64,6 +64,17 @@ type IssueReference struct {
 	Repo   string `json:"repo,omitempty"`
 	Type   string `json:"type"` // fixes, closes, related
 	URL    string `json:"url"`
+
+	external bool // the issue is in a repository other than the configured one
+}
+
+// label names the referenced issue: #12, or owner/repo#12 where the number
+// alone would read as an issue of the configured repository.
+func (r IssueReference) label() string {
+	if r.external {
+		return fmt.Sprintf("%s/%s#%d", r.Owner, r.Repo, r.Number)
+	}
+	return fmt.Sprintf("#%d", r.Number)
 }
 
 // Lipgloss styles
@@ -203,15 +214,27 @@ func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions,
 	// Determine if single file mode (detailed view)
 	isSingleFile := len(paths) == 1 && !isDirectory(paths[0])
 
+	// Commit bodies and comments that fail to load are warned about here and
+	// reported in the result once the history is shown, as view does for an
+	// issue's comments.
+	var failures partialFailures
+
 	// Parse references and infer change types
 	for i := range commits {
 		commits[i].ChangeType = inferChangeType(commits[i].Subject)
-		commits[i].References = parseCommitReferences(commits[i].Subject, repoOwner, repoName)
+		// A body can hold a commit's only reference, so it is read for every
+		// commit.
+		body, err := getCommitBody(commits[i].Hash)
+		if err != nil {
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to read the body of commit %s: %v\n", commits[i].Hash, err)
+			failures.add(fmt.Sprintf("read the body of commit %s", commits[i].Hash), err)
+		}
+		commits[i].References = parseCommitReferences(commits[i].Subject, repoOwner, repoName, body)
 
 		// Fetch additional details for single file mode (or JSON output)
 		if isSingleFile || opts.json {
 			commits[i].Insertions, commits[i].Deletions = getCommitStats(commits[i].Hash, paths)
-			commits[i].Body = getCommitBody(commits[i].Hash)
+			commits[i].Body = body
 		}
 
 		// Fetch file info for directory mode (or when --files flag is used)
@@ -220,11 +243,8 @@ func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions,
 		}
 	}
 
-	// Commit comments that fail to load are warned about here and reported in
-	// the result once the history is shown, as view does for an issue's.
-	var commentFailures partialFailures
 	if isSingleFile || opts.json {
-		loadCommitCommentsWith(newClient, commits, repoOwner, repoName, os.Stderr, &commentFailures)
+		loadCommitCommentsWith(newClient, commits, repoOwner, repoName, os.Stderr, &failures)
 	}
 
 	// Generate target path string for display
@@ -248,7 +268,7 @@ func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions,
 	if outErr != nil {
 		return outErr
 	}
-	return commentFailures.err(fmt.Sprintf("showed %d commits", len(commits)))
+	return failures.err(fmt.Sprintf("showed %d commits", len(commits)))
 }
 
 // validateHistorySafety checks safety constraints
@@ -414,77 +434,88 @@ func inferChangeType(subject string) string {
 	return "Change"
 }
 
-// parseCommitReferences extracts all issue/PR references from commit message
-func parseCommitReferences(subject, defaultOwner, defaultRepo string) []IssueReference {
+// parseCommitReferences extracts all issue/PR references from a commit message:
+// its subject and, where given, its body. Each is matched on its own, so that a
+// keyword ending the subject does not join a number opening the body.
+func parseCommitReferences(subject, defaultOwner, defaultRepo string, body ...string) []IssueReference {
+	texts := append([]string{subject}, body...)
 	var refs []IssueReference
-	seen := make(map[int]bool)
+	// GitHub ignores case in owner and repository names.
+	seen := make(map[string]bool)
+	add := func(owner, repo, digits, refType string) {
+		num, _ := strconv.Atoi(digits)
+		key := strings.ToLower(fmt.Sprintf("%s/%s#%d", owner, repo, num))
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		refs = append(refs, IssueReference{
+			Number:   num,
+			Owner:    owner,
+			Repo:     repo,
+			Type:     refType,
+			URL:      issueReferenceURL(owner, repo, num),
+			external: !strings.EqualFold(owner, defaultOwner) || !strings.EqualFold(repo, defaultRepo),
+		})
+	}
 
-	// Pattern: fixes #123, closes #456, resolves #789
-	actionPattern := regexp.MustCompile(`(?i)(fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#(\d+)`)
+	// No issue number starts with 0, and a number ends at a word boundary, so
+	// that colors such as #000000 and #1a2b3c are not read as issues. A color of
+	// digits only that starts with another, such as #333333, cannot be told from
+	// an issue number and is read as one.
+
+	// Pattern: fixes #123, closes #456, resolves #789. The keyword is a whole
+	// word: \b would take the é of "préfix" for a boundary.
+	actionPattern := regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#([1-9]\d*)\b`)
 	actionTypeMap := map[string]string{
 		"fix": "fixes", "fixes": "fixes", "fixed": "fixes",
 		"close": "closes", "closes": "closes", "closed": "closes",
 		"resolve": "resolves", "resolves": "resolves", "resolved": "resolves",
 	}
-	actionMatches := actionPattern.FindAllStringSubmatch(subject, -1)
-	for _, match := range actionMatches {
-		num, _ := strconv.Atoi(match[2])
-		if !seen[num] {
-			seen[num] = true
-			keyword := strings.ToLower(match[1])
-			refType := actionTypeMap[keyword]
-			if refType == "" {
-				refType = keyword
-			}
-			refs = append(refs, IssueReference{
-				Number: num,
-				Owner:  defaultOwner,
-				Repo:   defaultRepo,
-				Type:   refType,
-				URL:    issueReferenceURL(defaultOwner, defaultRepo, num),
-			})
+	for _, match := range submatchesIn(actionPattern, texts) {
+		keyword := strings.ToLower(match[1])
+		refType := actionTypeMap[keyword]
+		if refType == "" {
+			refType = keyword
 		}
+		add(defaultOwner, defaultRepo, match[2], refType)
 	}
 
-	// Pattern: owner/repo#123
-	crossRepoPattern := regexp.MustCompile(`(\w[\w-]*)/(\w[\w-]*)#(\d+)`)
-	crossMatches := crossRepoPattern.FindAllStringSubmatch(subject, -1)
-	for _, match := range crossMatches {
-		num, _ := strconv.Atoi(match[3])
-		if !seen[num] {
-			seen[num] = true
-			refs = append(refs, IssueReference{
-				Number: num,
-				Owner:  match[1],
-				Repo:   match[2],
-				Type:   "related",
-				URL:    issueReferenceURL(match[1], match[2], num),
-			})
+	// Pattern: owner/repo#123, not the tail of a longer path or a URL. A
+	// repository name can hold dots, but is not made of them alone.
+	crossRepoPattern := regexp.MustCompile(`(?:^|[^\w./-])(\w[\w-]*)/([\w.-]*[\w-][\w.-]*)#([1-9]\d*)\b`)
+	for _, match := range submatchesIn(crossRepoPattern, texts) {
+		configured := strings.EqualFold(match[1], defaultOwner) && strings.EqualFold(match[2], defaultRepo)
+		if configured || !fileName.MatchString(match[2]) {
+			add(match[1], match[2], match[3], "related")
 		}
 	}
 
 	// Pattern: simple #123 (not already captured)
-	simplePattern := regexp.MustCompile(`(?:^|[^/\w])#(\d+)`)
-	simpleMatches := simplePattern.FindAllStringSubmatch(subject, -1)
-	for _, match := range simpleMatches {
-		num, _ := strconv.Atoi(match[1])
-		if !seen[num] {
-			seen[num] = true
-			refs = append(refs, IssueReference{
-				Number: num,
-				Owner:  defaultOwner,
-				Repo:   defaultRepo,
-				Type:   "related",
-				URL:    issueReferenceURL(defaultOwner, defaultRepo, num),
-			})
-		}
+	simplePattern := regexp.MustCompile(`(?:^|[^/\w])#([1-9]\d*)\b`)
+	for _, match := range submatchesIn(simplePattern, texts) {
+		add(defaultOwner, defaultRepo, match[1], "related")
 	}
 
 	return refs
 }
 
+// fileName matches a name that ends like a document or a source file, so that
+// docs/guide.md#3 is read as a path and not as a repository. .js is not among
+// the endings: repository names such as next.js have it.
+var fileName = regexp.MustCompile(`(?i)\.(md|markdown|mdx|rst|adoc|txt|json|ya?ml|toml|xml|html?|go|py|rb|rs|java|kt|c|h|cpp|cs|sh|tsx?|jsx)$`)
+
+// submatchesIn returns the matches of pattern in each of texts, in order.
+func submatchesIn(pattern *regexp.Regexp, texts []string) [][]string {
+	var matches [][]string
+	for _, text := range texts {
+		matches = append(matches, pattern.FindAllStringSubmatch(text, -1)...)
+	}
+	return matches
+}
+
 // issueReferenceURL builds the GitHub issue URL for a reference. Owner and
-// repo come from the project config or a commit subject, so each is
+// repo come from the project config or a commit message, so each is
 // path-escaped, as the commit URL in generateHistoryHTML is.
 func issueReferenceURL(owner, repo string, number int) string {
 	return fmt.Sprintf("https://github.com/%s/%s/issues/%d",
@@ -531,7 +562,7 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 		// Issue references
 		var refStrs []string
 		for _, ref := range commit.References {
-			refStrs = append(refStrs, issueRefStyle.Render(fmt.Sprintf("#%d", ref.Number)))
+			refStrs = append(refStrs, issueRefStyle.Render(ref.label()))
 		}
 		refStr := ""
 		if len(refStrs) > 0 {
@@ -549,11 +580,7 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 
 		// Show file list if --files flag is used
 		if showFiles && len(commit.Files) > 0 {
-			for _, file := range commit.Files {
-				// One name a line: stripControlChars keeps a line break.
-				name := strings.ReplaceAll(stripControlChars(file), "\n", " ")
-				fmt.Printf("      %s\n", filePathStyle.Render(name))
-			}
+			printCommitFiles(commit.Files)
 			fmt.Println()
 		}
 	}
@@ -570,6 +597,15 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 	}
 	if len(summaryParts) > 0 {
 		fmt.Printf("  %s\n\n", strings.Join(summaryParts, " | "))
+	}
+}
+
+// printCommitFiles lists the files of a commit on the screen, indented.
+func printCommitFiles(files []string) {
+	for _, file := range files {
+		// One name a line: stripControlChars keeps a line break.
+		name := strings.ReplaceAll(stripControlChars(file), "\n", " ")
+		fmt.Printf("      %s\n", filePathStyle.Render(name))
 	}
 }
 
@@ -676,7 +712,7 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 		// Issue references as links
 		var issueLinks []string
 		for _, ref := range commit.References {
-			issueLinks = append(issueLinks, fmt.Sprintf("[#%d](%s)", ref.Number, ref.URL))
+			issueLinks = append(issueLinks, fmt.Sprintf("[%s](%s)", escapeMarkdown(ref.label()), ref.URL))
 		}
 		issuesStr := "-"
 		if len(issueLinks) > 0 {
@@ -796,27 +832,92 @@ func getCommitStats(hash string, paths []string) (int, int) {
 	return insertions, deletions
 }
 
-// getCommitBody retrieves the full commit message body (excluding subject)
-func getCommitBody(hash string) string {
-	cmd := exec.Command("git", "log", "-1", "--format=%b", hash)
-	output, err := cmd.Output()
-	if err != nil {
-		return ""
+// trailerLine matches a line that history leaves out of the block of trailers
+// closing a commit body: a co-author or sign-off trailer, or the line a tool
+// signs a message with, which opens with a robot or is nothing but "Generated
+// with" and a link.
+var trailerLine = regexp.MustCompile(`(?i)^(co-authored-by:|signed-off-by:|🤖\s*generated with\b|generated with \[[^\]]*\]\([^)]*\)\s*$)`)
+
+// otherTrailerLine matches the other lines such a block can hold. A word and a
+// colon open sentences too, so a "Token: value" line counts only where the
+// token or the value marks it: a "-by" trailer, an address copied in, or a
+// hyphenated or known token with a value of one word. A BREAKING
+// CHANGE footer, the line git cherry-pick -x writes and a line that only cites
+// issues count too.
+var otherTrailerLine = regexp.MustCompile(`(?i)^(` +
+	`([a-z]+-)+by:(\s|$)` +
+	`|cc:[^<>]*<\S+@\S+>\s*$` +
+	`|([a-z]+(-[a-z]+)+|cc|link|bug|issue|refs?|fix(e[sd])?|close[sd]?|resolve[sd]?):\s+\S+\s*$` +
+	`|(?-i:BREAKING[ -]CHANGE):(\s|$)` +
+	`|\(cherry picked from commit [0-9a-f]+\)\s*$` +
+	`|(refs|fix(e[sd])?|close[sd]?|resolve[sd]?):?\s+\S*#\d+([\s,]+(and\s+)?\S*#\d+)*\s*$)`)
+
+// isContinuation reports whether line is an indented line with text, which
+// below a trailer continues its value.
+func isContinuation(line string) bool {
+	indented := strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
+	return indented && strings.TrimSpace(line) != ""
+}
+
+// isTrailerParagraph reports whether paragraph holds trailers only. An
+// indented line after the first continues the value of the trailer above it.
+func isTrailerParagraph(paragraph []string) bool {
+	for i, line := range paragraph {
+		continued := i > 0 && isContinuation(line)
+		if !continued && !trailerLine.MatchString(line) && !otherTrailerLine.MatchString(line) {
+			return false
+		}
 	}
-	body := strings.TrimSpace(string(output))
-	// Remove common trailer lines (Co-Authored-By, Generated with, etc.)
+	return true
+}
+
+// removeTrailers takes the trailerLine lines out of the paragraphs that close
+// body and hold trailers only, up to the first one that holds anything else.
+// The same words before that, or beside prose, are prose.
+func removeTrailers(body string) string {
 	lines := strings.Split(body, "\n")
-	var cleanLines []string
-	for _, line := range lines {
-		lower := strings.ToLower(line)
-		if strings.HasPrefix(lower, "co-authored-by:") ||
-			strings.Contains(lower, "generated with") ||
-			strings.HasPrefix(lower, "signed-off-by:") {
+	isBlank := func(line string) bool { return strings.TrimSpace(line) == "" }
+
+	// Walk back a paragraph at a time to where the trailers start.
+	start := len(lines)
+	for end := len(lines); end > 0; {
+		begin := end
+		for begin > 0 && !isBlank(lines[begin-1]) {
+			begin--
+		}
+		if begin == end { // a blank line between paragraphs
+			end--
 			continue
 		}
-		cleanLines = append(cleanLines, line)
+		if !isTrailerParagraph(lines[begin:end]) {
+			break
+		}
+		start, end = begin, begin
 	}
-	return strings.TrimSpace(strings.Join(cleanLines, "\n"))
+
+	kept := lines[:start:start]
+	leftOut := false
+	for _, line := range lines[start:] {
+		// The continuation of a trailer left out goes with it.
+		leftOut = trailerLine.MatchString(line) || leftOut && isContinuation(line)
+		// A paragraph removed whole must not leave a second blank line.
+		doubled := isBlank(line) && len(kept) > 0 && isBlank(kept[len(kept)-1])
+		if !leftOut && !doubled {
+			kept = append(kept, line)
+		}
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+// getCommitBody retrieves the full commit message body (excluding subject).
+// --no-show-signature keeps the check log.showSignature asks for out of it.
+func getCommitBody(hash string) (string, error) {
+	cmd := exec.Command("git", "log", "-1", "--no-show-signature", "--format=%b", hash)
+	output, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return removeTrailers(strings.TrimSpace(string(output))), nil
 }
 
 // commitCommentAPI represents a single commit comment from the GitHub REST API.
@@ -966,7 +1067,8 @@ func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) 
 // check text git writes ahead of the names with no NUL after it.
 func getCommitFiles(hash string, paths []string) ([]string, int) {
 	args := []string{"show", "--no-show-signature", "--name-only", "-z", "--format=", hash}
-	if len(paths) > 0 && (len(paths) != 1 || paths[0] != ".") {
+	// "." is a pathspec too: from a subdirectory it means that directory.
+	if len(paths) > 0 {
 		args = append(args, "--")
 		args = append(args, paths...)
 	}
@@ -1099,7 +1201,7 @@ func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
 		if len(commit.References) > 0 {
 			for _, ref := range commit.References {
 				fmt.Printf("Issue: %s %s\n",
-					issueRefStyle.Render(fmt.Sprintf("#%d", ref.Number)),
+					issueRefStyle.Render(ref.label()),
 					urlStyle.Render(fmt.Sprintf("(%s)", ref.URL)))
 			}
 		}
@@ -1109,6 +1211,12 @@ func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
 			insStr := insertStyle.Render(fmt.Sprintf("+%d", commit.Insertions))
 			delStr := deleteStyle.Render(fmt.Sprintf("-%d", commit.Deletions))
 			fmt.Printf("Lines: %s %s\n", insStr, delStr)
+		}
+
+		// history fetches the files of a single file's commits only for --files.
+		if len(commit.Files) > 0 {
+			fmt.Println("Files:")
+			printCommitFiles(commit.Files)
 		}
 
 		// GitHub commit comments
@@ -1378,8 +1486,8 @@ func generateHistoryHTML(commits []CommitInfo, targetPath, repoOwner, repoName s
 
 		// Issue references
 		for _, ref := range commit.References {
-			fmt.Fprintf(&sb, "        <div class=\"detail-row\">Issue: <a href=\"%s\" class=\"issue-link\" target=\"_blank\">#%d</a></div>\n",
-				html.EscapeString(ref.URL), ref.Number)
+			fmt.Fprintf(&sb, "        <div class=\"detail-row\">Issue: <a href=\"%s\" class=\"issue-link\" target=\"_blank\">%s</a></div>\n",
+				html.EscapeString(ref.URL), html.EscapeString(ref.label()))
 		}
 
 		// Stats

@@ -1828,6 +1828,12 @@ func setupHistoryRepo(t *testing.T) {
 // setupHistoryRepo made, and commits it.
 func commitHistoryFile(t *testing.T, name string) {
 	t.Helper()
+	commitHistoryMessage(t, name, "Add: a file")
+}
+
+// commitHistoryMessage is commitHistoryFile with the commit message given.
+func commitHistoryMessage(t *testing.T, name, message string) {
+	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(name), 0750); err != nil {
 		t.Fatalf("failed to make the directory of %q: %v", name, err)
 	}
@@ -1837,7 +1843,7 @@ func commitHistoryFile(t *testing.T, name string) {
 	for _, args := range [][]string{
 		{"add", "--", name},
 		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
-			"commit", "-q", "-m", "Add: a file"},
+			"commit", "-q", "-m", message},
 	} {
 		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v failed: %v\n%s", args, err, out)
@@ -2402,5 +2408,498 @@ func TestRenderHistoryScreen_PadsAColoredAuthor(t *testing.T) {
 	want := "  abc1234  2026-01-02  漢字" + strings.Repeat(" ", 8) + "  [Change] s\n"
 	if !strings.Contains(plain, want) {
 		t.Errorf("expected %q in the output: %q", want, plain)
+	}
+}
+
+// ============================================================================
+// Commit details history shows (#1154)
+// ============================================================================
+
+// screenOfHistory returns what history prints for paths in the working
+// directory, with no commit comments.
+func screenOfHistory(t *testing.T, opts historyOptions, paths ...string) string {
+	t.Helper()
+	useCommentClient(t, &fakeCommentClient{respond: commentPages()}, nil)
+
+	var err error
+	output := captureScreen(t, func() {
+		err = runHistory(newHistoryCommand(), paths, &opts)
+	})
+	if err != nil {
+		t.Fatalf("history failed: %v", err)
+	}
+	return output
+}
+
+// The directory view does not show bodies and the single-file view does; both
+// link a reference that only the body holds.
+func TestRunHistory_LinksReferenceOnlyInCommitBody(t *testing.T) {
+	for _, tt := range []struct{ name, path, want string }{
+		{"directory view", "docs", "Add: a file #42"},
+		{"single file view", "docs/a.txt", "Issue: #42 (https://github.com/test-org/test-repo/issues/42)\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			setupHistoryRepo(t)
+			commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\nRefs #42")
+
+			output := screenOfHistory(t, historyOptions{limit: 50}, tt.path)
+
+			if !strings.Contains(output, tt.want) {
+				t.Errorf("expected %q in the output: %q", tt.want, output)
+			}
+		})
+	}
+}
+
+// An action keyword is a whole word: a word that only ends in one leaves the
+// number after it a plain reference.
+func TestRunHistory_WordEndingInKeywordIsNotAnAction(t *testing.T) {
+	for _, word := range []string{"prefix", "disclose", "unresolved", "préfix"} {
+		t.Run(word, func(t *testing.T) {
+			setupHistoryRepo(t)
+			commitHistoryMessage(t, "docs/a.txt", "Add: "+word+" #12")
+
+			output := screenOfHistory(t, historyOptions{limit: 50, json: true}, "docs")
+
+			var commits []CommitInfo
+			if err := json.Unmarshal([]byte(output), &commits); err != nil {
+				t.Fatalf("output is not JSON: %v: %q", err, output)
+			}
+			if len(commits) != 1 || len(commits[0].References) != 1 || commits[0].References[0].Type != "related" {
+				t.Errorf("expected one related reference, got: %+v", commits)
+			}
+		})
+	}
+}
+
+// The same number in this repository and in another is two issues, and each is
+// named so that they can be told apart.
+func TestRunHistory_KeepsCrossRepositoryReferenceAlongsideLocalOne(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryMessage(t, "docs/a.txt", "Add: fixes #12, see other/lib#12")
+
+	output := screenOfHistory(t, historyOptions{limit: 50}, "docs")
+
+	if want := " #12 other/lib#12 (1 files)\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+// Naming this repository in a reference does not make it a second issue,
+// however the name is cased.
+func TestParseCommitReferences_OwnRepositoryReferenceIsNotRepeated(t *testing.T) {
+	refs := parseCommitReferences("See Owner/Repo#12 and #12", "owner", "repo")
+
+	if len(refs) != 1 {
+		t.Errorf("expected one reference, got: %+v", refs)
+	}
+}
+
+// The detailed view, the markdown report and the browser page name a reference
+// to another repository as the compact view does.
+func TestHistoryViews_NameCrossRepositoryReference(t *testing.T) {
+	commit := historyRow("alice", "s")
+	commit.References = parseCommitReferences("see other/my_lib#12", "owner", "repo")
+	commits := []CommitInfo{commit}
+	const url = "https://github.com/other/my_lib/issues/12"
+
+	t.Run("detailed view", func(t *testing.T) {
+		output := captureScreen(t, func() { renderDetailedHistoryScreen(commits, "notes.txt") })
+
+		if want := "Issue: other/my_lib#12 (" + url + ")\n"; !strings.Contains(output, want) {
+			t.Errorf("expected %q in the output: %q", want, output)
+		}
+	})
+
+	t.Run("markdown report", func(t *testing.T) {
+		setupHistoryRepo(t)
+		captureScreen(t, func() {
+			if err := outputMarkdown(commits, "notes.txt", "owner", "repo"); err != nil {
+				t.Errorf("outputMarkdown failed: %v", err)
+			}
+		})
+
+		report, err := os.ReadFile(filepath.Join("History", "notes-txt.md"))
+		if err != nil {
+			t.Fatalf("failed to read the report: %v", err)
+		}
+		if want := `[other/my\_lib#12](` + url + ")"; !strings.Contains(string(report), want) {
+			t.Errorf("expected %q in the report: %q", want, report)
+		}
+	})
+
+	t.Run("browser page", func(t *testing.T) {
+		page := generateHistoryHTML(commits, "notes.txt", "owner", "repo")
+
+		if want := ">other/my_lib#12</a>"; !strings.Contains(page, want) {
+			t.Errorf("expected %q in the page: %q", want, page)
+		}
+	})
+}
+
+func TestRunHistory_FilesFlagListsFilesForSingleFile(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryFile(t, "docs/a.txt")
+
+	output := screenOfHistory(t, historyOptions{limit: 50, files: true}, "docs/a.txt")
+
+	if want := "\n      docs/a.txt\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+func TestRunHistory_DotFromSubdirectoryListsOnlyThatDirectory(t *testing.T) {
+	setupHistoryRepo(t)
+	if err := os.MkdirAll("docs", 0750); err != nil {
+		t.Fatalf("failed to make docs: %v", err)
+	}
+	for _, name := range []string{"outside.txt", "docs/a.txt"} {
+		if err := os.WriteFile(name, []byte("text\n"), 0600); err != nil {
+			t.Fatalf("failed to write %q: %v", name, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"add", "--", "outside.txt", "docs/a.txt"},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+			"commit", "-q", "-m", "Add: two files"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	// setupHistoryRepo's cleanup returns to the original directory.
+	if err := os.Chdir("docs"); err != nil {
+		t.Fatalf("failed to chdir: %v", err)
+	}
+
+	output := screenOfHistory(t, historyOptions{limit: 50, json: true}, ".")
+
+	var commits []CommitInfo
+	if err := json.Unmarshal([]byte(output), &commits); err != nil {
+		t.Fatalf("output is not JSON: %v: %q", err, output)
+	}
+	if len(commits) != 1 || !slices.Equal(commits[0].Files, []string{"docs/a.txt"}) {
+		t.Errorf("expected one commit listing only docs/a.txt, got: %+v", commits)
+	}
+}
+
+func TestRunHistory_RemovesOnlyTrailerLinesFromBody(t *testing.T) {
+	const prose = "The mocks are generated with mockgen.\n" +
+		"Generated with care, then checked by hand.\n" +
+		"A commit can be signed-off-by: nobody."
+
+	for _, trailers := range []string{
+		"🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n" +
+			"Co-Authored-By: A <a@example.com>\nSigned-off-by: B <b@example.com>",
+		"Generated with [Claude Code](https://claude.ai/code)\n\nco-authored-by: A <a@example.com>",
+		"🤖 Generated with Claude Code",
+	} {
+		t.Run(trailers, func(t *testing.T) {
+			setupHistoryRepo(t)
+			commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\n"+prose+"\n\n"+trailers)
+
+			output := screenOfHistory(t, historyOptions{limit: 50, json: true}, "docs")
+
+			var commits []CommitInfo
+			if err := json.Unmarshal([]byte(output), &commits); err != nil {
+				t.Fatalf("output is not JSON: %v: %q", err, output)
+			}
+			if len(commits) != 1 || commits[0].Body != prose {
+				t.Errorf("expected the body %q, got: %+v", prose, commits)
+			}
+		})
+	}
+}
+
+func TestRenderHistoryScreen_AlignsColoredAuthorsOfDifferingLength(t *testing.T) {
+	commits := []CommitInfo{historyRow("al", "s"), historyRow("bartholomew", "s"), historyRow("christopher columbus", "s")}
+
+	output := captureScreen(t, func() {
+		lipgloss.SetColorProfile(0) // termenv.TrueColor; captureScreen restores it
+		renderHistoryScreen(commits, "notes.txt", false)
+	})
+
+	if !strings.Contains(output, "\x1b[") {
+		t.Fatalf("expected colored output: %q", output)
+	}
+	plain := regexp.MustCompile("\x1b\\[[0-9;]*m").ReplaceAllString(output, "")
+	const prefix = "  abc1234  2026-01-02  "
+	for _, author := range []string{"al          ", "bartholomew ", "christoph..."} {
+		if want := prefix + author + "  [Change] s\n"; !strings.Contains(plain, want) {
+			t.Errorf("expected %q in the output: %q", want, plain)
+		}
+	}
+}
+
+// Bodies carry colors and URLs, whose "#" and digits are not issue numbers.
+func TestRunHistory_ColorsAndURLFragmentsInBodyAreNotReferences(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryMessage(t, "docs/a.txt",
+		"Add: a file\n\nUse #0d1117 behind it.\nSee https://example.com/guide/setup#3 (other/lib#7).")
+
+	output := screenOfHistory(t, historyOptions{limit: 50}, "docs")
+
+	if want := "Add: a file other/lib#7 (1 files)\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+// A body that cannot be read may hold references, so the history is not passed
+// off as complete. A stand-in for git fails that one request.
+func TestRunHistory_UnreadableCommitBodyReturnsPartialFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in for git is a shell script")
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("failed to find git: %v", err)
+	}
+	setupHistoryRepo(t)
+	useCommentClient(t, &fakeCommentClient{respond: commentPages()}, nil)
+	dir := t.TempDir()
+	script := "#!/bin/sh\ncase \"$*\" in *--format=%b*) exit 128 ;; esac\nexec '" + realGit + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0700); err != nil {
+		t.Fatalf("failed to write the stand-in: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	output := captureScreen(t, func() {
+		err = runHistory(newHistoryCommand(), []string{"."}, &historyOptions{limit: 50, force: true})
+	})
+
+	var partial *api.PartialSuccessError
+	if !errors.As(err, &partial) || len(partial.Steps) != 1 || !strings.HasPrefix(partial.Steps[0], "read the body of commit ") {
+		t.Errorf("expected one failed step for the unread body, got %T: %v", err, err)
+	}
+	if !strings.Contains(output, "Add: notes") {
+		t.Errorf("expected the history to be shown all the same, got: %q", output)
+	}
+}
+
+func TestRunHistory_ShownSignatureIsNotPartOfTheBody(t *testing.T) {
+	setupHistoryRepo(t)
+	signHeadCommit(t)
+
+	output := screenOfHistory(t, historyOptions{limit: 50, json: true}, "notes.txt")
+
+	var commits []CommitInfo
+	if err := json.Unmarshal([]byte(output), &commits); err != nil {
+		t.Fatalf("output is not JSON: %v: %q", err, output)
+	}
+	if len(commits) != 1 || commits[0].Body != "" {
+		t.Errorf("expected one commit without a body, got: %+v", commits)
+	}
+}
+
+// No issue number starts with 0, so such a "#" is a color or the like. A large
+// number is still an issue.
+func TestRunHistory_NumberStartingWithZeroIsNotAReference(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryMessage(t, "docs/a.txt",
+		"Add: a file\n\nUse #000000 for the background, see other/lib#007.\nFixes #0123.\nFollows up #100500.")
+
+	output := screenOfHistory(t, historyOptions{limit: 50}, "docs")
+
+	if want := "Add: a file #100500 (1 files)\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+// A repository name can hold dots, another repository's or the configured one's.
+func TestRunHistory_LinksRepositoryNameHoldingDot(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\nSee other/next.js#12 and other/.github#3.")
+
+	output := screenOfHistory(t, historyOptions{limit: 50}, "docs")
+
+	if want := "Add: a file other/next.js#12 other/.github#3 (1 files)\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+func TestParseCommitReferences_ConfiguredRepositoryNameHoldingDot(t *testing.T) {
+	refs := parseCommitReferences("see owner/next.js#12", "owner", "next.js")
+
+	if len(refs) != 1 || refs[0].label() != "#12" || refs[0].URL != "https://github.com/owner/next.js/issues/12" {
+		t.Errorf("expected one reference to the configured repository, got: %+v", refs)
+	}
+}
+
+// git reads trailers only from the paragraphs that close a message, so the same
+// words elsewhere are prose and stay, with the issues they name.
+func TestRunHistory_RemovesTrailersOnlyFromClosingBlock(t *testing.T) {
+	const signed = "Co-Authored-By: A <a@example.com>"
+	tests := []struct{ name, body, want string }{
+		{"wrapped prose in a middle paragraph",
+			"The hook rejects a commit without a\nSigned-off-by: line, see #12.\n\nNothing else changes.", ""},
+		{"wrapped prose in the last paragraph",
+			"The hook now looks for the\nCo-Authored-By: lines named in #12.", ""},
+		{"generated-with link before more paragraphs",
+			"Generated with [protoc](https://example.com/protoc)\n\nIt covers #12.", ""},
+		{"wrapped prose before a closing trailer",
+			"The hook rejects a commit without a\nSigned-off-by: line, see #12.\n\n" + signed,
+			"The hook rejects a commit without a\nSigned-off-by: line, see #12."},
+		{"other trailers and references in the closing block",
+			"See #12.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n" +
+				"Refs #12\nReviewed-by: B <b@example.com>\n" + signed,
+			"See #12.\n\nRefs #12\nReviewed-by: B <b@example.com>"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.want == "" {
+				tt.want = tt.body // nothing is a trailer
+			}
+			setupHistoryRepo(t)
+			commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\n"+tt.body)
+
+			output := screenOfHistory(t, historyOptions{limit: 50, json: true}, "docs")
+
+			var commits []CommitInfo
+			if err := json.Unmarshal([]byte(output), &commits); err != nil {
+				t.Fatalf("output is not JSON: %v: %q", err, output)
+			}
+			if len(commits) != 1 || commits[0].Body != tt.want {
+				t.Fatalf("expected the body %q, got: %+v", tt.want, commits)
+			}
+			if refs := commits[0].References; len(refs) != 1 || refs[0].Number != 12 {
+				t.Errorf("expected #12 to be linked, got: %+v", refs)
+			}
+		})
+	}
+}
+
+// What else git and commit conventions put beside a sign-off does not make the
+// block prose.
+func TestRunHistory_RemovesTrailersBesideOtherClosingLines(t *testing.T) {
+	const signed = "Co-Authored-By: A <a@example.com>"
+	for _, line := range []string{
+		"(cherry picked from commit 0a1b2c3d4e5f)",
+		"Refs #1, #2",
+		"Fixes #1, other/lib#2 and #3",
+		"BREAKING CHANGE: the flag is gone",
+		"Reviewed-by: B <b@example.com>\n  and C <c@example.com>",
+	} {
+		t.Run(line, func(t *testing.T) {
+			setupHistoryRepo(t)
+			commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\nProse.\n\n"+signed+"\n"+line)
+
+			output := screenOfHistory(t, historyOptions{limit: 50, json: true}, "docs")
+
+			var commits []CommitInfo
+			if err := json.Unmarshal([]byte(output), &commits); err != nil {
+				t.Fatalf("output is not JSON: %v: %q", err, output)
+			}
+			if want := "Prose.\n\n" + line; len(commits) != 1 || commits[0].Body != want {
+				t.Errorf("expected the body %q, got: %+v", want, commits)
+			}
+		})
+	}
+}
+
+// A closing paragraph of prose stays whole, though it wraps to start a line
+// with a trailer's name and holds lines such as a block of trailers would.
+func TestRemoveTrailers_KeepsClosingProseParagraph(t *testing.T) {
+	for _, body := range []string{
+		"Refs #1, #2 are both covered by the\nSigned-off-by: check.",
+		"BREAKING CHANGE: the hook now wants a\nSigned-off-by: line in every commit,\nas git writes it.",
+		"Git adds (cherry picked from commit abc123) above the\nCo-Authored-By: lines.",
+	} {
+		if got := removeTrailers(body); got != body {
+			t.Errorf("expected %q to stay, got %q", body, got)
+		}
+	}
+}
+
+// A color that starts with digits other than 0 is not the issue those digits
+// would name, after a keyword, a repository or nothing.
+func TestRunHistory_DigitsRunningIntoLettersAreNotAReference(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryMessage(t, "docs/a.txt",
+		"Add: a file\n\nUse #1a2b3c behind it.\nThe fix #2b3c4d shade, as in other/lib#3c4d5e.")
+
+	output := screenOfHistory(t, historyOptions{limit: 50}, "docs")
+
+	if want := "Add: a file (1 files)\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+// A name ending like a document or source file is a path, not a repository.
+func TestRunHistory_FilePathWithAnchorIsNotAReference(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\nSee docs/guide.md#3 (docs/README.MD#2-installation),\n"+
+		"cmd/history.go#42 and ci/build.yml#7. Ported to other/next.js#12.")
+
+	output := screenOfHistory(t, historyOptions{limit: 50}, "docs")
+
+	if want := "Add: a file other/next.js#12 (1 files)\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+// The configured repository is one whatever its name ends in.
+func TestParseCommitReferences_ConfiguredRepositoryNamedLikeAFile(t *testing.T) {
+	refs := parseCommitReferences("see owner/notes.md#12", "owner", "notes.md")
+
+	if len(refs) != 1 || refs[0].label() != "#12" {
+		t.Errorf("expected one reference to the configured repository, got: %+v", refs)
+	}
+}
+
+// A word and a colon open many sentences; only the names trailers go by make a
+// line one.
+func TestRemoveTrailers_KeepsProseOpeningWithWordAndColon(t *testing.T) {
+	for _, opening := range []string{"Note:", "Follow-up:", "Why:", "Link:", "Cc:"} {
+		body := "Prose.\n\n" + opening + " the hook now wants a\nSigned-off-by: line, see #12."
+		if got := removeTrailers(body); got != body {
+			t.Errorf("expected %q to stay, got %q", body, got)
+		}
+	}
+}
+
+func TestRemoveTrailers_RemovesSignOffBesideNamedTrailers(t *testing.T) {
+	for _, line := range []string{
+		"Reviewed-by: B <b@example.com>",
+		"Reported-and-tested-by: B <b@example.com>",
+		"Change-Id: I0a1b2c3d",
+		"Claude-Session: https://claude.ai/code/session_1",
+		"Cc: B <b@example.com>",
+		"Link: https://example.com/thread/1",
+		"Bug: 1234",
+		"Closes: https://github.com/o/r/issues/1",
+		"Refs: PROJ-12",
+		"Cc: b@example.com",
+		"BREAKING-CHANGE: the flag is gone",
+	} {
+		got := removeTrailers("Prose.\n\n" + line + "\nSigned-off-by: A <a@example.com>")
+		if want := "Prose.\n\n" + line; got != want {
+			t.Errorf("expected %q, got %q", want, got)
+		}
+	}
+}
+
+// A paragraph of trailers with nothing to leave out, between or after others,
+// is still part of the block.
+func TestRemoveTrailers_LooksPastTrailerOnlyParagraphs(t *testing.T) {
+	const signed = "Co-Authored-By: A <a@example.com>"
+	for _, tt := range []struct{ body, want string }{
+		{"Prose.\n\n" + signed + "\n\nRefs #12", "Prose.\n\nRefs #12"},
+		{"Prose.\n\n" + signed + "\n\nReviewed-by: B <b@example.com>\n\nRefs #12",
+			"Prose.\n\nReviewed-by: B <b@example.com>\n\nRefs #12"},
+	} {
+		if got := removeTrailers(tt.body); got != tt.want {
+			t.Errorf("expected %q, got %q", tt.want, got)
+		}
+	}
+}
+
+// A trailer's value can be folded onto indented lines, which go with it.
+func TestRemoveTrailers_RemovesContinuationOfRemovedTrailer(t *testing.T) {
+	const kept = "Reviewed-by: B\n <b@example.com>"
+
+	got := removeTrailers("Prose.\n\nCo-Authored-By: A Long Name\n <a@example.com>\n\t(on two more lines)\n" + kept)
+
+	if want := "Prose.\n\n" + kept; got != want {
+		t.Errorf("expected %q, got %q", want, got)
 	}
 }
