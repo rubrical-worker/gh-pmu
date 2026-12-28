@@ -5064,6 +5064,25 @@ func TestRunCreateWithDeps_MissingMappedBranchFieldRefusesBeforeCreating(t *test
 	}
 }
 
+// The default mapping is refused too, as move refuses it, when the board has
+// neither Branch nor the legacy Release.
+func TestRunCreateWithDeps_DefaultBranchMappingOnBoardWithoutBranchFieldRefuses(t *testing.T) {
+	client := newMockCreateClient()
+	client.projectFields = boardWithTextFields(nil)
+	cmd := NewRootCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runCreateWithDeps(cmd, &createOptions{title: "T", release: "release/v1", project: "other-org/7"}, mappedBranchCreateCfg("Branch"), client, "owner", "repo")
+
+	want := `--branch: no field named "Branch" in the project`
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("want an error containing %q, got: %v", want, err)
+	}
+	if client.createCalls != 0 || len(client.setFieldCalls) != 0 {
+		t.Errorf("want nothing created or written, got %d issue(s) and writes %+v", client.createCalls, client.setFieldCalls)
+	}
+}
+
 // Without --branch there is no branch write, so the missing field refuses nothing.
 func TestRunCreateWithDeps_MissingMappedBranchFieldAllowsCreateWithoutBranch(t *testing.T) {
 	client := newMockCreateClient()

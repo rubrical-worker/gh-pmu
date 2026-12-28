@@ -759,11 +759,11 @@ func resolveCreateTargets(client createClient, cfg *config.Config, projectRef, o
 	if err != nil {
 		return nil, fmt.Errorf("failed to get project fields: %w", err)
 	}
-	// A custom mapped branch field the board lacks is refused here, as move
+	// A mapped branch field the board lacks is refused here, as move
 	// refuses it: failing after the issue exists, a re-run would create a second
 	// one (#1162).
 	branchFieldName := resolveConfiguredBranchFieldName(cfg, projectFields)
-	if branchFlag != "" && customBranchMapping(cfg) != "" && findProjectField(projectFields, branchFieldName) == nil {
+	if branchFlag != "" && cfg.GetFieldNameOr("branch", "") != "" && findProjectField(projectFields, branchFieldName) == nil {
 		return nil, fmt.Errorf("--branch: no field named %q in the project; nothing was created", branchFieldName)
 	}
 	branchValue, err := resolveCreateBranchValue(client, owner, repo, branchFlag)
