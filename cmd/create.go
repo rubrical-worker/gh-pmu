@@ -948,7 +948,8 @@ func followLinks(path string) (string, error) {
 		}
 		if !isLink {
 			if rest != "" && !info.IsDir() {
-				return "", syscall.ENOTDIR
+				// Not syscall.ENOTDIR, which Windows words as a missing path.
+				return "", errors.New("it leads through a file, which is not a directory")
 			}
 			resolved = next
 			continue
