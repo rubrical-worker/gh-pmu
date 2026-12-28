@@ -427,6 +427,34 @@ func TestRunTriageWithDeps_ProjectFieldsErrorWritesNothing(t *testing.T) {
 	}
 }
 
+// #1158: a triage config that clears a date field with an empty value still
+// runs.
+func TestRunTriageWithDeps_ConfigEmptyDateClearsField(t *testing.T) {
+	mock := &mockTriageClient{
+		project:            &api.Project{ID: "proj-1"},
+		issues:             []api.Issue{{ID: "i1", Number: 1, Title: "One", State: "OPEN"}},
+		addToProjectItemID: "item-1",
+		projectFields:      []api.ProjectField{{ID: "f1", Name: "due", DataType: "DATE"}},
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "owner", Number: 1},
+		Repositories: []string{"owner/repo"},
+		Triage: map[string]config.Triage{"mine": {
+			Query: "is:open",
+			Apply: config.TriageApply{Fields: map[string]string{"due": ""}},
+		}},
+	}
+	cmd := newTriageCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	if err := runTriageWithDeps(cmd, []string{"mine"}, &triageOptions{}, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(mock.setFieldCalls) != 1 || mock.setFieldCalls[0].field != "due" || mock.setFieldCalls[0].value != "" {
+		t.Errorf("field writes = %v, want due cleared", mock.setFieldCalls)
+	}
+}
+
 func TestMatchesTriageQuery(t *testing.T) {
 	tests := []struct {
 		name   string

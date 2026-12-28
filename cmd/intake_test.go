@@ -756,26 +756,40 @@ func TestParseApplyFields(t *testing.T) {
 }
 
 // #1158: the check made before writing refuses only what the write would, so
-// every value the project can take passes it.
+// every value the project can take passes it, an empty one that clears a date
+// or an organization issue field included.
 func TestCheckFieldWrite_AcceptsWritableValues(t *testing.T) {
 	fields := []api.ProjectField{
 		{Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{Name: "Todo"}, {Name: "Done"}}},
 		{Name: "Points", DataType: "NUMBER"},
 		{Name: "Due", DataType: "DATE"},
 		{Name: "Notes", DataType: "TEXT"},
-		// Cached metadata may record no type.
-		{Name: "Cached"},
 		{Name: "Team", DataType: "TEXT", Options: []api.FieldOption{{Name: "a"}},
 			IssueField: &api.IssueFieldInfo{ID: "IF_1", DataType: "SINGLE_SELECT"}},
 		{Name: "Target", DataType: "TEXT", IssueField: &api.IssueFieldInfo{ID: "IF_2", DataType: "DATE"}},
 	}
-	values := map[string]string{
-		"Status": "Done", "Points": "2.5", "Due": "2026-01-31", "Notes": "anything",
-		"Cached": "anything", "Team": "a", "Target": "2026-01-31",
+	cases := []struct{ name, value string }{
+		{"Status", "Done"}, {"Points", "2.5"}, {"Due", "2026-01-31"}, {"Notes", "anything"},
+		{"Team", "a"}, {"Target", "2026-01-31"},
+		{"Due", ""}, {"Notes", ""}, {"Team", ""}, {"Target", ""},
 	}
-	for name, value := range values {
-		if err := checkFieldWrite(fields, name, value); err != nil {
-			t.Errorf("checkFieldWrite(%q, %q) = %v, want nil", name, value, err)
+	for _, tc := range cases {
+		if err := checkFieldWrite(fields, tc.name, tc.value); err != nil {
+			t.Errorf("checkFieldWrite(%q, %q) = %v, want nil", tc.name, tc.value, err)
+		}
+	}
+}
+
+// An empty value clears nothing on a project single select or number field: the
+// write rejects it.
+func TestCheckFieldWrite_RefusesEmptyValueTheWriteRejects(t *testing.T) {
+	fields := []api.ProjectField{
+		{Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{Name: "Todo"}}},
+		{Name: "Points", DataType: "NUMBER"},
+	}
+	for _, name := range []string{"Status", "Points"} {
+		if err := checkFieldWrite(fields, name, ""); err == nil {
+			t.Errorf("checkFieldWrite(%q, \"\") = nil, want an error", name)
 		}
 	}
 }

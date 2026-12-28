@@ -578,6 +578,11 @@ func checkFieldWrite(fields []api.ProjectField, name, value string) error {
 			return fmt.Errorf("field %q is an organization issue field of kind %s, which cannot be set", name, dataType)
 		}
 	}
+	// An empty value, as a triage config can give, clears a date field and an
+	// organization issue field.
+	if value == "" && (dataType == "DATE" || field.IssueField != nil) {
+		return nil
+	}
 
 	switch dataType {
 	case "SINGLE_SELECT":
