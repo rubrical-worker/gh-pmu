@@ -154,14 +154,31 @@ func parseIssueFromFile(path string) (*issueFromFile, error) {
 			return nil, fmt.Errorf("failed to parse JSON file: %w", err)
 		}
 	} else {
-		decoder := yaml.NewDecoder(bytes.NewReader(data))
-		decoder.KnownFields(true)
-		// io.EOF means the file holds no document.
-		if err := decoder.Decode(&issueData); err != nil && !errors.Is(err, io.EOF) {
+		if err := decodeIssueYAML(data, &issueData); err != nil {
 			return nil, fmt.Errorf("failed to parse YAML file: %w", err)
 		}
 	}
 	return &issueData, nil
+}
+
+// decodeIssueYAML decodes data into issueData, refusing unknown keys, those of a
+// later document included.
+func decodeIssueYAML(data []byte, issueData *issueFromFile) error {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	err := decoder.Decode(issueData)
+	// A later document may only be empty, as after a closing ---.
+	for err == nil {
+		var later any
+		if err = decoder.Decode(&later); err == nil && later != nil {
+			return errors.New("a second YAML document holds content; an issue file defines one issue in one document")
+		}
+	}
+	// io.EOF ends the documents; a file may hold none.
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }
 
 // decodeIssueJSON decodes data into issueData, refusing unknown keys.

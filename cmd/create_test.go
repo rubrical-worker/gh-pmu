@@ -4926,3 +4926,44 @@ func TestParseIssueFromFile_DataAfterJSONValueIsRefused(t *testing.T) {
 		t.Fatal("expected data after the JSON value to be refused")
 	}
 }
+
+// Only one document of an issue file is used, so keys in a later one would be
+// dropped unread (#1157).
+func TestParseIssueFromFile_ContentInASecondYAMLDocumentIsRefused(t *testing.T) {
+	cases := map[string]string{
+		"second document":      "title: T\n---\nlabel: bug\n",
+		"after an empty one":   "title: T\n---\n---\nlabels: [bug]\n",
+		"unreadable after one": "title: T\n---\n\tlabel: [\n",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, "issue.yaml", content)
+
+			if data, err := parseIssueFromFile(filepath.Join(dir, "issue.yaml")); err == nil {
+				t.Fatalf("expected the file to be refused, got %+v", data)
+			}
+		})
+	}
+}
+
+func TestParseIssueFromFile_DocumentMarkersWithoutContentAreAccepted(t *testing.T) {
+	cases := map[string]string{
+		"leading marker":  "---\ntitle: T\n",
+		"trailing marker": "title: T\n---\n",
+		"end marker":      "title: T\n...\n",
+		"trailing note":   "title: T\n---\n# nothing more\n",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, "issue.yaml", content)
+
+			data, err := parseIssueFromFile(filepath.Join(dir, "issue.yaml"))
+
+			if err != nil || data.Title != "T" {
+				t.Fatalf("data = %+v, err = %v, want the title T", data, err)
+			}
+		})
+	}
+}
