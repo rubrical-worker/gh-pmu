@@ -3,10 +3,12 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -2734,5 +2736,43 @@ func TestSubCreate_RepoDifferingOnlyInCaseStillInherits(t *testing.T) {
 	}
 	if strings.Contains(out, "cross-repo") {
 		t.Errorf("the parent's own repository was reported as another one:\n%s", out)
+	}
+}
+
+// The issue exists once created, so a failed link is a partial success: a
+// plain error invites a retry that creates a duplicate. --project is not
+// attempted after it, so it is named too.
+func TestSubCreate_LinkFailureIsPartialSuccessNamingTheStepsNotDone(t *testing.T) {
+	cases := []struct {
+		name  string
+		args  []string
+		steps []string
+	}{
+		{"link only", nil, []string{"link as sub-issue of #10"}},
+		{"with --project", []string{"--project", "5"},
+			[]string{"link as sub-issue of #10", "add to project 5 (not attempted)"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := subCreateReportedHandler("")
+			handler.respondTo("AddSubIssue", map[string]interface{}{
+				"errors": []interface{}{map[string]interface{}{"message": "link refused"}},
+			})
+
+			out, err := runSubCreateScenario(t, handler, tc.args...)
+
+			var partial *api.PartialSuccessError
+			if !errors.As(err, &partial) {
+				t.Fatalf("expected a *api.PartialSuccessError, got %T: %v\n%s", err, err, out)
+			}
+			if !slices.Equal(partial.Steps, tc.steps) {
+				t.Errorf("steps not done = %q, want %q", partial.Steps, tc.steps)
+			}
+			for _, want := range []string{"sub-issue #21", "https://github.com/test-org/test-repo/issues/21", "link refused"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error should contain %q, got: %v", want, err)
+				}
+			}
+		})
 	}
 }

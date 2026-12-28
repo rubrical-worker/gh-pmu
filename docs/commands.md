@@ -979,7 +979,7 @@ These flags work with most commands:
 | `6` | Partial success: the command completed part of its work, then a later step failed. The error message names what completed and each failed step. |
 
 Exit code 6 comes from:
-- `create` and `sub create`, when the issue was created but a later step (adding it to the project, setting a field) failed. **Do not retry**: the issue already exists, and re-running creates a duplicate.
+- `create` and `sub create`, when the issue was created but a later step (linking it to its parent, adding it to the project, setting a field) failed. **Do not retry**: the issue already exists, and re-running creates a duplicate. A `sub create` whose link fails does not attempt `--project`; link the issue with `sub add` and add it to the project yourself.
 - `field create`, when the field was created but `.gh-pmu.json` was not updated.
 - `init`, when the project was set up but the final refetch of its fields failed.
 - `view`, when some issues, sub-issues, parents or comments could not be loaded.

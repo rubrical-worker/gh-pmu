@@ -1841,8 +1841,8 @@ func TestScenario_SubCreate_LinkFailureStillReportsCreatedIssue(t *testing.T) {
 	if !strings.Contains(buf.String(), "Created issue #22") {
 		t.Errorf("expected the created issue to be reported despite the link failure, got:\n%s", buf.String())
 	}
-	if !strings.Contains(err.Error(), "created but failed to link") {
-		t.Errorf("expected a partial-failure error, got: %v", err)
+	if !api.IsPartialSuccess(err) || !strings.Contains(err.Error(), "link as sub-issue of #10") {
+		t.Errorf("expected a partial-success error naming the link step, got: %v", err)
 	}
 }
 

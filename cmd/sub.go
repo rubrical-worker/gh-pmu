@@ -637,7 +637,11 @@ func runSubCreateWithDeps(cmd *cobra.Command, opts *subCreateOptions, cfg *confi
 		// Issue was created but linking failed - report as partial failure
 		_, _ = fmt.Fprintf(w, "Created issue #%d: %s\n", newIssue.Number, newIssue.Title)
 		_, _ = fmt.Fprintf(w, "%s\n", newIssue.URL)
-		return fmt.Errorf("issue #%d created but failed to link as sub-issue of #%d: %w", newIssue.Number, parentNumber, err)
+		steps := []string{fmt.Sprintf("link as sub-issue of #%d", parentNumber)}
+		if opts.projectNumber > 0 {
+			steps = append(steps, fmt.Sprintf("add to project %s (not attempted)", opts.project))
+		}
+		return subCreatePartialSuccess(newIssue, steps, err)
 	}
 
 	// Add to project if specified. The issue already exists, so a failure here is
@@ -691,14 +695,20 @@ func runSubCreateWithDeps(cmd *cobra.Command, opts *subCreateOptions, cfg *confi
 	_, _ = fmt.Fprintf(w, "🔗 %s\n", newIssue.URL)
 
 	if projectErr != nil {
-		return &api.PartialSuccessError{
-			Resource: fmt.Sprintf("sub-issue #%d", newIssue.Number),
-			URL:      newIssue.URL,
-			Steps:    []string{fmt.Sprintf("add to project %s", opts.project)},
-			Err:      projectErr,
-		}
+		return subCreatePartialSuccess(newIssue, []string{fmt.Sprintf("add to project %s", opts.project)}, projectErr)
 	}
 	return nil
+}
+
+// subCreatePartialSuccess reports the steps not done on an issue sub create has
+// already created, so a caller does not retry it into a duplicate (#938, #1153).
+func subCreatePartialSuccess(issue *api.Issue, steps []string, err error) error {
+	return &api.PartialSuccessError{
+		Resource: fmt.Sprintf("sub-issue #%d", issue.Number),
+		URL:      issue.URL,
+		Steps:    steps,
+		Err:      err,
+	}
 }
 
 // resolveInheritedAssignees returns the assignee logins to apply to a new
