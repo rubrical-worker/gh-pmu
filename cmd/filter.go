@@ -64,8 +64,8 @@ field values like status and priority. Issues are looked up in the configured
 project to determine their field values.
 
 Example:
-  gh issue list --repo owner/repo --json number,title,state | gh pmu filter --status ready
-  gh issue list -R owner/repo --json number,title --limit 100 | gh pmu filter --status in_progress --json`,
+  gh issue list --repo owner/repo --json number,title,state,url | gh pmu filter --status ready
+  gh issue list -R owner/repo --json number,title,url --limit 100 | gh pmu filter --status in_progress --json`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFilter(cmd, opts)
 		},
@@ -378,7 +378,7 @@ func indexRenamedRepos(client filterClient, refs []api.IssueRef, itemsByIssue ma
 // URL names, otherwise the first configured repository. ok is false when
 // neither gives one.
 func inputIssueRepo(issue FilterInput, cfg *config.Config) (owner, repo string, ok bool) {
-	// Try to parse repo from URL (format: https://github.com/owner/repo/issues/123)
+	// Try to parse repo from URL (format: https://HOST/owner/repo/issues/123)
 	owner, repo = parseRepoFromURL(issue.URL)
 
 	// Fall back to first configured repository if URL parsing fails
@@ -415,8 +415,9 @@ func buildIssueRefsFromInput(issues []FilterInput, cfg *config.Config) []api.Iss
 	return refs
 }
 
-// parseRepoFromURL extracts owner and repo from a GitHub issue URL
-// URL format: https://github.com/owner/repo/issues/123
+// parseRepoFromURL extracts owner and repo from the path of an issue or pull
+// request web URL, on github.com or an Enterprise host:
+// https://HOST/owner/repo/issues/123
 func parseRepoFromURL(url string) (owner, repo string) {
 	if url == "" {
 		return "", ""
@@ -426,9 +427,13 @@ func parseRepoFromURL(url string) (owner, repo string) {
 	url = strings.TrimPrefix(url, "https://")
 	url = strings.TrimPrefix(url, "http://")
 
-	// Expected format: github.com/owner/repo/issues/123
+	// Expected format: HOST/owner/repo/issues/123. The kind and the number are
+	// both checked so that a REST API URL (HOST/repos/owner/repo/issues/123) is
+	// not read as repository repos/owner: in a repository named issues or pull
+	// its fourth segment passes, but its fifth is not a number.
 	parts := strings.Split(url, "/")
-	if len(parts) >= 4 && parts[0] == "github.com" {
+	if len(parts) >= 5 && (parts[3] == "issues" || parts[3] == "pull") &&
+		parts[4] != "" && parts[4][0] >= '0' && parts[4][0] <= '9' {
 		return parts[1], parts[2]
 	}
 

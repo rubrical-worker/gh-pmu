@@ -667,7 +667,7 @@ gh issue list --json number,title | gh pmu filter --status ready
 gh issue list --json number,title | gh pmu filter --status in_progress --json
 
 # From another repository
-gh issue list -R owner/repo --json number,title | gh pmu filter --priority p0
+gh issue list -R owner/repo --json number,title,url | gh pmu filter --priority p0
 
 # Filter to your own issues
 gh issue list --json number,title,assignees | gh pmu filter --assignee @me

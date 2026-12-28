@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -227,6 +229,37 @@ func TestFilterCommand_HelpText(t *testing.T) {
 	// Should have example usage
 	if !strings.Contains(output, "Example") {
 		t.Error("Expected help to have Example section")
+	}
+}
+
+// An input issue is matched in the repository its url names, so an example that
+// pipes another repository's issues has to request url (#1143).
+func TestFilterExamples_OtherRepositoryRequestsURL(t *testing.T) {
+	docs, err := os.ReadFile("../docs/commands.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRepo := regexp.MustCompile(`gh issue list .*(-R|--repo)[ =].*\| *gh pmu filter`)
+	jsonFields := regexp.MustCompile(`gh issue list [^|]*--json[ =](\S+)`)
+
+	for source, text := range map[string]string{
+		"filter help":      newFilterCommand().Long,
+		"docs/commands.md": string(docs),
+	} {
+		examples := 0
+		for _, line := range strings.Split(text, "\n") {
+			if !otherRepo.MatchString(line) {
+				continue
+			}
+			examples++
+			fields := jsonFields.FindStringSubmatch(line)
+			if fields == nil || !slices.Contains(strings.Split(fields[1], ","), "url") {
+				t.Errorf("%s: example does not request url: %s", source, strings.TrimSpace(line))
+			}
+		}
+		if examples == 0 {
+			t.Errorf("%s: no example pipes another repository's issues", source)
+		}
 	}
 }
 
@@ -1175,10 +1208,52 @@ func TestParseRepoFromURL(t *testing.T) {
 			wantRepo:  "",
 		},
 		{
-			name:      "non-github URL",
-			url:       "https://gitlab.com/owner/repo/issues/123",
+			name:      "Enterprise host URL",
+			url:       "https://github.example.com/owner/repo/issues/123",
+			wantOwner: "owner",
+			wantRepo:  "repo",
+		},
+		{
+			name:      "pull request URL",
+			url:       "https://github.example.com/owner/repo/pull/123",
+			wantOwner: "owner",
+			wantRepo:  "repo",
+		},
+		{
+			name:      "REST API URL is not read as a web path",
+			url:       "https://api.github.com/repos/owner/repo/issues/123",
 			wantOwner: "",
 			wantRepo:  "",
+		},
+		{
+			name:      "Enterprise REST API URL is not read as a web path",
+			url:       "https://github.example.com/api/v3/repos/owner/repo/issues/123",
+			wantOwner: "",
+			wantRepo:  "",
+		},
+		{
+			name:      "REST API URL of a repository named issues",
+			url:       "https://api.github.com/repos/owner/issues/issues/5",
+			wantOwner: "",
+			wantRepo:  "",
+		},
+		{
+			name:      "REST API URL of a repository named pull",
+			url:       "https://api.github.com/repos/owner/pull/issues/5",
+			wantOwner: "",
+			wantRepo:  "",
+		},
+		{
+			name:      "web URL of a repository named issues",
+			url:       "https://github.com/owner/issues/issues/5",
+			wantOwner: "owner",
+			wantRepo:  "issues",
+		},
+		{
+			name:      "URL with a comment anchor",
+			url:       "https://github.com/owner/repo/issues/5#issuecomment-1",
+			wantOwner: "owner",
+			wantRepo:  "repo",
 		},
 	}
 
@@ -1452,6 +1527,14 @@ func TestRunFilterWithDeps_MatchesIssuesByRepositoryAndNumber(t *testing.T) {
 			items:      []api.ProjectItem{boardItem("Owner", "a", 1, "Ready"), boardItem("owner", "b", 1, "Done")},
 			fullFetch:  true,
 			want:       []string{"a1"},
+		},
+		{
+			name:       "url on another host names the repository",
+			input:      `[{"number": 1, "title": "b1", "url": "https://github.example.com/owner/b/issues/1"}]`,
+			configRepo: "owner/a",
+			items:      []api.ProjectItem{boardItem("owner", "a", 1, "Done"), boardItem("owner", "b", 1, "Ready")},
+			fullFetch:  true,
+			want:       []string{"b1"},
 		},
 		{
 			name: "input resolving to no repository matches nothing",
