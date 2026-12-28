@@ -3537,6 +3537,310 @@ func TestLoadIssueTemplate_IrregularFileThatIsNoLinkIsLoaded(t *testing.T) {
 	}
 }
 
+// stubLinkVolumes stands in for Windows' volume names on every platform: a path
+// beginning with one of volumes has it as its volume. A workingVolume that is
+// not empty is the working directory's.
+func stubLinkVolumes(t *testing.T, workingVolume string, volumes ...string) {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := templateVolumeName
+	templateVolumeName = func(path string) string {
+		if path == wd && workingVolume != "" {
+			return filepath.FromSlash(workingVolume)
+		}
+		for _, volume := range volumes {
+			if strings.HasPrefix(path, filepath.FromSlash(volume)) {
+				return path[:len(volume)]
+			}
+		}
+		return orig(path)
+	}
+	t.Cleanup(func() { templateVolumeName = orig })
+}
+
+// stubLinkTarget makes every local template link lead to target, and returns
+// the paths looked up, with forward slashes.
+func stubLinkTarget(t *testing.T, target string) *[]string {
+	t.Helper()
+	origLstat, origReadlink := templateLstat, templateReadlink
+	looked := &[]string{}
+	templateLstat = func(name string) (fs.FileInfo, error) {
+		*looked = append(*looked, filepath.ToSlash(name))
+		return origLstat(name)
+	}
+	templateReadlink = func(string) (string, error) { return target, nil }
+	t.Cleanup(func() { templateLstat, templateReadlink = origLstat, origReadlink })
+	return looked
+}
+
+// Looking a path up on a share sends a request to its host, which the repository
+// that shipped the link chose, so the refusal has to come first (#1142).
+func TestLoadIssueTemplate_LinkToAnotherShareOrDeviceIsRefusedWithoutLookup(t *testing.T) {
+	cases := []struct{ name, volume string }{
+		{"share", "//host/share"},
+		{"long form of a share", "//?/UNC/host/share"},
+		{"device form of a share", "//./UNC/host/share"},
+		{"object manager form of a share", "/??/UNC/host/share"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			symlinkAt(t, dir, "other.md", ".github/ISSUE_TEMPLATE/bug.md")
+			chdirTemp(t, dir)
+			stubLinkVolumes(t, "", tc.volume, "//host/share")
+			looked := stubLinkTarget(t, tc.volume+"/x")
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+
+			_, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+			if err == nil || !strings.Contains(err.Error(), "it resolves outside .github/ISSUE_TEMPLATE") {
+				t.Errorf("expected the link to be refused as leading outside, got %v", err)
+			}
+			for _, path := range *looked {
+				if strings.Contains(path, "host/share") {
+					t.Errorf("expected nothing to be looked up on the share, got %s", path)
+				}
+			}
+			if len(fake.paths) != 0 {
+				t.Errorf("expected the remote template not to be requested, got %v", fake.paths)
+			}
+		})
+	}
+}
+
+// stubDriveShares maps each drive letter in shares to its share, leaves any
+// other unmapped, and returns the drives asked about.
+func stubDriveShares(t *testing.T, shares map[string]string, shareErr error) *[]string {
+	t.Helper()
+	orig := templateDriveShare
+	asked := &[]string{}
+	templateDriveShare = func(drive string) (string, error) {
+		*asked = append(*asked, drive)
+		return filepath.FromSlash(shares[drive]), shareErr
+	}
+	t.Cleanup(func() { templateDriveShare = orig })
+	return asked
+}
+
+// On a mapped drive the working directory's share goes by the drive's name, so a
+// link naming that share by its host has not left it.
+func TestLoadIssueTemplate_LinkToTheShareOfTheMappedWorkingDriveIsLoaded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a local directory cannot stand in for a share")
+	}
+	dir := t.TempDir()
+	writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local body")
+	symlinkAt(t, dir, "/"+dir+"/.github/ISSUE_TEMPLATE/other.md", ".github/ISSUE_TEMPLATE/bug.md")
+	chdirTemp(t, dir)
+	share := "/" + strings.Join(strings.SplitN(dir, "/", 4)[:3], "/")
+	stubLinkVolumes(t, "Z:", share, strings.ToUpper(share))
+	stubDriveShares(t, map[string]string{"Z:": strings.ToUpper(share)}, nil)
+
+	content, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+	if err != nil || content != "local body" {
+		t.Fatalf("content = %q, err = %v, want the local template", content, err)
+	}
+}
+
+// Only the drive is asked about: nothing reaches the host the link names unless
+// that host's share is shown to be the working directory's.
+func TestLoadIssueTemplate_LinkNotShownToBeOnTheMappedDriveShareIsRefusedWithoutLookup(t *testing.T) {
+	cases := []struct {
+		name, share string
+		shareErr    error
+		wantErr     string
+	}{
+		{"drive mapped to another share", "//server/share", nil, "it resolves outside"},
+		{"drive not mapped", "", nil, "it resolves outside"},
+		{"share of the drive unknown", "", errors.New("no network"), "drive Z: is unknown: no network"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			symlinkAt(t, dir, "other.md", ".github/ISSUE_TEMPLATE/bug.md")
+			chdirTemp(t, dir)
+			stubLinkVolumes(t, "Z:", "//server/share", "//host/share")
+			asked := stubDriveShares(t, map[string]string{"Z:": tc.share}, tc.shareErr)
+			looked := stubLinkTarget(t, "//host/share/x")
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+
+			_, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("expected a refusal with %q, got %v", tc.wantErr, err)
+			}
+			if strings.Join(*asked, " ") != "Z:" {
+				t.Errorf("expected only drive Z: to be asked about, got %v", *asked)
+			}
+			for _, path := range *looked {
+				if strings.Contains(path, "host") {
+					t.Errorf("expected nothing to be looked up on the other host, got %s", path)
+				}
+			}
+			if len(fake.paths) != 0 {
+				t.Errorf("expected the remote template not to be requested, got %v", fake.paths)
+			}
+		})
+	}
+}
+
+// A drive letter in a link can be mapped to a share, whose host is looked up like
+// any other. A local drive, and the working directory's drive or share, are not
+// refused here.
+func TestLoadIssueTemplate_LinkToAnotherDriveIsWalkedOnlyWhereNoOtherShareIs(t *testing.T) {
+	const own, other = "//server/share", "//host/share"
+	cases := []struct {
+		name, working string
+		shares        map[string]string
+		shareErr      error
+		wantWalked    bool
+	}{
+		{"another share from a local drive", "C:", map[string]string{"Y:": other}, nil, false},
+		{"another share from a mapped drive", "Z:", map[string]string{"Y:": other, "Z:": own}, nil, false},
+		{"another share from a share", own, map[string]string{"Y:": other}, nil, false},
+		{"share of the drive unknown", "C:", nil, errors.New("not available"), false},
+		{"local drive", "C:", nil, nil, true},
+		{"the working drive", "Y:", nil, errors.New("not to be asked"), true},
+		{"the share of the mapped working drive", "Z:", map[string]string{"Y:": own, "Z:": own}, nil, true},
+		{"the working share", own, map[string]string{"Y:": own}, nil, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			symlinkAt(t, dir, "other.md", ".github/ISSUE_TEMPLATE/bug.md")
+			chdirTemp(t, dir)
+			stubLinkVolumes(t, tc.working, "Y:", own, other)
+			stubDriveShares(t, tc.shares, tc.shareErr)
+			looked := stubLinkTarget(t, "Y:/x")
+			stubTemplateClient(t, &fakeTemplateClient{content: "remote body"})
+
+			_, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+			walked := false
+			for _, path := range *looked {
+				walked = walked || strings.HasPrefix(path, "Y:")
+			}
+			if walked != tc.wantWalked {
+				t.Errorf("walked onto the drive = %v, want %v (error %v)", walked, tc.wantWalked, err)
+			}
+			if !tc.wantWalked && (err == nil || !strings.Contains(err.Error(), "resolves outside .github/ISSUE_TEMPLATE")) {
+				t.Errorf("expected the link to be refused, got %v", err)
+			}
+		})
+	}
+}
+
+// The real lookup, which only Windows has: the system drive is not a mapped one.
+func TestDriveShare_OfALocalDriveIsEmpty(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("drive letters are a Windows feature")
+	}
+
+	share, err := driveShare(os.Getenv("SystemDrive"))
+
+	if err != nil || share != "" {
+		t.Fatalf("driveShare of the system drive = %q, %v, want no share and no error", share, err)
+	}
+}
+
+// The plain form is the one whose volume holds the host and the share, which is
+// what keeps ".." inside them.
+func TestSplitRoot_NamesAShareInItsPlainForm(t *testing.T) {
+	cases := map[string]string{
+		"//?/UNC/server/share/x":  "//server/share/x",
+		"//./unc/server/share/x":  "//server/share/x",
+		"/??/UNC/server/share/x":  "//server/share/x",
+		"//server/share/x":        "//server/share/x",
+		"//?/Volume{x}/y":         "//?/Volume{x}/y",
+		"//?/UNCOMMON/server/sub": "//?/UNCOMMON/server/sub",
+	}
+	for path, want := range cases {
+		root, rest := splitRoot(path)
+
+		if got := filepath.ToSlash(root + rest); got != want {
+			t.Errorf("splitRoot(%q) = %q + %q, want the parts of %q", path, root, rest, want)
+		}
+	}
+}
+
+// Go 1.23 names only \\?\UNC as the volume of a long-form share path, the same
+// for every host, so a working directory in that form must not let them all in.
+func TestLoadIssueTemplate_LongFormWorkingDirectoryRefusesAnotherHostWithoutLookup(t *testing.T) {
+	for _, form := range []string{"//?/UNC", "//?/unc"} {
+		t.Run(form, func(t *testing.T) {
+			dir := t.TempDir()
+			symlinkAt(t, dir, "other.md", ".github/ISSUE_TEMPLATE/bug.md")
+			chdirTemp(t, dir)
+			stubLinkVolumes(t, "", form, "//server/share", "//host/share")
+			origGetwd := templateGetwd
+			templateGetwd = func() (string, error) { return filepath.FromSlash(form + "/server/share/repo"), nil }
+			t.Cleanup(func() { templateGetwd = origGetwd })
+			looked := stubLinkTarget(t, form+"/host/share/x")
+			stubTemplateClient(t, &fakeTemplateClient{content: "remote body"})
+
+			_, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+			if err == nil || !strings.Contains(err.Error(), "it resolves outside .github/ISSUE_TEMPLATE") {
+				t.Errorf("expected the link to be refused as leading outside, got %v", err)
+			}
+			for _, path := range *looked {
+				if strings.Contains(path, "host") {
+					t.Errorf("expected nothing to be looked up on the other host, got %s", path)
+				}
+			}
+		})
+	}
+}
+
+// A working directory on a share has to load its own absolute links, in either
+// form of the share's name. A doubled leading slash makes a temporary directory
+// stand in for the share, and Windows compares share names without regard to case.
+func TestLoadIssueTemplate_LinkOnTheWorkingDirectoryShareIsLoaded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a local directory cannot stand in for a share")
+	}
+	for name, prefix := range map[string]string{"plain form": "/", "long form": "//?/UNC"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local body")
+			symlinkAt(t, dir, prefix+dir+"/.github/ISSUE_TEMPLATE/other.md", ".github/ISSUE_TEMPLATE/bug.md")
+			chdirTemp(t, dir)
+			share := "/" + strings.Join(strings.SplitN(dir, "/", 4)[:3], "/")
+			stubLinkVolumes(t, strings.ToUpper(share), "//?/UNC", share)
+
+			content, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+			if err != nil || content != "local body" {
+				t.Fatalf("content = %q, err = %v, want the local template", content, err)
+			}
+		})
+	}
+}
+
+// Readlink returns a volume GUID path for a folder a local volume is mounted on,
+// which an absolute link can lead through.
+func TestLoadIssueTemplate_LinkToLocalVolumeIsWalked(t *testing.T) {
+	const volume = "//?/Volume{00000000-0000-0000-0000-000000000000}"
+	dir := t.TempDir()
+	symlinkAt(t, dir, "other.md", ".github/ISSUE_TEMPLATE/bug.md")
+	chdirTemp(t, dir)
+	stubLinkVolumes(t, "", volume)
+	looked := stubLinkTarget(t, volume+"/x")
+	stubTemplateClient(t, &fakeTemplateClient{content: "remote body"})
+
+	_, _ = loadIssueTemplate("owner", "repo", "bug", true)
+
+	if !strings.Contains(strings.Join(*looked, "\n"), "Volume{") {
+		t.Errorf("expected the link to be followed onto the volume, looked up %v", *looked)
+	}
+}
+
 // The name "." makes the template directory's own path a candidate.
 func TestLoadIssueTemplate_TemplateDirectoryLinkedToFileIsRefused(t *testing.T) {
 	dir := t.TempDir()

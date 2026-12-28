@@ -886,16 +886,23 @@ func noSuchFile(goos string, err error) bool {
 	return goos == "windows" && errors.Is(err, errWindowsInvalidName)
 }
 
-// templateLstat and templateReadlink are how local template links are seen.
-// Tests replace them to stand in for a Windows junction.
+// These are how local template links are seen. Tests replace them to stand in
+// for a Windows junction, share or mapped drive.
 var (
-	templateLstat    = os.Lstat
-	templateReadlink = os.Readlink
+	templateLstat      = os.Lstat
+	templateReadlink   = os.Readlink
+	templateVolumeName = filepath.VolumeName
+	templateGetwd      = os.Getwd
+	templateDriveShare = driveShare
 )
 
 // maxTemplateLinks bounds the links followed for one template, so that a cycle
 // ends in an error.
 const maxTemplateLinks = 40
+
+// errOutsideTemplateDir refuses a local template that leads out of
+// .github/ISSUE_TEMPLATE.
+var errOutsideTemplateDir = errors.New("it resolves outside .github/ISSUE_TEMPLATE")
 
 // readLink returns where path, whose Lstat gave info, leads, and whether it is a
 // link. To Go a Windows junction is not a symlink but an irregular file that is
@@ -916,16 +923,84 @@ func readLink(path string, info fs.FileInfo) (string, bool, error) {
 	return target, true, nil
 }
 
+// plainShare rewrites the long and device forms of a share path to
+// \\host\share. Go 1.23 gives \\?\UNC\host\share the volume \\?\UNC, which is the
+// same for every host and lets ".." climb from one share to another.
+func plainShare(path string) string {
+	slashed := filepath.ToSlash(path)
+	for _, prefix := range []string{"//?/UNC/", "//./UNC/", "/??/UNC/"} {
+		if len(slashed) >= len(prefix) && strings.EqualFold(slashed[:len(prefix)], prefix) {
+			return strings.Repeat(string(filepath.Separator), 2) + path[len(prefix):]
+		}
+	}
+	return path
+}
+
 // splitRoot separates path into its root, empty for a relative path, and the
-// rest.
+// rest. A share is named in its plain form.
 func splitRoot(path string) (root, rest string) {
-	path = filepath.FromSlash(path)
-	root = filepath.VolumeName(path)
+	path = plainShare(filepath.FromSlash(path))
+	root = templateVolumeName(path)
 	rest = path[len(root):]
 	if strings.HasPrefix(rest, string(filepath.Separator)) {
 		root, rest = root+string(filepath.Separator), rest[1:]
 	}
 	return root, rest
+}
+
+// isDriveVolume reports whether volume is a drive letter, such as Z:.
+func isDriveVolume(volume string) bool {
+	return len(volume) == 2 && volume[1] == ':'
+}
+
+// mappedShare returns the volume of the share that drive is mapped to, and "" for
+// a drive that is not mapped to one.
+func mappedShare(drive string) (string, error) {
+	share, err := templateDriveShare(drive)
+	if err != nil {
+		return "", fmt.Errorf("cannot tell whether it resolves outside .github/ISSUE_TEMPLATE: the share of drive %s is unknown: %w", drive, err)
+	}
+	return templateVolumeName(plainShare(share)), nil
+}
+
+// checkLinkRoot refuses the root of a link target on a share or device other
+// than the working directory's, or one it cannot show to be that. A drive mapped
+// to a share counts as that share, and a local drive is let through. It is called
+// before anything is looked up there, since a lookup on a share sends a request
+// to its host, and the repository chose the link (#1142). A volume GUID path is
+// let through: it names a local volume, and is what Readlink returns for a
+// mounted folder, while a link to a share it returns as \\host\share
+// (normaliseLinkPath in Go's os/file_windows.go).
+func checkLinkRoot(root string) error {
+	volume := templateVolumeName(root)
+	slashed := strings.ReplaceAll(volume, `\`, "/")
+	// \??\ is the object manager's own name for the device prefix.
+	shareOrDevice := (strings.HasPrefix(slashed, "//") || strings.HasPrefix(slashed, "/??")) && !strings.HasPrefix(slashed, "//?/Volume{")
+	if !shareOrDevice && !isDriveVolume(volume) {
+		return nil
+	}
+	wd, err := templateGetwd()
+	if err != nil {
+		return err
+	}
+	own := templateVolumeName(plainShare(wd))
+	if strings.EqualFold(volume, own) {
+		return nil
+	}
+	if isDriveVolume(volume) {
+		if volume, err = mappedShare(volume); err != nil || volume == "" {
+			return err
+		}
+	}
+	if isDriveVolume(own) {
+		if own, err = mappedShare(own); err != nil {
+			return err
+		}
+	}
+	if !strings.EqualFold(volume, own) {
+		return errOutsideTemplateDir
+	}
+	return nil
 }
 
 // followLinks returns path with every link on it followed. It stands in for
@@ -962,6 +1037,9 @@ func followLinks(path string) (string, error) {
 		}
 		var root string
 		if root, rest = splitRoot(target); root != "" {
+			if err := checkLinkRoot(root); err != nil {
+				return "", err
+			}
 			resolved = root
 		}
 	}
@@ -1023,7 +1101,7 @@ func resolveLocalTemplate(path string) (string, error) {
 		return "", err
 	}
 	if !liesIn(dir, target) {
-		return "", errors.New("it resolves outside .github/ISSUE_TEMPLATE")
+		return "", errOutsideTemplateDir
 	}
 	return target, nil
 }
