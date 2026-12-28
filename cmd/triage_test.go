@@ -2706,6 +2706,8 @@ func TestOutputTriageTable_AlignsColumnsAfterWideTitles(t *testing.T) {
 		{Number: 3, Title: "c\nd", State: "OPEN", Labels: []api.Label{{Name: "e\tf\ng"}}},
 		// An emoji written as a symbol and U+FE0F takes two columns.
 		{Number: 4, Title: "\u26a0\ufe0f", State: "OPEN"},
+		// A half-width katakana voiced mark takes a column of its own.
+		{Number: 5, Title: "\uff83\uff9e", State: "OPEN"},
 	})
 
 	if err != nil {
@@ -2715,7 +2717,8 @@ func TestOutputTriageTable_AlignsColumnsAfterWideTitles(t *testing.T) {
 		"#1      漢字🚀  OPEN   -\n" +
 		"#2      a b     OPEN   -\n" +
 		"#3      c d     OPEN   e f g\n" +
-		"#4      \u26a0\ufe0f      OPEN   -\n"
+		"#4      \u26a0\ufe0f      OPEN   -\n" +
+		"#5      \uff83\uff9e      OPEN   -\n"
 	if got := buf.String(); got != want {
 		t.Errorf("got:\n%q\nwant:\n%q", got, want)
 	}

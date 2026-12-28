@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/mattn/go-runewidth"
 	"github.com/rivo/uniseg"
@@ -536,18 +537,45 @@ func displayWidth(s string) int {
 }
 
 // clusterWidth returns the columns one character, as a reader sees it, takes.
-// go-runewidth gives it the width of its first rune, which is one column short
-// for a flag, for a keycap, and for a one-column symbol that U+FE0F or a skin
-// tone turns into an emoji. Terminals vary on these: counting two keeps text
-// within its limit on those that draw the emoji.
+// go-runewidth gives it the width of its first visible rune, which is short when
+// a later rune has a column of its own, and for a flag, a keycap, and a
+// one-column symbol that U+FE0F or a skin tone turns into an emoji. Terminals
+// vary on these: counting more keeps text within its limit.
 func clusterWidth(cluster string) int {
 	width := cellWidth.StringWidth(cluster)
+	if later := laterRunesWidth(cluster); later > 0 {
+		return width + later
+	}
 	if width == 1 && (uniseg.StringWidth(cluster) == 2 || // flag, U+FE0F
 		strings.HasSuffix(cluster, "\ufe0f\u20e3") || // keycap
 		strings.ContainsFunc(cluster, isSkinTone)) {
 		return 2
 	}
 	return width
+}
+
+// laterRunesWidth returns the columns of the runes after a character's first
+// visible one that a terminal draws on their own, such as a spacing vowel sign
+// or a half-width katakana voiced mark. Non-spacing and enclosing marks and
+// format characters take none, nor do the vowel and final jamo of a Hangul
+// syllable, and the symbols of a joined emoji are part of its one picture.
+func laterRunesWidth(cluster string) int {
+	width, seen := 0, false
+	for _, r := range cluster {
+		switch {
+		case !seen:
+			seen = cellWidth.RuneWidth(r) > 0
+		case !unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf, unicode.S) && !isHangulVowelOrFinal(r):
+			width += cellWidth.RuneWidth(r)
+		}
+	}
+	return width
+}
+
+// isHangulVowelOrFinal reports whether r is a Hangul vowel or final consonant
+// jamo, which is drawn within the syllable it completes.
+func isHangulVowelOrFinal(r rune) bool {
+	return (r >= 0x1160 && r <= 0x11FF) || (r >= 0xD7B0 && r <= 0xD7FF)
 }
 
 // isSkinTone reports whether r is an emoji skin tone modifier.

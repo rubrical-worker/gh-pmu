@@ -2347,6 +2347,10 @@ func TestRenderHistoryScreen_TruncatesAndAlignsByDisplayWidth(t *testing.T) {
 		{"emoji over the limits",
 			"a" + strings.Repeat("🚀", 10), "a" + strings.Repeat("🚀", 30),
 			"a" + strings.Repeat("🚀", 4) + "...  [Change] a" + strings.Repeat("🚀", 20) + "..."},
+		// Each voiced mark takes a column of its own.
+		{"katakana voiced marks over the limits",
+			strings.Repeat("\uff83\uff9e", 7), strings.Repeat("\uff83\uff9e", 25),
+			strings.Repeat("\uff83\uff9e", 4) + "...   [Change] " + strings.Repeat("\uff83\uff9e", 21) + "..."},
 		{"tab in the author",
 			"a\tb", "s",
 			"a b" + strings.Repeat(" ", 9) + "  [Change] s"},

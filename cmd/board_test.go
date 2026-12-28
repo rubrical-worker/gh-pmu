@@ -588,6 +588,22 @@ func TestTruncateString_Runes(t *testing.T) {
 		{"skin tone counted as two columns", "\u261d\U0001f3fd\u261d\U0001f3fd", 3, "\u261d\U0001f3fd"},
 		{"symbol without a selector stays one column", "\u26a0\u26a0\u26a0\u26a0", 4, "\u26a0\u26a0\u26a0\u26a0"},
 		{"text selector stays one column", strings.Repeat("\u26a0\ufe0e", 4), 4, strings.Repeat("\u26a0\ufe0e", 4)},
+		// A rune that a terminal draws in its own column counts, although it is
+		// part of the character before or after it.
+		{"katakana voiced mark under limit unchanged", strings.Repeat("\uff83\uff9e", 2), 4, strings.Repeat("\uff83\uff9e", 2)},
+		{"katakana voiced mark truncated whole", strings.Repeat("\uff83\uff9e", 10), 10, strings.Repeat("\uff83\uff9e", 3) + "..."},
+		{"katakana semi-voiced mark counted", strings.Repeat("\uff8a\uff9f", 2), 3, "\uff8a\uff9f"},
+		{"Thai sara am counted", strings.Repeat("\u0e01\u0e33", 4), 5, "\u0e01\u0e33..."},
+		{"Lao sara am counted", strings.Repeat("\u0e81\u0eb3", 4), 5, "\u0e81\u0eb3..."},
+		{"Bengali vowel sign counted", strings.Repeat("\u0995\u09be", 4), 5, "\u0995\u09be..."},
+		{"every spacing mark of a character counted", strings.Repeat("\u0915\u093e\u0903", 3), 8, "\u0915\u093e\u0903..."},
+		{"prepended letter counted", strings.Repeat("\u0d4e\u0d15", 4), 5, "\u0d4e\u0d15..."},
+		{"digit after a prepended sign counted", strings.Repeat("\u0600\u0661", 4), 5, "\u0600\u0661..."},
+		// A decomposed Hangul syllable's vowel and final take no column.
+		{"decomposed Hangul under limit unchanged", strings.Repeat("\u1112\u1161\u11ab", 2), 4, strings.Repeat("\u1112\u1161\u11ab", 2)},
+		{"Hangul syllable with a final jamo unchanged", strings.Repeat("\ud55c\u11ab", 2), 4, strings.Repeat("\ud55c\u11ab", 2)},
+		// A joined emoji is one picture, its parts are not added up.
+		{"joined emoji stays two columns", strings.Repeat("\U0001f642\u200d\u2194\ufe0f", 2), 4, strings.Repeat("\U0001f642\u200d\u2194\ufe0f", 2)},
 	}
 
 	for _, tt := range tests {
@@ -1716,9 +1732,10 @@ func TestOutputBoardBox_KeepsRowsAsWideAsTheBordersWithWideTitles(t *testing.T) 
 		api.BoardItem{Number: 3, Title: "a\tb"},
 		api.BoardItem{Number: 4, Title: "🇺🇸"},
 		api.BoardItem{Number: 5, Title: "\u26a0\ufe0f1\ufe0f\u20e3"},
+		api.BoardItem{Number: 6, Title: strings.Repeat("\uff83\uff9e", 40)},
 	)
 
-	want := boardLines(" Backlog (6)"+strings.Repeat(" ", 18),
+	want := boardLines(" Backlog (7)"+strings.Repeat(" ", 18),
 		" #1 漢字🚀"+strings.Repeat(" ", 20),
 		" #2 "+strings.Repeat("漢", 11)+"... ",
 		// One column short: the next character would take two.
@@ -1726,6 +1743,7 @@ func TestOutputBoardBox_KeepsRowsAsWideAsTheBordersWithWideTitles(t *testing.T) 
 		" #3 a b"+strings.Repeat(" ", 23),
 		" #4 🇺🇸"+strings.Repeat(" ", 24),
 		" #5 \u26a0\ufe0f1\ufe0f\u20e3"+strings.Repeat(" ", 22),
+		" #6 "+strings.Repeat("\uff83\uff9e", 11)+"... ",
 	)
 	if output != want {
 		t.Errorf("got:\n%s\nwant:\n%s", output, want)
