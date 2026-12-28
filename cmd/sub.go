@@ -405,7 +405,7 @@ Examples:
 	cmd.Flags().BoolVar(&opts.inheritLabels, "inherit-labels", false, "Inherit labels from parent (same repo only)")
 	cmd.Flags().BoolVar(&opts.inheritAssign, "inherit-assignees", false, "Inherit assignees from parent (same repo only)")
 	cmd.Flags().BoolVar(&opts.inheritMilestone, "inherit-milestone", true, "Inherit milestone from parent (same repo only)")
-	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Resolve the parent, labels, assignees and milestone and print what would be created, without creating anything")
+	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Resolve the parent, assignees and project and print what would be created, without creating anything; labels and milestone are not checked")
 
 	_ = cmd.MarkFlagRequired("parent")
 	_ = cmd.MarkFlagRequired("title")
@@ -429,8 +429,10 @@ type subCreateClient interface {
 	AddIssueToProject(projectID, issueID string) (string, error)
 }
 
-// printSubCreateDryRun reports the resolved parent, target repository, labels,
-// assignees, milestone and project without creating or linking anything (#929).
+// printSubCreateDryRun reports the resolved parent, target repository,
+// assignees and project, and the labels and milestone as requested or inherited,
+// without creating or linking anything (#929). Labels and milestone are not
+// looked up, which the --dry-run help says (#1153).
 // A --project that fails to resolve is an error here, unlike the real run's
 // warning: a dry run exists to surface exactly that before anything is written.
 func printSubCreateDryRun(cmd *cobra.Command, client subCreateClient, cfg *config.Config, opts *subCreateOptions, p subCreatePreview) error {

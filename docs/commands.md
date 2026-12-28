@@ -530,7 +530,7 @@ gh pmu sub create --parent 10 --title "Task" --inherit-assignees
 | `--inherit-milestone` | Copy milestone from parent (default: true) |
 | `--inherit-assignees` | Copy assignees from parent (default: false) |
 | `--project` | Add the new sub-issue to a project: a bare number under the configured owner, or `owner/number`. Without it the sub-issue is added to no project. |
-| `--dry-run` | Resolve the parent, labels, assignees and milestone and print what would be created, without creating anything |
+| `--dry-run` | Resolve the parent, assignees and project and print what would be created, without creating anything. Labels and milestone are not checked: they are printed as requested or inherited |
 
 **Flags matching `gh issue create`:**
 | Flag | Purpose |

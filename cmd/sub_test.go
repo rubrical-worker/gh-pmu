@@ -2669,3 +2669,31 @@ func TestSubCreate_ConfirmationPrintsTheMilestoneThatWasSet(t *testing.T) {
 		t.Errorf("expected the confirmation to name the milestone set, got:\n%s", out)
 	}
 }
+
+// --dry-run looks up neither labels nor the milestone, so an unknown one is
+// accepted and its help must not say they are resolved.
+func TestSubCreate_DryRunHelpDoesNotClaimToCheckLabelsOrMilestone(t *testing.T) {
+	handler := subCreateReportedHandler("")
+
+	out, err := runSubCreateScenario(t, handler, "--dry-run",
+		"--label", "not-a-standard-label", "--milestone", "no-such-milestone")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out)
+	}
+	for _, lookup := range []string{"GetLabelIDs", "GetMilestones"} {
+		if n := len(handler.requestsFor(lookup)); n != 0 {
+			t.Errorf("dry run sent %d %s; its help says labels and milestone are not checked", n, lookup)
+		}
+	}
+	usage := newSubCreateCommand().Flags().Lookup("dry-run").Usage
+	resolved, unchecked, found := strings.Cut(usage, ";")
+	if !found || strings.TrimSpace(unchecked) != "labels and milestone are not checked" {
+		t.Errorf("--dry-run help must say labels and milestone are not checked, got: %q", usage)
+	}
+	for _, claim := range []string{"label", "milestone"} {
+		if strings.Contains(resolved, claim) {
+			t.Errorf("--dry-run help claims to resolve the %s: %q", claim, usage)
+		}
+	}
+}
