@@ -969,9 +969,10 @@ func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) 
 // getCommitFiles returns the list of files changed in a commit, filtered by paths.
 // git ends each name with a NUL (-z), which leaves it as it is: without -z, a
 // name holding non-ASCII characters is quoted and octal-escaped unless
-// core.quotepath is off.
+// core.quotepath is off. --no-show-signature holds off log.showSignature, whose
+// check text git writes ahead of the names with no NUL after it.
 func getCommitFiles(hash string, paths []string) ([]string, int) {
-	args := []string{"show", "--name-only", "-z", "--format=", hash}
+	args := []string{"show", "--no-show-signature", "--name-only", "-z", "--format=", hash}
 	if len(paths) > 0 && (len(paths) != 1 || paths[0] != ".") {
 		args = append(args, "--")
 		args = append(args, paths...)

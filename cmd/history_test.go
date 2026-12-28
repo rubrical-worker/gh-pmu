@@ -1895,6 +1895,46 @@ func TestRunHistory_ListsNonASCIIFileNameAsItIs(t *testing.T) {
 	}
 }
 
+// signHeadCommit rewrites HEAD with a signature header, and sets the
+// repository to show signatures. git stands in for gpg: it rejects gpg's
+// options on stderr, which git log and git show print as the result of the
+// check.
+func signHeadCommit(t *testing.T) {
+	t.Helper()
+	commit, err := exec.Command("git", "cat-file", "commit", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("failed to read HEAD: %v", err)
+	}
+	signed := strings.Replace(string(commit), "\n\n",
+		"\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n stand-in\n -----END PGP SIGNATURE-----\n\n", 1)
+	write := exec.Command("git", "hash-object", "-t", "commit", "-w", "--stdin")
+	write.Stdin = strings.NewReader(signed)
+	hash, err := write.Output()
+	if err != nil {
+		t.Fatalf("failed to write the signed commit: %v", err)
+	}
+	for _, args := range [][]string{
+		{"update-ref", "HEAD", strings.TrimSpace(string(hash))},
+		{"config", "log.showSignature", "true"},
+		{"config", "gpg.program", "git"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+}
+
+func TestGetCommitFiles_ShownSignatureIsNotPartOfAFileName(t *testing.T) {
+	setupHistoryRepo(t)
+	signHeadCommit(t)
+
+	files, count := getCommitFiles("HEAD", []string{"."})
+
+	if count != 1 || len(files) != 1 || files[0] != "notes.txt" {
+		t.Errorf("expected only notes.txt, got %d: %q", count, files)
+	}
+}
+
 func TestRunHistory_FailedCommentsRequestReturnsPartialFailure(t *testing.T) {
 	setupHistoryRepo(t)
 	client := &fakeCommentClient{respond: func(string) ([]commitCommentAPI, error) {
