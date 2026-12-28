@@ -2610,3 +2610,23 @@ func TestRunHistory_RemovesOnlyTrailerLinesFromBody(t *testing.T) {
 		})
 	}
 }
+
+func TestRenderHistoryScreen_AlignsColoredAuthorsOfDifferingLength(t *testing.T) {
+	commits := []CommitInfo{historyRow("al", "s"), historyRow("bartholomew", "s"), historyRow("christopher columbus", "s")}
+
+	output := captureScreen(t, func() {
+		lipgloss.SetColorProfile(0) // termenv.TrueColor; captureScreen restores it
+		renderHistoryScreen(commits, "notes.txt", false)
+	})
+
+	if !strings.Contains(output, "\x1b[") {
+		t.Fatalf("expected colored output: %q", output)
+	}
+	plain := regexp.MustCompile("\x1b\\[[0-9;]*m").ReplaceAllString(output, "")
+	const prefix = "  abc1234  2026-01-02  "
+	for _, author := range []string{"al          ", "bartholomew ", "christoph..."} {
+		if want := prefix + author + "  [Change] s\n"; !strings.Contains(plain, want) {
+			t.Errorf("expected %q in the output: %q", want, plain)
+		}
+	}
+}
