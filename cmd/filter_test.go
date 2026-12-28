@@ -28,6 +28,11 @@ type mockFilterClient struct {
 	project      *api.Project
 	projectItems []api.ProjectItem
 
+	// GetProjectFields answer
+	projectFields         []api.ProjectField
+	getProjectFieldsErr   error
+	getProjectFieldsCalls int
+
 	// Call tracking
 	getProjectItemsCalls         int
 	getProjectItemsByIssuesCalls int
@@ -77,6 +82,11 @@ func (m *mockFilterClient) GetProject(owner string, number int) (*api.Project, e
 		return nil, m.getProjectErr
 	}
 	return m.project, nil
+}
+
+func (m *mockFilterClient) GetProjectFields(projectID string) ([]api.ProjectField, error) {
+	m.getProjectFieldsCalls++
+	return m.projectFields, m.getProjectFieldsErr
 }
 
 func (m *mockFilterClient) GetProjectItems(projectID string, filter *api.ProjectItemsFilter) ([]api.ProjectItem, error) {
@@ -732,6 +742,107 @@ func TestRunFilterWithDeps_BoardNameAccepted(t *testing.T) {
 				t.Errorf("filtered = %+v, want issue 1", got)
 			}
 		})
+	}
+}
+
+// #1158: an option the board has but the config does not list, as one added
+// after init, still filters; only a value known nowhere is refused.
+func TestRunFilterWithDeps_UnlistedValue(t *testing.T) {
+	boardFields := []api.ProjectField{
+		{Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{Name: "Ready"}, {Name: "Blocked"}}},
+		{Name: "Priority", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{Name: "P1"}, {Name: "P9"}}},
+	}
+	cases := map[string]struct {
+		opts      filterOptions
+		fields    []api.ProjectField
+		fieldsErr error
+		want      int // issues filtered in, when wantErr is empty
+		wantErr   string
+	}{
+		"board option an issue has":   {opts: filterOptions{status: "blocked"}, fields: boardFields, want: 1},
+		"board option no issue has":   {opts: filterOptions{priority: "p9"}, fields: boardFields, want: 0},
+		"value only the items show":   {opts: filterOptions{status: "Blocked"}, want: 1},
+		"status known nowhere":        {opts: filterOptions{status: "blokced"}, fields: boardFields, wantErr: `invalid status value "blokced"`},
+		"priority known nowhere":      {opts: filterOptions{priority: "p7"}, fields: boardFields, wantErr: `invalid priority value "p7"`},
+		"project fields not readable": {opts: filterOptions{priority: "p9"}, fieldsErr: errors.New("502"), wantErr: "failed to get project fields: 502"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+				Fields: map[string]config.Field{
+					"status":   {Field: "Status", Values: map[string]string{"ready": "Ready"}},
+					"priority": {Field: "Priority", Values: map[string]string{"p1": "P1"}},
+				},
+			}
+			mock := newMockFilterClient()
+			mock.projectFields, mock.getProjectFieldsErr = tc.fields, tc.fieldsErr
+			mock.projectItems = []api.ProjectItem{{
+				ID:    "item-1",
+				Issue: &api.Issue{Number: 1, Repository: ownerRepo},
+				FieldValues: []api.FieldValue{
+					{Field: "Status", Value: "Blocked"},
+					{Field: "Priority", Value: "P1"},
+				},
+			}}
+			stdin := createTempStdin(t, `[{"number": 1, "title": "Test"}]`)
+			defer func() { _ = os.Remove(stdin.Name()) }()
+			defer func() { _ = stdin.Close() }()
+
+			cmd := newFilterCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			opts := tc.opts
+			opts.json = true
+
+			err := runFilterWithDeps(cmd, &opts, cfg, mock, stdin)
+
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("error = %v, want %q", err, tc.wantErr)
+				}
+				if out.Len() != 0 {
+					t.Errorf("a refused call printed output: %q", out.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var got []FilterInput
+			if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+				t.Fatalf("invalid JSON: %v: %q", err, out.String())
+			}
+			if len(got) != tc.want {
+				t.Errorf("filtered %d issue(s), want %d", len(got), tc.want)
+			}
+		})
+	}
+}
+
+// A value the config lists needs no look at the project's fields.
+func TestRunFilterWithDeps_ListedValueFetchesNoFields(t *testing.T) {
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"owner/repo"},
+		Fields: map[string]config.Field{
+			"status": {Field: "Status", Values: map[string]string{"ready": "Ready"}},
+		},
+	}
+	mock := newMockFilterClient()
+	stdin := createTempStdin(t, `[{"number": 1, "title": "Test"}]`)
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
+
+	cmd := newFilterCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	if err := runFilterWithDeps(cmd, &filterOptions{status: "ready"}, cfg, mock, stdin); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if mock.getProjectFieldsCalls != 0 {
+		t.Errorf("GetProjectFields called %d time(s) for a configured value", mock.getProjectFieldsCalls)
 	}
 }
 

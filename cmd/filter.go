@@ -19,6 +19,7 @@ type filterClient interface {
 	GetProject(owner string, number int) (*api.Project, error)
 	GetProjectItems(projectID string, filter *api.ProjectItemsFilter) ([]api.ProjectItem, error)
 	GetProjectItemsByIssues(projectID string, refs []api.IssueRef) ([]api.ProjectItem, error)
+	GetProjectFields(projectID string) ([]api.ProjectField, error)
 	GetRepositoryID(owner, repo string) (string, error)
 }
 
@@ -126,19 +127,6 @@ func runFilter(cmd *cobra.Command, opts *filterOptions) error {
 
 // runFilterWithDeps is the testable implementation of runFilter
 func runFilterWithDeps(cmd *cobra.Command, opts *filterOptions, cfg *config.Config, client filterClient, stdin *os.File) error {
-	// A value the configuration does not list is refused: it would match nothing
-	// and read as "no matching issues" (#1158).
-	if opts.status != "" {
-		if err := validateFilterValue(cfg, "status", opts.status); err != nil {
-			return err
-		}
-	}
-	if opts.priority != "" {
-		if err := validateFilterValue(cfg, "priority", opts.priority); err != nil {
-			return err
-		}
-	}
-
 	// Resolve --assignee before matching: hasAssignee compares logins literally,
 	// so @me would never match anything.
 	if opts.assignee != "" {
@@ -207,6 +195,17 @@ func runFilterWithDeps(cmd *cobra.Command, opts *filterOptions, cfg *config.Conf
 	statusFieldName := cfg.GetFieldNameOr("status", "Status")
 	priorityFieldName := cfg.GetFieldNameOr("priority", "Priority")
 
+	if opts.status != "" {
+		if err := checkFilterValue(cfg, client, project.ID, "status", statusFieldName, opts.status, items); err != nil {
+			return err
+		}
+	}
+	if opts.priority != "" {
+		if err := checkFilterValue(cfg, client, project.ID, "priority", priorityFieldName, opts.priority, items); err != nil {
+			return err
+		}
+	}
+
 	// Filter issues based on project field values
 	var filtered []FilterInput
 	for _, issue := range issues {
@@ -261,15 +260,39 @@ func runFilterWithDeps(cmd *cobra.Command, opts *filterOptions, cfg *config.Conf
 	return outputFilterTable(cmd, filtered)
 }
 
-// validateFilterValue refuses a value that is neither a configured alias of the
-// field nor a configured board name, ignoring case: the match accepts both.
-func validateFilterValue(cfg *config.Config, key, value string) error {
+// checkFilterValue refuses a value known nowhere, which would otherwise read as
+// "no matching issues" (#1158). Known is a configured alias or board name
+// (ignoring case), a value one of items carries, or an option of the board field:
+// the config can be older than the board. The project's fields are fetched only
+// when neither the config nor items know the value.
+func checkFilterValue(cfg *config.Config, client filterClient, projectID, key, fieldName, value string, items []api.ProjectItem) error {
 	for _, name := range cfg.Fields[key].Values {
 		if strings.EqualFold(name, value) {
 			return nil
 		}
 	}
-	return cfg.ValidateFieldValue(key, value)
+	unlisted := cfg.ValidateFieldValue(key, value)
+	if unlisted == nil {
+		return nil
+	}
+	for _, item := range items {
+		if hasFieldValue(item, fieldName, value) {
+			return nil
+		}
+	}
+
+	fields, err := client.GetProjectFields(projectID)
+	if err != nil {
+		return fmt.Errorf("failed to get project fields: %w", err)
+	}
+	if field := findProjectField(fields, fieldName); field != nil {
+		for _, option := range field.Options {
+			if strings.EqualFold(option.Name, value) {
+				return nil
+			}
+		}
+	}
+	return unlisted
 }
 
 // hasFieldValue checks if a project item has a specific field value
