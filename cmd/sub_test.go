@@ -3,10 +3,12 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -2579,4 +2581,198 @@ func TestSubCreate_DryRunStripsControlCharsFromParentAndProjectTitles(t *testing
 	assertStrippedOutput(t, out,
 		"#10: P10 "+hostileTitleStripped+"\n",
 		"  Project:    Board "+hostileTitleStripped+" (")
+}
+
+// #1153: sub create reported values it had not checked or set.
+
+// subCreateReportedHandler answers a sub create under parent #10, which has
+// milestone "v1" and label "bug". The repository has the one open milestone
+// "v1" (#3), and the created issue carries createdMilestone; when that is empty
+// its milestone is null, as GitHub answers for an issue without one.
+func subCreateReportedHandler(createdMilestone string) *mockGraphQLHandler {
+	handler := newMockGraphQLHandler()
+	handler.respondTo("GetIssue", gqlData(map[string]interface{}{
+		"repository": map[string]interface{}{
+			"issue": map[string]interface{}{
+				"id": "parent-node", "number": 10, "title": "Parent epic", "state": "OPEN",
+				"url":       "https://github.com/test-org/test-repo/issues/10",
+				"author":    map[string]interface{}{"login": "someone"},
+				"assignees": map[string]interface{}{"nodes": []interface{}{}},
+				"labels":    map[string]interface{}{"nodes": []interface{}{map[string]interface{}{"name": "bug"}}},
+				"milestone": map[string]interface{}{"title": "v1"},
+			},
+		},
+	}))
+	handler.respondTo("GetRepositoryID", gqlData(map[string]interface{}{
+		"repository": map[string]interface{}{"id": "repo-node-1"},
+	}))
+	handler.respondTo("GetMilestones", gqlData(map[string]interface{}{
+		"repository": map[string]interface{}{"milestones": map[string]interface{}{
+			"nodes":    []interface{}{map[string]interface{}{"id": "milestone-node", "title": "v1", "number": 3}},
+			"pageInfo": map[string]interface{}{"hasNextPage": false, "endCursor": ""},
+		}},
+	}))
+	created := map[string]interface{}{
+		"id": "issue-node-new", "number": 21, "title": "Child", "body": "", "state": "OPEN",
+		"url": "https://github.com/test-org/test-repo/issues/21",
+	}
+	created["milestone"] = nil
+	if createdMilestone != "" {
+		created["milestone"] = map[string]interface{}{"title": createdMilestone}
+	}
+	handler.respondTo("CreateIssue", gqlData(map[string]interface{}{
+		"createIssue": map[string]interface{}{"issue": created},
+	}))
+	handler.respondTo("AddSubIssue", gqlData(map[string]interface{}{
+		"addSubIssue": map[string]interface{}{
+			"issue":    map[string]interface{}{"id": "parent-node"},
+			"subIssue": map[string]interface{}{"id": "issue-node-new"},
+		},
+	}))
+	return handler
+}
+
+// runSubCreateScenario runs the sub create command against handler and returns
+// what it wrote to its writers.
+func runSubCreateScenario(t *testing.T, handler *mockGraphQLHandler, args ...string) (string, error) {
+	t.Helper()
+	_, cleanup := setupTestEnvironment(t, handler)
+	t.Cleanup(cleanup)
+
+	cmd := newSubCreateCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetArgs(append([]string{"--parent", "10", "--title", "Child"}, args...))
+	err := cmd.Execute()
+	return buf.String(), err
+}
+
+func TestSubCreate_ConfirmationOmitsUnknownMilestone(t *testing.T) {
+	handler := subCreateReportedHandler("")
+
+	out, err := runSubCreateScenario(t, handler, "--milestone", "no-such-milestone")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "Milestone:") {
+		t.Errorf("no milestone was set, so the confirmation must report none, got:\n%s", out)
+	}
+}
+
+func TestSubCreate_ConfirmationPrintsTheMilestoneThatWasSet(t *testing.T) {
+	handler := subCreateReportedHandler("v1")
+
+	out, err := runSubCreateScenario(t, handler, "--milestone", "3")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "  Milestone: v1\n") {
+		t.Errorf("expected the confirmation to name the milestone set, got:\n%s", out)
+	}
+}
+
+// --dry-run looks up neither labels nor the milestone, so an unknown one is
+// accepted and its help must not say they are resolved.
+func TestSubCreate_DryRunHelpDoesNotClaimToCheckLabelsOrMilestone(t *testing.T) {
+	handler := subCreateReportedHandler("")
+
+	out, err := runSubCreateScenario(t, handler, "--dry-run",
+		"--label", "not-a-standard-label", "--milestone", "no-such-milestone")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out)
+	}
+	for _, lookup := range []string{"GetLabelIDs", "GetMilestones"} {
+		if n := len(handler.requestsFor(lookup)); n != 0 {
+			t.Errorf("dry run sent %d %s; its help says labels and milestone are not checked", n, lookup)
+		}
+	}
+	usage := newSubCreateCommand().Flags().Lookup("dry-run").Usage
+	resolved, unchecked, found := strings.Cut(usage, ";")
+	if !found || strings.TrimSpace(unchecked) != "labels and milestone are not checked" {
+		t.Errorf("--dry-run help must say labels and milestone are not checked, got: %q", usage)
+	}
+	for _, claim := range []string{"label", "milestone"} {
+		if strings.Contains(resolved, claim) {
+			t.Errorf("--dry-run help claims to resolve the %s: %q", claim, usage)
+		}
+	}
+}
+
+// GitHub names are case-insensitive, so --repo naming the parent's repository in
+// another case is that repository, not another one.
+func TestSubCreate_RepoDifferingOnlyInCaseStillInherits(t *testing.T) {
+	handler := subCreateReportedHandler("v1")
+	handler.respondTo("GetLabelIDs", gqlData(map[string]interface{}{
+		"repository": map[string]interface{}{
+			"l0": map[string]interface{}{"id": "label-task"},
+			"l1": map[string]interface{}{"id": "label-bug"},
+		},
+	}))
+
+	out, err := runSubCreateScenario(t, handler,
+		"--repo", "Test-Org/Test-Repo", "--label", "task", "--inherit-labels")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out)
+	}
+	requests := handler.requestsFor("CreateIssue")
+	if len(requests) != 1 {
+		t.Fatalf("want one CreateIssue, got %d; ops: %v", len(requests), handler.operationNames())
+	}
+	input, _ := requests[0].Variables["input"].(map[string]interface{})
+	if got := input["milestoneId"]; got != "milestone-node" {
+		t.Errorf("parent milestone not inherited: milestoneId = %v", got)
+	}
+	if lookups := handler.requestsFor("GetLabelIDs"); len(lookups) != 1 ||
+		lookups[0].Variables["l0"] != "task" || lookups[0].Variables["l1"] != "bug" {
+		t.Errorf("want one lookup of the labels task and bug, got: %v", lookups)
+	}
+	if got := fmt.Sprint(input["labelIds"]); got != "[label-task label-bug]" {
+		t.Errorf("want the requested and inherited labels, got labelIds = %s", got)
+	}
+	if strings.Contains(out, "cross-repo") {
+		t.Errorf("the parent's own repository was reported as another one:\n%s", out)
+	}
+}
+
+// The issue exists once created, so a failed link is a partial success: a
+// plain error invites a retry that creates a duplicate. --project is not
+// attempted after it, so it is named too.
+func TestSubCreate_LinkFailureIsPartialSuccessNamingTheStepsNotDone(t *testing.T) {
+	cases := []struct {
+		name  string
+		args  []string
+		steps []string
+	}{
+		{"link only", nil, []string{"link as sub-issue of #10"}},
+		{"with --project", []string{"--project", "5"},
+			[]string{"link as sub-issue of #10", "add to project 5 (not attempted)"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := subCreateReportedHandler("")
+			handler.respondTo("AddSubIssue", map[string]interface{}{
+				"errors": []interface{}{map[string]interface{}{"message": "link refused"}},
+			})
+
+			out, err := runSubCreateScenario(t, handler, tc.args...)
+
+			var partial *api.PartialSuccessError
+			if !errors.As(err, &partial) {
+				t.Fatalf("expected a *api.PartialSuccessError, got %T: %v\n%s", err, err, out)
+			}
+			if !slices.Equal(partial.Steps, tc.steps) {
+				t.Errorf("steps not done = %q, want %q", partial.Steps, tc.steps)
+			}
+			for _, want := range []string{"sub-issue #21", "https://github.com/test-org/test-repo/issues/21", "link refused"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error should contain %q, got: %v", want, err)
+				}
+			}
+		})
+	}
 }

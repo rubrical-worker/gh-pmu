@@ -405,7 +405,7 @@ Examples:
 	cmd.Flags().BoolVar(&opts.inheritLabels, "inherit-labels", false, "Inherit labels from parent (same repo only)")
 	cmd.Flags().BoolVar(&opts.inheritAssign, "inherit-assignees", false, "Inherit assignees from parent (same repo only)")
 	cmd.Flags().BoolVar(&opts.inheritMilestone, "inherit-milestone", true, "Inherit milestone from parent (same repo only)")
-	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Resolve the parent, labels, assignees and milestone and print what would be created, without creating anything")
+	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Resolve the parent, assignees and project and print what would be created, without creating anything; labels and milestone are not checked")
 
 	_ = cmd.MarkFlagRequired("parent")
 	_ = cmd.MarkFlagRequired("title")
@@ -429,8 +429,10 @@ type subCreateClient interface {
 	AddIssueToProject(projectID, issueID string) (string, error)
 }
 
-// printSubCreateDryRun reports the resolved parent, target repository, labels,
-// assignees, milestone and project without creating or linking anything (#929).
+// printSubCreateDryRun reports the resolved parent, target repository,
+// assignees and project, and the labels and milestone as requested or inherited,
+// without creating or linking anything (#929). Labels and milestone are not
+// looked up, which the --dry-run help says (#1153).
 // A --project that fails to resolve is an error here, unlike the real run's
 // warning: a dry run exists to surface exactly that before anything is written.
 func printSubCreateDryRun(cmd *cobra.Command, client subCreateClient, cfg *config.Config, opts *subCreateOptions, p subCreatePreview) error {
@@ -555,7 +557,8 @@ func runSubCreateWithDeps(cmd *cobra.Command, opts *subCreateOptions, cfg *confi
 		if rErr != nil {
 			return rErr
 		}
-		isCrossRepo = (targetOwner != parentOwner || targetRepo != parentRepo)
+		// GitHub owner and repository names are case-insensitive (#1153).
+		isCrossRepo = !strings.EqualFold(targetOwner, parentOwner) || !strings.EqualFold(targetRepo, parentRepo)
 	}
 
 	// Create API client
@@ -634,7 +637,11 @@ func runSubCreateWithDeps(cmd *cobra.Command, opts *subCreateOptions, cfg *confi
 		// Issue was created but linking failed - report as partial failure
 		_, _ = fmt.Fprintf(w, "Created issue #%d: %s\n", newIssue.Number, newIssue.Title)
 		_, _ = fmt.Fprintf(w, "%s\n", newIssue.URL)
-		return fmt.Errorf("issue #%d created but failed to link as sub-issue of #%d: %w", newIssue.Number, parentNumber, err)
+		steps := []string{fmt.Sprintf("link as sub-issue of #%d", parentNumber)}
+		if opts.projectNumber > 0 {
+			steps = append(steps, fmt.Sprintf("add to project %s (not attempted)", opts.project))
+		}
+		return subCreatePartialSuccess(newIssue, steps, err)
 	}
 
 	// Add to project if specified. The issue already exists, so a failure here is
@@ -673,8 +680,10 @@ func runSubCreateWithDeps(cmd *cobra.Command, opts *subCreateOptions, cfg *confi
 	if len(assignees) > 0 {
 		_, _ = fmt.Fprintf(w, "  Assignees: @%s\n", strings.Join(assignees, ", @"))
 	}
-	if milestone != "" {
-		_, _ = fmt.Fprintf(w, "  Milestone: %s\n", milestone)
+	// The requested milestone is not necessarily set: an unknown one is only
+	// warned about (#1153).
+	if newIssue.Milestone != nil {
+		_, _ = fmt.Fprintf(w, "  Milestone: %s\n", newIssue.Milestone.Title)
 	}
 	if opts.projectNumber > 0 && projectErr == nil {
 		if opts.projectOwner == cfg.Project.Owner {
@@ -686,14 +695,20 @@ func runSubCreateWithDeps(cmd *cobra.Command, opts *subCreateOptions, cfg *confi
 	_, _ = fmt.Fprintf(w, "🔗 %s\n", newIssue.URL)
 
 	if projectErr != nil {
-		return &api.PartialSuccessError{
-			Resource: fmt.Sprintf("sub-issue #%d", newIssue.Number),
-			URL:      newIssue.URL,
-			Steps:    []string{fmt.Sprintf("add to project %s", opts.project)},
-			Err:      projectErr,
-		}
+		return subCreatePartialSuccess(newIssue, []string{fmt.Sprintf("add to project %s", opts.project)}, projectErr)
 	}
 	return nil
+}
+
+// subCreatePartialSuccess reports the steps not done on an issue sub create has
+// already created, so a caller does not retry it into a duplicate (#938, #1153).
+func subCreatePartialSuccess(issue *api.Issue, steps []string, err error) error {
+	return &api.PartialSuccessError{
+		Resource: fmt.Sprintf("sub-issue #%d", issue.Number),
+		URL:      issue.URL,
+		Steps:    steps,
+		Err:      err,
+	}
 }
 
 // resolveInheritedAssignees returns the assignee logins to apply to a new

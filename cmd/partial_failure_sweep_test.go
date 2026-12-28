@@ -767,10 +767,9 @@ func subPartialCases() []partialCase {
 			run:  sweepSubCreate(create, sweepSubClient{itemErr: errSweepStep}),
 		},
 		{
-			// The error is plain and names the issue that was created.
 			command: "sub create", variant: "failed link",
-			cause: "issue #13 created but failed to link as sub-issue",
-			run:   sweepSubCreate(create, sweepSubClient{addErr: errSweepStep}),
+			done: []string{"created sub-issue #13", "link as sub-issue of #10", "add to project 7"},
+			run:  sweepSubCreate(create, sweepSubClient{addErr: errSweepStep}),
 		},
 	}
 }

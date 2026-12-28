@@ -530,7 +530,7 @@ gh pmu sub create --parent 10 --title "Task" --inherit-assignees
 | `--inherit-milestone` | Copy milestone from parent (default: true) |
 | `--inherit-assignees` | Copy assignees from parent (default: false) |
 | `--project` | Add the new sub-issue to a project: a bare number under the configured owner, or `owner/number`. Without it the sub-issue is added to no project. |
-| `--dry-run` | Resolve the parent, labels, assignees and milestone and print what would be created, without creating anything |
+| `--dry-run` | Resolve the parent, assignees and project and print what would be created, without creating anything. Labels and milestone are not checked: they are printed as requested or inherited |
 
 **Flags matching `gh issue create`:**
 | Flag | Purpose |
@@ -979,7 +979,7 @@ These flags work with most commands:
 | `6` | Partial success: the command completed part of its work, then a later step failed. The error message names what completed and each failed step. |
 
 Exit code 6 comes from:
-- `create` and `sub create`, when the issue was created but a later step (adding it to the project, setting a field) failed. **Do not retry**: the issue already exists, and re-running creates a duplicate.
+- `create` and `sub create`, when the issue was created but a later step (linking it to its parent, adding it to the project, setting a field) failed. **Do not retry**: the issue already exists, and re-running creates a duplicate. A `sub create` whose link fails does not attempt `--project`; link the issue with `sub add` and add it to the project yourself.
 - `field create`, when the field was created but `.gh-pmu.json` was not updated.
 - `init`, when the project was set up but the final refetch of its fields failed.
 - `view`, when some issues, sub-issues, parents or comments could not be loaded.
