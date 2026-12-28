@@ -2809,3 +2809,17 @@ func TestRemoveTrailers_KeepsClosingProseParagraph(t *testing.T) {
 		}
 	}
 }
+
+// A color that starts with digits other than 0 is not the issue those digits
+// would name, after a keyword, a repository or nothing.
+func TestRunHistory_DigitsRunningIntoLettersAreNotAReference(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryMessage(t, "docs/a.txt",
+		"Add: a file\n\nUse #1a2b3c behind it.\nThe fix #2b3c4d shade, as in other/lib#3c4d5e.")
+
+	output := screenOfHistory(t, historyOptions{limit: 50}, "docs")
+
+	if want := "Add: a file (1 files)\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
