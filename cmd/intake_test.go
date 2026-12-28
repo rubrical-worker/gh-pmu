@@ -764,6 +764,8 @@ func TestCheckFieldWrite_AcceptsWritableValues(t *testing.T) {
 		{Name: "Points", DataType: "NUMBER"},
 		{Name: "Due", DataType: "DATE"},
 		{Name: "Notes", DataType: "TEXT"},
+		// The write takes a cached project field, only not an issue field.
+		{Name: "Cached", DataType: "TEXT", FromCache: true},
 		{Name: "Team", DataType: "TEXT", Options: []api.FieldOption{{Name: "a"}},
 			IssueField: &api.IssueFieldInfo{ID: "IF_1", DataType: "SINGLE_SELECT"}},
 		{Name: "Target", DataType: "TEXT", IssueField: &api.IssueFieldInfo{ID: "IF_2", DataType: "DATE"}},
@@ -772,6 +774,7 @@ func TestCheckFieldWrite_AcceptsWritableValues(t *testing.T) {
 		{"Status", "Done"}, {"Points", "2.5"}, {"Due", "2026-01-31"}, {"Notes", "anything"},
 		{"Team", "a"}, {"Target", "2026-01-31"},
 		{"Due", ""}, {"Notes", ""}, {"Team", ""}, {"Target", ""},
+		{"Cached", "anything"},
 	}
 	for _, tc := range cases {
 		if err := checkFieldWrite(fields, tc.name, tc.value); err != nil {
@@ -818,6 +821,9 @@ func TestRunIntakeWithDeps_RefusedApplyWritesNothing(t *testing.T) {
 		"unknown issue option":    {apply: "Team:c", want: `option "c" not found for field "Team"`},
 		"issue field kind":        {apply: "Effort:3", want: `field "Effort" is an organization issue field of kind NUMBER`},
 		"field type":              {apply: "Sprint:one", want: `field "Sprint" is of type ITERATION`},
+		// The field resolver is unavailable and the cache is all there is.
+		"cached issue field":        {apply: "Squad:a", want: `field "Squad" is an organization issue field known only from cached`},
+		"cached field with no type": {apply: "Old:anything", want: `field "Old" has no known type`},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -831,6 +837,9 @@ func TestRunIntakeWithDeps_RefusedApplyWritesNothing(t *testing.T) {
 					IssueField: &api.IssueFieldInfo{ID: "IF_1", DataType: "SINGLE_SELECT"}},
 				{ID: "f5", Name: "Effort", DataType: "TEXT", IssueField: &api.IssueFieldInfo{ID: "IF_2", DataType: "NUMBER"}},
 				{ID: "f6", Name: "Sprint", DataType: "ITERATION"},
+				{ID: "f7", Name: "Squad", DataType: "TEXT", FromCache: true, Options: []api.FieldOption{{ID: "o3", Name: "a"}},
+					IssueField: &api.IssueFieldInfo{ID: "IF_3", DataType: "SINGLE_SELECT"}},
+				{ID: "f8", Name: "Old", FromCache: true},
 			}
 			cfg := &config.Config{
 				Project:      config.Project{Owner: "test-org", Number: 1},

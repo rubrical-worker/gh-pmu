@@ -560,8 +560,7 @@ func parseApplyFields(s string) (map[string]string, error) {
 
 // checkFieldWrite returns why value cannot be written to the project field
 // named name, or nil, by the rules the write itself applies: the field name and
-// a single select option must match exactly. A field whose type is not known,
-// as one from older cached metadata, is left to the write to decide.
+// a single select option must match exactly.
 func checkFieldWrite(fields []api.ProjectField, name, value string) error {
 	i := slices.IndexFunc(fields, func(f api.ProjectField) bool { return f.Name == name })
 	if i < 0 {
@@ -573,6 +572,10 @@ func checkFieldWrite(fields []api.ProjectField, name, value string) error {
 	// single select and date ones can be.
 	dataType := field.DataType
 	if field.IssueField != nil {
+		// Cached metadata never drives an issue field write (#917).
+		if field.FromCache {
+			return fmt.Errorf("field %q is an organization issue field known only from cached .gh-pmu.json metadata, which cannot drive a write; retry when GitHub is reachable", name)
+		}
 		dataType = field.IssueField.DataType
 		if dataType != "SINGLE_SELECT" && dataType != "DATE" {
 			return fmt.Errorf("field %q is an organization issue field of kind %s, which cannot be set", name, dataType)
@@ -602,7 +605,9 @@ func checkFieldWrite(fields []api.ProjectField, name, value string) error {
 		if _, err := time.Parse("2006-01-02", value); err != nil {
 			return fmt.Errorf("invalid date %q for field %q: expected YYYY-MM-DD", value, name)
 		}
-	case "TEXT", "":
+	case "TEXT":
+	case "":
+		return fmt.Errorf("field %q has no known type, so it cannot be set", name)
 	default:
 		return fmt.Errorf("field %q is of type %s, which cannot be set", name, dataType)
 	}
