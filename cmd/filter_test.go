@@ -644,6 +644,47 @@ func TestRunFilterWithDeps_GetProjectItemsError_OnFallback(t *testing.T) {
 	}
 }
 
+// #1158: a status or priority the configuration does not list is refused, as
+// move refuses it, rather than matching no issue.
+func TestRunFilterWithDeps_UnknownFieldValue(t *testing.T) {
+	cases := map[string]struct {
+		opts filterOptions
+		want string
+	}{
+		"status":   {filterOptions{status: "redy"}, `invalid status value "redy"`},
+		"priority": {filterOptions{priority: "p9"}, `invalid priority value "p9"`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"test-org/repo"},
+				Fields: map[string]config.Field{
+					"status":   {Field: "Status", Values: map[string]string{"ready": "Ready"}},
+					"priority": {Field: "Priority", Values: map[string]string{"p1": "P1"}},
+				},
+			}
+			stdin := createTempStdin(t, `[{"number": 1, "title": "Test"}]`)
+			defer func() { _ = os.Remove(stdin.Name()) }()
+			defer func() { _ = stdin.Close() }()
+
+			cmd := newFilterCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			opts := tc.opts
+
+			err := runFilterWithDeps(cmd, &opts, cfg, newMockFilterClient(), stdin)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if out.Len() != 0 {
+				t.Errorf("a refused call printed output: %q", out.String())
+			}
+		})
+	}
+}
+
 func TestRunFilterWithDeps_EmptyInput(t *testing.T) {
 	mock := newMockFilterClient()
 	cfg := &config.Config{

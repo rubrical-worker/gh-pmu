@@ -126,6 +126,19 @@ func runFilter(cmd *cobra.Command, opts *filterOptions) error {
 
 // runFilterWithDeps is the testable implementation of runFilter
 func runFilterWithDeps(cmd *cobra.Command, opts *filterOptions, cfg *config.Config, client filterClient, stdin *os.File) error {
+	// A value the configuration does not list is refused, as move refuses it:
+	// it would match nothing and read as "no matching issues" (#1158).
+	if opts.status != "" {
+		if err := cfg.ValidateFieldValue("status", opts.status); err != nil {
+			return err
+		}
+	}
+	if opts.priority != "" {
+		if err := cfg.ValidateFieldValue("priority", opts.priority); err != nil {
+			return err
+		}
+	}
+
 	// Resolve --assignee before matching: hasAssignee compares logins literally,
 	// so @me would never match anything.
 	if opts.assignee != "" {
