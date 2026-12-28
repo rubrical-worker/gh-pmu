@@ -206,12 +206,15 @@ func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions,
 	// Parse references and infer change types
 	for i := range commits {
 		commits[i].ChangeType = inferChangeType(commits[i].Subject)
-		commits[i].References = parseCommitReferences(commits[i].Subject, repoOwner, repoName)
+		// A body can hold a commit's only reference, so it is read for every
+		// commit.
+		body := getCommitBody(commits[i].Hash)
+		commits[i].References = parseCommitReferences(commits[i].Subject, repoOwner, repoName, body)
 
 		// Fetch additional details for single file mode (or JSON output)
 		if isSingleFile || opts.json {
 			commits[i].Insertions, commits[i].Deletions = getCommitStats(commits[i].Hash, paths)
-			commits[i].Body = getCommitBody(commits[i].Hash)
+			commits[i].Body = body
 		}
 
 		// Fetch file info for directory mode (or when --files flag is used)
@@ -414,8 +417,11 @@ func inferChangeType(subject string) string {
 	return "Change"
 }
 
-// parseCommitReferences extracts all issue/PR references from commit message
-func parseCommitReferences(subject, defaultOwner, defaultRepo string) []IssueReference {
+// parseCommitReferences extracts all issue/PR references from a commit message:
+// its subject and, where given, its body. Each is matched on its own, so that a
+// keyword ending the subject does not join a number opening the body.
+func parseCommitReferences(subject, defaultOwner, defaultRepo string, body ...string) []IssueReference {
+	texts := append([]string{subject}, body...)
 	var refs []IssueReference
 	seen := make(map[int]bool)
 
@@ -426,7 +432,7 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string) []IssueRef
 		"close": "closes", "closes": "closes", "closed": "closes",
 		"resolve": "resolves", "resolves": "resolves", "resolved": "resolves",
 	}
-	actionMatches := actionPattern.FindAllStringSubmatch(subject, -1)
+	actionMatches := submatchesIn(actionPattern, texts)
 	for _, match := range actionMatches {
 		num, _ := strconv.Atoi(match[2])
 		if !seen[num] {
@@ -448,7 +454,7 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string) []IssueRef
 
 	// Pattern: owner/repo#123
 	crossRepoPattern := regexp.MustCompile(`(\w[\w-]*)/(\w[\w-]*)#(\d+)`)
-	crossMatches := crossRepoPattern.FindAllStringSubmatch(subject, -1)
+	crossMatches := submatchesIn(crossRepoPattern, texts)
 	for _, match := range crossMatches {
 		num, _ := strconv.Atoi(match[3])
 		if !seen[num] {
@@ -465,7 +471,7 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string) []IssueRef
 
 	// Pattern: simple #123 (not already captured)
 	simplePattern := regexp.MustCompile(`(?:^|[^/\w])#(\d+)`)
-	simpleMatches := simplePattern.FindAllStringSubmatch(subject, -1)
+	simpleMatches := submatchesIn(simplePattern, texts)
 	for _, match := range simpleMatches {
 		num, _ := strconv.Atoi(match[1])
 		if !seen[num] {
@@ -483,8 +489,17 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string) []IssueRef
 	return refs
 }
 
+// submatchesIn returns the matches of pattern in each of texts, in order.
+func submatchesIn(pattern *regexp.Regexp, texts []string) [][]string {
+	var matches [][]string
+	for _, text := range texts {
+		matches = append(matches, pattern.FindAllStringSubmatch(text, -1)...)
+	}
+	return matches
+}
+
 // issueReferenceURL builds the GitHub issue URL for a reference. Owner and
-// repo come from the project config or a commit subject, so each is
+// repo come from the project config or a commit message, so each is
 // path-escaped, as the commit URL in generateHistoryHTML is.
 func issueReferenceURL(owner, repo string, number int) string {
 	return fmt.Sprintf("https://github.com/%s/%s/issues/%d",

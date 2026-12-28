@@ -1828,6 +1828,12 @@ func setupHistoryRepo(t *testing.T) {
 // setupHistoryRepo made, and commits it.
 func commitHistoryFile(t *testing.T, name string) {
 	t.Helper()
+	commitHistoryMessage(t, name, "Add: a file")
+}
+
+// commitHistoryMessage is commitHistoryFile with the commit message given.
+func commitHistoryMessage(t *testing.T, name, message string) {
+	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(name), 0750); err != nil {
 		t.Fatalf("failed to make the directory of %q: %v", name, err)
 	}
@@ -1837,7 +1843,7 @@ func commitHistoryFile(t *testing.T, name string) {
 	for _, args := range [][]string{
 		{"add", "--", name},
 		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
-			"commit", "-q", "-m", "Add: a file"},
+			"commit", "-q", "-m", message},
 	} {
 		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v failed: %v\n%s", args, err, out)
@@ -2402,5 +2408,45 @@ func TestRenderHistoryScreen_PadsAColoredAuthor(t *testing.T) {
 	want := "  abc1234  2026-01-02  漢字" + strings.Repeat(" ", 8) + "  [Change] s\n"
 	if !strings.Contains(plain, want) {
 		t.Errorf("expected %q in the output: %q", want, plain)
+	}
+}
+
+// ============================================================================
+// Commit details history shows (#1154)
+// ============================================================================
+
+// screenOfHistory returns what history prints for paths in the working
+// directory, with no commit comments.
+func screenOfHistory(t *testing.T, opts historyOptions, paths ...string) string {
+	t.Helper()
+	useCommentClient(t, &fakeCommentClient{respond: commentPages()}, nil)
+
+	var err error
+	output := captureScreen(t, func() {
+		err = runHistory(newHistoryCommand(), paths, &opts)
+	})
+	if err != nil {
+		t.Fatalf("history failed: %v", err)
+	}
+	return output
+}
+
+// The directory view does not show bodies and the single-file view does; both
+// link a reference that only the body holds.
+func TestRunHistory_LinksReferenceOnlyInCommitBody(t *testing.T) {
+	for _, tt := range []struct{ name, path, want string }{
+		{"directory view", "docs", "Add: a file #42"},
+		{"single file view", "docs/a.txt", "Issue: #42 (https://github.com/test-org/test-repo/issues/42)\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			setupHistoryRepo(t)
+			commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\nRefs #42")
+
+			output := screenOfHistory(t, historyOptions{limit: 50}, tt.path)
+
+			if !strings.Contains(output, tt.want) {
+				t.Errorf("expected %q in the output: %q", tt.want, output)
+			}
+		})
 	}
 }
