@@ -557,7 +557,8 @@ func runSubCreateWithDeps(cmd *cobra.Command, opts *subCreateOptions, cfg *confi
 		if rErr != nil {
 			return rErr
 		}
-		isCrossRepo = (targetOwner != parentOwner || targetRepo != parentRepo)
+		// GitHub owner and repository names are case-insensitive (#1153).
+		isCrossRepo = !strings.EqualFold(targetOwner, parentOwner) || !strings.EqualFold(targetRepo, parentRepo)
 	}
 
 	// Create API client

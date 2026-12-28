@@ -2697,3 +2697,36 @@ func TestSubCreate_DryRunHelpDoesNotClaimToCheckLabelsOrMilestone(t *testing.T) 
 		}
 	}
 }
+
+// GitHub names are case-insensitive, so --repo naming the parent's repository in
+// another case is that repository, not another one.
+func TestSubCreate_RepoDifferingOnlyInCaseStillInherits(t *testing.T) {
+	handler := subCreateReportedHandler("v1")
+	handler.respondTo("GetLabelIDs", gqlData(map[string]interface{}{
+		"repository": map[string]interface{}{
+			"l0": map[string]interface{}{"id": "label-task"},
+			"l1": map[string]interface{}{"id": "label-bug"},
+		},
+	}))
+
+	out, err := runSubCreateScenario(t, handler,
+		"--repo", "Test-Org/Test-Repo", "--label", "task", "--inherit-labels")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out)
+	}
+	requests := handler.requestsFor("CreateIssue")
+	if len(requests) != 1 {
+		t.Fatalf("want one CreateIssue, got %d; ops: %v", len(requests), handler.operationNames())
+	}
+	input, _ := requests[0].Variables["input"].(map[string]interface{})
+	if got := input["milestoneId"]; got != "milestone-node" {
+		t.Errorf("parent milestone not inherited: milestoneId = %v", got)
+	}
+	if got := fmt.Sprint(input["labelIds"]); got != "[label-task label-bug]" {
+		t.Errorf("want the requested and inherited labels, got labelIds = %s", got)
+	}
+	if strings.Contains(out, "cross-repo") {
+		t.Errorf("the parent's own repository was reported as another one:\n%s", out)
+	}
+}
