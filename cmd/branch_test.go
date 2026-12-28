@@ -3724,6 +3724,42 @@ func TestRunBranchCloseWithDeps_DryRunReportsSubIssuesOfAnotherBranch(t *testing
 	}
 }
 
+// #1163: an empty Branch value and the closing branch's own name, in any case,
+// are still this close's to clear.
+func TestRunBranchCloseWithDeps_MovesSubIssuesWithEmptyOrOwnBranchValue(t *testing.T) {
+	for name, value := range map[string]string{
+		"empty":              "",
+		"the closing branch": "release/v1.2.0",
+		"differing in case":  "Release/V1.2.0",
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := reassignedMock()
+			mock.subIssues = mock.subIssues[:1]
+			mock.branchFieldValues = map[string]string{"ITEM_1": value}
+			cmd, buf := newTestBranchCmd()
+
+			err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", yes: true}, statusUnreadableConfig(), mock)
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			want := []setFieldCall{
+				{projectID: "PROJECT_1", itemID: "ITEM_1", fieldID: "Status", value: "Backlog"},
+				{projectID: "PROJECT_1", itemID: "ITEM_1", fieldID: "Branch", value: ""},
+			}
+			if !slices.Equal(mock.setFieldCalls, want) {
+				t.Errorf("Expected the move to backlog and the field cleared, got %+v", mock.setFieldCalls)
+			}
+			if len(mock.removeLabelCalls) != 1 {
+				t.Errorf("Expected the 'assigned' label removed, got %+v", mock.removeLabelCalls)
+			}
+			if strings.Contains(buf.String(), "another branch") {
+				t.Errorf("Expected no other-branch report, got %q", buf.String())
+			}
+		})
+	}
+}
+
 // An issue whose Branch value cannot be read may be on another branch, so the
 // close changes nothing, as for an unreadable status.
 func TestRunBranchCloseWithDeps_UnreadableBranchFieldHoldsTheClose(t *testing.T) {
