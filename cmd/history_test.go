@@ -2866,6 +2866,9 @@ func TestRemoveTrailers_RemovesSignOffBesideNamedTrailers(t *testing.T) {
 		"Cc: B <b@example.com>",
 		"Link: https://example.com/thread/1",
 		"Bug: 1234",
+		"Closes: https://github.com/o/r/issues/1",
+		"Refs: PROJ-12",
+		"Cc: b@example.com",
 		"BREAKING-CHANGE: the flag is gone",
 	} {
 		got := removeTrailers("Prose.\n\n" + line + "\nSigned-off-by: A <a@example.com>")
