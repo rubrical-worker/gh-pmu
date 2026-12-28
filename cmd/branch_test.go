@@ -1504,6 +1504,25 @@ func TestRunBranchCurrentWithDeps_CountsSubIssuesWithoutActiveLabel(t *testing.T
 	}
 }
 
+// A count that cannot be read is an error, not 'Issues: 0'.
+func TestRunBranchCurrentWithDeps_SubIssueCountFailureIsReturned(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+	}
+	mock.getSubIssuesErr = errors.New("count refused")
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchCurrentWithDeps(cmd, &branchCurrentOptions{}, testBranchConfig(), mock)
+
+	if err == nil || !strings.Contains(err.Error(), "count refused") {
+		t.Fatalf("Expected the sub-issue error, got: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("Expected no output, got %q", buf.String())
+	}
+}
+
 // AC: --json outputs full JSON object
 func TestRunBranchCurrentWithDeps_JSONFullOutput(t *testing.T) {
 	// ARRANGE
@@ -3396,25 +3415,36 @@ func TestRunBranchCloseWithDeps_HandlesBranchFieldIssuesThatAreNotSubIssues(t *t
 	}
 }
 
-// The scan is what finds unlinked issues, so a close that cannot run it writes
-// nothing and leaves the tracker open.
-func TestRunBranchCloseWithDeps_ProjectScanFailureStopsTheClose(t *testing.T) {
-	mock := setupMockForBranch()
-	mock.openIssues = []api.Issue{
-		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
-	}
-	mock.getProjectItemsMinimalErr = errors.New("scan refused")
-	cfg := testBranchConfig()
-	cfg.Fields["branch"] = config.Field{Field: "Branch"}
-	cmd, _ := newTestBranchCmd()
+// The search is what finds unlinked issues, so a close that cannot finish it
+// writes nothing and leaves the tracker open.
+func TestRunBranchCloseWithDeps_BranchFieldSearchFailureStopsTheClose(t *testing.T) {
+	for name, fail := range map[string]func(*mockBranchClient, error){
+		"project scan": func(m *mockBranchClient, err error) { m.getProjectItemsMinimalErr = err },
+		"title lookup": func(m *mockBranchClient, err error) { m.getProjectItemsByIssuesErr = err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := setupMockForBranch()
+			mock.openIssues = []api.Issue{
+				{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+			}
+			mock.minimalProjectItems = []api.MinimalProjectItem{{
+				IssueID: "ISSUE_2", IssueNumber: 42, IssueState: "OPEN", Repository: "testowner/testrepo",
+				FieldValues: []api.FieldValue{{Field: "Branch", Value: "v1.2.0"}},
+			}}
+			fail(mock, errors.New("search refused"))
+			cfg := testBranchConfig()
+			cfg.Fields["branch"] = config.Field{Field: "Branch"}
+			cmd, _ := newTestBranchCmd()
 
-	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, cfg, mock)
+			err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, cfg, mock)
 
-	if err == nil || !strings.Contains(err.Error(), "scan refused") {
-		t.Fatalf("Expected the scan error, got: %v", err)
-	}
-	if len(mock.closeIssueCalls) != 0 {
-		t.Errorf("Expected the tracker left open, got %+v", mock.closeIssueCalls)
+			if err == nil || !strings.Contains(err.Error(), "search refused") {
+				t.Fatalf("Expected the search error, got: %v", err)
+			}
+			if len(mock.setFieldCalls) != 0 || len(mock.closeIssueCalls) != 0 {
+				t.Errorf("Expected nothing written, got setField=%+v close=%+v", mock.setFieldCalls, mock.closeIssueCalls)
+			}
+		})
 	}
 }
 
