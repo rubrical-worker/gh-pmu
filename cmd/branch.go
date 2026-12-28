@@ -379,11 +379,13 @@ func validateBranchCurrentJSONFlag(cmd *cobra.Command, opts *branchCurrentOption
 	if opts.jsonFlag == "" {
 		return nil
 	}
+	named := false
 	for _, f := range strings.Split(opts.jsonFlag, ",") {
 		field := strings.TrimSpace(f)
 		if field == "" {
 			continue
 		}
+		named = true
 		known := false
 		for _, available := range branchCurrentJSONFields {
 			if field == available {
@@ -394,6 +396,10 @@ func validateBranchCurrentJSONFlag(cmd *cobra.Command, opts *branchCurrentOption
 		if !known {
 			return fmt.Errorf("unknown field %q in --json=%s. Run 'gh pmu branch current --json-fields' to see available fields", field, opts.jsonFlag)
 		}
+	}
+	// Separators alone name no field, and would print {} (#1158).
+	if !named {
+		return fmt.Errorf("--json requires a comma-separated field list; run '%s --json-fields' to list available fields", cmd.CommandPath())
 	}
 	return nil
 }

@@ -107,10 +107,20 @@ func runSplit(cmd *cobra.Command, args []string, opts *splitOptions) error {
 
 // runSplitWithDeps is the testable implementation of runSplit
 func runSplitWithDeps(cmd *cobra.Command, args []string, opts *splitOptions, client splitClient, owner, repo string, issueNum int) error {
+	// Tasks come from one place: with --from, task arguments would be ignored.
+	if opts.from != "" && len(args) > 1 {
+		return fmt.Errorf("cannot use task arguments with --from; give one or the other")
+	}
+
 	// Get the parent issue
 	parentIssue, err := client.GetIssue(owner, repo, issueNum)
 	if err != nil {
 		return fmt.Errorf("failed to get issue #%d: %w", issueNum, err)
+	}
+	// Checked before anything is created: an unresolved parent would fail only
+	// at the links, leaving every sub-issue orphaned (#1158).
+	if err := requireResolvedIssue(parentIssue, issueNum); err != nil {
+		return err
 	}
 
 	// Determine tasks to create

@@ -92,6 +92,29 @@ type mockTriageClient struct {
 	addToProjectCalled bool
 	addLabelCalls      []string
 	setFieldCalls      []struct{ field, value string }
+	// projectFields is the project's fields. When nil, the project takes any
+	// value for a status or priority field under either spelling of its name.
+	projectFields    []api.ProjectField
+	projectFieldsErr error
+}
+
+func (m *mockTriageClient) GetProjectFields(projectID string) ([]api.ProjectField, error) {
+	if m.projectFieldsErr != nil {
+		return nil, m.projectFieldsErr
+	}
+	if m.projectFields != nil {
+		return m.projectFields, nil
+	}
+	return anyValueFields("Status", "status", "Priority", "priority"), nil
+}
+
+// anyValueFields is project fields that accept every value.
+func anyValueFields(names ...string) []api.ProjectField {
+	fields := make([]api.ProjectField, 0, len(names))
+	for _, name := range names {
+		fields = append(fields, api.ProjectField{ID: "F_" + name, Name: name, DataType: "TEXT"})
+	}
+	return fields
 }
 
 func (m *mockTriageClient) GetRepositoryIssues(owner, repo, state string) ([]api.Issue, error) {
@@ -221,7 +244,10 @@ func TestTriageCommand(t *testing.T) {
 
 func TestParseTriageApplyFields(t *testing.T) {
 	t.Run("parses single field", func(t *testing.T) {
-		result := parseTriageApplyFields("status:backlog")
+		result, err := parseTriageApplyFields("status:backlog")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 1 {
 			t.Errorf("Expected 1 field, got %d", len(result))
 		}
@@ -231,7 +257,10 @@ func TestParseTriageApplyFields(t *testing.T) {
 	})
 
 	t.Run("parses multiple fields", func(t *testing.T) {
-		result := parseTriageApplyFields("status:backlog,priority:p1")
+		result, err := parseTriageApplyFields("status:backlog,priority:p1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 2 {
 			t.Errorf("Expected 2 fields, got %d", len(result))
 		}
@@ -244,14 +273,20 @@ func TestParseTriageApplyFields(t *testing.T) {
 	})
 
 	t.Run("handles empty string", func(t *testing.T) {
-		result := parseTriageApplyFields("")
+		result, err := parseTriageApplyFields("")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 0 {
 			t.Errorf("Expected 0 fields, got %d", len(result))
 		}
 	})
 
 	t.Run("handles whitespace", func(t *testing.T) {
-		result := parseTriageApplyFields(" status : backlog , priority : p1 ")
+		result, err := parseTriageApplyFields(" status : backlog , priority : p1 ")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if result["status"] != "backlog" {
 			t.Errorf("Expected status=backlog, got %s", result["status"])
 		}
@@ -260,12 +295,164 @@ func TestParseTriageApplyFields(t *testing.T) {
 		}
 	})
 
-	t.Run("ignores invalid pairs", func(t *testing.T) {
-		result := parseTriageApplyFields("status:backlog,invalid,priority:p1")
-		if len(result) != 2 {
-			t.Errorf("Expected 2 fields (ignoring invalid), got %d", len(result))
+	t.Run("refuses invalid pairs", func(t *testing.T) {
+		if _, err := parseTriageApplyFields("status:backlog,invalid,priority:p1"); err == nil {
+			t.Error("Expected an error for a pair without a colon")
 		}
 	})
+}
+
+// #1158: a field update triage could not write, whether from --apply or from a
+// triage config, is refused before anything is written.
+func TestRunTriageWithDeps_RefusedApplyWritesNothing(t *testing.T) {
+	cases := map[string]struct {
+		apply       string            // ad-hoc --apply
+		configApply map[string]string // fields of the named config
+		want        string
+	}{
+		"equals instead of colon": {apply: "status=done", want: `invalid --apply pair "status=done"`},
+		"no value":                {apply: "priority", want: `invalid --apply pair "priority"`},
+		"empty value":             {apply: "status:", want: `invalid --apply pair "status:"`},
+		"empty key":               {apply: "status:done,:p1", want: `invalid --apply pair ":p1"`},
+		"unknown field":           {apply: "Nope:1", want: `field "Nope" not found in project`},
+		"unknown option":          {apply: "status:nosuch", want: `option "nosuch" not found for field "Status"`},
+		"unknown option in config": {
+			configApply: map[string]string{"status": "nosuch"},
+			want:        `option "nosuch" not found for field "Status"`,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := &mockTriageClient{
+				project:            &api.Project{ID: "proj-1"},
+				issues:             []api.Issue{{ID: "i1", Number: 1, Title: "One", State: "OPEN"}},
+				addToProjectItemID: "item-1",
+				projectFields: []api.ProjectField{
+					{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{ID: "o1", Name: "done"}}},
+				},
+			}
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "owner", Number: 1},
+				Repositories: []string{"owner/repo"},
+				Fields:       map[string]config.Field{"status": {Field: "Status"}},
+				Triage: map[string]config.Triage{"mine": {
+					Query: "is:open",
+					Apply: config.TriageApply{Labels: []string{"triaged"}, Fields: tc.configApply},
+				}},
+			}
+			opts, args := &triageOptions{}, []string{"mine"}
+			if tc.apply != "" {
+				opts, args = &triageOptions{query: "is:open", apply: tc.apply}, nil
+			}
+			cmd := newTriageCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+
+			err := runTriageWithDeps(cmd, args, opts, cfg, mock)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if mock.addToProjectCalled || len(mock.addLabelCalls) != 0 || len(mock.setFieldCalls) != 0 {
+				t.Errorf("writes were made: added=%v labels=%v fields=%v", mock.addToProjectCalled, mock.addLabelCalls, mock.setFieldCalls)
+			}
+		})
+	}
+}
+
+// #1158: a config name brings its own query and actions, so --apply or --query
+// beside it is refused rather than one of the two being ignored.
+func TestRunTriageWithDeps_ConflictingSourcesError(t *testing.T) {
+	cases := map[string]struct {
+		opts triageOptions
+		want string
+	}{
+		"apply with a config name": {triageOptions{apply: "status:done"}, "cannot use --apply with a triage config name"},
+		"config name with query":   {triageOptions{query: "is:open"}, "cannot use --query with a triage config name"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := &mockTriageClient{
+				project:            &api.Project{ID: "proj-1"},
+				issues:             []api.Issue{{ID: "i1", Number: 1, Title: "One", State: "OPEN"}},
+				addToProjectItemID: "item-1",
+			}
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "owner", Number: 1},
+				Repositories: []string{"owner/repo"},
+				Triage: map[string]config.Triage{"mine": {
+					Query: "is:open",
+					Apply: config.TriageApply{Labels: []string{"triaged"}},
+				}},
+			}
+			cmd := newTriageCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+			opts := tc.opts
+
+			err := runTriageWithDeps(cmd, []string{"mine"}, &opts, cfg, mock)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if mock.addToProjectCalled || len(mock.addLabelCalls) != 0 || len(mock.setFieldCalls) != 0 {
+				t.Errorf("writes were made: added=%v labels=%v fields=%v", mock.addToProjectCalled, mock.addLabelCalls, mock.setFieldCalls)
+			}
+		})
+	}
+}
+
+// #1158: fields that cannot be fetched cannot be checked, so nothing is
+// written.
+func TestRunTriageWithDeps_ProjectFieldsErrorWritesNothing(t *testing.T) {
+	mock := &mockTriageClient{
+		project:          &api.Project{ID: "proj-1"},
+		issues:           []api.Issue{{ID: "i1", Number: 1, Title: "One", State: "OPEN"}},
+		projectFieldsErr: errors.New("fields unavailable"),
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "owner", Number: 1},
+		Repositories: []string{"owner/repo"},
+	}
+	cmd := newTriageCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runTriageWithDeps(cmd, nil, &triageOptions{query: "is:open", apply: "status:done"}, cfg, mock)
+
+	if err == nil || !strings.Contains(err.Error(), "failed to get project fields: fields unavailable") {
+		t.Errorf("error = %v, want the project fields failure", err)
+	}
+	if mock.addToProjectCalled || len(mock.setFieldCalls) != 0 {
+		t.Errorf("writes were made: added=%v fields=%v", mock.addToProjectCalled, mock.setFieldCalls)
+	}
+}
+
+// #1158: a triage config that clears a date field with an empty value still
+// runs.
+func TestRunTriageWithDeps_ConfigEmptyDateClearsField(t *testing.T) {
+	mock := &mockTriageClient{
+		project:            &api.Project{ID: "proj-1"},
+		issues:             []api.Issue{{ID: "i1", Number: 1, Title: "One", State: "OPEN"}},
+		addToProjectItemID: "item-1",
+		projectFields:      []api.ProjectField{{ID: "f1", Name: "due", DataType: "DATE"}},
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "owner", Number: 1},
+		Repositories: []string{"owner/repo"},
+		Triage: map[string]config.Triage{"mine": {
+			Query: "is:open",
+			Apply: config.TriageApply{Fields: map[string]string{"due": ""}},
+		}},
+	}
+	cmd := newTriageCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	if err := runTriageWithDeps(cmd, []string{"mine"}, &triageOptions{}, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(mock.setFieldCalls) != 1 || mock.setFieldCalls[0].field != "due" || mock.setFieldCalls[0].value != "" {
+		t.Errorf("field writes = %v, want due cleared", mock.setFieldCalls)
+	}
 }
 
 func TestMatchesTriageQuery(t *testing.T) {

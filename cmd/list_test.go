@@ -1285,6 +1285,15 @@ func TestListCommand_EmptyJSONValueRejected(t *testing.T) {
 	}
 }
 
+// #1158: --jq filters JSON output, so without --json it is refused rather than
+// ignored while the table prints.
+func TestListCommand_JQWithoutJSONRejected(t *testing.T) {
+	err := parseJSONFlagCommand(t, newListCommand(), []string{"--jq", ".items[].number"})
+	if err == nil || !strings.Contains(err.Error(), "--jq requires --json") {
+		t.Errorf("error = %v, want \"--jq requires --json\"", err)
+	}
+}
+
 func TestListCommand_RejectsStrayPositional(t *testing.T) {
 	if err := parseJSONFlagCommand(t, newListCommand(), []string{"status"}); err == nil {
 		t.Error("Expected a stray positional argument to be rejected")

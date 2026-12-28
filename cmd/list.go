@@ -866,13 +866,18 @@ func listListAvailableFields(cmd *cobra.Command) error {
 	return listAvailableFields(cmd, listCommandJSONFields)
 }
 
-// validateListJSONFlag checks --json before any config load or API call, so
-// `list --json status` fails fast and non-zero instead of after a fetch (#926).
+// validateListJSONFlag checks --json and --jq before any config load or API
+// call, so `list --json status` fails fast and non-zero instead of after a fetch
+// (#926).
 func validateListJSONFlag(cmd *cobra.Command, opts *listOptions) error {
 	if err := requireJSONValue(cmd); err != nil {
 		return err
 	}
 	if opts.jsonFields == "" {
+		// --jq filters the JSON output; without --json it would be ignored.
+		if opts.jq != "" {
+			return fmt.Errorf("--jq requires --json")
+		}
 		return nil
 	}
 	_, err := parseListJSONFields(opts.jsonFields)

@@ -1986,6 +1986,27 @@ func TestRunHistory_FailedCommentsRequestReturnsPartialFailure(t *testing.T) {
 	}
 }
 
+// #1158: git reads a negative --max-count as no limit and 0 as no commits, so
+// a --limit below 1 is refused.
+func TestRunHistory_LimitBelowOneRejected(t *testing.T) {
+	for _, limit := range []int{0, -1} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			setupHistoryRepo(t)
+			built := useCommentClient(t, &fakeCommentClient{respond: commentPages()}, nil)
+
+			err := runHistory(newHistoryCommand(), []string{"notes.txt"}, &historyOptions{limit: limit})
+
+			want := fmt.Sprintf("invalid --limit value %d", limit)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %v, want %q", err, want)
+			}
+			if *built != 0 {
+				t.Errorf("a refused call built %d comment client(s)", *built)
+			}
+		})
+	}
+}
+
 func TestRunHistory_SucceedsWhenCommentsLoad(t *testing.T) {
 	setupHistoryRepo(t)
 	client := &fakeCommentClient{respond: commentPages([]commitCommentAPI{apiComment("alice", "Looks good")})}

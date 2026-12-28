@@ -501,6 +501,19 @@ func runViewWithDeps(cmd *cobra.Command, opts *viewOptions, client viewClient, o
 			return fmt.Errorf("cannot use --json with --comments; use --json comments instead")
 		}
 	}
+	// --body-file and --body-stdout each output the body alone, so neither can
+	// be combined with the other or with --comments (#1158).
+	if opts.bodyFile && opts.bodyStdout {
+		return fmt.Errorf("cannot use --body-file with --body-stdout")
+	}
+	if opts.comments {
+		if opts.bodyFile {
+			return fmt.Errorf("cannot use --comments with --body-file")
+		}
+		if opts.bodyStdout {
+			return fmt.Errorf("cannot use --comments with --body-stdout")
+		}
+	}
 
 	// Validate --jq requires --json
 	if opts.jq != "" && opts.jsonFields == "" {
