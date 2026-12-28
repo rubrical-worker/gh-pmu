@@ -1805,6 +1805,61 @@ func TestGetTempDir_NoConfigFile_ReturnsError(t *testing.T) {
 	}
 }
 
+// A cloned repository can ship .gitignore as a link, and tmp/ must not be
+// appended to the file it leads to (#1164).
+func TestGetTempDir_LinkedGitignoreIsNotWritten(t *testing.T) {
+	testDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(testDir, ConfigFileName), []byte(`{"project":{"owner":"test","number":1}}`), 0600); err != nil {
+		t.Fatalf("Failed to create config file: %v", err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("keep\n"), 0600); err != nil {
+		t.Fatalf("Failed to create the link target: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(testDir, ".gitignore")); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+
+	originalDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Failed to get current dir: %v", err)
+	}
+	if err := os.Chdir(testDir); err != nil {
+		t.Fatalf("Failed to change to test dir: %v", err)
+	}
+	defer func() { _ = os.Chdir(originalDir) }()
+
+	stderr, err := os.Create(filepath.Join(t.TempDir(), "stderr.txt"))
+	if err != nil {
+		t.Fatalf("Failed to create the stderr capture: %v", err)
+	}
+	defer func() { _ = stderr.Close() }()
+	originalStderr := os.Stderr
+	os.Stderr = stderr
+	defer func() { os.Stderr = originalStderr }()
+
+	_, tempErr := GetTempDir()
+
+	os.Stderr = originalStderr
+	if tempErr != nil {
+		t.Fatalf("Expected no error, got: %v", tempErr)
+	}
+	data, err := os.ReadFile(outside)
+	if err != nil {
+		t.Fatalf("Failed to read the link target: %v", err)
+	}
+	if string(data) != "keep\n" {
+		t.Errorf("Expected the file outside the project to be unchanged, got %q", data)
+	}
+	warning, err := os.ReadFile(stderr.Name())
+	if err != nil {
+		t.Fatalf("Failed to read the stderr capture: %v", err)
+	}
+	if !strings.Contains(string(warning), "Warning: could not update .gitignore") || !strings.Contains(string(warning), ".gitignore is a link") {
+		t.Errorf("Expected a warning that .gitignore is a link, got %q", warning)
+	}
+}
+
 // irregularInfo stands in for what Lstat gives for a Windows junction or
 // another reparse point that is not a symlink.
 type irregularInfo struct{ fs.FileInfo }

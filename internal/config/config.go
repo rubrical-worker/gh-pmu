@@ -873,6 +873,12 @@ func ensureGitignore(projectRoot string) error {
 	}
 	content += TempDirName + "/\n"
 
+	// Checked only now, so that a link already naming tmp/ is left without a
+	// warning: nothing would be written through it.
+	if err := refuseLink(gitignorePath); err != nil {
+		return err
+	}
+
 	// Write (single handle, then close)
 	file, err := os.OpenFile(gitignorePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
