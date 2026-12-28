@@ -1985,3 +1985,35 @@ func TestRunFilterWithDeps_RenamedRepositoryTakesItsOwnItem(t *testing.T) {
 		}
 	}
 }
+
+// runFilterJSON runs filter --json on input with a board holding no issue but
+// those in items, and returns what it printed.
+func runFilterJSON(t *testing.T, input string, items ...api.ProjectItem) string {
+	t.Helper()
+	mock := newMockFilterClient()
+	mock.projectItems = items
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"test-org/repo"},
+	}
+	stdin := createTempStdin(t, input)
+	t.Cleanup(func() { _ = os.Remove(stdin.Name()) })
+	t.Cleanup(func() { _ = stdin.Close() })
+
+	cmd := newFilterCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	if err := runFilterWithDeps(cmd, &filterOptions{json: true}, cfg, mock, stdin); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return out.String()
+}
+
+// #1149: a script reading the result with jq '.[]' needs an array.
+func TestRunFilterWithDeps_JSONNothingMatchesIsAnEmptyArray(t *testing.T) {
+	got := runFilterJSON(t, `[{"number": 1, "title": "Not on the board"}]`)
+
+	if got != "[]\n" {
+		t.Errorf("got %q, want %q", got, "[]\n")
+	}
+}

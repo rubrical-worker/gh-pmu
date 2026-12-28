@@ -206,8 +206,9 @@ func runFilterWithDeps(cmd *cobra.Command, opts *filterOptions, cfg *config.Conf
 		}
 	}
 
-	// Filter issues based on project field values
-	var filtered []FilterInput
+	// Filter issues based on project field values. Empty rather than nil, so
+	// that --json prints [] when nothing matches (#1149).
+	filtered := []FilterInput{}
 	for _, issue := range issues {
 		owner, repo, ok := inputIssueRepo(issue, cfg)
 		if !ok {
