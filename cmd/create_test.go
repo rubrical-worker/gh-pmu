@@ -3227,6 +3227,26 @@ func TestRunCreate_LocalTemplateLeadingOutOfTemplateDirectoryIsRefused(t *testin
 	}
 }
 
+// syscall.ENOTDIR reads as "The system cannot find the path specified" on
+// Windows, so the refusal has to say what is wrong itself (#1147).
+func TestLoadIssueTemplate_LinkThroughFileIsRefusedInItsOwnWords(t *testing.T) {
+	dir := t.TempDir()
+	writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "other")
+	symlinkAt(t, dir, "other.md/bug.md", ".github/ISSUE_TEMPLATE/bug.md")
+	chdirTemp(t, dir)
+	fake := &fakeTemplateClient{content: "remote body"}
+	stubTemplateClient(t, fake)
+
+	content, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+	if err == nil || !strings.Contains(err.Error(), "not a directory") || errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("expected a \"not a directory\" refusal that is not the operating system's, got %v", err)
+	}
+	if content != "" || len(fake.paths) != 0 {
+		t.Errorf("expected no template body to be read, got %q and requests %v", content, fake.paths)
+	}
+}
+
 func TestLoadIssueTemplate_TemplatesInsideTemplateDirectoryAreLoaded(t *testing.T) {
 	cases := []struct {
 		name     string
