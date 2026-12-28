@@ -5050,3 +5050,24 @@ func TestRunCreateWithDeps_ProjectWithoutMappedBranchFieldReportsFailedWrite(t *
 		t.Errorf("want a partial success naming the branch step and Target Line, got: %v", err)
 	}
 }
+
+func TestRunCreateWithDeps_UnmappedBranchUsesBranchOrLegacyRelease(t *testing.T) {
+	for _, board := range unmappedBranchBoards {
+		t.Run(board.name, func(t *testing.T) {
+			client := newMockCreateClient()
+			client.projectFields = boardWithTextFields(board.fields)
+			cmd := NewRootCommand()
+			cmd.SetOut(new(bytes.Buffer))
+
+			err := runCreateWithDeps(cmd, &createOptions{title: "T", release: "release/v1"}, projectOverrideCfg(), client, "owner", "repo")
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want := []createSetFieldCall{{fieldName: board.want, value: "release/v1"}}
+			if !reflect.DeepEqual(client.setFieldCalls, want) {
+				t.Errorf("field writes = %+v, want %+v", client.setFieldCalls, want)
+			}
+		})
+	}
+}

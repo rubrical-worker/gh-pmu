@@ -4504,3 +4504,68 @@ func TestRunMoveWithDeps_BacklogToInProgressIgnoresBranchOutsideMappedField(t *t
 		t.Errorf("want nothing written, got %+v", mock.fieldUpdates)
 	}
 }
+
+// unmappedBranchBoards are the boards a config with no fields.branch can meet:
+// each with the field the branch commands act on.
+var unmappedBranchBoards = []struct {
+	name   string
+	fields []string
+	want   string
+}{
+	{"Branch and Release", []string{"Release", "Branch"}, "Branch"},
+	{"legacy Release only", []string{"Release"}, "Release"},
+}
+
+func boardWithTextFields(names []string) []api.ProjectField {
+	fields := []api.ProjectField{{ID: "STATUS_FIELD", Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{
+		{ID: "OPT_BACKLOG", Name: "Backlog"},
+		{ID: "OPT_IN_PROGRESS", Name: "In Progress"},
+	}}}
+	for _, name := range names {
+		fields = append(fields, api.ProjectField{ID: name + "_FIELD", Name: name, DataType: "TEXT"})
+	}
+	return fields
+}
+
+func TestRunMoveWithDeps_UnmappedBranchCommandsUseBranchOrLegacyRelease(t *testing.T) {
+	for _, board := range unmappedBranchBoards {
+		for _, tc := range []struct {
+			name string
+			opts moveOptions
+		}{
+			{"--branch", moveOptions{branch: "release/v1"}},
+			{"--backlog", moveOptions{backlog: true}},
+			{"--clear branch", moveOptions{clear: []string{"branch"}}},
+		} {
+			t.Run(tc.name+" on "+board.name, func(t *testing.T) {
+				mock := setupMockWithIssue(1, "Issue", "item-1")
+				mock.projectFields = boardWithTextFields(board.fields)
+				opts := tc.opts
+
+				if err := runMappedBranchMove(mock, testMoveConfig(), &opts); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+
+				var acted []string
+				for _, u := range append(mock.fieldUpdates, mock.clearCalls...) {
+					if u.fieldName != "Status" {
+						acted = append(acted, u.fieldName)
+					}
+				}
+				if want := []string{board.want}; !reflect.DeepEqual(acted, want) {
+					t.Errorf("fields acted on = %q, want %q", acted, want)
+				}
+			})
+		}
+	}
+}
+
+func TestRunMoveWithDeps_UnmappedBacklogToInProgressAcceptsLegacyReleaseValue(t *testing.T) {
+	mock, cfg := backlogIssueWithBranchIn("Release", "")
+
+	err := runMappedBranchMove(mock, cfg, &moveOptions{status: "in_progress"})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
