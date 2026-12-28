@@ -4351,3 +4351,109 @@ func TestMoveCommand_RejectedReferenceMakesNoAPICall(t *testing.T) {
 		t.Errorf("made API requests for a rejected reference: %v", requests)
 	}
 }
+
+// ============================================================================
+// #1162: the config-mapped branch field
+// ============================================================================
+
+// mappedBranchMock holds issue #1 on a board that has a "Target Line" field
+// beside Branch and Release.
+func mappedBranchMock() *mockMoveClient {
+	mock := setupMockWithIssue(1, "Issue", "item-1")
+	mock.projectFields = []api.ProjectField{
+		{ID: "STATUS_FIELD", Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{
+			{ID: "OPT_BACKLOG", Name: "Backlog"},
+			{ID: "OPT_IN_PROGRESS", Name: "In Progress"},
+		}},
+		{ID: "BRANCH_FIELD", Name: "Branch", DataType: "TEXT"},
+		{ID: "RELEASE_FIELD", Name: "Release", DataType: "TEXT"},
+		{ID: "TARGET_FIELD", Name: "Target Line", DataType: "TEXT"},
+	}
+	return mock
+}
+
+func mappedBranchConfig(field string) *config.Config {
+	cfg := testMoveConfig()
+	cfg.Fields["branch"] = config.Field{Field: field}
+	return cfg
+}
+
+// runMappedBranchMove runs move on issue #1, discarding its report.
+func runMappedBranchMove(mock *mockMoveClient, cfg *config.Config, opts *moveOptions) error {
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(new(bytes.Buffer))
+	return runMoveWithDeps(cmd, []string{"1"}, opts, cfg, mock)
+}
+
+func TestRunMoveWithDeps_BranchWritesGoToMappedField(t *testing.T) {
+	// The second mapping differs from the board's name only in case.
+	for _, mapping := range []string{"Target Line", "target line"} {
+		for _, tc := range []struct {
+			name  string
+			opts  moveOptions
+			value string
+		}{
+			{"--branch", moveOptions{branch: "release/v1"}, "release/v1"},
+			{"--backlog", moveOptions{backlog: true}, ""},
+		} {
+			t.Run(tc.name+" "+mapping, func(t *testing.T) {
+				mock := mappedBranchMock()
+				opts := tc.opts
+
+				if err := runMappedBranchMove(mock, mappedBranchConfig(mapping), &opts); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+
+				var written []string
+				for _, u := range mock.fieldUpdates {
+					if u.fieldName != "Status" {
+						written = append(written, u.fieldName+"="+u.value)
+					}
+				}
+				if want := []string{"Target Line=" + tc.value}; !reflect.DeepEqual(written, want) {
+					t.Errorf("branch writes = %q, want %q", written, want)
+				}
+			})
+		}
+
+		for _, alias := range []string{"branch", "release"} {
+			t.Run("--clear "+alias+" "+mapping, func(t *testing.T) {
+				mock := mappedBranchMock()
+
+				err := runMappedBranchMove(mock, mappedBranchConfig(mapping), &moveOptions{clear: []string{alias}})
+
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if len(mock.clearCalls) != 1 || mock.clearCalls[0].fieldName != "Target Line" {
+					t.Errorf("clear calls = %+v, want one of Target Line", mock.clearCalls)
+				}
+			})
+		}
+	}
+}
+
+func TestRunMoveWithDeps_ClearOfMappedBranchFieldConflictsWithBranchFlags(t *testing.T) {
+	for _, tc := range []struct {
+		flag string
+		opts moveOptions
+	}{
+		{"--branch", moveOptions{branch: "release/v1", clear: []string{"Target Line"}}},
+		{"--backlog", moveOptions{backlog: true, clear: []string{"Target Line"}}},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			mock := mappedBranchMock()
+			opts := tc.opts
+
+			err := runMappedBranchMove(mock, mappedBranchConfig("target line"), &opts)
+
+			if err == nil || !strings.Contains(err.Error(), "cannot be combined with "+tc.flag) {
+				t.Errorf("want a conflict with %s, got: %v", tc.flag, err)
+			}
+			if len(mock.fieldUpdates) != 0 || len(mock.clearCalls) != 0 {
+				t.Errorf("want nothing written, got updates %+v and clears %+v", mock.fieldUpdates, mock.clearCalls)
+			}
+		})
+	}
+}

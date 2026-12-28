@@ -769,7 +769,7 @@ func resolveCreateTargets(client createClient, cfg *config.Config, projectRef, o
 		projectNumber:   projectNumber,
 		overridden:      projectRef != "",
 		fields:          projectFields,
-		branchFieldName: ResolveBranchFieldName(projectFields),
+		branchFieldName: resolveConfiguredBranchFieldName(cfg, projectFields),
 		branchValue:     branchValue,
 	}, nil
 }

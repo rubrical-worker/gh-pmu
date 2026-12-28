@@ -541,7 +541,7 @@ func planMoveChanges(opts *moveOptions, cfg *config.Config, client moveClient, p
 		if err != nil {
 			return nil, err
 		}
-		if err := checkClearConflicts(opts, plan.clearFields, ResolveBranchFieldName(plan.projectFields), plan.statusFieldName, plan.priorityFieldName); err != nil {
+		if err := checkClearConflicts(opts, plan.clearFields, resolveConfiguredBranchFieldName(cfg, plan.projectFields), plan.statusFieldName, plan.priorityFieldName); err != nil {
 			return nil, err
 		}
 		for _, name := range plan.clearFields {
@@ -766,8 +766,7 @@ func executeMove(w io.Writer, cfg *config.Config, client moveClient, projectID s
 		}
 	}
 
-	// Resolve branch field name (Branch for new projects, Release for legacy)
-	branchFieldName := ResolveBranchFieldName(projectFields)
+	branchFieldName := resolveConfiguredBranchFieldName(cfg, projectFields)
 
 	run := &moveRun{
 		client:        client,
@@ -978,8 +977,8 @@ func (r *moveRun) syncAssignedLabel(info issueInfo) {
 
 // resolveClearFields maps each --clear argument to the project field it names,
 // in order and without duplicates (#995). "branch" and "release" name the
-// project's branch field (Branch, or legacy Release); a config field alias
-// names its mapped field; anything else is matched against the project's
+// branch field (the config-mapped one, else Branch or legacy Release); a config
+// field alias names its mapped field; anything else is matched against the project's
 // field names, exactly first, then ignoring case. A name the project lacks,
 // or a field shown from an organization issue field (#932), which
 // ClearProjectV2ItemFieldValue cannot clear, refuses the whole move before
@@ -997,7 +996,7 @@ func resolveClearFields(cfg *config.Config, names []string, fields []api.Project
 		candidate := name
 		switch {
 		case key == "branch" || key == "release":
-			candidate = ResolveBranchFieldName(fields)
+			candidate = resolveConfiguredBranchFieldName(cfg, fields)
 		case cfg.Fields[name].Field != "":
 			candidate = cfg.Fields[name].Field
 		case cfg.Fields[key].Field != "":

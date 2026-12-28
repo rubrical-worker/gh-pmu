@@ -4998,3 +4998,55 @@ func TestLoadIssueTemplate_IssueFormFileNameIsRefusedWithoutLocalFile(t *testing
 		})
 	}
 }
+
+// ============================================================================
+// #1162: the config-mapped branch field
+// ============================================================================
+
+// mappedBranchCreateCfg maps the branch field to field.
+func mappedBranchCreateCfg(field string) *config.Config {
+	cfg := projectOverrideCfg()
+	cfg.Fields = map[string]config.Field{"branch": {Field: field}}
+	return cfg
+}
+
+func TestRunCreateWithDeps_BranchWritesGoToMappedField(t *testing.T) {
+	// The second mapping differs from the board's name only in case.
+	for _, mapping := range []string{"Target Line", "target line"} {
+		t.Run(mapping, func(t *testing.T) {
+			client := newMockCreateClient()
+			client.projectFields = append(client.projectFields, api.ProjectField{ID: "TARGET_FIELD", Name: "Target Line", DataType: "TEXT"})
+			cmd := NewRootCommand()
+			cmd.SetOut(new(bytes.Buffer))
+
+			err := runCreateWithDeps(cmd, &createOptions{title: "T", release: "release/v1"}, mappedBranchCreateCfg(mapping), client, "owner", "repo")
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want := []createSetFieldCall{{fieldName: "Target Line", value: "release/v1"}}
+			if !reflect.DeepEqual(client.setFieldCalls, want) {
+				t.Errorf("field writes = %+v, want %+v", client.setFieldCalls, want)
+			}
+		})
+	}
+}
+
+// A --project board without the mapped field gets no write to Branch, which
+// list would not read: the branch is reported as a failed step.
+func TestRunCreateWithDeps_ProjectWithoutMappedBranchFieldReportsFailedWrite(t *testing.T) {
+	client := newMockCreateClient()
+	client.setProjectItemFieldErr = fmt.Errorf("field %q not found in project", "Target Line")
+	cmd := NewRootCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runCreateWithDeps(cmd, &createOptions{title: "T", release: "release/v1", project: "other-org/7"}, mappedBranchCreateCfg("Target Line"), client, "owner", "repo")
+
+	want := []createSetFieldCall{{fieldName: "Target Line", value: "release/v1"}}
+	if !reflect.DeepEqual(client.setFieldCalls, want) {
+		t.Errorf("field writes = %+v, want %+v", client.setFieldCalls, want)
+	}
+	if !api.IsPartialSuccess(err) || !strings.Contains(err.Error(), "set branch") || !strings.Contains(err.Error(), "Target Line") {
+		t.Errorf("want a partial success naming the branch step and Target Line, got: %v", err)
+	}
+}

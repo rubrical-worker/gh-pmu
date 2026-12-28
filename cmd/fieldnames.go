@@ -1,6 +1,9 @@
 package cmd
 
-import "github.com/rubrical-works/gh-pmu/internal/api"
+import (
+	"github.com/rubrical-works/gh-pmu/internal/api"
+	"github.com/rubrical-works/gh-pmu/internal/config"
+)
 
 // Field name constants for project fields.
 // The Branch field was previously named Release. For backward compatibility,
@@ -42,6 +45,23 @@ func ResolveBranchFieldName(fields []api.ProjectField) string {
 
 	// Default to Branch for new projects (field may not exist yet)
 	return BranchFieldName
+}
+
+// resolveConfiguredBranchFieldName returns the board field move and create write
+// an issue's branch to: the field cfg maps to "branch", or
+// ResolveBranchFieldName's choice when cfg maps none. A mapped name is returned
+// as the board spells it, because field writes match exactly. A mapped field the
+// project lacks is returned as configured, so the write reports it instead of
+// landing in a field list and view do not read (#1162).
+func resolveConfiguredBranchFieldName(cfg *config.Config, fields []api.ProjectField) string {
+	configured := cfg.GetFieldNameOr("branch", "")
+	if configured == "" {
+		return ResolveBranchFieldName(fields)
+	}
+	if field := findProjectField(fields, configured); field != nil {
+		return field.Name
+	}
+	return configured
 }
 
 // ResolveBranchFieldNameFromFieldValues returns the appropriate field name for branch tracking
