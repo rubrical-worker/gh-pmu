@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -137,7 +138,9 @@ func validateCreateFlags(opts *createOptions) error {
 }
 
 // parseIssueFromFile reads and parses a YAML/JSON issue definition file. It is the
-// single parse implementation shared by pre-flight validation and execution.
+// single parse implementation shared by pre-flight validation and execution. A
+// key that issueFromFile does not have is an error, so a misspelled one cannot
+// drop its metadata unnoticed.
 func parseIssueFromFile(path string) (*issueFromFile, error) {
 	content, err := readLimitedFile(path)
 	if err != nil {
@@ -147,15 +150,29 @@ func parseIssueFromFile(path string) (*issueFromFile, error) {
 
 	var issueData issueFromFile
 	if strings.HasSuffix(path, ".json") {
-		if err := json.Unmarshal(data, &issueData); err != nil {
+		if err := decodeIssueJSON(data, &issueData); err != nil {
 			return nil, fmt.Errorf("failed to parse JSON file: %w", err)
 		}
 	} else {
-		if err := yaml.Unmarshal(data, &issueData); err != nil {
+		decoder := yaml.NewDecoder(bytes.NewReader(data))
+		decoder.KnownFields(true)
+		// io.EOF means the file holds no document.
+		if err := decoder.Decode(&issueData); err != nil && !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("failed to parse YAML file: %w", err)
 		}
 	}
 	return &issueData, nil
+}
+
+// decodeIssueJSON decodes data into issueData, refusing unknown keys.
+func decodeIssueJSON(data []byte, issueData *issueFromFile) error {
+	// Unmarshal refuses anything after the value, which a Decoder leaves unread.
+	if err := json.Unmarshal(data, issueData); err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(&issueFromFile{})
 }
 
 // validateCreateFromFileFlags validates --from-file inputs before API client creation.

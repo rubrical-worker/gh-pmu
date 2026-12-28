@@ -4866,3 +4866,63 @@ func TestLoadIssueTemplate_MarkdownFileNameResolvesThatLocalFile(t *testing.T) {
 		})
 	}
 }
+
+// A misspelled key would otherwise create the issue without that metadata and
+// say nothing (#1157).
+func TestRunCreate_FromFileUnknownKeyIsReported(t *testing.T) {
+	cases := []struct {
+		name, file, content string
+		wantKeys            []string
+	}{
+		{"YAML", "issue.yaml", "title: T\nlabel:\n  - bug\n", []string{"label"}},
+		{"YAML names every unknown key", "issue.yml", "title: T\nlabel: bug\nassignee: me\n", []string{"label", "assignee"}},
+		{"JSON", "issue.json", `{"title": "T", "assignee": "me"}`, []string{"assignee"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, tc.file, tc.content)
+			mock := newMockCreateClient()
+			cfg := &config.Config{Project: config.Project{Owner: "owner", Number: 1}}
+
+			err := runCreateWithDeps(newCreateCommand(), &createOptions{fromFile: filepath.Join(dir, tc.file)}, cfg, mock, "owner", "repo")
+
+			if err == nil {
+				t.Fatalf("expected an error naming %v, got none", tc.wantKeys)
+			}
+			for _, key := range tc.wantKeys {
+				if !regexp.MustCompile(`field "?` + key + `\b`).MatchString(err.Error()) {
+					t.Errorf("expected the error to name the key %q, got: %v", key, err)
+				}
+			}
+			if mock.createCalls != 0 {
+				t.Errorf("expected no issue to be created, got %d", mock.createCalls)
+			}
+		})
+	}
+}
+
+// Rejecting unknown keys must not change what else a file may hold.
+func TestParseIssueFromFile_EmptyYAMLFileHasNoFields(t *testing.T) {
+	for name, content := range map[string]string{"empty": "", "comment only": "# nothing yet\n"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, "issue.yaml", content)
+
+			data, err := parseIssueFromFile(filepath.Join(dir, "issue.yaml"))
+
+			if err != nil || !reflect.DeepEqual(*data, issueFromFile{}) {
+				t.Fatalf("data = %+v, err = %v, want no fields and no error", data, err)
+			}
+		})
+	}
+}
+
+func TestParseIssueFromFile_DataAfterJSONValueIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	writeFileAt(t, dir, "issue.json", `{"title": "T"} {"labels": ["bug"]}`)
+
+	if _, err := parseIssueFromFile(filepath.Join(dir, "issue.json")); err == nil {
+		t.Fatal("expected data after the JSON value to be refused")
+	}
+}
