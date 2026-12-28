@@ -2704,3 +2704,23 @@ func TestRunHistory_NumberStartingWithZeroIsNotAReference(t *testing.T) {
 		t.Errorf("expected %q in the output: %q", want, output)
 	}
 }
+
+// A repository name can hold dots, another repository's or the configured one's.
+func TestRunHistory_LinksRepositoryNameHoldingDot(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\nSee other/next.js#12 and other/.github#3.")
+
+	output := screenOfHistory(t, historyOptions{limit: 50}, "docs")
+
+	if want := "Add: a file other/next.js#12 other/.github#3 (1 files)\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+func TestParseCommitReferences_ConfiguredRepositoryNameHoldingDot(t *testing.T) {
+	refs := parseCommitReferences("see owner/next.js#12", "owner", "next.js")
+
+	if len(refs) != 1 || refs[0].label() != "#12" || refs[0].URL != "https://github.com/owner/next.js/issues/12" {
+		t.Errorf("expected one reference to the configured repository, got: %+v", refs)
+	}
+}

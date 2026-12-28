@@ -481,8 +481,9 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string, body ...st
 		add(defaultOwner, defaultRepo, match[2], refType)
 	}
 
-	// Pattern: owner/repo#123, not the tail of a longer path or a URL
-	crossRepoPattern := regexp.MustCompile(`(?:^|[^\w./-])(\w[\w-]*)/(\w[\w-]*)#([1-9]\d*)\b`)
+	// Pattern: owner/repo#123, not the tail of a longer path or a URL. A
+	// repository name can hold dots, but is not made of them alone.
+	crossRepoPattern := regexp.MustCompile(`(?:^|[^\w./-])(\w[\w-]*)/([\w.-]*[\w-][\w.-]*)#([1-9]\d*)\b`)
 	for _, match := range submatchesIn(crossRepoPattern, texts) {
 		add(match[1], match[2], match[3], "related")
 	}
