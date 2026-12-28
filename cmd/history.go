@@ -459,12 +459,14 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string, body ...st
 		})
 	}
 
-	// A number ends at a word boundary, so that a color such as #0d1117 is not
-	// read as issue 0.
+	// No issue number starts with 0, and a number ends at a word boundary, so
+	// that colors such as #000000 and #1a2b3c are not read as issues. A color of
+	// digits only that starts with another, such as #333333, cannot be told from
+	// an issue number and is read as one.
 
 	// Pattern: fixes #123, closes #456, resolves #789. The keyword is a whole
 	// word: \b would take the é of "préfix" for a boundary.
-	actionPattern := regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#(\d+)\b`)
+	actionPattern := regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#([1-9]\d*)\b`)
 	actionTypeMap := map[string]string{
 		"fix": "fixes", "fixes": "fixes", "fixed": "fixes",
 		"close": "closes", "closes": "closes", "closed": "closes",
@@ -480,13 +482,13 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string, body ...st
 	}
 
 	// Pattern: owner/repo#123, not the tail of a longer path or a URL
-	crossRepoPattern := regexp.MustCompile(`(?:^|[^\w./-])(\w[\w-]*)/(\w[\w-]*)#(\d+)\b`)
+	crossRepoPattern := regexp.MustCompile(`(?:^|[^\w./-])(\w[\w-]*)/(\w[\w-]*)#([1-9]\d*)\b`)
 	for _, match := range submatchesIn(crossRepoPattern, texts) {
 		add(match[1], match[2], match[3], "related")
 	}
 
 	// Pattern: simple #123 (not already captured)
-	simplePattern := regexp.MustCompile(`(?:^|[^/\w])#(\d+)\b`)
+	simplePattern := regexp.MustCompile(`(?:^|[^/\w])#([1-9]\d*)\b`)
 	for _, match := range submatchesIn(simplePattern, texts) {
 		add(defaultOwner, defaultRepo, match[1], "related")
 	}

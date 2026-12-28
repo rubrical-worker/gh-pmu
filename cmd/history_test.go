@@ -2690,3 +2690,17 @@ func TestRunHistory_ShownSignatureIsNotPartOfTheBody(t *testing.T) {
 		t.Errorf("expected one commit without a body, got: %+v", commits)
 	}
 }
+
+// No issue number starts with 0, so such a "#" is a color or the like. A large
+// number is still an issue.
+func TestRunHistory_NumberStartingWithZeroIsNotAReference(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryMessage(t, "docs/a.txt",
+		"Add: a file\n\nUse #000000 for the background, see other/lib#007.\nFixes #0123.\nFollows up #100500.")
+
+	output := screenOfHistory(t, historyOptions{limit: 50}, "docs")
+
+	if want := "Add: a file #100500 (1 files)\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
