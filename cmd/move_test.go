@@ -4599,3 +4599,30 @@ func TestRunMoveWithDeps_DefaultBranchMappingUsesLegacyRelease(t *testing.T) {
 		})
 	}
 }
+
+// Like --clear, --branch and --backlog refuse a mapped field the board lacks
+// before writing anything, so status does not move without the branch.
+func TestRunMoveWithDeps_MissingMappedBranchFieldRefusesBeforeAnyWrite(t *testing.T) {
+	for _, tc := range []struct {
+		flag string
+		opts moveOptions
+	}{
+		{"--branch", moveOptions{status: "in_progress", branch: "release/v1"}},
+		{"--backlog", moveOptions{backlog: true}},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			mock := mappedBranchMock()
+			opts := tc.opts
+
+			err := runMappedBranchMove(mock, mappedBranchConfig("No Such Field"), &opts)
+
+			want := tc.flag + `: no field named "No Such Field" in the project`
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("want an error containing %q, got: %v", want, err)
+			}
+			if len(mock.fieldUpdates) != 0 || len(mock.addLabelCalls) != 0 || len(mock.removeLabelCalls) != 0 {
+				t.Errorf("want nothing written, got updates %+v, labels added %+v, removed %+v", mock.fieldUpdates, mock.addLabelCalls, mock.removeLabelCalls)
+			}
+		})
+	}
+}

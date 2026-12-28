@@ -478,7 +478,8 @@ type movePlan struct {
 	priorityFieldName string
 
 	// Project fields are fetched once for the whole move. --clear needs them
-	// before any change is shown or made, to resolve and vet each field (#995);
+	// before any change is shown or made, to resolve and vet each field (#995),
+	// and so do --branch and --backlog under a fields.branch mapping (#1162);
 	// otherwise executeMove fetches them.
 	projectFields []api.ProjectField
 	fieldsFetched bool
@@ -530,13 +531,30 @@ func planMoveChanges(opts *moveOptions, cfg *config.Config, client moveClient, p
 	plan.statusFieldName = cfg.GetFieldNameOr("status", "Status")
 	plan.priorityFieldName = cfg.GetFieldNameOr("priority", "Priority")
 
-	if len(opts.clear) > 0 {
+	// A mapped branch field the board lacks is refused here: written later, it
+	// would fail alone and leave the status changed without the branch (#1162).
+	vetBranchField := (opts.branch != "" || opts.backlog) && cfg.GetFieldNameOr("branch", "") != ""
+	if vetBranchField || len(opts.clear) > 0 {
 		var err error
 		plan.projectFields, err = client.GetProjectFields(projectID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get project fields: %w", err)
 		}
 		plan.fieldsFetched = true
+	}
+	if vetBranchField {
+		name := resolveConfiguredBranchFieldName(cfg, plan.projectFields)
+		if findProjectField(plan.projectFields, name) == nil {
+			flag := "--branch"
+			if opts.backlog {
+				flag = "--backlog"
+			}
+			return nil, fmt.Errorf("%s: no field named %q in the project; nothing was changed", flag, name)
+		}
+	}
+
+	if len(opts.clear) > 0 {
+		var err error
 		plan.clearFields, err = resolveClearFields(cfg, opts.clear, plan.projectFields)
 		if err != nil {
 			return nil, err
