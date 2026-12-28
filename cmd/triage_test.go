@@ -2690,3 +2690,27 @@ func TestOutputTriageTable_TruncatesTitlesByDisplayWidth(t *testing.T) {
 		})
 	}
 }
+
+// #1160: a wide title takes two columns a character, so the columns after it are
+// padded by display width. A tab in a title would move them too, and is shown as
+// a space.
+func TestOutputTriageTable_AlignsColumnsAfterWideTitles(t *testing.T) {
+	cmd := newTriageCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	err := outputTriageTable(cmd, []api.Issue{
+		{Number: 1, Title: "漢字🚀", State: "OPEN"},
+		{Number: 2, Title: "a\tb", State: "OPEN"},
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "NUMBER  TITLE   STATE  LABELS\n" +
+		"#1      漢字🚀  OPEN   -\n" +
+		"#2      a b     OPEN   -\n"
+	if got := buf.String(); got != want {
+		t.Errorf("got:\n%q\nwant:\n%q", got, want)
+	}
+}

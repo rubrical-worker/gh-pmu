@@ -526,10 +526,54 @@ func getTerminalWidth() int {
 // whatever the locale, as the box-drawing borders are counted.
 var cellWidth = &runewidth.Condition{StrictEmojiNeutral: true}
 
+// displayWidth returns the number of terminal columns s takes.
+func displayWidth(s string) int {
+	return cellWidth.StringWidth(s)
+}
+
+// oneLine writes each tab and line break as a space: how far either moves the
+// cursor cannot be measured, so it would break the column it stands in.
+func oneLine(s string) string {
+	return strings.NewReplacer("\t", " ", "\n", " ").Replace(s)
+}
+
+// padRight adds spaces after s until it takes width terminal columns.
+func padRight(s string, width int) string {
+	return s + strings.Repeat(" ", max(0, width-displayWidth(s)))
+}
+
+// writeTable writes rows of equal length as columns two spaces apart, padding
+// each column but the last to its widest cell. text/tabwriter counts each rune
+// as one column, so it cannot line up wide text.
+func writeTable(w io.Writer, rows [][]string) error {
+	var widths []int
+	for _, row := range rows {
+		if widths == nil {
+			widths = make([]int, len(row))
+		}
+		for i, cell := range row {
+			row[i] = oneLine(cell)
+			widths[i] = max(widths[i], displayWidth(row[i]))
+		}
+	}
+
+	var table strings.Builder
+	for _, row := range rows {
+		last := len(row) - 1
+		for i, cell := range row[:last] {
+			table.WriteString(padRight(cell, widths[i]+2))
+		}
+		table.WriteString(row[last] + "\n")
+	}
+	_, err := io.WriteString(w, table.String())
+	return err
+}
+
 // truncateString truncates a string to maxWidth terminal columns with an
-// ellipsis. The cut never falls inside a character, so the result can be a
-// column short of maxWidth.
+// ellipsis, on one line. The cut never falls inside a character, so the result
+// can be a column short of maxWidth.
 func truncateString(s string, maxWidth int) string {
+	s = oneLine(s)
 	tail := "..."
 	if maxWidth <= len(tail) {
 		tail = ""

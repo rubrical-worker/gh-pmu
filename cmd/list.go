@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
@@ -544,8 +543,7 @@ func outputTable(cmd *cobra.Command, items []api.ProjectItem, statusFieldName, p
 		return nil
 	}
 
-	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "NUMBER\tTITLE\tSTATUS\tPRIORITY\tASSIGNEES")
+	rows := [][]string{{"NUMBER", "TITLE", "STATUS", "PRIORITY", "ASSIGNEES"}}
 
 	for _, item := range items {
 		if item.Issue == nil {
@@ -572,16 +570,16 @@ func outputTable(cmd *cobra.Command, items []api.ProjectItem, statusFieldName, p
 		// byte a terminal may read as a C1 control.
 		title := truncateString(stripControlChars(item.Issue.Title), 50)
 
-		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\t%s\t%s\n",
-			item.Issue.Number,
+		rows = append(rows, []string{
+			fmt.Sprintf("#%d", item.Issue.Number),
 			title,
 			status,
 			priority,
 			assigneeStr,
-		)
+		})
 	}
 
-	return w.Flush()
+	return writeTable(cmd.OutOrStdout(), rows)
 }
 
 // JSONOutput represents the JSON output structure

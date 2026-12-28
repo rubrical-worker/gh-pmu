@@ -5,7 +5,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
@@ -442,18 +441,17 @@ func intakeFieldValues(cfg *config.Config, applyFields map[string]string) []inta
 }
 
 func outputIntakeTable(cmd *cobra.Command, issues []api.Issue) error {
-	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "NUMBER\tTITLE\tREPOSITORY\tSTATE")
+	rows := [][]string{{"NUMBER", "TITLE", "REPOSITORY", "STATE"}}
 
 	for _, issue := range issues {
 		title := truncateString(stripControlChars(issue.Title), 50)
 		// Stripped here, not at the writer, so that the columns are measured
 		// as they are printed.
 		repoName := stripControlChars(fmt.Sprintf("%s/%s", issue.Repository.Owner, issue.Repository.Name))
-		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", issue.Number, title, repoName, stripControlChars(issue.State))
+		rows = append(rows, []string{fmt.Sprintf("#%d", issue.Number), title, repoName, stripControlChars(issue.State)})
 	}
 
-	return w.Flush()
+	return writeTable(cmd.OutOrStdout(), rows)
 }
 
 type intakeJSONOutput struct {

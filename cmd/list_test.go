@@ -3545,3 +3545,46 @@ func TestList_TableTruncatesTitlesByDisplayWidth(t *testing.T) {
 		})
 	}
 }
+
+// #1160: a wide title takes two columns a character, so the columns after it are
+// padded by display width. A tab in a title would move them too, and is shown as
+// a space.
+func TestOutputTable_AlignsColumnsAfterWideTitles(t *testing.T) {
+	buf := new(bytes.Buffer)
+	cmd := createTestCmd(buf)
+	item := func(number int, title string) api.ProjectItem {
+		return api.ProjectItem{
+			Issue:       &api.Issue{Number: number, Title: title},
+			FieldValues: []api.FieldValue{{Field: "Status", Value: "Done"}, {Field: "Priority", Value: "P1"}},
+		}
+	}
+
+	err := outputTable(cmd, []api.ProjectItem{item(1, "漢字🚀"), item(2, "a\tb")}, "Status", "Priority")
+
+	if err != nil {
+		t.Fatalf("outputTable() error = %v", err)
+	}
+	want := "NUMBER  TITLE   STATUS  PRIORITY  ASSIGNEES\n" +
+		"#1      漢字🚀  Done    P1        -\n" +
+		"#2      a b     Done    P1        -\n"
+	if got := buf.String(); got != want {
+		t.Errorf("got:\n%q\nwant:\n%q", got, want)
+	}
+}
+
+// failingWriter fails every write.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+// A failed write of the table is returned, not dropped.
+func TestOutputTable_ReturnsWriteError(t *testing.T) {
+	cmd := &cobra.Command{}
+	cmd.SetOut(failingWriter{})
+
+	err := outputTable(cmd, []api.ProjectItem{{Issue: &api.Issue{Number: 1, Title: "t"}}}, "Status", "Priority")
+
+	if err == nil {
+		t.Error("expected the write error to be returned")
+	}
+}

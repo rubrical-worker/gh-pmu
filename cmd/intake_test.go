@@ -1767,3 +1767,28 @@ func TestOutputIntakeTable_TruncatesTitlesByDisplayWidth(t *testing.T) {
 		})
 	}
 }
+
+// #1160: a wide title takes two columns a character, so the columns after it are
+// padded by display width. A tab in a title would move them too, and is shown as
+// a space.
+func TestOutputIntakeTable_AlignsColumnsAfterWideTitles(t *testing.T) {
+	cmd := newIntakeCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	repo := api.Repository{Owner: "o", Name: "r"}
+
+	err := outputIntakeTable(cmd, []api.Issue{
+		{Number: 1, Title: "漢字🚀", State: "OPEN", Repository: repo},
+		{Number: 2, Title: "a\tb", State: "OPEN", Repository: repo},
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "NUMBER  TITLE   REPOSITORY  STATE\n" +
+		"#1      漢字🚀  o/r         OPEN\n" +
+		"#2      a b     o/r         OPEN\n"
+	if got := buf.String(); got != want {
+		t.Errorf("got:\n%q\nwant:\n%q", got, want)
+	}
+}
