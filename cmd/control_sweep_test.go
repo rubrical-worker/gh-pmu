@@ -875,7 +875,7 @@ func sweepBranchConfig() *config.Config {
 func sweepBranchClient() *mockBranchClient {
 	mock := setupMockForBranch()
 	mock.project.Title = hostile("project")
-	mock.openIssues = []api.Issue{{ID: "TRACKER_1", Number: 9, Title: "Branch: " + hostile("version")}}
+	mock.openIssues = []api.Issue{{ID: "TRACKER_1", Number: 9, Title: "Branch: release/" + hostile("version")}}
 	mock.closedIssues = []api.Issue{
 		{ID: "TRACKER_2", Number: 8, Title: "Branch: v1 (" + hostile("codename") + ")"},
 		{ID: "TRACKER_3", Number: 7, Title: "Branch: " + hostile("reopened")},
@@ -915,7 +915,7 @@ func branchSweepCases() []sweepCase {
 	}
 	closeBranch := func(opts branchCloseOptions) func(*cobra.Command, *config.Config, *mockBranchClient) error {
 		return func(cmd *cobra.Command, cfg *config.Config, mock *mockBranchClient) error {
-			opts.branchName = hostile("version")
+			opts.branchName = "release/" + hostile("version")
 			return runBranchCloseWithDeps(cmd, &opts, cfg, mock)
 		}
 	}
@@ -960,13 +960,13 @@ func branchSweepCases() []sweepCase {
 			command: "branch close", variant: "failed tag", fails: true, checksError: true,
 			want: []string{"tag-"},
 			run: func(t *testing.T, cmd *cobra.Command) error {
-				return runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: hostile("version"), yes: true, tag: true},
+				return runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/" + hostile("version"), yes: true, tag: true},
 					sweepBranchConfig(), sweepTagFailure{sweepBranchClient()})
 			},
 		},
 		{
 			command: "branch close", variant: "failed label only", fails: true, checksError: true,
-			want: []string{"closed branch version-"},
+			want: []string{"closed branch release/version-"},
 			run: branch(func(m *mockBranchClient) {
 				m.removeLabelErr = errors.New("refused")
 			}, closeBranch(branchCloseOptions{yes: true})),

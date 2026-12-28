@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1902,48 +1903,94 @@ func TestRunBranchCloseWithDeps_UsesCorrectSubIssueParams(t *testing.T) {
 // REQ-021: Release Git Tag
 // =============================================================================
 
-// AC-021-1: Given `release close --tag`, Then `git tag -a v1.2.0 -m "Release v1.2.0"` executed
-func TestRunBranchCloseWithDeps_WithTag_CreatesGitTag(t *testing.T) {
-	// ARRANGE
+// taggedBranchMock has one active tracker for branch, with one open issue.
+func taggedBranchMock(branch string) *mockBranchClient {
 	mock := setupMockForBranch()
-	mock.openIssues = []api.Issue{
-		{
-			ID:     "TRACKER_123",
-			Number: 100,
-			Title:  "Branch: v1.2.0",
-			State:  "OPEN",
-		},
+	mock.openIssues = []api.Issue{{ID: "TRACKER_123", Number: 100, Title: "Branch: " + branch, State: "OPEN"}}
+	mock.subIssues = []api.SubIssue{{ID: "ISSUE_5", Number: 5, Title: "Unfinished", State: "OPEN"}}
+	mock.projectItemID = "ITEM_5"
+	return mock
+}
+
+// AC-021-1: Given `release close --tag`, Then `git tag -a v1.2.0 -m "Release v1.2.0"` executed
+// #1152: the tag is named after the part following the branch's prefix, so it
+// never shares the branch's refname.
+func TestRunBranchCloseWithDeps_WithTag_CreatesGitTag(t *testing.T) {
+	cases := []struct{ branch, tag string }{
+		{"release/v1.2.0", "v1.2.0"},
+		{"patch/v1.9.1", "v1.9.1"},
+		{"feature/ui/dark-mode", "ui/dark-mode"},
 	}
+
+	for _, tc := range cases {
+		t.Run(tc.branch, func(t *testing.T) {
+			mock := taggedBranchMock(tc.branch)
+			cfg := testBranchConfig()
+			cleanup := setupBranchTestDir(t, cfg)
+			defer cleanup()
+			cmd, out := newTestBranchCmd()
+
+			err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: tc.branch, yes: true, tag: true}, cfg, mock)
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			want := []gitTagCall{{tag: tc.tag, message: "Release " + tc.tag}}
+			if !slices.Equal(mock.gitTagCalls, want) {
+				t.Errorf("GitTag calls = %+v, want %+v", mock.gitTagCalls, want)
+			}
+			if line := "Tag created: " + tc.tag + "\n"; !strings.Contains(out.String(), line) {
+				t.Errorf("expected %q in output, got:\n%s", line, out.String())
+			}
+		})
+	}
+}
+
+// #1152: the dry run names the tag the close would create.
+func TestRunBranchCloseWithDeps_DryRunNamesTagAfterPrefix(t *testing.T) {
+	mock := taggedBranchMock("release/v1.2.0")
 	cfg := testBranchConfig()
 	cleanup := setupBranchTestDir(t, cfg)
 	defer cleanup()
+	cmd, out := newTestBranchCmd()
 
-	cmd, _ := newTestBranchCmd()
-	opts := &branchCloseOptions{
-		branchName: "v1.2.0",
-		yes:        true,
-		tag:        true,
-	}
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", dryRun: true, tag: true}, cfg, mock)
 
-	// ACT
-	err := runBranchCloseWithDeps(cmd, opts, cfg, mock)
-
-	// ASSERT
 	if err != nil {
 		t.Fatalf("Expected no error, got: %v", err)
 	}
+	if want := "Would create git tag: v1.2.0\n"; !strings.Contains(out.String(), want) {
+		t.Errorf("expected %q in output, got:\n%s", want, out.String())
+	}
+}
 
-	// Verify GitTag was called
-	if len(mock.gitTagCalls) != 1 {
-		t.Fatalf("Expected 1 GitTag call, got %d", len(mock.gitTagCalls))
+// #1152: a name with nothing after a prefix gives the tag no name of its own,
+// so --tag is refused before anything is changed.
+func TestRunBranchCloseWithDeps_TagWithoutPrefixIsRefused(t *testing.T) {
+	cases := map[string]branchCloseOptions{
+		"close":   {branchName: "v1.2.0", yes: true, tag: true},
+		"dry run": {branchName: "v1.2.0", dryRun: true, tag: true},
 	}
 
-	call := mock.gitTagCalls[0]
-	if call.tag != "v1.2.0" {
-		t.Errorf("Expected tag 'v1.2.0', got '%s'", call.tag)
-	}
-	if !strings.Contains(call.message, "Release v1.2.0") {
-		t.Errorf("Expected message to contain 'Release v1.2.0', got '%s'", call.message)
+	for name, opts := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := taggedBranchMock("v1.2.0")
+			cfg := testBranchConfig()
+			cleanup := setupBranchTestDir(t, cfg)
+			defer cleanup()
+			cmd, _ := newTestBranchCmd()
+
+			err := runBranchCloseWithDeps(cmd, &opts, cfg, mock)
+
+			const want = `cannot tag branch v1.2.0: the tag is named after the part following "prefix/", and this name has none; close it without --tag`
+			if err == nil || err.Error() != want {
+				t.Fatalf("error = %v, want %q", err, want)
+			}
+			if len(mock.gitTagCalls)+len(mock.setFieldCalls)+len(mock.removeLabelCalls)+len(mock.closeIssueCalls) != 0 {
+				t.Errorf("refused close wrote: tags=%d fields=%d labels=%d closes=%d",
+					len(mock.gitTagCalls), len(mock.setFieldCalls), len(mock.removeLabelCalls), len(mock.closeIssueCalls))
+			}
+		})
 	}
 }
 
@@ -4336,6 +4383,13 @@ func hostileBranchMock() *mockBranchClient {
 	return mock
 }
 
+// hostilePrefixedMock is hostileBranchMock on a branch that can be tagged.
+func hostilePrefixedMock() *mockBranchClient {
+	mock := hostileBranchMock()
+	mock.openIssues[0].Title = "Branch: release/" + hostileTitle
+	return mock
+}
+
 func hostileBranchConfig() *config.Config {
 	cfg := testBranchConfig()
 	cfg.Fields["branch"] = config.Field{Field: "Branch"}
@@ -4430,27 +4484,27 @@ func runHostileBranchClose(t *testing.T, mock *mockBranchClient, opts *branchClo
 }
 
 func TestRunBranchCloseWithDeps_DryRunStripsControlChars(t *testing.T) {
-	out, err := runHostileBranchClose(t, hostileBranchMock(), &branchCloseOptions{dryRun: true, tag: true})
+	out, err := runHostileBranchClose(t, hostilePrefixedMock(), &branchCloseOptions{dryRun: true, tag: true})
 
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	assertStrippedOutput(t, out,
-		"Closing branch: "+hostileTitleStripped+"\n",
-		"Would close branch: "+hostileTitleStripped+"\n",
+		"Closing branch: release/"+hostileTitleStripped+"\n",
+		"Would close branch: release/"+hostileTitleStripped+"\n",
 		"  #5 - child "+hostileTitleStripped+"\n",
 		"Would create git tag: "+hostileTitleStripped+"\n")
 }
 
 func TestRunBranchCloseWithDeps_CloseStripsControlChars(t *testing.T) {
-	out, err := runHostileBranchClose(t, hostileBranchMock(), &branchCloseOptions{yes: true, tag: true})
+	out, err := runHostileBranchClose(t, hostilePrefixedMock(), &branchCloseOptions{yes: true, tag: true})
 
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	assertStrippedOutput(t, out,
 		"  #5 - child "+hostileTitleStripped+"\n",
-		"Branch closed: "+hostileTitleStripped+"\n",
+		"Branch closed: release/"+hostileTitleStripped+"\n",
 		"Tag created: "+hostileTitleStripped+"\n")
 }
 
@@ -4539,10 +4593,10 @@ func (realTagClient) GitTag(tag, message string) error {
 }
 
 func TestRunBranchCloseWithDeps_TagErrorStripsControlChars(t *testing.T) {
-	mock := hostileBranchMock()
+	mock := hostilePrefixedMock()
 	cmd, _ := newTestBranchCmd()
 
-	opts := &branchCloseOptions{branchName: hostileTitle, yes: true, tag: true}
+	opts := &branchCloseOptions{branchName: "release/" + hostileTitle, yes: true, tag: true}
 	err := runBranchCloseWithDeps(cmd, opts, hostileBranchConfig(), realTagClient{mock})
 
 	if err == nil {

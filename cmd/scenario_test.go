@@ -1455,7 +1455,7 @@ func TestScenario_BranchClose_TagsReleaseWhenRequested(t *testing.T) {
 		t.Fatalf("runBranchCloseWithDeps() error = %v (output %q)", err, buf.String())
 	}
 
-	if len(client.gitTags) != 1 || client.gitTags[0] != "release/v2.0.0" {
+	if len(client.gitTags) != 1 || client.gitTags[0] != "v2.0.0" {
 		t.Errorf("expected the tag to be cut from the tracker's branch name, got %v", client.gitTags)
 	}
 	if got := handler.requestsFor("CloseIssue"); len(got) != 1 {

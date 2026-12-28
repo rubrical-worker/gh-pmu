@@ -224,7 +224,7 @@ func branchPartialCases() []partialCase {
 	// active is one branch with one incomplete issue.
 	active := func() *mockBranchClient {
 		mock := setupMockForBranch()
-		mock.openIssues = []api.Issue{{ID: "T1", Number: 9, Title: "Branch: v1"}}
+		mock.openIssues = []api.Issue{{ID: "T1", Number: 9, Title: "Branch: release/v1"}}
 		mock.issueByNumber = &api.Issue{ID: "I5", Number: 5, State: "OPEN"}
 		mock.subIssues = []api.SubIssue{{ID: "I5", Number: 5, State: "OPEN"}}
 		mock.projectItemID = "ITEM_5"
@@ -232,7 +232,7 @@ func branchPartialCases() []partialCase {
 	}
 	closeBranch := func(client func() branchClient) sweepRun {
 		return func(t *testing.T, cmd *cobra.Command) error {
-			return runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1", yes: true, tag: true}, branchConfig(), client())
+			return runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1", yes: true, tag: true}, branchConfig(), client())
 		}
 	}
 
@@ -259,7 +259,7 @@ func branchPartialCases() []partialCase {
 		},
 		{
 			command: "branch add", variant: "failed sub-issue link",
-			done: []string{"set the Branch field of #5 to v1", "link #5"},
+			done: []string{"set the Branch field of #5 to release/v1", "link #5"},
 			run: func(t *testing.T, cmd *cobra.Command) error {
 				mock := active()
 				mock.addSubIssueErr = errSweepStep
@@ -268,7 +268,7 @@ func branchPartialCases() []partialCase {
 		},
 		{
 			command: "branch close", variant: "failed field writes",
-			done: []string{"closed branch v1", "move #5 to backlog"},
+			done: []string{"closed branch release/v1", "move #5 to backlog"},
 			run: closeBranch(func() branchClient {
 				mock := active()
 				mock.setFieldErr = errSweepStep
