@@ -3612,6 +3612,97 @@ func TestLoadIssueTemplate_LinkToAnotherShareOrDeviceIsRefusedWithoutLookup(t *t
 	}
 }
 
+// stubDriveShare makes every drive letter lead to share, and returns the drives
+// asked about.
+func stubDriveShare(t *testing.T, share string, shareErr error) *[]string {
+	t.Helper()
+	orig := templateDriveShare
+	asked := &[]string{}
+	templateDriveShare = func(drive string) (string, error) {
+		*asked = append(*asked, drive)
+		return filepath.FromSlash(share), shareErr
+	}
+	t.Cleanup(func() { templateDriveShare = orig })
+	return asked
+}
+
+// On a mapped drive the working directory's share goes by the drive's name, so a
+// link naming that share by its host has not left it.
+func TestLoadIssueTemplate_LinkToTheShareOfTheMappedWorkingDriveIsLoaded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a local directory cannot stand in for a share")
+	}
+	dir := t.TempDir()
+	writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local body")
+	symlinkAt(t, dir, "/"+dir+"/.github/ISSUE_TEMPLATE/other.md", ".github/ISSUE_TEMPLATE/bug.md")
+	chdirTemp(t, dir)
+	share := "/" + strings.Join(strings.SplitN(dir, "/", 4)[:3], "/")
+	stubLinkVolumes(t, "Z:", share, strings.ToUpper(share))
+	stubDriveShare(t, strings.ToUpper(share), nil)
+
+	content, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+	if err != nil || content != "local body" {
+		t.Fatalf("content = %q, err = %v, want the local template", content, err)
+	}
+}
+
+// Only the drive is asked about: nothing reaches the host the link names unless
+// that host's share is shown to be the working directory's.
+func TestLoadIssueTemplate_LinkNotShownToBeOnTheMappedDriveShareIsRefusedWithoutLookup(t *testing.T) {
+	cases := []struct {
+		name, share string
+		shareErr    error
+		wantErr     string
+	}{
+		{"drive mapped to another share", "//server/share", nil, "it resolves outside"},
+		{"drive not mapped", "", nil, "it resolves outside"},
+		{"share of the drive unknown", "", errors.New("no network"), "drive Z: is unknown: no network"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			symlinkAt(t, dir, "other.md", ".github/ISSUE_TEMPLATE/bug.md")
+			chdirTemp(t, dir)
+			stubLinkVolumes(t, "Z:", "//server/share", "//host/share")
+			asked := stubDriveShare(t, tc.share, tc.shareErr)
+			looked := stubLinkTarget(t, "//host/share/x")
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+
+			_, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("expected a refusal with %q, got %v", tc.wantErr, err)
+			}
+			if strings.Join(*asked, " ") != "Z:" {
+				t.Errorf("expected only drive Z: to be asked about, got %v", *asked)
+			}
+			for _, path := range *looked {
+				if strings.Contains(path, "host") {
+					t.Errorf("expected nothing to be looked up on the other host, got %s", path)
+				}
+			}
+			if len(fake.paths) != 0 {
+				t.Errorf("expected the remote template not to be requested, got %v", fake.paths)
+			}
+		})
+	}
+}
+
+// The real lookup, which only Windows has: the system drive is not a mapped one.
+func TestDriveShare_OfALocalDriveIsEmpty(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("drive letters are a Windows feature")
+	}
+
+	share, err := driveShare(os.Getenv("SystemDrive"))
+
+	if err != nil || share != "" {
+		t.Fatalf("driveShare of the system drive = %q, %v, want no share and no error", share, err)
+	}
+}
+
 // The plain form is the one whose volume holds the host and the share, which is
 // what keeps ".." inside them.
 func TestSplitRoot_NamesAShareInItsPlainForm(t *testing.T) {

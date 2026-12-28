@@ -886,14 +886,14 @@ func noSuchFile(goos string, err error) bool {
 	return goos == "windows" && errors.Is(err, errWindowsInvalidName)
 }
 
-// templateLstat, templateReadlink, templateVolumeName and templateGetwd are how
-// local template links are seen. Tests replace them to stand in for a Windows
-// junction or share.
+// These are how local template links are seen. Tests replace them to stand in
+// for a Windows junction, share or mapped drive.
 var (
 	templateLstat      = os.Lstat
 	templateReadlink   = os.Readlink
 	templateVolumeName = filepath.VolumeName
 	templateGetwd      = os.Getwd
+	templateDriveShare = driveShare
 )
 
 // maxTemplateLinks bounds the links followed for one template, so that a cycle
@@ -949,7 +949,7 @@ func splitRoot(path string) (root, rest string) {
 }
 
 // checkLinkRoot refuses the root of a link target on a share or device other
-// than the working directory's. It is called before anything is looked up there,
+// than the working directory's, or one it cannot show to be that. It is called before anything is looked up there,
 // since a lookup on a share sends a request to a host the repository chose
 // (#1142). A volume GUID path is let through: it names a local volume, and is
 // what Readlink returns for a mounted folder, while a link to a share it returns
@@ -965,7 +965,16 @@ func checkLinkRoot(root string) error {
 	if err != nil {
 		return err
 	}
-	if !strings.EqualFold(volume, templateVolumeName(plainShare(wd))) {
+	own := templateVolumeName(plainShare(wd))
+	// A mapped drive is a share under another name.
+	if len(own) == 2 && own[1] == ':' {
+		share, err := templateDriveShare(own)
+		if err != nil {
+			return fmt.Errorf("cannot tell whether it resolves outside .github/ISSUE_TEMPLATE: the share of drive %s is unknown: %w", own, err)
+		}
+		own = templateVolumeName(plainShare(share))
+	}
+	if !strings.EqualFold(volume, own) {
 		return errOutsideTemplateDir
 	}
 	return nil
