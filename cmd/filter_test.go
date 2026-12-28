@@ -685,6 +685,56 @@ func TestRunFilterWithDeps_UnknownFieldValue(t *testing.T) {
 	}
 }
 
+// #1158: the board's own name for a configured value is matched as the alias
+// is, so it is accepted, in any letter case.
+func TestRunFilterWithDeps_BoardNameAccepted(t *testing.T) {
+	cases := map[string]filterOptions{
+		"alias":                 {status: "in_progress", priority: "high", json: true},
+		"board names":           {status: "In progress", priority: "P1", json: true},
+		"board names, any case": {status: "in PROGRESS", priority: "p1", json: true},
+		"alias in another case": {status: "In_Progress", priority: "HIGH", json: true},
+	}
+	for name, opts := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+				Fields: map[string]config.Field{
+					"status":   {Field: "Status", Values: map[string]string{"in_progress": "In progress"}},
+					"priority": {Field: "Priority", Values: map[string]string{"high": "P1"}},
+				},
+			}
+			mock := newMockFilterClient()
+			mock.projectItems = []api.ProjectItem{{
+				ID:    "item-1",
+				Issue: &api.Issue{Number: 1, Repository: ownerRepo},
+				FieldValues: []api.FieldValue{
+					{Field: "Status", Value: "In progress"},
+					{Field: "Priority", Value: "P1"},
+				},
+			}}
+			stdin := createTempStdin(t, `[{"number": 1, "title": "Test"}]`)
+			defer func() { _ = os.Remove(stdin.Name()) }()
+			defer func() { _ = stdin.Close() }()
+
+			cmd := newFilterCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			if err := runFilterWithDeps(cmd, &opts, cfg, mock, stdin); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var got []FilterInput
+			if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+				t.Fatalf("invalid JSON: %v: %q", err, out.String())
+			}
+			if len(got) != 1 || got[0].Number != 1 {
+				t.Errorf("filtered = %+v, want issue 1", got)
+			}
+		})
+	}
+}
+
 func TestRunFilterWithDeps_EmptyInput(t *testing.T) {
 	mock := newMockFilterClient()
 	cfg := &config.Config{

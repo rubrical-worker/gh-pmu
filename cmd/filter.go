@@ -126,15 +126,15 @@ func runFilter(cmd *cobra.Command, opts *filterOptions) error {
 
 // runFilterWithDeps is the testable implementation of runFilter
 func runFilterWithDeps(cmd *cobra.Command, opts *filterOptions, cfg *config.Config, client filterClient, stdin *os.File) error {
-	// A value the configuration does not list is refused, as move refuses it:
-	// it would match nothing and read as "no matching issues" (#1158).
+	// A value the configuration does not list is refused: it would match nothing
+	// and read as "no matching issues" (#1158).
 	if opts.status != "" {
-		if err := cfg.ValidateFieldValue("status", opts.status); err != nil {
+		if err := validateFilterValue(cfg, "status", opts.status); err != nil {
 			return err
 		}
 	}
 	if opts.priority != "" {
-		if err := cfg.ValidateFieldValue("priority", opts.priority); err != nil {
+		if err := validateFilterValue(cfg, "priority", opts.priority); err != nil {
 			return err
 		}
 	}
@@ -259,6 +259,17 @@ func runFilterWithDeps(cmd *cobra.Command, opts *filterOptions, cfg *config.Conf
 		return outputFilterJSON(cmd, filtered)
 	}
 	return outputFilterTable(cmd, filtered)
+}
+
+// validateFilterValue refuses a value that is neither a configured alias of the
+// field nor a configured board name, ignoring case: the match accepts both.
+func validateFilterValue(cfg *config.Config, key, value string) error {
+	for _, name := range cfg.Fields[key].Values {
+		if strings.EqualFold(name, value) {
+			return nil
+		}
+	}
+	return cfg.ValidateFieldValue(key, value)
 }
 
 // hasFieldValue checks if a project item has a specific field value
