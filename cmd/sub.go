@@ -896,8 +896,10 @@ func runSubListWithDeps(cmd *cobra.Command, args []string, opts *subListOptions,
 	var result SubListResult
 	result.Issue = issue
 
-	// Get children (sub-issues)
-	if opts.relation == "children" || opts.relation == "all" {
+	// Get children (sub-issues). --relation parent lists none, but its --json
+	// summary still counts them (#1149).
+	listsChildren := opts.relation == "children" || opts.relation == "all"
+	if listsChildren || (opts.relation == "parent" && opts.json) {
 		subIssues, err := client.GetSubIssues(issueOwner, issueRepo, issueNumber)
 		if err != nil {
 			return fmt.Errorf("failed to get sub-issues: %w", err)
@@ -905,7 +907,9 @@ func runSubListWithDeps(cmd *cobra.Command, args []string, opts *subListOptions,
 		// Counted before --state and --limit, which choose only what is shown
 		// (#1150).
 		result.Summary = summarizeSubIssues(subIssues)
-		result.Children = filterSubIssuesByState(subIssues, opts.state)
+		if listsChildren {
+			result.Children = filterSubIssuesByState(subIssues, opts.state)
+		}
 	}
 
 	// Get parent. A failed fetch is an error, as for children, not "no parent"
@@ -943,6 +947,11 @@ func runSubListWithDeps(cmd *cobra.Command, args []string, opts *subListOptions,
 					filteredSiblings = append(filteredSiblings, sib)
 				}
 			}
+			// With no children listed, the summary is of the siblings, counted
+			// as children are (#1149).
+			if opts.relation == "siblings" {
+				result.Summary = summarizeSubIssues(filteredSiblings)
+			}
 			result.Siblings = filterSubIssuesByState(filteredSiblings, opts.state)
 		}
 	}
@@ -972,7 +981,10 @@ type SubListResult struct {
 	Parent   *api.Issue
 	Children []api.SubIssue
 	Siblings []api.SubIssue
-	Summary  SubListSummary // all the issue's sub-issues, shown or not
+	// Summary counts all the issue's sub-issues, or all its siblings under
+	// --relation siblings, shown or not. The table under --relation parent
+	// prints no count, and none is made.
+	Summary SubListSummary
 }
 
 // summarizeSubIssues counts sub-issues by state.
@@ -1116,8 +1128,8 @@ func outputSubListTable(w io.Writer, subIssues []api.SubIssue, parent *api.Issue
 type SubListJSONExtended struct {
 	Issue    SubListIssueJSON   `json:"issue"`
 	Parent   *SubListParentJSON `json:"parent,omitempty"`
-	Children []SubListItem      `json:"children,omitempty"`
-	Siblings []SubListItem      `json:"siblings,omitempty"`
+	Children []SubListItem      `json:"children"`
+	Siblings []SubListItem      `json:"siblings"`
 	Summary  SubListSummary     `json:"summary"`
 }
 
@@ -1156,43 +1168,30 @@ func outputSubListJSONExtended(w io.Writer, result SubListResult, relation strin
 		}
 	}
 
-	// Add children
-	if len(result.Children) > 0 {
-		output.Children = make([]SubListItem, 0, len(result.Children))
-		for _, sub := range result.Children {
-			repoStr := ""
-			if sub.Repository.Owner != "" && sub.Repository.Name != "" {
-				repoStr = sub.Repository.Owner + "/" + sub.Repository.Name
-			}
-			output.Children = append(output.Children, SubListItem{
-				Number:     sub.Number,
-				Title:      sub.Title,
-				State:      sub.State,
-				URL:        sub.URL,
-				Repository: repoStr,
-			})
-		}
-	}
-
-	// Add siblings
-	if len(result.Siblings) > 0 {
-		output.Siblings = make([]SubListItem, 0, len(result.Siblings))
-		for _, sub := range result.Siblings {
-			repoStr := ""
-			if sub.Repository.Owner != "" && sub.Repository.Name != "" {
-				repoStr = sub.Repository.Owner + "/" + sub.Repository.Name
-			}
-			output.Siblings = append(output.Siblings, SubListItem{
-				Number:     sub.Number,
-				Title:      sub.Title,
-				State:      sub.State,
-				URL:        sub.URL,
-				Repository: repoStr,
-			})
-		}
-	}
+	output.Children = subListItems(result.Children)
+	output.Siblings = subListItems(result.Siblings)
 
 	return writeJSON(w, output, "  ")
+}
+
+// subListItems returns sub-issues as --json lists them: an array even when
+// there are none, never null (#1149).
+func subListItems(subIssues []api.SubIssue) []SubListItem {
+	items := make([]SubListItem, 0, len(subIssues))
+	for _, sub := range subIssues {
+		repoStr := ""
+		if sub.Repository.Owner != "" && sub.Repository.Name != "" {
+			repoStr = sub.Repository.Owner + "/" + sub.Repository.Name
+		}
+		items = append(items, SubListItem{
+			Number:     sub.Number,
+			Title:      sub.Title,
+			State:      sub.State,
+			URL:        sub.URL,
+			Repository: repoStr,
+		})
+	}
+	return items
 }
 
 func outputSubListTableExtended(w io.Writer, result SubListResult, relation string) error {

@@ -2903,3 +2903,27 @@ func TestRemoveTrailers_RemovesContinuationOfRemovedTrailer(t *testing.T) {
 		t.Errorf("expected %q, got %q", want, got)
 	}
 }
+
+// #1149: with --json, matching no commit is an empty array, not a sentence.
+func TestRunHistory_JSONNoMatchingCommitIsAnEmptyArray(t *testing.T) {
+	setupHistoryRepo(t)
+	if err := os.WriteFile("uncommitted.txt", []byte("new\n"), 0600); err != nil {
+		t.Fatalf("failed to write uncommitted.txt: %v", err)
+	}
+	built := useCommentClient(t, nil, fmt.Errorf("must not be called"))
+
+	var err error
+	got := captureScreen(t, func() {
+		err = runHistory(newHistoryCommand(), []string{"uncommitted.txt"}, &historyOptions{limit: 50, json: true})
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != "[]\n" {
+		t.Errorf("got %q, want %q", got, "[]\n")
+	}
+	if *built != 0 {
+		t.Errorf("expected no comment client for no commits, built %d", *built)
+	}
+}

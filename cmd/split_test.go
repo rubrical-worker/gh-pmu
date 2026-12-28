@@ -1000,3 +1000,36 @@ func TestSplit_JSONKeepsTitlesAsReceived(t *testing.T) {
 		})
 	}
 }
+
+// #1149: the lists in split --json are arrays when there is nothing in them.
+func TestRunSplitWithDeps_JSONEmptyListsAreArrays(t *testing.T) {
+	cases := map[string]struct {
+		body string
+		key  string
+	}{
+		"no tasks":  {"No checklist items here", "tasks"},
+		"clean run": {"- [ ] Task 1", "failed"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockSplitClient()
+			mock.issue.Body = tc.body
+			cmd := newSplitCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			err := runSplitWithDeps(cmd, []string{"42"}, &splitOptions{from: "body", json: true}, mock, "owner", "repo", 42)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var got map[string]json.RawMessage
+			if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+				t.Fatalf("invalid JSON: %v\n%s", err, out.String())
+			}
+			if string(got[tc.key]) != "[]" {
+				t.Errorf("%s = %s, want []", tc.key, got[tc.key])
+			}
+		})
+	}
+}

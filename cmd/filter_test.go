@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -1983,5 +1984,63 @@ func TestRunFilterWithDeps_RenamedRepositoryTakesItsOwnItem(t *testing.T) {
 		if !strings.Contains(buf.String(), tt.want) {
 			t.Errorf("own status %s: got %q, want %q", tt.own, buf.String(), tt.want)
 		}
+	}
+}
+
+// runFilterJSON runs filter --json on input with a board holding no issue but
+// those in items, and returns what it printed.
+func runFilterJSON(t *testing.T, input string, items ...api.ProjectItem) string {
+	t.Helper()
+	mock := newMockFilterClient()
+	mock.projectItems = items
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"test-org/repo"},
+	}
+	stdin := createTempStdin(t, input)
+	t.Cleanup(func() { _ = os.Remove(stdin.Name()) })
+	t.Cleanup(func() { _ = stdin.Close() })
+
+	cmd := newFilterCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	if err := runFilterWithDeps(cmd, &filterOptions{json: true}, cfg, mock, stdin); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return out.String()
+}
+
+// #1149: a script reading the result with jq '.[]' needs an array.
+func TestRunFilterWithDeps_JSONNothingMatchesIsAnEmptyArray(t *testing.T) {
+	got := runFilterJSON(t, `[{"number": 1, "title": "Not on the board"}]`)
+
+	if got != "[]\n" {
+		t.Errorf("got %q, want %q", got, "[]\n")
+	}
+}
+
+// #1149: any field gh issue list was asked for reaches the output, and a field
+// it was not asked for is not made up.
+func TestRunFilterWithDeps_JSONKeepsTheFieldsOfMatchedObjects(t *testing.T) {
+	input := `[
+		{"number": 1, "title": "Kept", "milestone": {"title": "v1", "number": 3}, "createdAt": "2026-01-02T03:04:05Z"},
+		{"number": 2, "title": "Not on the board", "milestone": null}
+	]`
+	item := api.ProjectItem{ID: "item-1", Issue: &api.Issue{Number: 1, Repository: testOrgRepo}}
+
+	got := runFilterJSON(t, input, item)
+
+	var objects []map[string]any
+	if err := json.Unmarshal([]byte(got), &objects); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, got)
+	}
+	want := []map[string]any{{
+		"number":    float64(1),
+		"title":     "Kept",
+		"milestone": map[string]any{"title": "v1", "number": float64(3)},
+		"createdAt": "2026-01-02T03:04:05Z",
+	}}
+	if !reflect.DeepEqual(objects, want) {
+		t.Errorf("got %v, want %v", objects, want)
 	}
 }

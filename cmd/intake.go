@@ -380,7 +380,16 @@ func outputIntakeNone(cmd *cobra.Command, opts *intakeOptions) error {
 		}
 		return nil
 	}
-	return writeJSON(cmd.OutOrStdout(), map[string]interface{}{"issues": []interface{}{}, "count": 0}, "  ")
+	// The same document as with issues in it, status included (#1149), so each
+	// mode, in the order runIntakeWithDeps takes them, reports its own.
+	switch {
+	case opts.dryRun:
+		return outputIntakeDryRun(cmd, opts, nil)
+	case cmd.Flags().Changed("apply"):
+		return outputIntakeApplied(cmd, opts, nil, 0)
+	default:
+		return outputIntakeList(cmd, opts, nil)
+	}
 }
 
 // outputIntakeDryRun shows what --apply would add.

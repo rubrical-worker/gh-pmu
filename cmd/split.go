@@ -245,7 +245,13 @@ func parseChecklist(text string) []string {
 	return tasks
 }
 
+// The lists in either split document are arrays, never null, when they are
+// empty (#1149).
 func outputSplitJSON(cmd *cobra.Command, parent *api.Issue, tasks []string, status string) error {
+	if tasks == nil {
+		tasks = []string{}
+	}
+
 	output := map[string]interface{}{
 		"status": status,
 		"parent": map[string]interface{}{
@@ -282,6 +288,9 @@ func outputSplitJSONCreated(cmd *cobra.Command, parent *api.Issue, created []api
 		status = "partial"
 	}
 
+	if failed == nil {
+		failed = []string{}
+	}
 	if linkFailed == nil {
 		linkFailed = []int{}
 	}

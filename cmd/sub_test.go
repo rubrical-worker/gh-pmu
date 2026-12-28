@@ -2880,3 +2880,148 @@ func TestSubCreate_LinkFailureIsPartialSuccessNamingTheStepsNotDone(t *testing.T
 		})
 	}
 }
+
+// runSubListJSONMembers runs sub list --json and returns the members of the
+// document, each as it was written.
+func runSubListJSONMembers(t *testing.T, opts subListOptions, client subListClient) map[string]json.RawMessage {
+	t.Helper()
+	opts.json = true
+	cfg := &config.Config{Repositories: []string{"owner/repo"}}
+	cmd := newSubListCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+
+	err := runSubListWithDeps(cmd, []string{"10"}, &opts, cfg, func() (subListClient, error) { return client, nil })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(out.Bytes(), &members); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, out.String())
+	}
+	return members
+}
+
+// #1149: under --relation siblings the summary counts every sibling, whatever
+// --state and --limit show, and not the issue itself.
+func TestSubList_JSONSummaryCountsSiblings(t *testing.T) {
+	// Issue #10 is I10, one of its parent's sub-issues.
+	client := countedSubClient{subs: []api.SubIssue{
+		{ID: "I10", Number: 10, Title: "itself", State: "OPEN"},
+		{ID: "I11", Number: 11, Title: "one", State: "OPEN"},
+		{ID: "I12", Number: 12, Title: "two", State: "CLOSED"},
+		{ID: "I13", Number: 13, Title: "three", State: "CLOSED"},
+	}}
+	tests := map[string]subListOptions{
+		"unfiltered": {relation: "siblings", state: "all"},
+		"limit":      {relation: "siblings", state: "all", limit: 1},
+		"state":      {relation: "siblings", state: "open"},
+	}
+	for name, opts := range tests {
+		t.Run(name, func(t *testing.T) {
+			members := runSubListJSONMembers(t, opts, client)
+
+			var got SubListSummary
+			if err := json.Unmarshal(members["summary"], &got); err != nil {
+				t.Fatalf("invalid summary: %v", err)
+			}
+			if want := (SubListSummary{Total: 3, Open: 1, Closed: 2}); got != want {
+				t.Errorf("summary = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// #1149: children and siblings are there, as arrays, under every relation.
+func TestSubList_JSONAlwaysHasChildrenAndSiblingsArrays(t *testing.T) {
+	for _, relation := range []string{"children", "parent", "siblings", "all"} {
+		t.Run(relation, func(t *testing.T) {
+			members := runSubListJSONMembers(t, subListOptions{relation: relation, state: "all"}, countedSubClient{})
+
+			for _, key := range []string{"children", "siblings"} {
+				if string(members[key]) != "[]" {
+					t.Errorf("%s = %q, want []", key, members[key])
+				}
+			}
+		})
+	}
+}
+
+// #1149: with children listed, the summary stays theirs.
+func TestSubList_JSONSummaryUnderAllCountsChildren(t *testing.T) {
+	// The mock answers for the issue and for its parent alike, so there are two
+	// children and, leaving out the issue itself, one sibling.
+	client := countedSubClient{subs: []api.SubIssue{
+		{ID: "I10", Number: 10, Title: "itself", State: "OPEN"},
+		{ID: "I12", Number: 12, Title: "two", State: "CLOSED"},
+	}}
+
+	members := runSubListJSONMembers(t, subListOptions{relation: "all", state: "all"}, client)
+
+	var got SubListSummary
+	if err := json.Unmarshal(members["summary"], &got); err != nil {
+		t.Fatalf("invalid summary: %v", err)
+	}
+	if want := (SubListSummary{Total: 2, Open: 1, Closed: 1}); got != want {
+		t.Errorf("summary = %+v, want %+v", got, want)
+	}
+}
+
+// unreadableChildrenClient is countedSubClient with sub-issues that cannot be
+// read.
+type unreadableChildrenClient struct{ countedSubClient }
+
+func (unreadableChildrenClient) GetSubIssues(owner, repo string, number int) ([]api.SubIssue, error) {
+	return nil, errors.New("boom")
+}
+
+// #1149: --relation parent lists no children, and the summary counts them all
+// the same.
+func TestSubList_JSONSummaryUnderParentCountsChildren(t *testing.T) {
+	client := countedSubClient{subs: []api.SubIssue{
+		{ID: "I11", Number: 11, Title: "one", State: "OPEN"},
+		{ID: "I12", Number: 12, Title: "two", State: "CLOSED"},
+		{ID: "I13", Number: 13, Title: "three", State: "CLOSED"},
+	}}
+
+	members := runSubListJSONMembers(t, subListOptions{relation: "parent", state: "open", limit: 1}, client)
+
+	var got SubListSummary
+	if err := json.Unmarshal(members["summary"], &got); err != nil {
+		t.Fatalf("invalid summary: %v", err)
+	}
+	if want := (SubListSummary{Total: 3, Open: 1, Closed: 2}); got != want {
+		t.Errorf("summary = %+v, want %+v", got, want)
+	}
+	if string(members["children"]) != "[]" {
+		t.Errorf("children = %s, want [] under --relation parent", members["children"])
+	}
+}
+
+// #1149: children that cannot be read are an error under --relation parent too,
+// not a count of 0. The table shows no count there, so it does not read them.
+func TestSubList_UnreadableChildrenUnderParent(t *testing.T) {
+	cfg := &config.Config{Repositories: []string{"owner/repo"}}
+	run := func(asJSON bool) (string, error) {
+		cmd := newSubListCommand()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		opts := &subListOptions{relation: "parent", state: "all", json: asJSON}
+		err := runSubListWithDeps(cmd, []string{"10"}, opts, cfg,
+			func() (subListClient, error) { return unreadableChildrenClient{}, nil })
+		return out.String(), err
+	}
+
+	out, err := run(true)
+	if err == nil || !strings.Contains(err.Error(), "failed to get sub-issues: boom") {
+		t.Errorf("--json error = %v, want the failed sub-issue read", err)
+	}
+	if out != "" {
+		t.Errorf("expected no document after a failed read, got %q", out)
+	}
+
+	out, err = run(false)
+	if err != nil || !strings.Contains(out, "#1 - Root") {
+		t.Errorf("table = %q, error = %v, want the parent shown", out, err)
+	}
+}
