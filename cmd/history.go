@@ -838,12 +838,17 @@ func getCommitStats(hash string, paths []string) (int, int) {
 // with" and a link.
 var trailerLine = regexp.MustCompile(`(?i)^(co-authored-by:|signed-off-by:|🤖\s*generated with\b|generated with \[[^\]]*\]\([^)]*\)\s*$)`)
 
-// otherTrailerLine matches the other lines such a block can hold: a
-// "Token: value" trailer, a BREAKING CHANGE footer, the line git cherry-pick -x
-// writes, or a line that only cites issues.
+// otherTrailerLine matches the other lines such a block can hold. A word and a
+// colon open sentences too, so a "Token: value" line counts only where the
+// token or the value marks it: a "-by" trailer, an address copied in, or a
+// hyphenated token, "Link:" or "Bug:" with a value of one word. A BREAKING
+// CHANGE footer, the line git cherry-pick -x writes and a line that only cites
+// issues count too.
 var otherTrailerLine = regexp.MustCompile(`(?i)^(` +
-	`[a-z0-9][a-z0-9-]*:(\s|$)` +
-	`|(?-i:BREAKING CHANGE):(\s|$)` +
+	`([a-z]+-)+by:(\s|$)` +
+	`|cc:[^<>]*<\S+@\S+>\s*$` +
+	`|([a-z]+(-[a-z]+)+|link|bug):\s+\S+\s*$` +
+	`|(?-i:BREAKING[ -]CHANGE):(\s|$)` +
 	`|\(cherry picked from commit [0-9a-f]+\)\s*$` +
 	`|(refs|fix(e[sd])?|close[sd]?|resolve[sd]?):?\s+\S*#\d+([\s,]+(and\s+)?\S*#\d+)*\s*$)`)
 

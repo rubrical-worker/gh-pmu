@@ -2845,3 +2845,32 @@ func TestParseCommitReferences_ConfiguredRepositoryNamedLikeAFile(t *testing.T) 
 		t.Errorf("expected one reference to the configured repository, got: %+v", refs)
 	}
 }
+
+// A word and a colon open many sentences; only the names trailers go by make a
+// line one.
+func TestRemoveTrailers_KeepsProseOpeningWithWordAndColon(t *testing.T) {
+	for _, opening := range []string{"Note:", "Follow-up:", "Why:", "Link:", "Cc:"} {
+		body := "Prose.\n\n" + opening + " the hook now wants a\nSigned-off-by: line, see #12."
+		if got := removeTrailers(body); got != body {
+			t.Errorf("expected %q to stay, got %q", body, got)
+		}
+	}
+}
+
+func TestRemoveTrailers_RemovesSignOffBesideNamedTrailers(t *testing.T) {
+	for _, line := range []string{
+		"Reviewed-by: B <b@example.com>",
+		"Reported-and-tested-by: B <b@example.com>",
+		"Change-Id: I0a1b2c3d",
+		"Claude-Session: https://claude.ai/code/session_1",
+		"Cc: B <b@example.com>",
+		"Link: https://example.com/thread/1",
+		"Bug: 1234",
+		"BREAKING-CHANGE: the flag is gone",
+	} {
+		got := removeTrailers("Prose.\n\n" + line + "\nSigned-off-by: A <a@example.com>")
+		if want := "Prose.\n\n" + line; got != want {
+			t.Errorf("expected %q, got %q", want, got)
+		}
+	}
+}
