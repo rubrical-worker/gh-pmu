@@ -416,6 +416,8 @@ func newBranchCloseCommand() *cobra.Command {
 If no branch name is specified and exactly one branch is active, that branch
 will be used. If multiple branches are active, you must specify which one to close.
 
+The branch's issues are the tracker's sub-issues and, when a branch field is
+configured, the tracker repository's issues whose Branch field names the branch.
 Incomplete issues will be moved to backlog with Branch field cleared.
 Release artifacts should be created beforehand using /prepare-release.
 
@@ -1148,39 +1150,14 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 			"and this name has none; close it without --tag", stripControlChars(releaseVersion))
 	}
 
-	// Get branch issues from tracker sub-issues (no project scan needed)
+	// Get branch issues from tracker sub-issues
 	subIssues, err := client.GetSubIssues(owner, repo, targetBranch.Number)
 	if err != nil {
 		return fmt.Errorf("failed to get branch issues: %w", err)
 	}
 
-	// Convert sub-issues to Issue structs and separate done vs incomplete
-	var doneIssues, incompleteIssues []api.Issue
-	for _, si := range subIssues {
-		issue := api.Issue{
-			ID:         si.ID,
-			Number:     si.Number,
-			Title:      si.Title,
-			State:      si.State,
-			URL:        si.URL,
-			Repository: si.Repository,
-		}
-		if si.State == "CLOSED" || si.State == "closed" {
-			doneIssues = append(doneIssues, issue)
-		} else {
-			incompleteIssues = append(incompleteIssues, issue)
-		}
-	}
-	releaseIssues := append(doneIssues, incompleteIssues...)
-
-	// Show branch summary
-	_, _ = fmt.Fprintf(w, "Closing branch: %s\n", opts.branchName)
-	_, _ = fmt.Fprintf(w, "  Tracker issue: #%d\n", targetBranch.Number)
-	_, _ = fmt.Fprintf(w, "  Issues in release: %d (%d done, %d incomplete)\n",
-		len(releaseIssues), len(doneIssues), len(incompleteIssues))
-	_, _ = fmt.Fprintln(w)
-
-	// Lazy-load project only when needed for field operations on incomplete issues
+	// Lazy-load project: needed to search the Branch field and for field
+	// operations on incomplete issues
 	var project *api.Project
 	getProject := func() (*api.Project, error) {
 		if project == nil {
@@ -1192,6 +1169,50 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		}
 		return project, nil
 	}
+
+	var members []api.Issue
+	known := map[string]bool{targetBranch.ID: true}
+	for _, si := range subIssues {
+		known[si.ID] = true
+		members = append(members, api.Issue{
+			ID:         si.ID,
+			Number:     si.Number,
+			Title:      si.Title,
+			State:      si.State,
+			URL:        si.URL,
+			Repository: si.Repository,
+		})
+	}
+
+	// branch add sets the Branch field before it links the sub-issue, and the
+	// link can fail, so the field is searched too (#1151).
+	if branchField, ok := cfg.Fields["branch"]; ok {
+		proj, pErr := getProject()
+		if pErr != nil {
+			return pErr
+		}
+		byField, err := findIssuesByBranchField(client, proj.ID, branchField.Field, owner, repo, releaseVersion, known)
+		if err != nil {
+			return fmt.Errorf("failed to find branch issues by the Branch field: %w", err)
+		}
+		members = append(members, byField...)
+	}
+
+	var doneIssues, incompleteIssues []api.Issue
+	for _, issue := range members {
+		if issue.State == "CLOSED" || issue.State == "closed" {
+			doneIssues = append(doneIssues, issue)
+		} else {
+			incompleteIssues = append(incompleteIssues, issue)
+		}
+	}
+
+	// Show branch summary
+	_, _ = fmt.Fprintf(w, "Closing branch: %s\n", opts.branchName)
+	_, _ = fmt.Fprintf(w, "  Tracker issue: #%d\n", targetBranch.Number)
+	_, _ = fmt.Fprintf(w, "  Issues in release: %d (%d done, %d incomplete)\n",
+		len(members), len(doneIssues), len(incompleteIssues))
+	_, _ = fmt.Fprintln(w)
 
 	// Separate incomplete issues into parking lot and to-move categories
 	var parkingLotIssues, issuesToMove []api.Issue
@@ -1381,6 +1402,57 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	}
 
 	return closeFailures.err(fmt.Sprintf("closed branch %s", stripControlChars(releaseVersion)))
+}
+
+// findIssuesByBranchField returns the project's issues in owner/repo whose
+// fieldName field holds branch, leaving out the issue IDs in known. Values are
+// compared without regard to case, as `list --branch` compares them.
+func findIssuesByBranchField(client branchClient, projectID, fieldName, owner, repo, branch string, known map[string]bool) ([]api.Issue, error) {
+	// An unset field reads as "", which must never count as a branch.
+	if branch == "" {
+		return nil, nil
+	}
+	items, err := client.GetProjectItemsMinimal(projectID, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var found []api.Issue
+	var refs []api.IssueRef
+	for _, item := range items {
+		// The board can hold other repositories, whose branches share names.
+		if known[item.IssueID] ||
+			!strings.EqualFold(item.Repository, owner+"/"+repo) ||
+			!strings.EqualFold(getFieldValueFromSlice(item.FieldValues, fieldName), branch) {
+			continue
+		}
+		found = append(found, api.Issue{
+			ID:         item.IssueID,
+			Number:     item.IssueNumber,
+			State:      item.IssueState,
+			Repository: api.Repository{Owner: owner, Name: repo},
+		})
+		refs = append(refs, api.IssueRef{Owner: owner, Repo: repo, Number: item.IssueNumber})
+	}
+	if len(refs) == 0 {
+		return nil, nil
+	}
+
+	// The minimal items carry no title.
+	detailed, err := client.GetProjectItemsByIssues(projectID, refs)
+	if err != nil {
+		return nil, err
+	}
+	titles := make(map[string]string, len(detailed))
+	for _, item := range detailed {
+		if item.Issue != nil {
+			titles[item.Issue.ID] = item.Issue.Title
+		}
+	}
+	for i := range found {
+		found[i].Title = titles[found[i].ID]
+	}
+	return found, nil
 }
 
 // newBranchReopenCommand creates the release reopen subcommand

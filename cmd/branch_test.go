@@ -3331,6 +3331,106 @@ func TestRunBranchCloseWithDeps_NoBranchFieldDoesNotReportCleared(t *testing.T) 
 	}
 }
 
+// #1151: branch add can set the Branch field and fail to link the sub-issue, so
+// close finds such issues by the field and handles them as sub-issues.
+func TestRunBranchCloseWithDeps_HandlesBranchFieldIssuesThatAreNotSubIssues(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: release/v1.2.0", State: "OPEN"},
+	}
+	here := api.Repository{Owner: "testowner", Name: "testrepo"}
+	mock.subIssues = []api.SubIssue{{ID: "ISSUE_1", Number: 41, Title: "Linked", State: "OPEN", Repository: here}}
+	item := func(id string, number int, title, state, branch string, repo api.Repository) api.ProjectItem {
+		return api.ProjectItem{
+			ID:          "ITEM_" + id,
+			Issue:       &api.Issue{ID: id, Number: number, Title: title, State: state, Repository: repo},
+			FieldValues: []api.FieldValue{{Field: "Branch", Value: branch}},
+		}
+	}
+	mock.projectItems = []api.ProjectItem{
+		item("ISSUE_1", 41, "Linked", "OPEN", "release/v1.2.0", here),
+		item("ISSUE_2", 42, "Unlinked open", "OPEN", "release/v1.2.0", here),
+		item("ISSUE_3", 43, "Unlinked done", "CLOSED", "release/v1.2.0", here),
+		item("ISSUE_4", 44, "Unlinked parked", "OPEN", "release/v1.2.0", here),
+		item("ISSUE_5", 45, "Other branch", "OPEN", "patch/v1.1.1", here),
+		item("ISSUE_6", 46, "Other repository", "OPEN", "release/v1.2.0", api.Repository{Owner: "testowner", Name: "other"}),
+		item("TRACKER_123", 100, "Branch: release/v1.2.0", "OPEN", "release/v1.2.0", here),
+	}
+	mock.projectItemIDs = map[string]string{"ISSUE_1": "ITEM_1", "ISSUE_2": "ITEM_2", "ISSUE_4": "ITEM_4"}
+	mock.projectItemFieldValues = map[string]string{"ITEM_4": "Parking Lot"}
+	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Branch"}
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", yes: true}, cfg, mock)
+
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"Issues in release: 4 (1 done, 3 incomplete)",
+		"Skipping 1 Parking Lot issue",
+		"  #41 - Linked\n",
+		"  #42 - Unlinked open\n",
+		"2 issue(s) moved to backlog (Branch cleared)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("Expected output to contain %q, got %q", want, out)
+		}
+	}
+	var cleared, unlabeled []string
+	for _, c := range mock.setFieldCalls {
+		if c.fieldID == "Branch" && c.value == "" {
+			cleared = append(cleared, c.itemID)
+		}
+	}
+	for _, c := range mock.removeLabelCalls {
+		unlabeled = append(unlabeled, c.issueID)
+	}
+	if !slices.Equal(cleared, []string{"ITEM_1", "ITEM_2"}) {
+		t.Errorf("Expected Branch cleared on ITEM_1 and ITEM_2, got %v", cleared)
+	}
+	if !slices.Equal(unlabeled, []string{"ISSUE_1", "ISSUE_2", "ISSUE_4"}) {
+		t.Errorf("Expected the label removed from the three open branch issues, got %v", unlabeled)
+	}
+}
+
+// The scan is what finds unlinked issues, so a close that cannot run it writes
+// nothing and leaves the tracker open.
+func TestRunBranchCloseWithDeps_ProjectScanFailureStopsTheClose(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+	}
+	mock.getProjectItemsMinimalErr = errors.New("scan refused")
+	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Branch"}
+	cmd, _ := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, cfg, mock)
+
+	if err == nil || !strings.Contains(err.Error(), "scan refused") {
+		t.Fatalf("Expected the scan error, got: %v", err)
+	}
+	if len(mock.closeIssueCalls) != 0 {
+		t.Errorf("Expected the tracker left open, got %+v", mock.closeIssueCalls)
+	}
+}
+
+// An empty branch name must not match every issue with an unset field.
+func TestFindIssuesByBranchField_EmptyBranchMatchesNothing(t *testing.T) {
+	mock := &mockBranchClient{minimalProjectItems: []api.MinimalProjectItem{
+		{IssueID: "ISSUE_1", IssueNumber: 41, Repository: "testowner/testrepo"},
+	}}
+
+	found, err := findIssuesByBranchField(mock, "PROJECT_1", "Branch", "testowner", "testrepo", "", nil)
+
+	if err != nil || len(found) != 0 {
+		t.Errorf("Expected no issues and no error, got %+v, %v", found, err)
+	}
+}
+
 // ============================================================================
 // Release Close Default to Current Tests (Issue #479)
 // ============================================================================
