@@ -4816,3 +4816,53 @@ func TestExtractTemplateBody_UnterminatedFrontmatterIsKeptWhole(t *testing.T) {
 		})
 	}
 }
+
+// A name ending in .md is already the file name, so the repository is asked for
+// that file (#1157).
+func TestLoadIssueTemplate_MarkdownFileNameIsRequestedAsIs(t *testing.T) {
+	for _, name := range []string{"bug.md", "bug.MD"} {
+		t.Run(name, func(t *testing.T) {
+			chdirTemp(t, t.TempDir())
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+
+			if _, err := loadIssueTemplate("owner", "repo", name, true); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			want := []string{"repos/owner/repo/contents/.github/ISSUE_TEMPLATE/" + name}
+			if !reflect.DeepEqual(fake.paths, want) {
+				t.Errorf("requested %v, want %v", fake.paths, want)
+			}
+		})
+	}
+}
+
+// Locally a name ending in .md has to mean the same file as it does in the
+// repository, whatever else has a longer name (#1157).
+func TestLoadIssueTemplate_MarkdownFileNameResolvesThatLocalFile(t *testing.T) {
+	cases := []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{"beside a longer .md name", map[string]string{"bug.md": "named file", "bug.md.md": "other"}, "named file"},
+		{"only longer names exist", map[string]string{"bug.md.md": "other", "bug.md.yml": "other"}, "remote body"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for file, content := range tc.files {
+				writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/"+file, content)
+			}
+			chdirTemp(t, dir)
+			stubTemplateClient(t, &fakeTemplateClient{content: "remote body"})
+
+			content, err := loadIssueTemplate("owner", "repo", "bug.md", true)
+
+			if err != nil || content != tc.want {
+				t.Fatalf("content = %q, err = %v, want %q", content, err, tc.want)
+			}
+		})
+	}
+}

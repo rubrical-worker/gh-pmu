@@ -1120,6 +1120,10 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 		return "", err
 	}
 
+	// A name ending in .md is already the file's name, here and in the
+	// repository.
+	isFileName := strings.EqualFold(filepath.Ext(templateName), ".md")
+
 	if useLocal {
 		// First, try to find it locally in .github/ISSUE_TEMPLATE/
 		bare := filepath.Join(".github", "ISSUE_TEMPLATE", templateName)
@@ -1128,7 +1132,10 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 			return "", fmt.Errorf("cannot use local template %s: %w", bare, err)
 		}
 		var localPaths []string
-		if found {
+		switch {
+		case found && isFileName:
+			localPaths = []string{bare}
+		case found:
 			localPaths = []string{
 				filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".md"),
 				filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yml"),
@@ -1174,7 +1181,11 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 	var fileContent struct {
 		Content string `json:"content"`
 	}
-	endpoint := fmt.Sprintf("repos/%s/%s/contents/.github/ISSUE_TEMPLATE/%s.md", owner, repo, url.PathEscape(templateName))
+	fileName := templateName
+	if !isFileName {
+		fileName += ".md"
+	}
+	endpoint := fmt.Sprintf("repos/%s/%s/contents/.github/ISSUE_TEMPLATE/%s", owner, repo, url.PathEscape(fileName))
 	err = restClient.Get(endpoint, &fileContent)
 	if err != nil {
 		var httpErr *ghapi.HTTPError
