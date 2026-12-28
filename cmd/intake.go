@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"sort"
@@ -598,7 +599,9 @@ func checkFieldWrite(fields []api.ProjectField, name, value string) error {
 		}
 		return fmt.Errorf("option %q not found for field %q\nAvailable options: %s", value, name, strings.Join(options, ", "))
 	case "NUMBER":
-		if _, err := strconv.ParseFloat(value, 64); err != nil {
+		// NaN and the infinities parse but have no JSON form, so neither write
+		// can send them.
+		if n, err := strconv.ParseFloat(value, 64); err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
 			return fmt.Errorf("invalid number value %q for field %q", value, name)
 		}
 	case "DATE":

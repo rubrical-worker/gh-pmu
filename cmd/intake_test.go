@@ -774,7 +774,7 @@ func TestCheckFieldWrite_AcceptsWritableValues(t *testing.T) {
 		{"Status", "Done"}, {"Points", "2.5"}, {"Due", "2026-01-31"}, {"Notes", "anything"},
 		{"Team", "a"}, {"Target", "2026-01-31"},
 		{"Due", ""}, {"Notes", ""}, {"Team", ""}, {"Target", ""},
-		{"Cached", "anything"},
+		{"Cached", "anything"}, {"Points", "-1e308"}, {"Points", "0x1p4"},
 	}
 	for _, tc := range cases {
 		if err := checkFieldWrite(fields, tc.name, tc.value); err != nil {
@@ -822,6 +822,9 @@ func TestRunIntakeWithDeps_RefusedApplyWritesNothing(t *testing.T) {
 		"issue field kind":        {apply: "Effort:3", want: `field "Effort" is an organization issue field of kind NUMBER`},
 		"field type":              {apply: "Sprint:one", want: `field "Sprint" is of type ITERATION`},
 		// The field resolver is unavailable and the cache is all there is.
+		// Numbers that parse but that no write can send.
+		"not a finite number":       {apply: "Points:NaN", want: `invalid number value "NaN" for field "Points"`},
+		"infinite number":           {apply: "Points:-inf", want: `invalid number value "-inf" for field "Points"`},
 		"cached issue field":        {apply: "Squad:a", want: `field "Squad" is an organization issue field known only from cached`},
 		"cached field with no type": {apply: "Old:anything", want: `field "Old" has no known type`},
 	}
