@@ -2874,3 +2874,18 @@ func TestRemoveTrailers_RemovesSignOffBesideNamedTrailers(t *testing.T) {
 		}
 	}
 }
+
+// A paragraph of trailers with nothing to leave out, between or after others,
+// is still part of the block.
+func TestRemoveTrailers_LooksPastTrailerOnlyParagraphs(t *testing.T) {
+	const signed = "Co-Authored-By: A <a@example.com>"
+	for _, tt := range []struct{ body, want string }{
+		{"Prose.\n\n" + signed + "\n\nRefs #12", "Prose.\n\nRefs #12"},
+		{"Prose.\n\n" + signed + "\n\nReviewed-by: B <b@example.com>\n\nRefs #12",
+			"Prose.\n\nReviewed-by: B <b@example.com>\n\nRefs #12"},
+	} {
+		if got := removeTrailers(tt.body); got != tt.want {
+			t.Errorf("expected %q, got %q", tt.want, got)
+		}
+	}
+}

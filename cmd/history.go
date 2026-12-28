@@ -852,26 +852,21 @@ var otherTrailerLine = regexp.MustCompile(`(?i)^(` +
 	`|\(cherry picked from commit [0-9a-f]+\)\s*$` +
 	`|(refs|fix(e[sd])?|close[sd]?|resolve[sd]?):?\s+\S*#\d+([\s,]+(and\s+)?\S*#\d+)*\s*$)`)
 
-// isTrailerParagraph reports whether paragraph holds trailers only, at least
-// one of them a line history leaves out. An indented line after the first
-// continues the value of the trailer above it.
+// isTrailerParagraph reports whether paragraph holds trailers only. An
+// indented line after the first continues the value of the trailer above it.
 func isTrailerParagraph(paragraph []string) bool {
-	leftOut := false
 	for i, line := range paragraph {
-		switch {
-		case trailerLine.MatchString(line):
-			leftOut = true
-		case i > 0 && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")):
-		case !otherTrailerLine.MatchString(line):
+		continued := i > 0 && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t"))
+		if !continued && !trailerLine.MatchString(line) && !otherTrailerLine.MatchString(line) {
 			return false
 		}
 	}
-	return leftOut
+	return true
 }
 
 // removeTrailers takes the trailerLine lines out of the paragraphs that close
-// body and hold trailers only. git reads trailers nowhere else, so the same
-// words earlier in a message, or beside prose, are prose.
+// body and hold trailers only, up to the first one that holds anything else.
+// The same words before that, or beside prose, are prose.
 func removeTrailers(body string) string {
 	lines := strings.Split(body, "\n")
 	isBlank := func(line string) bool { return strings.TrimSpace(line) == "" }
