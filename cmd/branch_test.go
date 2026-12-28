@@ -1482,6 +1482,28 @@ func TestRunBranchCurrentWithDeps_FallbackToTitleScan(t *testing.T) {
 	}
 }
 
+// #1151: only the active-label query fills SubIssueCount, so a tracker found by
+// the title scan has its sub-issues counted.
+func TestRunBranchCurrentWithDeps_CountsSubIssuesWithoutActiveLabel(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+	}
+	mock.subIssues = []api.SubIssue{
+		{ID: "ISSUE_1", Number: 41, State: "OPEN"},
+		{ID: "ISSUE_2", Number: 42, State: "CLOSED"},
+	}
+	cmd, buf := newTestBranchCmd()
+
+	if err := runBranchCurrentWithDeps(cmd, &branchCurrentOptions{}, testBranchConfig(), mock); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	if !strings.Contains(buf.String(), "Issues: 2\n") {
+		t.Errorf("Expected 'Issues: 2', got %q", buf.String())
+	}
+}
+
 // AC: --json outputs full JSON object
 func TestRunBranchCurrentWithDeps_JSONFullOutput(t *testing.T) {
 	// ARRANGE

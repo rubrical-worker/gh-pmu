@@ -926,6 +926,7 @@ func runBranchCurrentWithDeps(cmd *cobra.Command, opts *branchCurrentOptions, cf
 	}
 
 	// Fallback: scan all branch-labeled issues by title pattern
+	foundByTitle := false
 	if activeRelease == nil {
 		fallbackIssues, err := client.GetOpenIssuesByLabel(owner, repo, "branch")
 		if err != nil {
@@ -935,6 +936,7 @@ func runBranchCurrentWithDeps(cmd *cobra.Command, opts *branchCurrentOptions, cf
 		switch len(fallbackTrackers) {
 		case 1:
 			activeRelease = &fallbackTrackers[0]
+			foundByTitle = true
 		case 0:
 			// no active branch
 		default:
@@ -954,6 +956,16 @@ func runBranchCurrentWithDeps(cmd *cobra.Command, opts *branchCurrentOptions, cf
 	// JSON output mode
 	if opts.jsonSet {
 		return branchCurrentOutputJSON(cmd, opts, owner, repo, activeRelease, releaseVersion, issueCount, client)
+	}
+
+	// Only the active-label query fills SubIssueCount; branch start adds the
+	// "branch" label alone, so a tracker found by title is counted here (#1151).
+	if foundByTitle {
+		subIssues, err := client.GetSubIssues(owner, repo, activeRelease.Number)
+		if err != nil {
+			return fmt.Errorf("failed to get sub-issues: %w", err)
+		}
+		issueCount = len(subIssues)
 	}
 
 	// Default text output (unchanged format)
