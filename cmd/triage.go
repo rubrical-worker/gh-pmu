@@ -682,10 +682,7 @@ func outputTriageTable(cmd *cobra.Command, issues []api.Issue) error {
 	_, _ = fmt.Fprintln(w, "NUMBER\tTITLE\tSTATE\tLABELS")
 
 	for _, issue := range issues {
-		title := stripControlChars(issue.Title)
-		if len(title) > 45 {
-			title = strings.ToValidUTF8(title[:42], "") + "..."
-		}
+		title := truncateString(stripControlChars(issue.Title), 45)
 
 		var labels []string
 		for _, l := range issue.Labels {

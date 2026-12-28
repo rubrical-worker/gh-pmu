@@ -568,12 +568,9 @@ func outputTable(cmd *cobra.Command, items []api.ProjectItem, statusFieldName, p
 		}
 
 		// The title is text other users can write: strip it before it reaches
-		// the terminal, then truncate without leaving part of a rune, whose
-		// trailing byte a terminal may read as a C1 control.
-		title := stripControlChars(item.Issue.Title)
-		if len(title) > 50 {
-			title = strings.ToValidUTF8(title[:47], "") + "..."
-		}
+		// the terminal. Truncation then leaves no part of a rune, whose trailing
+		// byte a terminal may read as a C1 control.
+		title := truncateString(stripControlChars(item.Issue.Title), 50)
 
 		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\t%s\t%s\n",
 			item.Issue.Number,

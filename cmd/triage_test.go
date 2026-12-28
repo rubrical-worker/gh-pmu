@@ -2595,14 +2595,13 @@ func TestOutputTriageTable_StripsControlCharsFromTitle(t *testing.T) {
 }
 
 // The title is stripped before it is truncated, so what is removed does not
-// count toward the width, and truncation leaves no part of a rune behind:
-// U+26DB is E2 9B 9B, and a lone 9B is the C1 control sequence introducer.
+// count toward the width, and truncation leaves no part of a rune behind.
 func TestOutputTriageTable_TruncatesTheStrippedTitle(t *testing.T) {
 	out := runTriageTableFor(t, "\x1b\u009b\x7f"+strings.Repeat("x", 43))
 	assertStrippedOutput(t, out, strings.Repeat("x", 43)+"  ")
 
-	out = runTriageTableFor(t, strings.Repeat("x", 40)+"\u26db"+strings.Repeat("y", 10))
-	assertStrippedOutput(t, out, strings.Repeat("x", 40)+"...")
+	out = runTriageTableFor(t, strings.Repeat("x", 41)+"日"+strings.Repeat("y", 10))
+	assertStrippedOutput(t, out, strings.Repeat("x", 41)+"...")
 }
 
 func TestProcessTriageIssues_StripsControlCharsFromTitle(t *testing.T) {
@@ -2671,5 +2670,23 @@ func TestOutputTriageJSON_KeepsLabelNamesAsReceived(t *testing.T) {
 	want := []string{"a" + hostileTitle, "b" + hostileTitle}
 	if len(got.Issues) != 1 || !reflect.DeepEqual(got.Issues[0].Labels, want) {
 		t.Errorf("JSON labels changed: %q", buf.String())
+	}
+}
+
+// #1160: the title limit is in terminal columns, two for a CJK character or an
+// emoji, not in bytes.
+func TestOutputTriageTable_TruncatesTitlesByDisplayWidth(t *testing.T) {
+	tests := []struct{ name, title, want string }{
+		{"CJK within the limit", strings.Repeat("漢", 22), strings.Repeat("漢", 22)},
+		{"CJK over the limit", strings.Repeat("漢", 23), strings.Repeat("漢", 21) + "..."},
+		{"emoji over the limit", "a" + strings.Repeat("🚀", 40), "a" + strings.Repeat("🚀", 20) + "..."},
+		{"combining mark stays with its letter", strings.Repeat("e\u0301", 60), strings.Repeat("e\u0301", 42) + "..."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := runTriageTableFor(t, tt.title)
+
+			assertStrippedOutput(t, out, "  "+tt.want+"  ")
+		})
 	}
 }

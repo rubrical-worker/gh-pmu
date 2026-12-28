@@ -572,8 +572,10 @@ func TestTruncateString_Runes(t *testing.T) {
 		{"multibyte under limit unchanged", "café", 10, "café"},
 		{"multibyte exactly at limit", "café", 4, "café"},
 		{"multibyte truncated by rune", "café latte here", 8, "café ..."},
-		{"cjk under limit unchanged", "日本語", 5, "日本語"},
-		{"cjk truncated by rune", "日本語のテスト", 4, "日..."},
+		{"cjk under limit unchanged", "日本語", 6, "日本語"},
+		{"cjk truncated by width", "日本語のテスト", 5, "日..."},
+		{"cjk not split at an odd limit", "日本語のテスト", 8, "日本..."},
+		{"cjk with no room for the ellipsis", "日本語", 3, "日"},
 	}
 
 	for _, tt := range tests {
@@ -581,10 +583,6 @@ func TestTruncateString_Runes(t *testing.T) {
 			result := truncateString(tt.input, tt.maxLen)
 			if result != tt.expected {
 				t.Errorf("truncateString(%q, %d) = %q, want %q", tt.input, tt.maxLen, result, tt.expected)
-			}
-			// Result must never exceed maxLen runes.
-			if got := len([]rune(result)); got > tt.maxLen {
-				t.Errorf("truncateString(%q, %d) produced %d runes, exceeds maxLen", tt.input, tt.maxLen, got)
 			}
 		})
 	}

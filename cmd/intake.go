@@ -446,10 +446,7 @@ func outputIntakeTable(cmd *cobra.Command, issues []api.Issue) error {
 	_, _ = fmt.Fprintln(w, "NUMBER\tTITLE\tREPOSITORY\tSTATE")
 
 	for _, issue := range issues {
-		title := stripControlChars(issue.Title)
-		if len(title) > 50 {
-			title = strings.ToValidUTF8(title[:47], "") + "..."
-		}
+		title := truncateString(stripControlChars(issue.Title), 50)
 		// Stripped here, not at the writer, so that the columns are measured
 		// as they are printed.
 		repoName := stripControlChars(fmt.Sprintf("%s/%s", issue.Repository.Owner, issue.Repository.Name))

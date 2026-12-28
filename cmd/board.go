@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/mattn/go-runewidth"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -520,17 +521,20 @@ func getTerminalWidth() int {
 	return width
 }
 
-// truncateString truncates a string to maxLen runes (not bytes) with ellipsis,
-// so multi-byte UTF-8 titles are never sliced mid-rune.
-func truncateString(s string, maxLen int) string {
-	if utf8.RuneCountInString(s) <= maxLen {
-		return s
+// cellWidth measures the terminal columns text takes: two for a CJK character or
+// an emoji, none for a combining mark. An ambiguous-width character counts as one
+// whatever the locale, as the box-drawing borders are counted.
+var cellWidth = &runewidth.Condition{StrictEmojiNeutral: true}
+
+// truncateString truncates a string to maxWidth terminal columns with an
+// ellipsis. The cut never falls inside a character, so the result can be a
+// column short of maxWidth.
+func truncateString(s string, maxWidth int) string {
+	tail := "..."
+	if maxWidth <= len(tail) {
+		tail = ""
 	}
-	runes := []rune(s)
-	if maxLen <= 3 {
-		return string(runes[:maxLen])
-	}
-	return string(runes[:maxLen-3]) + "..."
+	return cellWidth.Truncate(s, maxWidth, tail)
 }
 
 // outputBoardBox outputs the board with box drawing characters

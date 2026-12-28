@@ -1729,8 +1729,8 @@ func TestOutputIntakeTable_TruncatesTheStrippedTitle(t *testing.T) {
 	out := runIntakeTableFor(t, "\x1b\u009b\x7f"+strings.Repeat("x", 48))
 	assertStrippedOutput(t, out, strings.Repeat("x", 48)+"  ")
 
-	out = runIntakeTableFor(t, strings.Repeat("x", 45)+"\u26db"+strings.Repeat("y", 10))
-	assertStrippedOutput(t, out, strings.Repeat("x", 45)+"...")
+	out = runIntakeTableFor(t, strings.Repeat("x", 46)+"日"+strings.Repeat("y", 10))
+	assertStrippedOutput(t, out, strings.Repeat("x", 46)+"...")
 }
 
 func TestOutputIntakeJSON_KeepsTitleAsReceived(t *testing.T) {
@@ -1747,5 +1747,23 @@ func TestOutputIntakeJSON_KeepsTitleAsReceived(t *testing.T) {
 	}
 	if len(got.Issues) != 1 || got.Issues[0].Title != hostileTitle {
 		t.Errorf("JSON title changed: %q", buf.String())
+	}
+}
+
+// #1160: the title limit is in terminal columns, two for a CJK character or an
+// emoji, not in bytes.
+func TestOutputIntakeTable_TruncatesTitlesByDisplayWidth(t *testing.T) {
+	tests := []struct{ name, title, want string }{
+		{"CJK within the limit", strings.Repeat("漢", 25), strings.Repeat("漢", 25)},
+		{"CJK over the limit", strings.Repeat("漢", 26), strings.Repeat("漢", 23) + "..."},
+		{"emoji over the limit", "a" + strings.Repeat("🚀", 40), "a" + strings.Repeat("🚀", 23) + "..."},
+		{"combining mark stays with its letter", strings.Repeat("e\u0301", 60), strings.Repeat("e\u0301", 47) + "..."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := runIntakeTableFor(t, tt.title)
+
+			assertStrippedOutput(t, out, "  "+tt.want+"  ")
+		})
 	}
 }
