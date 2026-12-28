@@ -4748,3 +4748,253 @@ func TestRunCreate_IDPFUnmappedStatusSuggestionIsWritable(t *testing.T) {
 		})
 	}
 }
+
+// A YAML issue form describes the fields of a web form, so its source is not an
+// issue body (#1157).
+func TestRunCreate_IssueFormTemplateIsNotPostedAsBody(t *testing.T) {
+	const form = "name: Bug\nbody:\n  - type: textarea\n"
+	cases := []struct {
+		name     string
+		template string
+		file     string // the candidate the error names
+		prepare  func(t *testing.T, dir string)
+	}{
+		{"yml found by name", "bug", "bug.yml", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.yml", form)
+		}},
+		{"yaml found by name", "bug", "bug.yaml", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.yaml", form)
+		}},
+		{"named with its extension", "bug.yml", "bug.yml", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.yml", form)
+		}},
+		{"extension in capitals", "bug.YAML", "bug.YAML", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.YAML", form)
+		}},
+		{"markdown name linked to a form", "bug", "bug.md", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/form.yml", form)
+			symlinkAt(t, dir, "form.yml", ".github/ISSUE_TEMPLATE/bug.md")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tc.prepare(t, dir)
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+			mock := newMockCreateClient()
+
+			err := createFromTemplate(t, mock, "repo", tc.template)
+
+			file := filepath.Join(".github", "ISSUE_TEMPLATE", tc.file)
+			if err == nil || !strings.Contains(err.Error(), "cannot use local template "+file) ||
+				!strings.Contains(err.Error(), "issue form") {
+				t.Fatalf("expected %s to be refused as an issue form, got %v (body %q)", file, err, mock.lastBody)
+			}
+			if len(fake.paths) != 0 || mock.createCalls != 0 {
+				t.Errorf("expected no request and no issue, got %v and %d", fake.paths, mock.createCalls)
+			}
+		})
+	}
+}
+
+// Frontmatter ends at a second ---. Without one there is none to strip, and
+// dropping the lines after the first would leave nothing (#1157).
+func TestExtractTemplateBody_UnterminatedFrontmatterIsKeptWhole(t *testing.T) {
+	cases := map[string]string{
+		"no closing line":     "---\nname: Bug\n\n## Description",
+		"thematic break only": "---\n## Description\n",
+		"CRLF line endings":   "---\r\nname: Bug\r\n## Description\r\n",
+		"first line only":     "---",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := extractTemplateBody(content); got != content {
+				t.Errorf("extractTemplateBody(%q) = %q, want the content unchanged", content, got)
+			}
+		})
+	}
+}
+
+// A name ending in .md is already the file name, so the repository is asked for
+// that file (#1157).
+func TestLoadIssueTemplate_MarkdownFileNameIsRequestedAsIs(t *testing.T) {
+	for _, name := range []string{"bug.md", "bug.MD"} {
+		t.Run(name, func(t *testing.T) {
+			chdirTemp(t, t.TempDir())
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+
+			if _, err := loadIssueTemplate("owner", "repo", name, true); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			want := []string{"repos/owner/repo/contents/.github/ISSUE_TEMPLATE/" + name}
+			if !reflect.DeepEqual(fake.paths, want) {
+				t.Errorf("requested %v, want %v", fake.paths, want)
+			}
+		})
+	}
+}
+
+// Locally a name ending in .md has to mean the same file as it does in the
+// repository, whatever else has a longer name (#1157).
+func TestLoadIssueTemplate_MarkdownFileNameResolvesThatLocalFile(t *testing.T) {
+	cases := []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{"beside a longer .md name", map[string]string{"bug.md": "named file", "bug.md.md": "other"}, "named file"},
+		{"only longer names exist", map[string]string{"bug.md.md": "other", "bug.md.yml": "other"}, "remote body"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for file, content := range tc.files {
+				writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/"+file, content)
+			}
+			chdirTemp(t, dir)
+			stubTemplateClient(t, &fakeTemplateClient{content: "remote body"})
+
+			content, err := loadIssueTemplate("owner", "repo", "bug.md", true)
+
+			if err != nil || content != tc.want {
+				t.Fatalf("content = %q, err = %v, want %q", content, err, tc.want)
+			}
+		})
+	}
+}
+
+// A misspelled key would otherwise create the issue without that metadata and
+// say nothing (#1157).
+func TestRunCreate_FromFileUnknownKeyIsReported(t *testing.T) {
+	cases := []struct {
+		name, file, content string
+		wantKeys            []string
+	}{
+		{"YAML", "issue.yaml", "title: T\nlabel:\n  - bug\n", []string{"label"}},
+		{"YAML names every unknown key", "issue.yml", "title: T\nlabel: bug\nassignee: me\n", []string{"label", "assignee"}},
+		{"JSON", "issue.json", `{"title": "T", "assignee": "me"}`, []string{"assignee"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, tc.file, tc.content)
+			mock := newMockCreateClient()
+			cfg := &config.Config{Project: config.Project{Owner: "owner", Number: 1}}
+
+			err := runCreateWithDeps(newCreateCommand(), &createOptions{fromFile: filepath.Join(dir, tc.file)}, cfg, mock, "owner", "repo")
+
+			if err == nil {
+				t.Fatalf("expected an error naming %v, got none", tc.wantKeys)
+			}
+			for _, key := range tc.wantKeys {
+				if !regexp.MustCompile(`field "?` + key + `\b`).MatchString(err.Error()) {
+					t.Errorf("expected the error to name the key %q, got: %v", key, err)
+				}
+			}
+			if mock.createCalls != 0 {
+				t.Errorf("expected no issue to be created, got %d", mock.createCalls)
+			}
+		})
+	}
+}
+
+// Rejecting unknown keys must not change what else a file may hold.
+func TestParseIssueFromFile_EmptyYAMLFileHasNoFields(t *testing.T) {
+	for name, content := range map[string]string{"empty": "", "comment only": "# nothing yet\n"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, "issue.yaml", content)
+
+			data, err := parseIssueFromFile(filepath.Join(dir, "issue.yaml"))
+
+			if err != nil || !reflect.DeepEqual(*data, issueFromFile{}) {
+				t.Fatalf("data = %+v, err = %v, want no fields and no error", data, err)
+			}
+		})
+	}
+}
+
+func TestParseIssueFromFile_DataAfterJSONValueIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	writeFileAt(t, dir, "issue.json", `{"title": "T"} {"labels": ["bug"]}`)
+
+	if _, err := parseIssueFromFile(filepath.Join(dir, "issue.json")); err == nil {
+		t.Fatal("expected data after the JSON value to be refused")
+	}
+}
+
+// Only one document of an issue file is used, so keys in a later one would be
+// dropped unread (#1157).
+func TestParseIssueFromFile_ContentInASecondYAMLDocumentIsRefused(t *testing.T) {
+	cases := map[string]string{
+		"second document":      "title: T\n---\nlabel: bug\n",
+		"after an empty one":   "title: T\n---\n---\nlabels: [bug]\n",
+		"unreadable after one": "title: T\n---\n\tlabel: [\n",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, "issue.yaml", content)
+
+			if data, err := parseIssueFromFile(filepath.Join(dir, "issue.yaml")); err == nil {
+				t.Fatalf("expected the file to be refused, got %+v", data)
+			}
+		})
+	}
+}
+
+func TestParseIssueFromFile_DocumentMarkersWithoutContentAreAccepted(t *testing.T) {
+	cases := map[string]string{
+		"leading marker":  "---\ntitle: T\n",
+		"trailing marker": "title: T\n---\n",
+		"end marker":      "title: T\n...\n",
+		"trailing note":   "title: T\n---\n# nothing more\n",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, "issue.yaml", content)
+
+			data, err := parseIssueFromFile(filepath.Join(dir, "issue.yaml"))
+
+			if err != nil || data.Title != "T" {
+				t.Fatalf("data = %+v, err = %v, want the title T", data, err)
+			}
+		})
+	}
+}
+
+// Some editors start a file with a byte order mark, which is not part of the
+// opening --- (#1157).
+func TestExtractTemplateBody_FrontmatterAfterByteOrderMarkIsStripped(t *testing.T) {
+	got := extractTemplateBody("\ufeff---\nname: Bug\n---\n## Description")
+
+	if got != "## Description" {
+		t.Errorf("extractTemplateBody = %q, want the body without the frontmatter", got)
+	}
+}
+
+// Only .md templates are fetched, so a form named by its file is refused for
+// what it is, not reported as not found (#1157).
+func TestLoadIssueTemplate_IssueFormFileNameIsRefusedWithoutLocalFile(t *testing.T) {
+	for _, name := range []string{"bug.yml", "bug.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			chdirTemp(t, t.TempDir())
+			fake := &fakeTemplateClient{err: restError(404, "Not Found")}
+			stubTemplateClient(t, fake)
+
+			_, err := loadIssueTemplate("owner", "repo", name, true)
+
+			if err == nil || !strings.Contains(err.Error(), "issue form") {
+				t.Fatalf("expected %s to be refused as an issue form, got %v", name, err)
+			}
+			if len(fake.paths) != 0 {
+				t.Errorf("expected no REST request, got %v", fake.paths)
+			}
+		})
+	}
+}

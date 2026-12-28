@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -137,7 +138,9 @@ func validateCreateFlags(opts *createOptions) error {
 }
 
 // parseIssueFromFile reads and parses a YAML/JSON issue definition file. It is the
-// single parse implementation shared by pre-flight validation and execution.
+// single parse implementation shared by pre-flight validation and execution. A
+// key that issueFromFile does not have is an error, so a misspelled one cannot
+// drop its metadata unnoticed.
 func parseIssueFromFile(path string) (*issueFromFile, error) {
 	content, err := readLimitedFile(path)
 	if err != nil {
@@ -147,15 +150,46 @@ func parseIssueFromFile(path string) (*issueFromFile, error) {
 
 	var issueData issueFromFile
 	if strings.HasSuffix(path, ".json") {
-		if err := json.Unmarshal(data, &issueData); err != nil {
+		if err := decodeIssueJSON(data, &issueData); err != nil {
 			return nil, fmt.Errorf("failed to parse JSON file: %w", err)
 		}
 	} else {
-		if err := yaml.Unmarshal(data, &issueData); err != nil {
+		if err := decodeIssueYAML(data, &issueData); err != nil {
 			return nil, fmt.Errorf("failed to parse YAML file: %w", err)
 		}
 	}
 	return &issueData, nil
+}
+
+// decodeIssueYAML decodes data into issueData, refusing unknown keys, those of a
+// later document included.
+func decodeIssueYAML(data []byte, issueData *issueFromFile) error {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	err := decoder.Decode(issueData)
+	// A later document may only be empty, as after a closing ---.
+	for err == nil {
+		var later any
+		if err = decoder.Decode(&later); err == nil && later != nil {
+			return errors.New("a second YAML document holds content; an issue file defines one issue in one document")
+		}
+	}
+	// io.EOF ends the documents; a file may hold none.
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
+// decodeIssueJSON decodes data into issueData, refusing unknown keys.
+func decodeIssueJSON(data []byte, issueData *issueFromFile) error {
+	// Unmarshal refuses anything after the value, which a Decoder leaves unread.
+	if err := json.Unmarshal(data, issueData); err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(&issueFromFile{})
 }
 
 // validateCreateFromFileFlags validates --from-file inputs before API client creation.
@@ -1106,6 +1140,16 @@ func resolveLocalTemplate(path string) (string, error) {
 	return target, nil
 }
 
+// errIssueForm refuses a YAML issue form, whose source describes the fields of a
+// web form and is not an issue body.
+var errIssueForm = errors.New("it is a YAML issue form, which create cannot render; use a .md template or pass the body with --body-file")
+
+// isIssueForm reports whether path names a YAML issue form.
+func isIssueForm(path string) bool {
+	ext := filepath.Ext(path)
+	return strings.EqualFold(ext, ".yml") || strings.EqualFold(ext, ".yaml")
+}
+
 // loadIssueTemplate loads an issue template from owner/repo. useLocal reads the
 // working directory's .github/ISSUE_TEMPLATE first, so it is only for the
 // repository that directory belongs to.
@@ -1113,6 +1157,10 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 	if err := validateTemplateName(templateName); err != nil {
 		return "", err
 	}
+
+	// A name ending in .md is already the file's name, here and in the
+	// repository.
+	isFileName := strings.EqualFold(filepath.Ext(templateName), ".md")
 
 	if useLocal {
 		// First, try to find it locally in .github/ISSUE_TEMPLATE/
@@ -1122,7 +1170,10 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 			return "", fmt.Errorf("cannot use local template %s: %w", bare, err)
 		}
 		var localPaths []string
-		if found {
+		switch {
+		case found && isFileName:
+			localPaths = []string{bare}
+		case found:
 			localPaths = []string{
 				filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".md"),
 				filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yml"),
@@ -1150,8 +1201,18 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 			if err != nil {
 				return "", fmt.Errorf("cannot use local template %s: %w", path, err)
 			}
+			// A link can lead from a .md name to a form.
+			if isIssueForm(path) || isIssueForm(target) {
+				return "", fmt.Errorf("cannot use local template %s: %w", path, errIssueForm)
+			}
 			return extractTemplateBody(content), nil
 		}
+	}
+
+	// Only a .md template is fetched, so a form named by its file would be
+	// asked for as name.yml.md and reported as not found.
+	if isIssueForm(templateName) {
+		return "", fmt.Errorf("cannot use template %s: %w", templateName, errIssueForm)
 	}
 
 	// Fall back to fetching from GitHub via go-gh REST client
@@ -1163,7 +1224,11 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 	var fileContent struct {
 		Content string `json:"content"`
 	}
-	endpoint := fmt.Sprintf("repos/%s/%s/contents/.github/ISSUE_TEMPLATE/%s.md", owner, repo, url.PathEscape(templateName))
+	fileName := templateName
+	if !isFileName {
+		fileName += ".md"
+	}
+	endpoint := fmt.Sprintf("repos/%s/%s/contents/.github/ISSUE_TEMPLATE/%s", owner, repo, url.PathEscape(fileName))
 	err = restClient.Get(endpoint, &fileContent)
 	if err != nil {
 		var httpErr *ghapi.HTTPError
@@ -1185,26 +1250,17 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 // extractTemplateBody extracts the body from a template file, handling YAML frontmatter
 func extractTemplateBody(content string) string {
 	lines := strings.Split(content, "\n")
-	if len(lines) == 0 {
-		return content
-	}
 
 	// Check for YAML frontmatter
-	if strings.TrimSpace(lines[0]) == "---" {
-		inFrontmatter := true
-		var bodyLines []string
+	if strings.TrimSpace(strings.TrimPrefix(lines[0], "\ufeff")) == "---" {
 		for i := 1; i < len(lines); i++ {
-			if strings.TrimSpace(lines[i]) == "---" && inFrontmatter {
-				inFrontmatter = false
-				continue
-			}
-			if !inFrontmatter {
-				bodyLines = append(bodyLines, lines[i])
+			if strings.TrimSpace(lines[i]) == "---" {
+				return strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
 			}
 		}
-		return strings.TrimSpace(strings.Join(bodyLines, "\n"))
 	}
 
+	// No frontmatter, or none that ends: the whole content is the body.
 	return content
 }
 
