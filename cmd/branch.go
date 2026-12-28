@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -116,6 +117,8 @@ type branchClient interface {
 	SetProjectItemField(projectID, itemID, fieldID, value string) error
 	// GetProject returns project details
 	GetProject(owner string, number int) (*api.Project, error)
+	// GetProjectFields returns the fields a project has
+	GetProjectFields(projectID string) ([]api.ProjectField, error)
 	// GetIssueByNumber returns an issue by its number
 	GetIssueByNumber(owner, repo string, number int) (*api.Issue, error)
 	// GetProjectItemID returns the project item ID for an issue
@@ -1260,6 +1263,25 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		}
 	}
 
+	// `move --branch` writes the board's Branch (or legacy Release) field whether
+	// or not the config maps one, so an unmapped field is looked up as move does.
+	// The name stays empty on a board with neither.
+	branchValueField := cfg.GetFieldNameOr("branch", "")
+	if branchValueField == "" && len(incompleteIssues) > 0 {
+		proj, pErr := getProject()
+		if pErr != nil {
+			return pErr
+		}
+		fields, err := client.GetProjectFields(proj.ID)
+		if err != nil {
+			return fmt.Errorf("failed to get project fields: %w", err)
+		}
+		name := ResolveBranchFieldName(fields)
+		if slices.ContainsFunc(fields, func(f api.ProjectField) bool { return f.Name == name }) {
+			branchValueField = name
+		}
+	}
+
 	for _, issue := range incompleteIssues {
 		proj, pErr := getProject()
 		if pErr != nil {
@@ -1279,8 +1301,8 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 
 		// Only a sub-issue's value is read: the other issues were found by
 		// this branch's name. Case is ignored, as `branch remove` ignores it.
-		if branchField, ok := cfg.Fields["branch"]; ok && known[issue.ID] {
-			value, _, bErr := client.GetProjectItemFieldValue(proj.ID, itemID, branchField.Field)
+		if branchValueField != "" && known[issue.ID] {
+			value, _, bErr := client.GetProjectItemFieldValue(proj.ID, itemID, branchValueField)
 			if bErr != nil {
 				unreadWhat = "status or Branch field"
 				unread("the Branch field", issue.Number, bErr)

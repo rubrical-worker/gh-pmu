@@ -63,6 +63,7 @@ type mockBranchClient struct {
 	projectItemFieldValue  string
 	projectItemFieldValues map[string]string // itemID -> fieldValue mapping for per-issue status
 	branchFieldValues      map[string]string // itemID -> Branch value; when set, answers reads of "Branch" and "Release"
+	projectFields          []api.ProjectField
 	projectItems           []api.ProjectItem
 	minimalProjectItems    []api.MinimalProjectItem // For GetProjectItemsMinimal
 	projectItemsByIssues   []api.ProjectItem        // For GetProjectItemsByIssues
@@ -100,6 +101,7 @@ type mockBranchClient struct {
 	getProjectItemErr          error
 	getProjectItemFieldErr     error
 	getFieldErrs               map[string]error // fieldID -> error, ahead of getProjectItemFieldErr
+	getProjectFieldsErr        error
 	reopenIssueErr             error
 	getProjectItemsErr         error
 	getProjectItemsMinimalErr  error
@@ -299,6 +301,10 @@ func (m *mockBranchClient) GetProjectItemFieldValue(projectID, itemID, fieldID s
 	}
 	if m.branchFieldValues != nil && (fieldID == BranchFieldName || fieldID == LegacyReleaseFieldName) {
 		value := m.branchFieldValues[itemID]
+		// A board that lists its fields holds no value for one it lacks.
+		if m.projectFields != nil && !slices.ContainsFunc(m.projectFields, func(f api.ProjectField) bool { return f.Name == fieldID }) {
+			value = ""
+		}
 		return value, value != "", nil
 	}
 	// Check per-item mapping first
@@ -308,6 +314,13 @@ func (m *mockBranchClient) GetProjectItemFieldValue(projectID, itemID, fieldID s
 		}
 	}
 	return m.projectItemFieldValue, m.projectItemFieldValue != "", nil
+}
+
+func (m *mockBranchClient) GetProjectFields(projectID string) ([]api.ProjectField, error) {
+	if m.getProjectFieldsErr != nil {
+		return nil, m.getProjectFieldsErr
+	}
+	return m.projectFields, nil
 }
 
 func (m *mockBranchClient) GetProjectItems(projectID string, filter *api.ProjectItemsFilter) ([]api.ProjectItem, error) {
@@ -3757,6 +3770,99 @@ func TestRunBranchCloseWithDeps_MovesSubIssuesWithEmptyOrOwnBranchValue(t *testi
 				t.Errorf("Expected no other-branch report, got %q", buf.String())
 			}
 		})
+	}
+}
+
+// unmappedReassignedMock is reassignedMock on a board whose branch field is
+// named fieldName, with #43 still on release/v1.2.0 and #44 on no branch.
+func unmappedReassignedMock(fieldName string) *mockBranchClient {
+	mock := reassignedMock()
+	mock.projectFields = []api.ProjectField{{Name: "Status"}, {Name: fieldName}}
+	mock.subIssues = append(mock.subIssues,
+		api.SubIssue{ID: "ISSUE_3", Number: 43, Title: "Stayed", State: "OPEN"},
+		api.SubIssue{ID: "ISSUE_4", Number: 44, Title: "No branch", State: "OPEN"})
+	mock.projectItemIDs["ISSUE_3"] = "ITEM_3"
+	mock.projectItemIDs["ISSUE_4"] = "ITEM_4"
+	mock.branchFieldValues["ITEM_3"] = "release/v1.2.0"
+	return mock
+}
+
+// #1163: `move --branch` writes the board's Branch or legacy Release field
+// whether or not the config maps it, so close reads it in both cases.
+func TestRunBranchCloseWithDeps_UnmappedBranchFieldLeavesSubIssuesOfAnotherBranch(t *testing.T) {
+	for _, fieldName := range []string{"Branch", "Release"} {
+		t.Run(fieldName, func(t *testing.T) {
+			mock := unmappedReassignedMock(fieldName)
+			cmd, buf := newTestBranchCmd()
+
+			err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", yes: true}, testBranchConfig(), mock)
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			var moved, unlabeled []string
+			for _, c := range mock.setFieldCalls {
+				moved = append(moved, c.itemID+" "+c.fieldID+"="+c.value)
+			}
+			for _, c := range mock.removeLabelCalls {
+				unlabeled = append(unlabeled, c.issueID)
+			}
+			// With no mapping the field is not cleared, only the status written.
+			if !slices.Equal(moved, []string{"ITEM_3 Status=Backlog", "ITEM_4 Status=Backlog"}) {
+				t.Errorf("Expected only #43 and #44 moved, got %v", moved)
+			}
+			if !slices.Equal(unlabeled, []string{"ISSUE_3", "ISSUE_4"}) {
+				t.Errorf("Expected only #43 and #44 unlabeled, got %v", unlabeled)
+			}
+			for _, want := range []string{
+				"Leaving 2 issue(s) assigned to another branch unchanged:\n",
+				"  #41 - Moved away (Branch: patch/v1.1.1)\n",
+				"  #42 - Moved away and parked (Branch: patch/v1.1.1)\n",
+			} {
+				if !strings.Contains(buf.String(), want) {
+					t.Errorf("Expected output to contain %q, got %q", want, buf.String())
+				}
+			}
+		})
+	}
+}
+
+func TestRunBranchCloseWithDeps_UnmappedBranchFieldDryRunReportsSubIssuesOfAnotherBranch(t *testing.T) {
+	for _, fieldName := range []string{"Branch", "Release"} {
+		t.Run(fieldName, func(t *testing.T) {
+			cmd, buf := newTestBranchCmd()
+
+			err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", dryRun: true}, testBranchConfig(), unmappedReassignedMock(fieldName))
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			for _, want := range []string{
+				"Would move 2 incomplete issue(s) to backlog:\n  #43 - Stayed\n  #44 - No branch\n",
+				"Would leave 2 issue(s) assigned to another branch unchanged:\n  #41 - Moved away (Branch: patch/v1.1.1)\n",
+			} {
+				if !strings.Contains(buf.String(), want) {
+					t.Errorf("Expected output to contain %q, got %q", want, buf.String())
+				}
+			}
+		})
+	}
+}
+
+// Without the board's fields close cannot tell which branch a sub-issue is on.
+func TestRunBranchCloseWithDeps_UnmappedBranchFieldLookupFailureStopsTheClose(t *testing.T) {
+	mock := unmappedReassignedMock("Branch")
+	mock.getProjectFieldsErr = errors.New("fields refused")
+	cmd, _ := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", yes: true}, testBranchConfig(), mock)
+
+	if err == nil || !strings.Contains(err.Error(), "failed to get project fields: fields refused") {
+		t.Fatalf("Expected the field lookup error, got: %v", err)
+	}
+	if len(mock.setFieldCalls) != 0 || len(mock.removeLabelCalls) != 0 || len(mock.closeIssueCalls) != 0 {
+		t.Errorf("Expected nothing written, got setField=%+v removeLabel=%+v close=%+v",
+			mock.setFieldCalls, mock.removeLabelCalls, mock.closeIssueCalls)
 	}
 }
 
