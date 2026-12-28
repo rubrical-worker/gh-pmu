@@ -2939,11 +2939,12 @@ func TestRunBranchCloseWithDeps_DoesNotMoveIssueWithUnreadableStatus(t *testing.
 
 			err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, statusUnreadableConfig(), mock)
 
-			if !api.IsPartialSuccess(err) || !strings.Contains(err.Error(), "#41") {
-				t.Errorf("Expected a partial-success error naming #41, got: %v", err)
+			// Nothing was written, so this is a failure, not a partial success.
+			if err == nil || api.IsPartialSuccess(err) || !strings.Contains(err.Error(), "branch v1.2.0 not closed") {
+				t.Errorf("Expected a plain 'not closed' error, got: %v", err)
 			}
-			if len(mock.setFieldCalls) != 0 {
-				t.Errorf("Expected no field written, got %+v", mock.setFieldCalls)
+			if len(mock.setFieldCalls) != 0 || len(mock.removeLabelCalls) != 0 {
+				t.Errorf("Expected nothing written, got setField=%+v removeLabel=%+v", mock.setFieldCalls, mock.removeLabelCalls)
 			}
 			out := buf.String()
 			for _, want := range []string{"could not read status for #41", "Skipping 1 issue(s) whose status could not be read"} {
@@ -2954,8 +2955,8 @@ func TestRunBranchCloseWithDeps_DoesNotMoveIssueWithUnreadableStatus(t *testing.
 			if strings.Contains(out, "moved to backlog") {
 				t.Errorf("Expected no move reported, got %q", out)
 			}
-			if len(mock.closeIssueCalls) != 1 {
-				t.Error("Expected the tracker to be closed")
+			if len(mock.closeIssueCalls) != 0 {
+				t.Error("Expected the tracker left open")
 			}
 		})
 	}
@@ -2972,6 +2973,89 @@ func TestRunBranchCloseWithDeps_DryRunDoesNotOfferToMoveUnreadableStatus(t *test
 	out := buf.String()
 	if !strings.Contains(out, "Would skip 1 issue(s) whose status could not be read") || strings.Contains(out, "Would move") {
 		t.Errorf("Expected the issue reported as skipped, got %q", out)
+	}
+}
+
+// heldCloseMock has two open branch issues, of which #41 is not on the board.
+func heldCloseMock() *mockBranchClient {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: release/v1.2.0", State: "OPEN"},
+	}
+	mock.subIssues = []api.SubIssue{
+		{ID: "ISSUE_1", Number: 41, Title: "Off the board", State: "OPEN"},
+		{ID: "ISSUE_2", Number: 42, Title: "Incomplete work", State: "OPEN"},
+	}
+	mock.projectItemIDs = map[string]string{"ISSUE_2": "ITEM_2"}
+	return mock
+}
+
+// #1151: a closed tracker cannot be closed again, so it stays open while an
+// issue is skipped, and the same command finishes the job later.
+func TestRunBranchCloseWithDeps_UnreadableStatusCanBeRetried(t *testing.T) {
+	mock := heldCloseMock()
+	opts := &branchCloseOptions{branchName: "release/v1.2.0", yes: true, tag: true}
+	unlabeled := func() []string {
+		var ids []string
+		for _, c := range mock.removeLabelCalls {
+			ids = append(ids, c.issueID)
+		}
+		return ids
+	}
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, opts, statusUnreadableConfig(), mock)
+
+	if !api.IsPartialSuccess(err) || !strings.Contains(err.Error(), "close tracker issue #100") {
+		t.Fatalf("Expected a partial success naming the tracker, got: %v", err)
+	}
+	if len(mock.closeIssueCalls) != 0 || len(mock.gitTagCalls) != 0 {
+		t.Errorf("Expected no tag and an open tracker, got tag=%+v close=%+v", mock.gitTagCalls, mock.closeIssueCalls)
+	}
+	if !slices.Equal(unlabeled(), []string{"ISSUE_2"}) {
+		t.Errorf("Expected the skipped issue to keep its label, removed from %v", unlabeled())
+	}
+	for _, want := range []string{
+		"Branch not closed",
+		"gh pmu sub remove 100 <issue>",
+		"run 'gh pmu branch close release/v1.2.0 --yes --tag' again",
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("Expected output to contain %q, got %q", want, buf.String())
+		}
+	}
+
+	// ACT: the issue is added to the board and close is run again.
+	mock.projectItemIDs["ISSUE_1"] = "ITEM_1"
+	mock.removeLabelCalls = nil
+	retry, _ := newTestBranchCmd()
+	if err := runBranchCloseWithDeps(retry, opts, statusUnreadableConfig(), mock); err != nil {
+		t.Fatalf("Expected the retry to close the branch, got: %v", err)
+	}
+	if len(mock.closeIssueCalls) != 1 || len(mock.gitTagCalls) != 1 {
+		t.Errorf("Expected one tag and a closed tracker, got tag=%+v close=%+v", mock.gitTagCalls, mock.closeIssueCalls)
+	}
+	if !slices.Contains(unlabeled(), "ISSUE_1") {
+		t.Errorf("Expected the label removed from #41 on the retry, got %v", unlabeled())
+	}
+}
+
+func TestRunBranchCloseWithDeps_DryRunSaysTheBranchStaysOpen(t *testing.T) {
+	cmd, buf := newTestBranchCmd()
+	opts := &branchCloseOptions{branchName: "release/v1.2.0", dryRun: true, tag: true}
+
+	if err := runBranchCloseWithDeps(cmd, opts, statusUnreadableConfig(), heldCloseMock()); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "Would leave tracker issue #100 open") {
+		t.Errorf("Expected the tracker reported as staying open, got %q", out)
+	}
+	for _, unwanted := range []string{"Would close", "Would create git tag"} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("Expected no %q, got %q", unwanted, out)
+		}
 	}
 }
 
@@ -3242,7 +3326,7 @@ func TestRunBranchCloseWithDeps_GetProjectItemIDError_ContinuesWithWarning(t *te
 	cleanup := setupBranchTestDir(t, cfg)
 	defer cleanup()
 
-	cmd, out := newTestBranchCmd()
+	cmd, _ := newTestBranchCmd()
 	var stderr bytes.Buffer
 	cmd.SetErr(&stderr)
 	opts := &branchCloseOptions{branchName: "v1.2.0", yes: true}
@@ -3250,19 +3334,19 @@ func TestRunBranchCloseWithDeps_GetProjectItemIDError_ContinuesWithWarning(t *te
 	// ACT
 	err := runBranchCloseWithDeps(cmd, opts, cfg, mock)
 
-	// ASSERT: the close completes, but #41 was not moved — a partial success,
-	// not a clean exit (#938)
+	// ASSERT: #42 moved but #41 did not, so the branch is not closed — a partial
+	// success, not a clean exit (#938, #1151)
 	if !api.IsPartialSuccess(err) {
 		t.Fatalf("Expected a partial-success error, got: %v", err)
 	}
 	if !strings.Contains(err.Error(), "#41") {
 		t.Errorf("partial-success error should name #41, got: %v", err)
 	}
-	if len(mock.closeIssueCalls) != 1 {
-		t.Error("the tracker should still be closed")
+	if len(mock.closeIssueCalls) != 0 {
+		t.Error("the tracker should stay open")
 	}
-	if !strings.Contains(out.String(), "1 issue(s) moved to backlog") {
-		t.Errorf("expected the moved count to be the 1 issue actually moved, got: %s", out.String())
+	if !strings.Contains(err.Error(), "moved 1 issue(s) to backlog") {
+		t.Errorf("expected the moved count to be the 1 issue actually moved, got: %v", err)
 	}
 
 	// Verify warning was shown for issue 41

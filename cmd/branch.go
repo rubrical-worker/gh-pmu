@@ -419,8 +419,9 @@ will be used. If multiple branches are active, you must specify which one to clo
 The branch's issues are the tracker's sub-issues and, when a branch field is
 configured, the tracker repository's issues whose Branch field names the branch.
 Incomplete issues will be moved to backlog with Branch field cleared. Parking
-Lot issues are not moved, and neither is an issue whose status cannot be read,
-which is reported as a failure.
+Lot issues are not moved. An issue whose status cannot be read is not moved
+either, and then the branch is not tagged or closed: fix the cause and run the
+command again.
 Release artifacts should be created beforehand using /prepare-release.
 
 Examples:
@@ -1225,13 +1226,13 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 
 	// Separate incomplete issues into parking lot and to-move categories. One
 	// whose status cannot be read may be parked, so it is left as it is and
-	// reported (#1151).
+	// reported, and the branch stays open (#1151).
 	var parkingLotIssues, issuesToMove []api.Issue
-	unknownCount := 0
-	unknownStatus := func(number int, err error) {
-		unknownCount++
-		_, _ = fmt.Fprintf(errOut, "  Warning: could not read status for #%d (not moving it): %v\n", number, err)
-		closeFailures.add(fmt.Sprintf("move #%d to backlog", number), err)
+	unknown := map[string]bool{} // issue IDs
+	unknownStatus := func(issue api.Issue, err error) {
+		unknown[issue.ID] = true
+		_, _ = fmt.Fprintf(errOut, "  Warning: could not read status for #%d (not moving it): %v\n", issue.Number, err)
+		closeFailures.add(fmt.Sprintf("move #%d to backlog", issue.Number), err)
 	}
 	statusFieldName := "Status"
 	if statusField, ok := cfg.Fields["status"]; ok && statusField.Field != "" {
@@ -1251,13 +1252,13 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		}
 		itemID, err := client.GetProjectItemID(proj.ID, issue.ID)
 		if err != nil {
-			unknownStatus(issue.Number, err)
+			unknownStatus(issue, err)
 			continue
 		}
 
 		status, _, sErr := client.GetProjectItemFieldValue(proj.ID, itemID, statusFieldName)
 		if sErr != nil {
-			unknownStatus(issue.Number, sErr)
+			unknownStatus(issue, sErr)
 			continue
 		}
 		if status == parkingLotValue {
@@ -1271,7 +1272,9 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	if opts.dryRun {
 		_, _ = fmt.Fprintln(w, "[DRY RUN] Preview of changes:")
 		_, _ = fmt.Fprintln(w)
-		_, _ = fmt.Fprintf(w, "Would close branch: %s\n", opts.branchName)
+		if len(unknown) == 0 {
+			_, _ = fmt.Fprintf(w, "Would close branch: %s\n", opts.branchName)
+		}
 		if len(issuesToMove) > 0 {
 			_, _ = fmt.Fprintf(w, "Would move %d incomplete issue(s) to backlog:\n", len(issuesToMove))
 			for _, issue := range issuesToMove {
@@ -1281,8 +1284,10 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		if len(parkingLotIssues) > 0 {
 			_, _ = fmt.Fprintf(w, "Would skip %d Parking Lot issue(s)\n", len(parkingLotIssues))
 		}
-		if unknownCount > 0 {
-			_, _ = fmt.Fprintf(w, "Would skip %d issue(s) whose status could not be read\n", unknownCount)
+		if len(unknown) > 0 {
+			_, _ = fmt.Fprintf(w, "Would skip %d issue(s) whose status could not be read\n", len(unknown))
+			_, _ = fmt.Fprintf(w, "Would leave tracker issue #%d open until every status can be read\n", targetBranch.Number)
+			return nil
 		}
 		if opts.tag {
 			_, _ = fmt.Fprintf(w, "Would create git tag: %s\n", tagName)
@@ -1299,8 +1304,8 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		if len(parkingLotIssues) > 0 {
 			_, _ = fmt.Fprintf(w, "ℹ️  Skipping %d Parking Lot issue(s).\n", len(parkingLotIssues))
 		}
-		if unknownCount > 0 {
-			_, _ = fmt.Fprintf(w, "⚠️  Skipping %d issue(s) whose status could not be read.\n", unknownCount)
+		if len(unknown) > 0 {
+			_, _ = fmt.Fprintf(w, "⚠️  Skipping %d issue(s) whose status could not be read.\n", len(unknown))
 		}
 
 		if !opts.yes {
@@ -1380,6 +1385,10 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		}
 	}
 	for _, issue := range incompleteIssues {
+		// A skipped issue is still on the branch.
+		if unknown[issue.ID] {
+			continue
+		}
 		if err := client.RemoveLabelFromIssue(owner, repo, issue.ID, "assigned"); err != nil {
 			_, _ = fmt.Fprintf(errOut, "Warning: failed to remove 'assigned' label from #%d: %v\n", issue.Number, err)
 			closeFailures.add(fmt.Sprintf("remove 'assigned' label from #%d", issue.Number), err)
@@ -1388,6 +1397,23 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		} else if assigned[issue.ID] {
 			unlabeledCount++
 		}
+	}
+
+	// A closed tracker cannot be closed again, so while an issue is skipped the
+	// branch is neither tagged nor closed, and the same command finishes later.
+	if len(unknown) > 0 {
+		rerun := "gh pmu branch close " + opts.branchName + " --yes"
+		if opts.tag {
+			rerun += " --tag"
+		}
+		_, _ = fmt.Fprintf(errOut,
+			"Branch not closed: tracker issue #%d stays open. Fix the cause of the warnings above "+
+				"(an issue that is not on the project board must be added to it, or unlinked with "+
+				"'gh pmu sub remove %d <issue>'), then run '%s' again.\n",
+			targetBranch.Number, targetBranch.Number, rerun)
+		cause := fmt.Errorf("could not read the status of %d issue(s): %w", len(unknown), closeFailures.first)
+		return stopped(fmt.Errorf("branch %s not closed: %w", stripControlChars(releaseVersion), cause),
+			fmt.Sprintf("close tracker issue #%d", targetBranch.Number), cause)
 	}
 
 	// Create git tag if requested
