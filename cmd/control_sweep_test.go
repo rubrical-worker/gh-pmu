@@ -883,7 +883,7 @@ func sweepBranchClient() *mockBranchClient {
 	mock.issueByNumber = &api.Issue{ID: "ISSUE_5", Number: 5, Title: hostile("issue"), State: "OPEN"}
 	mock.subIssues = []api.SubIssue{{ID: "ISSUE_5", Number: 5, Title: hostile("child"), State: "OPEN"}}
 	mock.projectItemID = "ITEM_5"
-	mock.projectItemFieldValue = hostile("version")
+	mock.projectItemFieldValue = "release/" + hostile("version")
 	return mock
 }
 

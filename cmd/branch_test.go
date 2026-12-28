@@ -1323,6 +1323,55 @@ func TestRunBranchRemoveWithDeps_WarnsIfNotAssigned(t *testing.T) {
 	}
 }
 
+// #1151: an issue assigned to another branch is not removed from the active one.
+func TestRunBranchRemoveWithDeps_RefusesIssueOfAnotherBranch(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+	}
+	mock.issueByNumber = &api.Issue{ID: "ISSUE_42", Number: 42, Title: "Fix login bug", State: "OPEN"}
+	mock.projectItemID = "ITEM_42"
+	mock.projectItemFieldValue = "patch/v1.1.1"
+	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Branch"}
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 42}, cfg, mock)
+
+	if err == nil {
+		t.Fatalf("Expected a refusal, got output %q", buf.String())
+	}
+	expected := "issue #42 is assigned to branch patch/v1.1.1, not to the active branch v1.2.0"
+	if err.Error() != expected {
+		t.Errorf("Expected %q, got %q", expected, err.Error())
+	}
+	if len(mock.setFieldCalls) != 0 || len(mock.removeSubIssueCalls) != 0 || len(mock.removeLabelCalls) != 0 {
+		t.Errorf("Expected nothing written, got setField=%d removeSubIssue=%d removeLabel=%d",
+			len(mock.setFieldCalls), len(mock.removeSubIssueCalls), len(mock.removeLabelCalls))
+	}
+}
+
+// A value that differs from the branch name in case only names the same branch.
+func TestRunBranchRemoveWithDeps_AcceptsValueDifferingInCase(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: release/v1.2.0", State: "OPEN"},
+	}
+	mock.issueByNumber = &api.Issue{ID: "ISSUE_42", Number: 42, State: "OPEN"}
+	mock.projectItemID = "ITEM_42"
+	mock.projectItemFieldValue = "Release/v1.2.0"
+	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Branch"}
+	cmd, _ := newTestBranchCmd()
+
+	if err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 42}, cfg, mock); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if len(mock.setFieldCalls) != 1 {
+		t.Errorf("Expected the field to be cleared, got %+v", mock.setFieldCalls)
+	}
+}
+
 // =============================================================================
 // REQ-036: View Current Release
 // =============================================================================
@@ -4552,7 +4601,7 @@ func hostileBranchMock() *mockBranchClient {
 	mock.openIssues = []api.Issue{{ID: "TRACKER_1", Number: 9, Title: "Branch: " + hostileTitle}}
 	mock.issueByNumber = &api.Issue{ID: "ISSUE_5", Number: 5, Title: "Plain", State: "OPEN"}
 	mock.projectItemID = "ITEM_5"
-	mock.projectItemFieldValue = "v1"
+	mock.projectItemFieldValue = hostileTitle
 	return mock
 }
 

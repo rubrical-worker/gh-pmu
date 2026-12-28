@@ -291,7 +291,7 @@ func newBranchRemoveCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "remove <issue-number>",
 		Short: "Remove an issue from the current branch",
-		Long:  `Clears the Branch field from an issue.`,
+		Long:  `Clears the Branch field from an issue assigned to the active branch.`,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			issueNum, err := strconv.Atoi(args[0])
@@ -864,6 +864,13 @@ func runBranchRemoveWithDeps(cmd *cobra.Command, opts *branchRemoveOptions, cfg 
 	if currentValue == "" {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Issue #%d is not assigned to a release\n", opts.issueNumber)
 		return nil
+	}
+
+	// Another branch's assignment is not this command's to clear (#1151). Case
+	// is ignored, as `list --branch` ignores it.
+	if !strings.EqualFold(currentValue, releaseVersion) {
+		return fmt.Errorf("issue #%d is assigned to branch %s, not to the active branch %s",
+			opts.issueNumber, stripControlChars(currentValue), stripControlChars(releaseVersion))
 	}
 
 	// Clear the Branch text field (AC-039-1)
