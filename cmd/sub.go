@@ -896,8 +896,10 @@ func runSubListWithDeps(cmd *cobra.Command, args []string, opts *subListOptions,
 	var result SubListResult
 	result.Issue = issue
 
-	// Get children (sub-issues)
-	if opts.relation == "children" || opts.relation == "all" {
+	// Get children (sub-issues). --relation parent lists none, but its --json
+	// summary still counts them (#1149).
+	listsChildren := opts.relation == "children" || opts.relation == "all"
+	if listsChildren || (opts.relation == "parent" && opts.json) {
 		subIssues, err := client.GetSubIssues(issueOwner, issueRepo, issueNumber)
 		if err != nil {
 			return fmt.Errorf("failed to get sub-issues: %w", err)
@@ -905,7 +907,9 @@ func runSubListWithDeps(cmd *cobra.Command, args []string, opts *subListOptions,
 		// Counted before --state and --limit, which choose only what is shown
 		// (#1150).
 		result.Summary = summarizeSubIssues(subIssues)
-		result.Children = filterSubIssuesByState(subIssues, opts.state)
+		if listsChildren {
+			result.Children = filterSubIssuesByState(subIssues, opts.state)
+		}
 	}
 
 	// Get parent. A failed fetch is an error, as for children, not "no parent"
@@ -978,7 +982,8 @@ type SubListResult struct {
 	Children []api.SubIssue
 	Siblings []api.SubIssue
 	// Summary counts all the issue's sub-issues, or all its siblings under
-	// --relation siblings, shown or not.
+	// --relation siblings, shown or not. The table under --relation parent
+	// prints no count, and none is made.
 	Summary SubListSummary
 }
 

@@ -2966,3 +2966,62 @@ func TestSubList_JSONSummaryUnderAllCountsChildren(t *testing.T) {
 		t.Errorf("summary = %+v, want %+v", got, want)
 	}
 }
+
+// unreadableChildrenClient is countedSubClient with sub-issues that cannot be
+// read.
+type unreadableChildrenClient struct{ countedSubClient }
+
+func (unreadableChildrenClient) GetSubIssues(owner, repo string, number int) ([]api.SubIssue, error) {
+	return nil, errors.New("boom")
+}
+
+// #1149: --relation parent lists no children, and the summary counts them all
+// the same.
+func TestSubList_JSONSummaryUnderParentCountsChildren(t *testing.T) {
+	client := countedSubClient{subs: []api.SubIssue{
+		{ID: "I11", Number: 11, Title: "one", State: "OPEN"},
+		{ID: "I12", Number: 12, Title: "two", State: "CLOSED"},
+		{ID: "I13", Number: 13, Title: "three", State: "CLOSED"},
+	}}
+
+	members := runSubListJSONMembers(t, subListOptions{relation: "parent", state: "open", limit: 1}, client)
+
+	var got SubListSummary
+	if err := json.Unmarshal(members["summary"], &got); err != nil {
+		t.Fatalf("invalid summary: %v", err)
+	}
+	if want := (SubListSummary{Total: 3, Open: 1, Closed: 2}); got != want {
+		t.Errorf("summary = %+v, want %+v", got, want)
+	}
+	if string(members["children"]) != "[]" {
+		t.Errorf("children = %s, want [] under --relation parent", members["children"])
+	}
+}
+
+// #1149: children that cannot be read are an error under --relation parent too,
+// not a count of 0. The table shows no count there, so it does not read them.
+func TestSubList_UnreadableChildrenUnderParent(t *testing.T) {
+	cfg := &config.Config{Repositories: []string{"owner/repo"}}
+	run := func(asJSON bool) (string, error) {
+		cmd := newSubListCommand()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		opts := &subListOptions{relation: "parent", state: "all", json: asJSON}
+		err := runSubListWithDeps(cmd, []string{"10"}, opts, cfg,
+			func() (subListClient, error) { return unreadableChildrenClient{}, nil })
+		return out.String(), err
+	}
+
+	out, err := run(true)
+	if err == nil || !strings.Contains(err.Error(), "failed to get sub-issues: boom") {
+		t.Errorf("--json error = %v, want the failed sub-issue read", err)
+	}
+	if out != "" {
+		t.Errorf("expected no document after a failed read, got %q", out)
+	}
+
+	out, err = run(false)
+	if err != nil || !strings.Contains(out, "#1 - Root") {
+		t.Errorf("table = %q, error = %v, want the parent shown", out, err)
+	}
+}
