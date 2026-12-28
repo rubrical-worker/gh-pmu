@@ -427,11 +427,13 @@ func parseRepoFromURL(url string) (owner, repo string) {
 	url = strings.TrimPrefix(url, "https://")
 	url = strings.TrimPrefix(url, "http://")
 
-	// Expected format: HOST/owner/repo/issues/123. The fourth segment is
-	// checked so that a REST API URL (HOST/repos/owner/repo/issues/123) is
-	// not read as repository repos/owner.
+	// Expected format: HOST/owner/repo/issues/123. The kind and the number are
+	// both checked so that a REST API URL (HOST/repos/owner/repo/issues/123) is
+	// not read as repository repos/owner: in a repository named issues or pull
+	// its fourth segment passes, but its fifth is not a number.
 	parts := strings.Split(url, "/")
-	if len(parts) >= 4 && (parts[3] == "issues" || parts[3] == "pull") {
+	if len(parts) >= 5 && (parts[3] == "issues" || parts[3] == "pull") &&
+		parts[4] != "" && parts[4][0] >= '0' && parts[4][0] <= '9' {
 		return parts[1], parts[2]
 	}
 

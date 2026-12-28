@@ -1231,6 +1231,30 @@ func TestParseRepoFromURL(t *testing.T) {
 			wantOwner: "",
 			wantRepo:  "",
 		},
+		{
+			name:      "REST API URL of a repository named issues",
+			url:       "https://api.github.com/repos/owner/issues/issues/5",
+			wantOwner: "",
+			wantRepo:  "",
+		},
+		{
+			name:      "REST API URL of a repository named pull",
+			url:       "https://api.github.com/repos/owner/pull/issues/5",
+			wantOwner: "",
+			wantRepo:  "",
+		},
+		{
+			name:      "web URL of a repository named issues",
+			url:       "https://github.com/owner/issues/issues/5",
+			wantOwner: "owner",
+			wantRepo:  "issues",
+		},
+		{
+			name:      "URL with a comment anchor",
+			url:       "https://github.com/owner/repo/issues/5#issuecomment-1",
+			wantOwner: "owner",
+			wantRepo:  "repo",
+		},
 	}
 
 	for _, tt := range tests {
