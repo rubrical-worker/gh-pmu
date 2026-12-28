@@ -580,6 +580,14 @@ func TestTruncateString_Runes(t *testing.T) {
 		{"flag counted as two columns", "🇺🇸🇫🇷", 3, "🇺🇸"},
 		{"flags under limit unchanged", "🇺🇸🇫🇷", 4, "🇺🇸🇫🇷"},
 		{"flags truncated whole", strings.Repeat("🇺🇸", 10), 10, "🇺🇸🇺🇸🇺🇸..."},
+		// U+FE0F asks for the emoji picture of a one-column symbol.
+		{"emoji selector counted as two columns", "\u26a0\ufe0f\U0001f6e0\ufe0f", 3, "\u26a0\ufe0f"},
+		{"emoji selector under limit unchanged", "\u26a0\ufe0f\u2764\ufe0f", 4, "\u26a0\ufe0f\u2764\ufe0f"},
+		{"emoji selector truncated whole", strings.Repeat("\u26a0\ufe0f", 10), 10, strings.Repeat("\u26a0\ufe0f", 3) + "..."},
+		{"keycap counted as two columns", "1\ufe0f\u20e32\ufe0f\u20e3", 3, "1\ufe0f\u20e3"},
+		{"skin tone counted as two columns", "\u261d\U0001f3fd\u261d\U0001f3fd", 3, "\u261d\U0001f3fd"},
+		{"symbol without a selector stays one column", "\u26a0\u26a0\u26a0\u26a0", 4, "\u26a0\u26a0\u26a0\u26a0"},
+		{"text selector stays one column", strings.Repeat("\u26a0\ufe0e", 4), 4, strings.Repeat("\u26a0\ufe0e", 4)},
 	}
 
 	for _, tt := range tests {
@@ -1707,15 +1715,17 @@ func TestOutputBoardBox_KeepsRowsAsWideAsTheBordersWithWideTitles(t *testing.T) 
 		api.BoardItem{Number: 10, Title: strings.Repeat("漢", 40)},
 		api.BoardItem{Number: 3, Title: "a\tb"},
 		api.BoardItem{Number: 4, Title: "🇺🇸"},
+		api.BoardItem{Number: 5, Title: "\u26a0\ufe0f1\ufe0f\u20e3"},
 	)
 
-	want := boardLines(" Backlog (5)"+strings.Repeat(" ", 18),
+	want := boardLines(" Backlog (6)"+strings.Repeat(" ", 18),
 		" #1 漢字🚀"+strings.Repeat(" ", 20),
 		" #2 "+strings.Repeat("漢", 11)+"... ",
 		// One column short: the next character would take two.
 		" #10 "+strings.Repeat("漢", 10)+"...  ",
 		" #3 a b"+strings.Repeat(" ", 23),
 		" #4 🇺🇸"+strings.Repeat(" ", 24),
+		" #5 \u26a0\ufe0f1\ufe0f\u20e3"+strings.Repeat(" ", 22),
 	)
 	if output != want {
 		t.Errorf("got:\n%s\nwant:\n%s", output, want)

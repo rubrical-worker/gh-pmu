@@ -2704,6 +2704,8 @@ func TestOutputTriageTable_AlignsColumnsAfterWideTitles(t *testing.T) {
 		{Number: 2, Title: "a\tb", State: "OPEN"},
 		// Every cell is kept to its line, not only the title.
 		{Number: 3, Title: "c\nd", State: "OPEN", Labels: []api.Label{{Name: "e\tf\ng"}}},
+		// An emoji written as a symbol and U+FE0F takes two columns.
+		{Number: 4, Title: "\u26a0\ufe0f", State: "OPEN"},
 	})
 
 	if err != nil {
@@ -2712,7 +2714,8 @@ func TestOutputTriageTable_AlignsColumnsAfterWideTitles(t *testing.T) {
 	want := "NUMBER  TITLE   STATE  LABELS\n" +
 		"#1      漢字🚀  OPEN   -\n" +
 		"#2      a b     OPEN   -\n" +
-		"#3      c d     OPEN   e f g\n"
+		"#3      c d     OPEN   e f g\n" +
+		"#4      \u26a0\ufe0f      OPEN   -\n"
 	if got := buf.String(); got != want {
 		t.Errorf("got:\n%q\nwant:\n%q", got, want)
 	}

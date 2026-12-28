@@ -5,11 +5,11 @@ import (
 	"io"
 	"math"
 	"os"
-	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/mattn/go-runewidth"
+	"github.com/rivo/uniseg"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -526,13 +526,33 @@ func getTerminalWidth() int {
 // whatever the locale, as the box-drawing borders are counted.
 var cellWidth = &runewidth.Condition{StrictEmojiNeutral: true}
 
-// flagPair matches the two regional indicators a flag emoji is written with,
-// which terminals draw in two columns and go-runewidth counts as one.
-var flagPair = regexp.MustCompile(`[\x{1F1E6}-\x{1F1FF}]{2}`)
-
 // displayWidth returns the number of terminal columns s takes.
 func displayWidth(s string) int {
-	return cellWidth.StringWidth(s) + len(flagPair.FindAllStringIndex(s, -1))
+	width := 0
+	for g := uniseg.NewGraphemes(s); g.Next(); {
+		width += clusterWidth(g.Str())
+	}
+	return width
+}
+
+// clusterWidth returns the columns one character, as a reader sees it, takes.
+// go-runewidth gives it the width of its first rune, which is one column short
+// for a flag, for a keycap, and for a one-column symbol that U+FE0F or a skin
+// tone turns into an emoji. Terminals vary on these: counting two keeps text
+// within its limit on those that draw the emoji.
+func clusterWidth(cluster string) int {
+	width := cellWidth.StringWidth(cluster)
+	if width == 1 && (uniseg.StringWidth(cluster) == 2 || // flag, U+FE0F
+		strings.HasSuffix(cluster, "\ufe0f\u20e3") || // keycap
+		strings.ContainsFunc(cluster, isSkinTone)) {
+		return 2
+	}
+	return width
+}
+
+// isSkinTone reports whether r is an emoji skin tone modifier.
+func isSkinTone(r rune) bool {
+	return r >= 0x1F3FB && r <= 0x1F3FF
 }
 
 // oneLine writes each tab and line break as a space: how far either moves the
@@ -585,15 +605,15 @@ func truncateString(s string, maxWidth int) string {
 	if maxWidth <= len(tail) {
 		tail = ""
 	}
-	// Truncate counts a flag as one column: ask it for less until the result
-	// fits.
-	width := maxWidth
-	cut := cellWidth.Truncate(s, width, tail)
-	for width > 0 && displayWidth(cut) > maxWidth {
-		width--
-		cut = cellWidth.Truncate(s, width, tail)
+	width, end := 0, 0
+	for g := uniseg.NewGraphemes(s); g.Next(); {
+		width += clusterWidth(g.Str())
+		if width > maxWidth-len(tail) {
+			break
+		}
+		_, end = g.Positions()
 	}
-	return cut
+	return s[:end] + tail
 }
 
 // outputBoardBox outputs the board with box drawing characters
