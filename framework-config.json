@@ -207,7 +207,7 @@
   "nonstopFixes": {
     "attempts": 2
   },
-  "reviewCycles": 2,
+  "reviewCycles": 3,
   "activeDomains": [
     "api-design",
     "security"
