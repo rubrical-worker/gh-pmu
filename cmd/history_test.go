@@ -2450,3 +2450,89 @@ func TestRunHistory_LinksReferenceOnlyInCommitBody(t *testing.T) {
 		})
 	}
 }
+
+// An action keyword is a whole word: a word that only ends in one leaves the
+// number after it a plain reference.
+func TestRunHistory_WordEndingInKeywordIsNotAnAction(t *testing.T) {
+	for _, word := range []string{"prefix", "disclose", "unresolved"} {
+		t.Run(word, func(t *testing.T) {
+			setupHistoryRepo(t)
+			commitHistoryMessage(t, "docs/a.txt", "Add: "+word+" #12")
+
+			output := screenOfHistory(t, historyOptions{limit: 50, json: true}, "docs")
+
+			var commits []CommitInfo
+			if err := json.Unmarshal([]byte(output), &commits); err != nil {
+				t.Fatalf("output is not JSON: %v: %q", err, output)
+			}
+			if len(commits) != 1 || len(commits[0].References) != 1 || commits[0].References[0].Type != "related" {
+				t.Errorf("expected one related reference, got: %+v", commits)
+			}
+		})
+	}
+}
+
+// The same number in this repository and in another is two issues, and each is
+// named so that they can be told apart.
+func TestRunHistory_KeepsCrossRepositoryReferenceAlongsideLocalOne(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryMessage(t, "docs/a.txt", "Add: fixes #12, see other/lib#12")
+
+	output := screenOfHistory(t, historyOptions{limit: 50}, "docs")
+
+	if want := " #12 other/lib#12 (1 files)\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+// Naming this repository in a reference does not make it a second issue,
+// however the name is cased.
+func TestParseCommitReferences_OwnRepositoryReferenceIsNotRepeated(t *testing.T) {
+	refs := parseCommitReferences("See Owner/Repo#12 and #12", "owner", "repo")
+
+	if len(refs) != 1 {
+		t.Errorf("expected one reference, got: %+v", refs)
+	}
+}
+
+// The detailed view, the markdown report and the browser page name a reference
+// to another repository as the compact view does.
+func TestHistoryViews_NameCrossRepositoryReference(t *testing.T) {
+	commit := historyRow("alice", "s")
+	commit.References = parseCommitReferences("see other/my_lib#12", "owner", "repo")
+	commits := []CommitInfo{commit}
+	const url = "https://github.com/other/my_lib/issues/12"
+
+	t.Run("detailed view", func(t *testing.T) {
+		output := captureScreen(t, func() { renderDetailedHistoryScreen(commits, "notes.txt") })
+
+		if want := "Issue: other/my_lib#12 (" + url + ")\n"; !strings.Contains(output, want) {
+			t.Errorf("expected %q in the output: %q", want, output)
+		}
+	})
+
+	t.Run("markdown report", func(t *testing.T) {
+		setupHistoryRepo(t)
+		captureScreen(t, func() {
+			if err := outputMarkdown(commits, "notes.txt", "owner", "repo"); err != nil {
+				t.Errorf("outputMarkdown failed: %v", err)
+			}
+		})
+
+		report, err := os.ReadFile(filepath.Join("History", "notes-txt.md"))
+		if err != nil {
+			t.Fatalf("failed to read the report: %v", err)
+		}
+		if want := `[other/my\_lib#12](` + url + ")"; !strings.Contains(string(report), want) {
+			t.Errorf("expected %q in the report: %q", want, report)
+		}
+	})
+
+	t.Run("browser page", func(t *testing.T) {
+		page := generateHistoryHTML(commits, "notes.txt", "owner", "repo")
+
+		if want := ">other/my_lib#12</a>"; !strings.Contains(page, want) {
+			t.Errorf("expected %q in the page: %q", want, page)
+		}
+	})
+}

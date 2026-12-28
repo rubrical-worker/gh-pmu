@@ -64,6 +64,17 @@ type IssueReference struct {
 	Repo   string `json:"repo,omitempty"`
 	Type   string `json:"type"` // fixes, closes, related
 	URL    string `json:"url"`
+
+	external bool // the issue is in a repository other than the configured one
+}
+
+// label names the referenced issue: #12, or owner/repo#12 where the number
+// alone would read as an issue of the configured repository.
+func (r IssueReference) label() string {
+	if r.external {
+		return fmt.Sprintf("%s/%s#%d", r.Owner, r.Repo, r.Number)
+	}
+	return fmt.Sprintf("#%d", r.Number)
 }
 
 // Lipgloss styles
@@ -423,67 +434,51 @@ func inferChangeType(subject string) string {
 func parseCommitReferences(subject, defaultOwner, defaultRepo string, body ...string) []IssueReference {
 	texts := append([]string{subject}, body...)
 	var refs []IssueReference
-	seen := make(map[int]bool)
+	// GitHub ignores case in owner and repository names.
+	seen := make(map[string]bool)
+	add := func(owner, repo, digits, refType string) {
+		num, _ := strconv.Atoi(digits)
+		key := strings.ToLower(fmt.Sprintf("%s/%s#%d", owner, repo, num))
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		refs = append(refs, IssueReference{
+			Number:   num,
+			Owner:    owner,
+			Repo:     repo,
+			Type:     refType,
+			URL:      issueReferenceURL(owner, repo, num),
+			external: !strings.EqualFold(owner, defaultOwner) || !strings.EqualFold(repo, defaultRepo),
+		})
+	}
 
 	// Pattern: fixes #123, closes #456, resolves #789
-	actionPattern := regexp.MustCompile(`(?i)(fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#(\d+)`)
+	actionPattern := regexp.MustCompile(`(?i)\b(fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#(\d+)`)
 	actionTypeMap := map[string]string{
 		"fix": "fixes", "fixes": "fixes", "fixed": "fixes",
 		"close": "closes", "closes": "closes", "closed": "closes",
 		"resolve": "resolves", "resolves": "resolves", "resolved": "resolves",
 	}
-	actionMatches := submatchesIn(actionPattern, texts)
-	for _, match := range actionMatches {
-		num, _ := strconv.Atoi(match[2])
-		if !seen[num] {
-			seen[num] = true
-			keyword := strings.ToLower(match[1])
-			refType := actionTypeMap[keyword]
-			if refType == "" {
-				refType = keyword
-			}
-			refs = append(refs, IssueReference{
-				Number: num,
-				Owner:  defaultOwner,
-				Repo:   defaultRepo,
-				Type:   refType,
-				URL:    issueReferenceURL(defaultOwner, defaultRepo, num),
-			})
+	for _, match := range submatchesIn(actionPattern, texts) {
+		keyword := strings.ToLower(match[1])
+		refType := actionTypeMap[keyword]
+		if refType == "" {
+			refType = keyword
 		}
+		add(defaultOwner, defaultRepo, match[2], refType)
 	}
 
 	// Pattern: owner/repo#123
 	crossRepoPattern := regexp.MustCompile(`(\w[\w-]*)/(\w[\w-]*)#(\d+)`)
-	crossMatches := submatchesIn(crossRepoPattern, texts)
-	for _, match := range crossMatches {
-		num, _ := strconv.Atoi(match[3])
-		if !seen[num] {
-			seen[num] = true
-			refs = append(refs, IssueReference{
-				Number: num,
-				Owner:  match[1],
-				Repo:   match[2],
-				Type:   "related",
-				URL:    issueReferenceURL(match[1], match[2], num),
-			})
-		}
+	for _, match := range submatchesIn(crossRepoPattern, texts) {
+		add(match[1], match[2], match[3], "related")
 	}
 
 	// Pattern: simple #123 (not already captured)
 	simplePattern := regexp.MustCompile(`(?:^|[^/\w])#(\d+)`)
-	simpleMatches := submatchesIn(simplePattern, texts)
-	for _, match := range simpleMatches {
-		num, _ := strconv.Atoi(match[1])
-		if !seen[num] {
-			seen[num] = true
-			refs = append(refs, IssueReference{
-				Number: num,
-				Owner:  defaultOwner,
-				Repo:   defaultRepo,
-				Type:   "related",
-				URL:    issueReferenceURL(defaultOwner, defaultRepo, num),
-			})
-		}
+	for _, match := range submatchesIn(simplePattern, texts) {
+		add(defaultOwner, defaultRepo, match[1], "related")
 	}
 
 	return refs
@@ -546,7 +541,7 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 		// Issue references
 		var refStrs []string
 		for _, ref := range commit.References {
-			refStrs = append(refStrs, issueRefStyle.Render(fmt.Sprintf("#%d", ref.Number)))
+			refStrs = append(refStrs, issueRefStyle.Render(ref.label()))
 		}
 		refStr := ""
 		if len(refStrs) > 0 {
@@ -691,7 +686,7 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 		// Issue references as links
 		var issueLinks []string
 		for _, ref := range commit.References {
-			issueLinks = append(issueLinks, fmt.Sprintf("[#%d](%s)", ref.Number, ref.URL))
+			issueLinks = append(issueLinks, fmt.Sprintf("[%s](%s)", escapeMarkdown(ref.label()), ref.URL))
 		}
 		issuesStr := "-"
 		if len(issueLinks) > 0 {
@@ -1114,7 +1109,7 @@ func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
 		if len(commit.References) > 0 {
 			for _, ref := range commit.References {
 				fmt.Printf("Issue: %s %s\n",
-					issueRefStyle.Render(fmt.Sprintf("#%d", ref.Number)),
+					issueRefStyle.Render(ref.label()),
 					urlStyle.Render(fmt.Sprintf("(%s)", ref.URL)))
 			}
 		}
@@ -1393,8 +1388,8 @@ func generateHistoryHTML(commits []CommitInfo, targetPath, repoOwner, repoName s
 
 		// Issue references
 		for _, ref := range commit.References {
-			fmt.Fprintf(&sb, "        <div class=\"detail-row\">Issue: <a href=\"%s\" class=\"issue-link\" target=\"_blank\">#%d</a></div>\n",
-				html.EscapeString(ref.URL), ref.Number)
+			fmt.Fprintf(&sb, "        <div class=\"detail-row\">Issue: <a href=\"%s\" class=\"issue-link\" target=\"_blank\">%s</a></div>\n",
+				html.EscapeString(ref.URL), html.EscapeString(ref.label()))
 		}
 
 		// Stats
