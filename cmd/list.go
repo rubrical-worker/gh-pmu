@@ -465,37 +465,43 @@ func filterByEmptyBranchField(items []api.ProjectItem) []api.ProjectItem {
 
 // filterByHasSubIssues filters items to only those with sub-issues.
 // Uses a batch query to fetch sub-issue counts efficiently.
-// Returns the filtered items and a boolean indicating if any repo queries failed.
+// Returns the filtered items, in the order they were given, and a boolean
+// indicating if any repo queries failed.
 func filterByHasSubIssues(cmd *cobra.Command, client listClient, items []api.ProjectItem) ([]api.ProjectItem, bool) {
 	if len(items) == 0 {
 		return nil, false
 	}
 
-	// Group items by repository for batch queries
+	// Group issue numbers by repository for batch queries
 	type repoKey struct {
 		owner string
 		repo  string
 	}
-	repoItems := make(map[repoKey][]api.ProjectItem)
+	keyOf := func(item api.ProjectItem) repoKey {
+		return repoKey{
+			owner: item.Issue.Repository.Owner,
+			repo:  item.Issue.Repository.Name,
+		}
+	}
+	var repos []repoKey // in the order the items name them
 	repoNumbers := make(map[repoKey][]int)
 
 	for _, item := range items {
 		if item.Issue == nil {
 			continue
 		}
-		key := repoKey{
-			owner: item.Issue.Repository.Owner,
-			repo:  item.Issue.Repository.Name,
+		key := keyOf(item)
+		if _, seen := repoNumbers[key]; !seen {
+			repos = append(repos, key)
 		}
-		repoItems[key] = append(repoItems[key], item)
 		repoNumbers[key] = append(repoNumbers[key], item.Issue.Number)
 	}
 
 	// Fetch sub-issue counts for each repository (one query per repo)
 	subIssueCounts := make(map[repoKey]map[int]int)
 	var failedRepos []repoKey
-	for key, numbers := range repoNumbers {
-		counts, err := client.GetSubIssueCounts(key.owner, key.repo, numbers)
+	for _, key := range repos {
+		counts, err := client.GetSubIssueCounts(key.owner, key.repo, repoNumbers[key])
 		if err != nil {
 			// Warn about the failure but don't exclude items
 			_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Warning: could not fetch sub-issue counts for %s/%s: %v\n", key.owner, key.repo, err)
@@ -507,17 +513,14 @@ func filterByHasSubIssues(cmd *cobra.Command, client listClient, items []api.Pro
 
 	// Filter items based on sub-issue counts
 	var filtered []api.ProjectItem
-	for key, keyItems := range repoItems {
-		counts, ok := subIssueCounts[key]
-		if !ok {
-			// Include items from failed repos (prefer false positives over silent exclusion)
-			filtered = append(filtered, keyItems...)
+	for _, item := range items {
+		if item.Issue == nil {
 			continue
 		}
-		for _, item := range keyItems {
-			if count, exists := counts[item.Issue.Number]; exists && count > 0 {
-				filtered = append(filtered, item)
-			}
+		counts, ok := subIssueCounts[keyOf(item)]
+		// Include items from failed repos (prefer false positives over silent exclusion)
+		if !ok || counts[item.Issue.Number] > 0 {
+			filtered = append(filtered, item)
 		}
 	}
 

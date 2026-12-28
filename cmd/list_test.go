@@ -2224,6 +2224,77 @@ func TestFilterByHasSubIssues_APIFailureIncludesItemsAndWarns(t *testing.T) {
 	}
 }
 
+// itemsFromFourRepositories returns issues #1 to #8, taking the repositories
+// in turn: enough repositories that an order taken from a map over them shows.
+func itemsFromFourRepositories() []api.ProjectItem {
+	repos := []string{"one", "two", "three", "four"}
+	var items []api.ProjectItem
+	for number := 1; number <= 8; number++ {
+		items = append(items, api.ProjectItem{
+			ID: fmt.Sprintf("item-%d", number),
+			Issue: &api.Issue{
+				Number:     number,
+				Repository: api.Repository{Owner: "owner", Name: repos[(number-1)%len(repos)]},
+			},
+		})
+	}
+	return items
+}
+
+// The order of the items, and so what --limit keeps, must not depend on map
+// iteration over their repositories (#1159).
+func TestRunListWithDeps_HasSubIssuesKeepsTheOriginalOrder(t *testing.T) {
+	cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
+	tests := []struct {
+		limit int
+		want  []int
+	}{
+		{limit: 0, want: []int{1, 2, 3, 4, 6, 7, 8}},
+		{limit: 3, want: []int{1, 2, 3}},
+	}
+
+	for _, tt := range tests {
+		for run := 1; run <= 50; run++ {
+			mock := newMockListClient()
+			mock.projectItems = itemsFromFourRepositories()
+			// #5 has no sub-issues.
+			mock.subIssueCounts = map[int]int{1: 1, 2: 1, 3: 1, 4: 1, 6: 1, 7: 1, 8: 1}
+			cmd := newListCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			opts := &listOptions{hasSubIssues: true, limit: tt.limit, jsonFields: "number"}
+			if err := runListWithDeps(cmd, opts, cfg, mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("--limit %d, run %d: listed issues = %v, want %v", tt.limit, run, got, tt.want)
+			}
+		}
+	}
+}
+
+func TestFilterByHasSubIssues_WarnsInTheOrderOfTheItems(t *testing.T) {
+	for run := 1; run <= 50; run++ {
+		mock := newMockListClient()
+		mock.getSubIssueCountsErr = errors.New("unavailable")
+		cmd := &cobra.Command{}
+		var errOut bytes.Buffer
+		cmd.SetErr(&errOut)
+
+		filterByHasSubIssues(cmd, mock, itemsFromFourRepositories())
+
+		var want string
+		for _, repo := range []string{"one", "two", "three", "four"} {
+			want += fmt.Sprintf("Warning: could not fetch sub-issue counts for owner/%s: unavailable\n", repo)
+		}
+		if got := errOut.String(); got != want {
+			t.Fatalf("run %d: warnings = %q, want %q", run, got, want)
+		}
+	}
+}
+
 // ============================================================================
 // filterByEmptyField Tests
 // ============================================================================
