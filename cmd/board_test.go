@@ -667,7 +667,7 @@ func TestOutputBoardSimple(t *testing.T) {
 	var buf bytes.Buffer
 	cmd.SetOut(&buf)
 
-	err := outputBoardSimple(cmd, grouped, columns)
+	err := outputBoardSimple(cmd, grouped, columns, 10)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -709,7 +709,7 @@ func TestOutputBoardJSON(t *testing.T) {
 	var buf bytes.Buffer
 	cmd.SetOut(&buf)
 
-	err := outputBoardJSON(cmd, grouped, columns)
+	err := outputBoardJSON(cmd, grouped, columns, 10)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1601,6 +1601,50 @@ func TestRunBoardWithDeps_UnknownMembershipBeyondTheLimitIsNotNamed(t *testing.T
 	}
 }
 
+// #1150: --limit cuts what a column shows, not what it counts.
+func TestRunBoardWithDeps_CountsEveryIssueInAColumnBeyondTheLimit(t *testing.T) {
+	tests := []struct {
+		name string
+		opts boardOptions
+		want string // the column's count as the layout writes it
+	}{
+		{"box", boardOptions{limit: 2}, "Backlog (3)"},
+		{"simple", boardOptions{limit: 2, noBorder: true}, "## Backlog (3)\n"},
+		{"json", boardOptions{limit: 2, json: true}, `"count": 3`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.boardItems = []api.BoardItem{
+				{Number: 101, Title: "first", Status: "Backlog"},
+				{Number: 102, Title: "second", Status: "Backlog"},
+				{Number: 103, Title: "third", Status: "Backlog"},
+			}
+			cfg := &config.Config{
+				Project: config.Project{Owner: "test-org", Number: 1},
+				Fields: map[string]config.Field{
+					"status": {Field: "Status", Values: map[string]string{"backlog": "Backlog"}},
+				},
+			}
+			cmd := newBoardCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			opts := tt.opts
+			if err := runBoardWithDeps(cmd, &opts, cfg, mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if !strings.Contains(out.String(), tt.want) {
+				t.Errorf("expected the column to count all 3 issues (%q), got:\n%s", tt.want, out.String())
+			}
+			if !strings.Contains(out.String(), "102") || strings.Contains(out.String(), "103") {
+				t.Errorf("expected --limit 2 to show #101 and #102 only, got:\n%s", out.String())
+			}
+		})
+	}
+}
+
 // ============================================================================
 // Terminal control character stripping (#1101)
 // ============================================================================
@@ -1623,8 +1667,16 @@ func boxLayout(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns [
 	return outputBoardBox(cmd, grouped, columns, 10)
 }
 
+func simpleLayout(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn) error {
+	return outputBoardSimple(cmd, grouped, columns, 10)
+}
+
+func jsonLayout(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn) error {
+	return outputBoardJSON(cmd, grouped, columns, 10)
+}
+
 func TestOutputBoardSimple_StripsControlCharactersFromTitles(t *testing.T) {
-	output := printBoard(t, outputBoardSimple, api.BoardItem{Number: 1, Title: hostileText})
+	output := printBoard(t, simpleLayout, api.BoardItem{Number: 1, Title: hostileText})
 
 	assertNoControlChars(t, output)
 	if want := "  #1 " + strippedHostileText + "\n"; !strings.Contains(output, want) {
@@ -1665,7 +1717,7 @@ func TestOutputBoardBox_TruncatesAndPadsTheStrippedTitle(t *testing.T) {
 }
 
 func TestOutputBoardJSON_LeavesControlCharactersInTitles(t *testing.T) {
-	output := printBoard(t, outputBoardJSON, api.BoardItem{Number: 1, Title: jsonHostileText})
+	output := printBoard(t, jsonLayout, api.BoardItem{Number: 1, Title: jsonHostileText})
 
 	var got []struct {
 		Issues []struct {
@@ -1688,7 +1740,7 @@ func TestOutputBoardJSON_LeavesControlCharactersInTitles(t *testing.T) {
 func TestOutputBoard_StripsControlCharsFromColumnHeaders(t *testing.T) {
 	layouts := map[string]func(*cobra.Command, map[string][]api.BoardItem, []statusColumn) error{
 		"bordered": boxLayout,
-		"simple":   outputBoardSimple,
+		"simple":   simpleLayout,
 	}
 	for name, layout := range layouts {
 		t.Run(name, func(t *testing.T) {
@@ -1720,7 +1772,7 @@ func TestOutputBoardJSON_LeavesControlCharactersInStatusAndPriority(t *testing.T
 	cmd.SetOut(&buf)
 	grouped := map[string][]api.BoardItem{jsonHostileText: {{Number: 1, Title: "title", Priority: jsonHostileText}}}
 
-	if err := outputBoardJSON(cmd, grouped, []statusColumn{{alias: jsonHostileText, value: jsonHostileText}}); err != nil {
+	if err := jsonLayout(cmd, grouped, []statusColumn{{alias: jsonHostileText, value: jsonHostileText}}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
