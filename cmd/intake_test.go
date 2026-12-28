@@ -1960,3 +1960,43 @@ func TestOutputIntakeTable_AlignsColumnsAfterWideTitles(t *testing.T) {
 		t.Errorf("got:\n%q\nwant:\n%q", got, want)
 	}
 }
+
+// #1149: the document intake --json prints when nothing is untracked has the
+// status every other one of its mode has.
+func TestRunIntakeWithDeps_JSONNothingUntrackedHasStatus(t *testing.T) {
+	cases := map[string]struct {
+		args   []string
+		status string
+	}{
+		"list":    {[]string{"--list", "--json"}, "untracked"},
+		"dry run": {[]string{"--dry-run", "--json"}, "dry-run"},
+		"apply":   {[]string{"--apply", "--json"}, "applied"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+			}
+			cmd := newIntakeCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			if err := cmd.ParseFlags(tc.args); err != nil {
+				t.Fatalf("failed to parse %v: %v", tc.args, err)
+			}
+			opts := &intakeOptions{json: true}
+			opts.list, _ = cmd.Flags().GetBool("list")
+			opts.dryRun, _ = cmd.Flags().GetBool("dry-run")
+			opts.apply, _ = cmd.Flags().GetString("apply")
+
+			if err := runIntakeWithDeps(cmd, opts, cfg, newMockIntakeClient()); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			want := "{\n  \"status\": \"" + tc.status + "\",\n  \"count\": 0,\n  \"issues\": []\n}\n"
+			if out.String() != want {
+				t.Errorf("got %q, want %q", out.String(), want)
+			}
+		})
+	}
+}
