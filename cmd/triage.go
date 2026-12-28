@@ -255,7 +255,8 @@ func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) 
 		}
 
 		configs := make([]triageConfigJSON, 0, len(cfg.Triage))
-		for name, tc := range cfg.Triage {
+		for _, name := range sortedKeys(cfg.Triage) {
+			tc := cfg.Triage[name]
 			configs = append(configs, triageConfigJSON{
 				Name:        name,
 				Query:       tc.Query,
@@ -270,7 +271,8 @@ func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) 
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintln(w, "NAME\tQUERY\tACTIONS")
 
-	for name, tc := range cfg.Triage {
+	for _, name := range sortedKeys(cfg.Triage) {
+		tc := cfg.Triage[name]
 		// Everything here is .gh-pmu.json text: stripped before the query is
 		// cut and before the columns are measured.
 		actions := stripControlChars(describeActions(&tc))
@@ -284,11 +286,11 @@ func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) 
 	return w.Flush()
 }
 
-// sortedFieldKeys returns the keys of a triage rule's fields, sorted: the order
-// the fields are applied, listed and described in, the same on every run.
-func sortedFieldKeys(fields map[string]string) []string {
-	keys := make([]string, 0, len(fields))
-	for key := range fields {
+// sortedKeys returns the keys of m, sorted: the order triage configs are listed
+// in, and their fields applied, listed and described in, on every run.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
@@ -302,7 +304,7 @@ func describeActions(tc *config.Triage) string {
 		actions = append(actions, fmt.Sprintf("labels: %s", strings.Join(tc.Apply.Labels, ", ")))
 	}
 
-	for _, field := range sortedFieldKeys(tc.Apply.Fields) {
+	for _, field := range sortedKeys(tc.Apply.Fields) {
 		actions = append(actions, fmt.Sprintf("%s: %s", field, tc.Apply.Fields[field]))
 	}
 
@@ -322,7 +324,7 @@ func describeTriageActions(cmd *cobra.Command, cfg *config.Config, tc *config.Tr
 		_, _ = fmt.Fprintf(out, "  • Add labels: %s\n", strings.Join(tc.Apply.Labels, ", "))
 	}
 
-	for _, field := range sortedFieldKeys(tc.Apply.Fields) {
+	for _, field := range sortedKeys(tc.Apply.Fields) {
 		resolved := cfg.ResolveFieldValue(field, tc.Apply.Fields[field])
 		_, _ = fmt.Fprintf(out, "  • Set %s: %s\n", field, resolved)
 	}
@@ -661,7 +663,7 @@ func applyTriageRules(client triageClient, cfg *config.Config, project *api.Proj
 	}
 
 	// Apply fields
-	for _, field := range sortedFieldKeys(tc.Apply.Fields) {
+	for _, field := range sortedKeys(tc.Apply.Fields) {
 		fieldName := cfg.GetFieldName(field)
 		resolvedValue := cfg.ResolveFieldValue(field, tc.Apply.Fields[field])
 

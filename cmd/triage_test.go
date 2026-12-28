@@ -537,6 +537,48 @@ func TestDescribeTriageActions_DescribesFieldsInTheSameOrderOnEveryRun(t *testin
 	}
 }
 
+func TestListTriageConfigs_SameOrderOnEveryRun(t *testing.T) {
+	want := []string{"estimate", "intake", "orphans", "stale", "tracked", "untriaged"}
+	cfg := &config.Config{Triage: map[string]config.Triage{}}
+	for _, name := range want {
+		cfg.Triage[name] = config.Triage{Query: "is:open"}
+	}
+
+	for _, jsonOutput := range []bool{false, true} {
+		for run := 1; run <= 50; run++ {
+			var out bytes.Buffer
+			cmd := newTriageCommand()
+			cmd.SetOut(&out)
+			if err := listTriageConfigs(cmd, cfg, jsonOutput); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var got []string
+			if jsonOutput {
+				var doc struct {
+					Configs []struct {
+						Name string `json:"name"`
+					} `json:"configs"`
+				}
+				if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+					t.Fatalf("invalid JSON %q: %v", out.String(), err)
+				}
+				for _, c := range doc.Configs {
+					got = append(got, c.Name)
+				}
+			} else {
+				// The first line is the header.
+				for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n")[1:] {
+					got = append(got, strings.Fields(line)[0])
+				}
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("json=%v, run %d: configs listed as %v, want %v", jsonOutput, run, got, want)
+			}
+		}
+	}
+}
+
 func TestListTriageConfigs(t *testing.T) {
 	t.Run("table output with configs writes the table to the command writer", func(t *testing.T) {
 		cfg := &config.Config{
