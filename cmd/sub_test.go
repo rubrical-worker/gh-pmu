@@ -2580,3 +2580,92 @@ func TestSubCreate_DryRunStripsControlCharsFromParentAndProjectTitles(t *testing
 		"#10: P10 "+hostileTitleStripped+"\n",
 		"  Project:    Board "+hostileTitleStripped+" (")
 }
+
+// #1153: sub create reported values it had not checked or set.
+
+// subCreateReportedHandler answers a sub create under parent #10, which has
+// milestone "v1" and label "bug". The repository has the one open milestone
+// "v1" (#3), and the created issue carries createdMilestone, none when empty.
+func subCreateReportedHandler(createdMilestone string) *mockGraphQLHandler {
+	handler := newMockGraphQLHandler()
+	handler.respondTo("GetIssue", gqlData(map[string]interface{}{
+		"repository": map[string]interface{}{
+			"issue": map[string]interface{}{
+				"id": "parent-node", "number": 10, "title": "Parent epic", "state": "OPEN",
+				"url":       "https://github.com/test-org/test-repo/issues/10",
+				"author":    map[string]interface{}{"login": "someone"},
+				"assignees": map[string]interface{}{"nodes": []interface{}{}},
+				"labels":    map[string]interface{}{"nodes": []interface{}{map[string]interface{}{"name": "bug"}}},
+				"milestone": map[string]interface{}{"title": "v1"},
+			},
+		},
+	}))
+	handler.respondTo("GetRepositoryID", gqlData(map[string]interface{}{
+		"repository": map[string]interface{}{"id": "repo-node-1"},
+	}))
+	handler.respondTo("GetMilestones", gqlData(map[string]interface{}{
+		"repository": map[string]interface{}{"milestones": map[string]interface{}{
+			"nodes":    []interface{}{map[string]interface{}{"id": "milestone-node", "title": "v1", "number": 3}},
+			"pageInfo": map[string]interface{}{"hasNextPage": false, "endCursor": ""},
+		}},
+	}))
+	created := map[string]interface{}{
+		"id": "issue-node-new", "number": 21, "title": "Child", "body": "", "state": "OPEN",
+		"url": "https://github.com/test-org/test-repo/issues/21",
+	}
+	if createdMilestone != "" {
+		created["milestone"] = map[string]interface{}{"title": createdMilestone}
+	}
+	handler.respondTo("CreateIssue", gqlData(map[string]interface{}{
+		"createIssue": map[string]interface{}{"issue": created},
+	}))
+	handler.respondTo("AddSubIssue", gqlData(map[string]interface{}{
+		"addSubIssue": map[string]interface{}{
+			"issue":    map[string]interface{}{"id": "parent-node"},
+			"subIssue": map[string]interface{}{"id": "issue-node-new"},
+		},
+	}))
+	return handler
+}
+
+// runSubCreateScenario runs the sub create command against handler and returns
+// what it wrote to its writers.
+func runSubCreateScenario(t *testing.T, handler *mockGraphQLHandler, args ...string) (string, error) {
+	t.Helper()
+	_, cleanup := setupTestEnvironment(t, handler)
+	t.Cleanup(cleanup)
+
+	cmd := newSubCreateCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetArgs(append([]string{"--parent", "10", "--title", "Child"}, args...))
+	err := cmd.Execute()
+	return buf.String(), err
+}
+
+func TestSubCreate_ConfirmationOmitsUnknownMilestone(t *testing.T) {
+	handler := subCreateReportedHandler("")
+
+	out, err := runSubCreateScenario(t, handler, "--milestone", "no-such-milestone")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "Milestone:") {
+		t.Errorf("no milestone was set, so the confirmation must report none, got:\n%s", out)
+	}
+}
+
+func TestSubCreate_ConfirmationPrintsTheMilestoneThatWasSet(t *testing.T) {
+	handler := subCreateReportedHandler("v1")
+
+	out, err := runSubCreateScenario(t, handler, "--milestone", "3")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "  Milestone: v1\n") {
+		t.Errorf("expected the confirmation to name the milestone set, got:\n%s", out)
+	}
+}

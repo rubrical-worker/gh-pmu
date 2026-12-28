@@ -1649,7 +1649,11 @@ func (c sweepSubClient) BatchAddSubIssues(parentID string, childIDs []string) ([
 func (c sweepSubClient) ResolveAssignees(logins []string) ([]string, error) { return logins, nil }
 
 func (c sweepSubClient) CreateIssueWithOptions(owner, repo, title, body string, labels, assignees []string, milestone string) (*api.Issue, error) {
-	return &api.Issue{ID: "I13", Number: 13, Title: title, URL: hostile("url")}, nil
+	issue := &api.Issue{ID: "I13", Number: 13, Title: title, URL: hostile("url")}
+	if milestone != "" {
+		issue.Milestone = &api.Milestone{Title: milestone}
+	}
+	return issue, nil
 }
 
 func (c sweepSubClient) GetProject(owner string, number int) (*api.Project, error) {

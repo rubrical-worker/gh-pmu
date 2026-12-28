@@ -1256,7 +1256,9 @@ func (e *milestoneNotFoundError) Error() string {
 	return fmt.Sprintf("milestone %q not found", e.milestone)
 }
 
-// CreateIssueWithOptions creates an issue with extended options
+// CreateIssueWithOptions creates an issue with extended options. The returned
+// issue's Milestone is the one the new issue has, nil when it has none: a
+// milestone that was not found is only warned about (#1153).
 func (c *Client) CreateIssueWithOptions(owner, repo, title, body string, labels, assignees []string, milestone string) (*Issue, error) {
 
 	// First, get the repository ID
@@ -1311,12 +1313,15 @@ func (c *Client) CreateIssueWithOptions(owner, repo, title, body string, labels,
 	var mutation struct {
 		CreateIssue struct {
 			Issue struct {
-				ID     string
-				Number int
-				Title  string
-				Body   string
-				State  string
-				URL    string `graphql:"url"`
+				ID        string
+				Number    int
+				Title     string
+				Body      string
+				State     string
+				URL       string `graphql:"url"`
+				Milestone struct {
+					Title string
+				}
 			}
 		} `graphql:"createIssue(input: $input)"`
 	}
@@ -1347,7 +1352,7 @@ func (c *Client) CreateIssueWithOptions(owner, repo, title, body string, labels,
 		return nil, fmt.Errorf("failed to create issue: %w", err)
 	}
 
-	return &Issue{
+	issue := &Issue{
 		ID:     mutation.CreateIssue.Issue.ID,
 		Number: mutation.CreateIssue.Issue.Number,
 		Title:  mutation.CreateIssue.Issue.Title,
@@ -1358,7 +1363,11 @@ func (c *Client) CreateIssueWithOptions(owner, repo, title, body string, labels,
 			Owner: owner,
 			Name:  repo,
 		},
-	}, nil
+	}
+	if set := mutation.CreateIssue.Issue.Milestone.Title; set != "" {
+		issue.Milestone = &Milestone{Title: set}
+	}
+	return issue, nil
 }
 
 // CloseIssue closes an issue by its ID. An optional stateReason can be

@@ -673,8 +673,10 @@ func runSubCreateWithDeps(cmd *cobra.Command, opts *subCreateOptions, cfg *confi
 	if len(assignees) > 0 {
 		_, _ = fmt.Fprintf(w, "  Assignees: @%s\n", strings.Join(assignees, ", @"))
 	}
-	if milestone != "" {
-		_, _ = fmt.Fprintf(w, "  Milestone: %s\n", milestone)
+	// The requested milestone is not necessarily set: an unknown one is only
+	// warned about (#1153).
+	if newIssue.Milestone != nil {
+		_, _ = fmt.Fprintf(w, "  Milestone: %s\n", newIssue.Milestone.Title)
 	}
 	if opts.projectNumber > 0 && projectErr == nil {
 		if opts.projectOwner == cfg.Project.Owner {
