@@ -902,6 +902,9 @@ func runSubListWithDeps(cmd *cobra.Command, args []string, opts *subListOptions,
 		if err != nil {
 			return fmt.Errorf("failed to get sub-issues: %w", err)
 		}
+		// Counted before --state and --limit, which choose only what is shown
+		// (#1150).
+		result.Summary = summarizeSubIssues(subIssues)
 		result.Children = filterSubIssuesByState(subIssues, opts.state)
 	}
 
@@ -969,6 +972,20 @@ type SubListResult struct {
 	Parent   *api.Issue
 	Children []api.SubIssue
 	Siblings []api.SubIssue
+	Summary  SubListSummary // all the issue's sub-issues, shown or not
+}
+
+// summarizeSubIssues counts sub-issues by state.
+func summarizeSubIssues(subIssues []api.SubIssue) SubListSummary {
+	summary := SubListSummary{Total: len(subIssues)}
+	for _, sub := range subIssues {
+		if sub.State == "CLOSED" {
+			summary.Closed++
+		} else {
+			summary.Open++
+		}
+	}
+	return summary
 }
 
 // filterSubIssuesByState filters sub-issues by state (open, closed, all)
@@ -1126,6 +1143,7 @@ func outputSubListJSONExtended(w io.Writer, result SubListResult, relation strin
 			State:  result.Issue.State,
 			URL:    result.Issue.URL,
 		},
+		Summary: result.Summary,
 	}
 
 	// Add parent if present
@@ -1174,16 +1192,6 @@ func outputSubListJSONExtended(w io.Writer, result SubListResult, relation strin
 		}
 	}
 
-	// Build summary
-	for _, sub := range result.Children {
-		output.Summary.Total++
-		if sub.State == "CLOSED" {
-			output.Summary.Closed++
-		} else {
-			output.Summary.Open++
-		}
-	}
-
 	return writeJSON(w, output, "  ")
 }
 
@@ -1210,7 +1218,9 @@ func outputSubListTableExtended(w io.Writer, result SubListResult, relation stri
 	// Show children if requested
 	if relation == "children" || relation == "all" {
 		_, _ = fmt.Fprintln(w, "Children:")
-		if len(result.Children) == 0 {
+		if len(result.Children) == 0 && result.Summary.Total > 0 {
+			_, _ = fmt.Fprintln(w, "  No matching sub-issues.")
+		} else if len(result.Children) == 0 {
 			_, _ = fmt.Fprintln(w, "  No sub-issues found.")
 		} else {
 			printSubIssueList(w, result.Children, result.Issue)
@@ -1232,14 +1242,8 @@ func outputSubListTableExtended(w io.Writer, result SubListResult, relation stri
 	}
 
 	// Show progress summary for children
-	if (relation == "children" || relation == "all") && len(result.Children) > 0 {
-		closedCount := 0
-		for _, sub := range result.Children {
-			if sub.State == "CLOSED" {
-				closedCount++
-			}
-		}
-		_, _ = fmt.Fprintf(w, "Progress: %d/%d complete\n", closedCount, len(result.Children))
+	if (relation == "children" || relation == "all") && result.Summary.Total > 0 {
+		_, _ = fmt.Fprintf(w, "Progress: %d/%d complete\n", result.Summary.Closed, result.Summary.Total)
 	}
 
 	return nil

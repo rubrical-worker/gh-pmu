@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
+	"github.com/rubrical-works/gh-pmu/internal/config"
 )
 
 func TestSubCommand_Exists(t *testing.T) {
@@ -1795,6 +1796,7 @@ func TestOutputSubListJSONExtended_ChildrenOnly(t *testing.T) {
 			{Number: 1, Title: "Child 1", State: "OPEN", Repository: api.Repository{Owner: "owner", Name: "repo"}},
 			{Number: 2, Title: "Child 2", State: "CLOSED", Repository: api.Repository{Owner: "owner", Name: "repo"}},
 		},
+		Summary: SubListSummary{Total: 2, Open: 1, Closed: 1},
 	}
 
 	var buf bytes.Buffer
@@ -1905,6 +1907,107 @@ func TestOutputSubListJSONExtended_WithSiblings(t *testing.T) {
 	}
 }
 
+// countedSubClient answers sub list for issue #10, which has parent #1 and
+// the sub-issues in subs.
+type countedSubClient struct{ subs []api.SubIssue }
+
+func (c countedSubClient) GetIssue(owner, repo string, number int) (*api.Issue, error) {
+	return &api.Issue{ID: "I10", Number: number, Title: "Epic", State: "OPEN"}, nil
+}
+
+func (c countedSubClient) GetSubIssues(owner, repo string, number int) ([]api.SubIssue, error) {
+	return c.subs, nil
+}
+
+func (c countedSubClient) GetParentIssue(owner, repo string, number int) (*api.Issue, error) {
+	return &api.Issue{ID: "I1", Number: 1, Title: "Root", State: "OPEN"}, nil
+}
+
+// runCountedSubList runs sub list on an issue with two open and three closed
+// sub-issues.
+func runCountedSubList(t *testing.T, opts subListOptions) string {
+	t.Helper()
+	client := countedSubClient{subs: []api.SubIssue{
+		{ID: "I11", Number: 11, Title: "one", State: "OPEN"},
+		{ID: "I12", Number: 12, Title: "two", State: "CLOSED"},
+		{ID: "I13", Number: 13, Title: "three", State: "CLOSED"},
+		{ID: "I14", Number: 14, Title: "four", State: "OPEN"},
+		{ID: "I15", Number: 15, Title: "five", State: "CLOSED"},
+	}}
+	cfg := &config.Config{Repositories: []string{"owner/repo"}}
+	cmd := newSubListCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+
+	err := runSubListWithDeps(cmd, []string{"10"}, &opts, cfg, func() (subListClient, error) { return client, nil })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return out.String()
+}
+
+// #1150: --limit and --state choose the sub-issues shown, not the ones counted.
+func TestSubList_CountsAreTheParentsUnderLimitAndState(t *testing.T) {
+	tests := []struct {
+		name  string
+		opts  subListOptions
+		shown int
+	}{
+		{"unfiltered", subListOptions{state: "all"}, 5},
+		{"limit", subListOptions{state: "all", limit: 1}, 1},
+		{"state open", subListOptions{state: "open"}, 2},
+		{"state closed", subListOptions{state: "closed"}, 3},
+		{"state and limit", subListOptions{state: "open", limit: 1}, 1},
+	}
+	for _, tt := range tests {
+		for _, relation := range []string{"children", "all"} {
+			t.Run(tt.name+"/"+relation, func(t *testing.T) {
+				opts := tt.opts
+				opts.relation = relation
+
+				table := runCountedSubList(t, opts)
+				opts.json = true
+				var got SubListJSONExtended
+				if err := json.Unmarshal([]byte(runCountedSubList(t, opts)), &got); err != nil {
+					t.Fatalf("failed to parse JSON: %v", err)
+				}
+
+				if !strings.Contains(table, "Progress: 3/5 complete") {
+					t.Errorf("expected progress over all 5 sub-issues, got:\n%s", table)
+				}
+				if want := (SubListSummary{Total: 5, Open: 2, Closed: 3}); got.Summary != want {
+					t.Errorf("summary = %+v, want %+v", got.Summary, want)
+				}
+				if len(got.Children) != tt.shown {
+					t.Errorf("expected %d sub-issues shown, got %d", tt.shown, len(got.Children))
+				}
+			})
+		}
+	}
+}
+
+// #1150: a parent whose sub-issues --state all hides still has them.
+func TestSubList_StateHidingEverySubIssueKeepsTheProgress(t *testing.T) {
+	client := countedSubClient{subs: []api.SubIssue{
+		{ID: "I12", Number: 12, Title: "two", State: "CLOSED"},
+		{ID: "I13", Number: 13, Title: "three", State: "CLOSED"},
+	}}
+	cfg := &config.Config{Repositories: []string{"owner/repo"}}
+	cmd := newSubListCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+
+	err := runSubListWithDeps(cmd, []string{"10"}, &subListOptions{relation: "children", state: "open"}, cfg,
+		func() (subListClient, error) { return client, nil })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if want := "Children:\n  No matching sub-issues.\n\nProgress: 2/2 complete\n"; !strings.Contains(out.String(), want) {
+		t.Errorf("expected %q in output, got:\n%s", want, out.String())
+	}
+}
+
 // ============================================================================
 // outputSubListTableExtended Tests
 // ============================================================================
@@ -1925,6 +2028,7 @@ func TestOutputSubListTableExtended_ChildrenOnly(t *testing.T) {
 			{Number: 1, Title: "Child 1", State: "OPEN", Repository: api.Repository{Owner: "owner", Name: "repo"}},
 			{Number: 2, Title: "Child 2", State: "CLOSED", Repository: api.Repository{Owner: "owner", Name: "repo"}},
 		},
+		Summary: SubListSummary{Total: 2, Open: 1, Closed: 1},
 	}
 
 	var buf bytes.Buffer
