@@ -166,6 +166,11 @@ func runHistory(cmd *cobra.Command, args []string, opts *historyOptions) error {
 // commits come from git in the working directory and their comments from the
 // client newClient builds.
 func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions, cfg *config.Config, newClient func() (commitCommentFetcher, error)) error {
+	// git reads a negative --max-count as no limit and 0 as no commits (#1158).
+	if opts.limit < 1 {
+		return fmt.Errorf("invalid --limit value %d: must be 1 or greater", opts.limit)
+	}
+
 	// Default to current directory if no args
 	paths := args
 	if len(paths) == 0 {
