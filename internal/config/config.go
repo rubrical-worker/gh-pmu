@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"gopkg.in/yaml.v3"
 )
@@ -778,6 +780,9 @@ func GetTempDir() (string, error) {
 	}
 
 	tempDir := filepath.Join(projectRoot, TempDirName)
+	if err := refuseLink(tempDir); err != nil {
+		return "", fmt.Errorf("cannot use temp directory: %w", err)
+	}
 
 	// Create tmp directory if it doesn't exist
 	if err := os.MkdirAll(tempDir, 0750); err != nil {
@@ -803,6 +808,41 @@ func CreateTempFile(pattern string) (*os.File, error) {
 	}
 
 	return os.CreateTemp(tempDir, pattern)
+}
+
+// These are how refuseLink sees a path. Tests replace them to stand in for a
+// Windows junction.
+var (
+	linkLstat    = os.Lstat
+	linkReadlink = os.Readlink
+)
+
+// refuseLink returns an error when path, about to be written, is a link. A
+// cloned repository can ship one, and a write through it can reach outside the
+// project (#1164). A path that no file has is no link.
+func refuseLink(path string) error {
+	info, err := linkLstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// To Go a Windows junction is not a symlink but an irregular file that is
+	// not a directory. Readlink answers ENOENT for any other kind of reparse
+	// point, such as a cloud placeholder, which is no link.
+	symlink := info.Mode()&os.ModeSymlink != 0
+	if !symlink && (info.Mode()&os.ModeIrregular == 0 || info.IsDir()) {
+		return nil
+	}
+	_, err = linkReadlink(path)
+	if !symlink && errors.Is(err, syscall.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("%s is a link", path)
 }
 
 // ensureGitignore adds tmp/ to .gitignore if not already present

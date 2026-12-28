@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -1800,6 +1802,43 @@ func TestGetTempDir_NoConfigFile_ReturnsError(t *testing.T) {
 	// ASSERT: Error returned
 	if err == nil {
 		t.Fatal("Expected error when no config file exists, got nil")
+	}
+}
+
+// irregularInfo stands in for what Lstat gives for a Windows junction or
+// another reparse point that is not a symlink.
+type irregularInfo struct{ fs.FileInfo }
+
+func (irregularInfo) Mode() fs.FileMode { return fs.ModeIrregular }
+func (irregularInfo) IsDir() bool       { return false }
+
+// useIrregularPath makes refuseLink see an irregular file, for which Readlink
+// answers with readErr.
+func useIrregularPath(t *testing.T, readErr error) {
+	t.Helper()
+	origLstat, origReadlink := linkLstat, linkReadlink
+	t.Cleanup(func() { linkLstat, linkReadlink = origLstat, origReadlink })
+	linkLstat = func(string) (fs.FileInfo, error) { return irregularInfo{}, nil }
+	linkReadlink = func(string) (string, error) { return "target", readErr }
+}
+
+func TestRefuseLink_RefusesWindowsJunction(t *testing.T) {
+	useIrregularPath(t, nil)
+
+	err := refuseLink(TempDirName)
+
+	if err == nil || !strings.Contains(err.Error(), "tmp is a link") {
+		t.Errorf("expected a junction to be refused, got error: %v", err)
+	}
+}
+
+// A cloud placeholder is a reparse point too, but no link: Readlink answers
+// ENOENT for it.
+func TestRefuseLink_AllowsReparsePointThatIsNoLink(t *testing.T) {
+	useIrregularPath(t, syscall.ENOENT)
+
+	if err := refuseLink(TempDirName); err != nil {
+		t.Errorf("expected a reparse point that is no link to be allowed, got: %v", err)
 	}
 }
 
