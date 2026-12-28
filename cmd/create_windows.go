@@ -10,8 +10,8 @@ var procWNetGetConnection = windows.NewLazySystemDLL("mpr.dll").NewProc("WNetGet
 
 // driveShare returns the share that drive, such as Z:, is mapped to, and "" for
 // a drive that is not mapped to one. WNetGetConnectionW is asked about a drive
-// of this machine and is given no part of a link target. Its return codes are
-// listed at
+// of this machine: of a link target it is given at most the drive letter, never
+// a host or a path. Its return codes are listed at
 // https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetconnectionw
 func driveShare(drive string) (string, error) {
 	if err := procWNetGetConnection.Find(); err != nil {

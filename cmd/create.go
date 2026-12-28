@@ -948,17 +948,35 @@ func splitRoot(path string) (root, rest string) {
 	return root, rest
 }
 
+// isDriveVolume reports whether volume is a drive letter, such as Z:.
+func isDriveVolume(volume string) bool {
+	return len(volume) == 2 && volume[1] == ':'
+}
+
+// mappedShare returns the volume of the share that drive is mapped to, and "" for
+// a drive that is not mapped to one.
+func mappedShare(drive string) (string, error) {
+	share, err := templateDriveShare(drive)
+	if err != nil {
+		return "", fmt.Errorf("cannot tell whether it resolves outside .github/ISSUE_TEMPLATE: the share of drive %s is unknown: %w", drive, err)
+	}
+	return templateVolumeName(plainShare(share)), nil
+}
+
 // checkLinkRoot refuses the root of a link target on a share or device other
-// than the working directory's, or one it cannot show to be that. It is called
+// than the working directory's, or one it cannot show to be that. A drive mapped
+// to a share counts as that share, and a local drive is let through. It is called
 // before anything is looked up there, since a lookup on a share sends a request
-// to a host the repository chose (#1142). A volume GUID path is let through: it
-// names a local volume, and is what Readlink returns for a mounted folder, while
-// a link to a share it returns as \\host\share (normaliseLinkPath in Go's os/file_windows.go).
+// to its host, and the repository chose the link (#1142). A volume GUID path is
+// let through: it names a local volume, and is what Readlink returns for a
+// mounted folder, while a link to a share it returns as \\host\share
+// (normaliseLinkPath in Go's os/file_windows.go).
 func checkLinkRoot(root string) error {
 	volume := templateVolumeName(root)
 	slashed := strings.ReplaceAll(volume, `\`, "/")
 	// \??\ is the object manager's own name for the device prefix.
-	if !strings.HasPrefix(slashed, "//") && !strings.HasPrefix(slashed, "/??") || strings.HasPrefix(slashed, "//?/Volume{") {
+	shareOrDevice := (strings.HasPrefix(slashed, "//") || strings.HasPrefix(slashed, "/??")) && !strings.HasPrefix(slashed, "//?/Volume{")
+	if !shareOrDevice && !isDriveVolume(volume) {
 		return nil
 	}
 	wd, err := templateGetwd()
@@ -966,13 +984,18 @@ func checkLinkRoot(root string) error {
 		return err
 	}
 	own := templateVolumeName(plainShare(wd))
-	// A mapped drive is a share under another name.
-	if len(own) == 2 && own[1] == ':' {
-		share, err := templateDriveShare(own)
-		if err != nil {
-			return fmt.Errorf("cannot tell whether it resolves outside .github/ISSUE_TEMPLATE: the share of drive %s is unknown: %w", own, err)
+	if strings.EqualFold(volume, own) {
+		return nil
+	}
+	if isDriveVolume(volume) {
+		if volume, err = mappedShare(volume); err != nil || volume == "" {
+			return err
 		}
-		own = templateVolumeName(plainShare(share))
+	}
+	if isDriveVolume(own) {
+		if own, err = mappedShare(own); err != nil {
+			return err
+		}
 	}
 	if !strings.EqualFold(volume, own) {
 		return errOutsideTemplateDir
