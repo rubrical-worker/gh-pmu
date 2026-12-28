@@ -981,7 +981,8 @@ func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) 
 // check text git writes ahead of the names with no NUL after it.
 func getCommitFiles(hash string, paths []string) ([]string, int) {
 	args := []string{"show", "--no-show-signature", "--name-only", "-z", "--format=", hash}
-	if len(paths) > 0 && (len(paths) != 1 || paths[0] != ".") {
+	// "." is a pathspec too: from a subdirectory it means that directory.
+	if len(paths) > 0 {
 		args = append(args, "--")
 		args = append(args, paths...)
 	}

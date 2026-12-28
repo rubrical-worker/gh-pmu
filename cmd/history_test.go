@@ -2547,3 +2547,38 @@ func TestRunHistory_FilesFlagListsFilesForSingleFile(t *testing.T) {
 		t.Errorf("expected %q in the output: %q", want, output)
 	}
 }
+
+func TestRunHistory_DotFromSubdirectoryListsOnlyThatDirectory(t *testing.T) {
+	setupHistoryRepo(t)
+	if err := os.MkdirAll("docs", 0750); err != nil {
+		t.Fatalf("failed to make docs: %v", err)
+	}
+	for _, name := range []string{"outside.txt", "docs/a.txt"} {
+		if err := os.WriteFile(name, []byte("text\n"), 0600); err != nil {
+			t.Fatalf("failed to write %q: %v", name, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"add", "--", "outside.txt", "docs/a.txt"},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+			"commit", "-q", "-m", "Add: two files"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	// setupHistoryRepo's cleanup returns to the original directory.
+	if err := os.Chdir("docs"); err != nil {
+		t.Fatalf("failed to chdir: %v", err)
+	}
+
+	output := screenOfHistory(t, historyOptions{limit: 50, json: true}, ".")
+
+	var commits []CommitInfo
+	if err := json.Unmarshal([]byte(output), &commits); err != nil {
+		t.Fatalf("output is not JSON: %v: %q", err, output)
+	}
+	if len(commits) != 1 || !slices.Equal(commits[0].Files, []string{"docs/a.txt"}) {
+		t.Errorf("expected one commit listing only docs/a.txt, got: %+v", commits)
+	}
+}
