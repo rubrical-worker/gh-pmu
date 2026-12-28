@@ -1222,6 +1222,42 @@ func TestRunIntakeWithDeps_AllIssuesTracked(t *testing.T) {
 	}
 }
 
+// #1150: a filter that leaves nothing says nothing about the issues it left out,
+// so intake must not report that all are tracked.
+func TestRunIntakeWithDeps_FilterMatchingNothingDoesNotClaimAllTracked(t *testing.T) {
+	tests := []struct {
+		name  string
+		opts  intakeOptions
+		found []api.Issue // what the search, filtered by label, returns
+	}{
+		{"assignee", intakeOptions{list: true, assignee: []string{"alice"}},
+			[]api.Issue{{ID: "issue-1", Number: 1, Title: "Untracked", Assignees: []api.Actor{{Login: "bob"}}}}},
+		{"label", intakeOptions{list: true, label: []string{"no-such-label"}}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockIntakeClient()
+			mock.repositoryIssues = tt.found
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+			}
+			cmd := newIntakeCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			opts := tt.opts
+			if err := runIntakeWithDeps(cmd, &opts, cfg, mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if want := "No untracked issue matches the filter\n"; out.String() != want {
+				t.Errorf("got %q, want %q", out.String(), want)
+			}
+		})
+	}
+}
+
 func TestRunIntakeWithDeps_FindsUntrackedIssues(t *testing.T) {
 	mock := newMockIntakeClient()
 	mock.projectItems = []api.ProjectItem{} // No tracked issues

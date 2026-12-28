@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -271,26 +272,21 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 		columns = appendUnknownColumn(columns, grouped, unknown)
 	}
 
-	// Apply limit per column
-	for status, columnItems := range grouped {
-		if opts.limit > 0 && len(columnItems) > opts.limit {
-			grouped[status] = columnItems[:opts.limit]
-		}
-	}
-
+	// --limit cuts what each output shows. The groups stay whole, so that the
+	// column counts are of every issue (#1150).
 	var shown []api.BoardItem
 	for _, col := range columns {
-		shown = append(shown, grouped[col.value]...)
+		shown = append(shown, limitBoardItems(grouped[col.value], opts.limit)...)
 	}
 	warnUnknownMembership(cmd.ErrOrStderr(), unknown, shown, boardItemNumber)
 
 	// Output
 	if opts.json {
-		return outputBoardJSON(cmd, grouped, columns)
+		return outputBoardJSON(cmd, grouped, columns, opts.limit)
 	}
 
 	if opts.noBorder {
-		return outputBoardSimple(cmd, grouped, columns)
+		return outputBoardSimple(cmd, grouped, columns, opts.limit)
 	}
 
 	return outputBoardBox(cmd, grouped, columns, opts.limit)
@@ -436,7 +432,9 @@ func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api
 	return items, unknown, nil
 }
 
-// groupBoardItemsByStatus groups board items by their status field value
+// groupBoardItemsByStatus groups board items by their status field value. An
+// item goes to the column naming its status in any letter case, as --status
+// reads it (#1150); any other is grouped under its status as written.
 func groupBoardItemsByStatus(items []api.BoardItem, columns []statusColumn) map[string][]api.BoardItem {
 	grouped := make(map[string][]api.BoardItem)
 
@@ -450,6 +448,10 @@ func groupBoardItemsByStatus(items []api.BoardItem, columns []statusColumn) map[
 		status := item.Status
 		if status == "" {
 			status = "(none)"
+		}
+		i := slices.IndexFunc(columns, func(col statusColumn) bool { return strings.EqualFold(col.value, status) })
+		if i >= 0 {
+			status = columns[i].value
 		}
 		grouped[status] = append(grouped[status], item)
 	}
@@ -480,6 +482,15 @@ func appendUnrecognizedColumns(columns []statusColumn, grouped map[string][]api.
 		columns = append(columns, statusColumn{alias: status, value: status})
 	}
 	return columns
+}
+
+// limitBoardItems returns the items a column shows under --limit; a limit of 0
+// or less shows them all.
+func limitBoardItems(items []api.BoardItem, limit int) []api.BoardItem {
+	if limit > 0 && len(items) > limit {
+		return items[:limit]
+	}
+	return items
 }
 
 // boardItemNumber returns the item's issue number.
@@ -745,7 +756,7 @@ func outputBoardBox(cmd *cobra.Command, grouped map[string][]api.BoardItem, colu
 }
 
 // outputBoardSimple outputs the board without borders
-func outputBoardSimple(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn) error {
+func outputBoardSimple(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn, limit int) error {
 	out := cmd.OutOrStdout()
 
 	for _, col := range columns {
@@ -755,7 +766,7 @@ func outputBoardSimple(cmd *cobra.Command, grouped map[string][]api.BoardItem, c
 			_, _ = fmt.Fprintln(out, "  (empty)")
 			continue
 		}
-		for _, item := range items {
+		for _, item := range limitBoardItems(items, limit) {
 			_, _ = fmt.Fprintf(out, "  #%d %s\n", item.Number, stripControlChars(item.Title))
 		}
 	}
@@ -765,7 +776,7 @@ func outputBoardSimple(cmd *cobra.Command, grouped map[string][]api.BoardItem, c
 }
 
 // outputBoardJSON outputs the board as JSON
-func outputBoardJSON(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn) error {
+func outputBoardJSON(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn, limit int) error {
 	type jsonIssue struct {
 		Number   int    `json:"number"`
 		Title    string `json:"title"`
@@ -785,7 +796,7 @@ func outputBoardJSON(cmd *cobra.Command, grouped map[string][]api.BoardItem, col
 			Count:  len(items),
 			Issues: []jsonIssue{},
 		}
-		for _, item := range items {
+		for _, item := range limitBoardItems(items, limit) {
 			jc.Issues = append(jc.Issues, jsonIssue{
 				Number:   item.Number,
 				Title:    item.Title,
