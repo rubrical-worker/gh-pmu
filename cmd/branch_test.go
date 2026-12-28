@@ -93,6 +93,7 @@ type mockBranchClient struct {
 	getClosedIssuesErr         error
 	addToProjectErr            error
 	setFieldErr                error
+	setFieldErrs               map[string]error // fieldID -> error, ahead of setFieldErr
 	getProjectErr              error
 	getIssueErr                error
 	getProjectItemErr          error
@@ -252,6 +253,9 @@ func (m *mockBranchClient) SetProjectItemField(projectID, itemID, fieldID, value
 		fieldID:   fieldID,
 		value:     value,
 	})
+	if err, ok := m.setFieldErrs[fieldID]; ok {
+		return err
+	}
 	return m.setFieldErr
 }
 
@@ -1323,6 +1327,55 @@ func TestRunBranchRemoveWithDeps_WarnsIfNotAssigned(t *testing.T) {
 	}
 }
 
+// #1151: an issue assigned to another branch is not removed from the active one.
+func TestRunBranchRemoveWithDeps_RefusesIssueOfAnotherBranch(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+	}
+	mock.issueByNumber = &api.Issue{ID: "ISSUE_42", Number: 42, Title: "Fix login bug", State: "OPEN"}
+	mock.projectItemID = "ITEM_42"
+	mock.projectItemFieldValue = "patch/v1.1.1"
+	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Branch"}
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 42}, cfg, mock)
+
+	if err == nil {
+		t.Fatalf("Expected a refusal, got output %q", buf.String())
+	}
+	expected := "issue #42 is assigned to branch patch/v1.1.1, not to the active branch v1.2.0"
+	if err.Error() != expected {
+		t.Errorf("Expected %q, got %q", expected, err.Error())
+	}
+	if len(mock.setFieldCalls) != 0 || len(mock.removeSubIssueCalls) != 0 || len(mock.removeLabelCalls) != 0 {
+		t.Errorf("Expected nothing written, got setField=%d removeSubIssue=%d removeLabel=%d",
+			len(mock.setFieldCalls), len(mock.removeSubIssueCalls), len(mock.removeLabelCalls))
+	}
+}
+
+// A value that differs from the branch name in case only names the same branch.
+func TestRunBranchRemoveWithDeps_AcceptsValueDifferingInCase(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: release/v1.2.0", State: "OPEN"},
+	}
+	mock.issueByNumber = &api.Issue{ID: "ISSUE_42", Number: 42, State: "OPEN"}
+	mock.projectItemID = "ITEM_42"
+	mock.projectItemFieldValue = "Release/v1.2.0"
+	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Branch"}
+	cmd, _ := newTestBranchCmd()
+
+	if err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 42}, cfg, mock); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if len(mock.setFieldCalls) != 1 {
+		t.Errorf("Expected the field to be cleared, got %+v", mock.setFieldCalls)
+	}
+}
+
 // =============================================================================
 // REQ-036: View Current Release
 // =============================================================================
@@ -1479,6 +1532,47 @@ func TestRunBranchCurrentWithDeps_FallbackToTitleScan(t *testing.T) {
 	}
 	if !strings.Contains(output, "#100") {
 		t.Errorf("Expected output to contain '#100', got '%s'", output)
+	}
+}
+
+// #1151: only the active-label query fills SubIssueCount, so a tracker found by
+// the title scan has its sub-issues counted.
+func TestRunBranchCurrentWithDeps_CountsSubIssuesWithoutActiveLabel(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+	}
+	mock.subIssues = []api.SubIssue{
+		{ID: "ISSUE_1", Number: 41, State: "OPEN"},
+		{ID: "ISSUE_2", Number: 42, State: "CLOSED"},
+	}
+	cmd, buf := newTestBranchCmd()
+
+	if err := runBranchCurrentWithDeps(cmd, &branchCurrentOptions{}, testBranchConfig(), mock); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	if !strings.Contains(buf.String(), "Issues: 2\n") {
+		t.Errorf("Expected 'Issues: 2', got %q", buf.String())
+	}
+}
+
+// A count that cannot be read is an error, not 'Issues: 0'.
+func TestRunBranchCurrentWithDeps_SubIssueCountFailureIsReturned(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+	}
+	mock.getSubIssuesErr = errors.New("count refused")
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchCurrentWithDeps(cmd, &branchCurrentOptions{}, testBranchConfig(), mock)
+
+	if err == nil || !strings.Contains(err.Error(), "count refused") {
+		t.Fatalf("Expected the sub-issue error, got: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("Expected no output, got %q", buf.String())
 	}
 }
 
@@ -2807,16 +2901,9 @@ func TestRunBranchCloseWithDeps_SkipsParkingLotIssues(t *testing.T) {
 	}
 }
 
-// TestRunBranchCloseWithDeps_StatusReadFailureWarnsAndTreatsAsMovable covers the
-// path #888 travelled through undetected. GetProjectItemFieldValue sent invalid
-// GraphQL, so every status read failed; the error was discarded, status was "",
-// nothing ever equalled parkingLotValue, and every issue was silently
-// reclassified as movable. Nothing in the output said so.
-//
-// The classification stays fail-safe (an unreadable status means "movable", not
-// "parked"), but it must be announced. A silent read failure here is the exact
-// shape of the original defect: no error, no warning, wrong answer.
-func TestRunBranchCloseWithDeps_StatusReadFailureWarnsAndTreatsAsMovable(t *testing.T) {
+// statusUnreadableMock has one open branch issue, parked in Parking Lot, whose
+// status read fails.
+func statusUnreadableMock() *mockBranchClient {
 	mock := setupMockForBranch()
 	mock.openIssues = []api.Issue{
 		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
@@ -2825,47 +2912,158 @@ func TestRunBranchCloseWithDeps_StatusReadFailureWarnsAndTreatsAsMovable(t *test
 		{ID: "ISSUE_1", Number: 41, Title: "Parked feature idea", State: "OPEN", Repository: api.Repository{Owner: "testowner", Name: "testrepo"}},
 	}
 	mock.projectItemIDs = map[string]string{"ISSUE_1": "ITEM_1"}
-	// The issue really is parked, but the status read fails — as it did against
-	// the live API while the query was malformed.
 	mock.projectItemFieldValues = map[string]string{"ITEM_1": "Parking Lot"}
-	mock.getProjectItemFieldErr = errors.New("failed to get field value: Cannot query field \"name\" on type \"ProjectV2FieldConfiguration\"")
+	mock.getProjectItemFieldErr = errors.New("failed to get field value")
+	return mock
+}
 
+func statusUnreadableConfig() *config.Config {
 	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Branch"}
 	cfg.Fields["status"] = config.Field{
 		Field:  "Status",
 		Values: map[string]string{"backlog": "Backlog", "parking_lot": "Parking Lot"},
 	}
-	cleanup := setupBranchTestDir(t, cfg)
-	defer cleanup()
+	return cfg
+}
 
-	cmd, output := newTestBranchCmd()
-	opts := &branchCloseOptions{branchName: "v1.2.0", yes: true}
+// #1151: an issue whose status is unknown may be parked (#888 made every status
+// read fail), so close leaves it alone and reports it.
+func TestRunBranchCloseWithDeps_DoesNotMoveIssueWithUnreadableStatus(t *testing.T) {
+	for name, setup := range map[string]func(*mockBranchClient){
+		"status read fails": func(*mockBranchClient) {},
+		"project item lookup fails": func(m *mockBranchClient) {
+			m.projectItemIDs = map[string]string{}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := statusUnreadableMock()
+			setup(mock)
+			cmd, buf := newTestBranchCmd()
 
-	if err := runBranchCloseWithDeps(cmd, opts, cfg, mock); err != nil {
-		t.Fatalf("expected the close to proceed despite the status read failure, got: %v", err)
+			err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, statusUnreadableConfig(), mock)
+
+			// Nothing was written, so this is a failure, not a partial success.
+			if err == nil || api.IsPartialSuccess(err) || !strings.Contains(err.Error(), "branch v1.2.0 not closed") {
+				t.Errorf("Expected a plain 'not closed' error, got: %v", err)
+			}
+			if len(mock.setFieldCalls) != 0 || len(mock.removeLabelCalls) != 0 {
+				t.Errorf("Expected nothing written, got setField=%+v removeLabel=%+v", mock.setFieldCalls, mock.removeLabelCalls)
+			}
+			out := buf.String()
+			for _, want := range []string{"could not read status for #41", "nothing was changed"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("Expected output to contain %q, got %q", want, out)
+				}
+			}
+			if strings.Contains(out, "moved to backlog") {
+				t.Errorf("Expected no move reported, got %q", out)
+			}
+			if len(mock.closeIssueCalls) != 0 {
+				t.Error("Expected the tracker left open")
+			}
+		})
 	}
+}
 
-	out := output.String()
-	if !strings.Contains(out, "Warning") || !strings.Contains(out, "#41") {
-		t.Errorf("expected a warning naming #41 whose status could not be read, got: %s", out)
-	}
-	if !strings.Contains(out, "could not read status") {
-		t.Errorf("expected the warning to say the status was unreadable, got: %s", out)
-	}
+func TestRunBranchCloseWithDeps_DryRunDoesNotOfferToMoveUnreadableStatus(t *testing.T) {
+	cmd, buf := newTestBranchCmd()
 
-	// Fail-safe classification: unreadable status means the issue is moved, not
-	// silently left behind as if it were parked.
-	moved := 0
-	for _, call := range mock.setFieldCalls {
-		if call.fieldID == "Status" && call.value == "Backlog" {
-			moved++
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", dryRun: true}, statusUnreadableConfig(), statusUnreadableMock())
+
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "Would change nothing: the status of 1 issue(s) could not be read") || strings.Contains(out, "Would move") {
+		t.Errorf("Expected no move offered, got %q", out)
+	}
+}
+
+// heldCloseMock has two open branch issues, of which #41 is not on the board.
+func heldCloseMock() *mockBranchClient {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: release/v1.2.0", State: "OPEN"},
+	}
+	mock.subIssues = []api.SubIssue{
+		{ID: "ISSUE_1", Number: 41, Title: "Off the board", State: "OPEN"},
+		{ID: "ISSUE_2", Number: 42, Title: "Incomplete work", State: "OPEN"},
+	}
+	mock.projectItemIDs = map[string]string{"ISSUE_2": "ITEM_2"}
+	return mock
+}
+
+// #1151: a second run moves every open sub-issue again, so a held close moves
+// none, and the same command does the whole job later.
+func TestRunBranchCloseWithDeps_UnreadableStatusCanBeRetried(t *testing.T) {
+	mock := heldCloseMock()
+	opts := &branchCloseOptions{branchName: "release/v1.2.0", yes: true, tag: true}
+	unlabeled := func() []string {
+		var ids []string
+		for _, c := range mock.removeLabelCalls {
+			ids = append(ids, c.issueID)
+		}
+		return ids
+	}
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, opts, statusUnreadableConfig(), mock)
+
+	// #42 is readable, and is left alone all the same.
+	if err == nil || api.IsPartialSuccess(err) {
+		t.Fatalf("Expected a plain error, got: %v", err)
+	}
+	if len(mock.setFieldCalls) != 0 {
+		t.Errorf("Expected no field written, got %+v", mock.setFieldCalls)
+	}
+	if len(mock.closeIssueCalls) != 0 || len(mock.gitTagCalls) != 0 {
+		t.Errorf("Expected no tag and an open tracker, got tag=%+v close=%+v", mock.gitTagCalls, mock.closeIssueCalls)
+	}
+	if len(unlabeled()) != 0 {
+		t.Errorf("Expected every label kept, removed from %v", unlabeled())
+	}
+	for _, want := range []string{
+		"Branch not closed",
+		"gh pmu sub remove 100 <issue>",
+		"run 'gh pmu branch close release/v1.2.0 --yes --tag' again",
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("Expected output to contain %q, got %q", want, buf.String())
 		}
 	}
-	if moved != 1 {
-		t.Errorf("expected #41 to be moved to backlog when its status is unreadable, got %d moves: %+v", moved, mock.setFieldCalls)
+
+	// ACT: the issue is added to the board and close is run again.
+	mock.projectItemIDs["ISSUE_1"] = "ITEM_1"
+	mock.removeLabelCalls = nil
+	retry, _ := newTestBranchCmd()
+	if err := runBranchCloseWithDeps(retry, opts, statusUnreadableConfig(), mock); err != nil {
+		t.Fatalf("Expected the retry to close the branch, got: %v", err)
 	}
-	if strings.Contains(out, "Skipping 1 Parking Lot issue") {
-		t.Errorf("an unreadable status must not be reported as a confirmed Parking Lot skip, got: %s", out)
+	if len(mock.closeIssueCalls) != 1 || len(mock.gitTagCalls) != 1 {
+		t.Errorf("Expected one tag and a closed tracker, got tag=%+v close=%+v", mock.gitTagCalls, mock.closeIssueCalls)
+	}
+	if !slices.Equal(unlabeled(), []string{"ISSUE_1", "ISSUE_2"}) {
+		t.Errorf("Expected both labels removed on the retry, got %v", unlabeled())
+	}
+}
+
+func TestRunBranchCloseWithDeps_DryRunSaysTheBranchStaysOpen(t *testing.T) {
+	cmd, buf := newTestBranchCmd()
+	opts := &branchCloseOptions{branchName: "release/v1.2.0", dryRun: true, tag: true}
+
+	if err := runBranchCloseWithDeps(cmd, opts, statusUnreadableConfig(), heldCloseMock()); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "Would leave tracker issue #100 open") {
+		t.Errorf("Expected the tracker reported as staying open, got %q", out)
+	}
+	for _, unwanted := range []string{"Would close", "Would create git tag", "Would move"} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("Expected no %q, got %q", unwanted, out)
+		}
 	}
 }
 
@@ -3102,7 +3300,7 @@ func TestRunBranchCloseWithDeps_ClearsBranchField(t *testing.T) {
 	}
 }
 
-func TestRunBranchCloseWithDeps_GetProjectItemIDError_ContinuesWithWarning(t *testing.T) {
+func TestRunBranchCloseWithDeps_GetProjectItemIDError_HoldsTheClose(t *testing.T) {
 	// ARRANGE: GetProjectItemID fails for one issue but succeeds for another
 	mock := setupMockForBranch()
 	mock.openIssues = []api.Issue{
@@ -3136,7 +3334,7 @@ func TestRunBranchCloseWithDeps_GetProjectItemIDError_ContinuesWithWarning(t *te
 	cleanup := setupBranchTestDir(t, cfg)
 	defer cleanup()
 
-	cmd, out := newTestBranchCmd()
+	cmd, _ := newTestBranchCmd()
 	var stderr bytes.Buffer
 	cmd.SetErr(&stderr)
 	opts := &branchCloseOptions{branchName: "v1.2.0", yes: true}
@@ -3144,19 +3342,12 @@ func TestRunBranchCloseWithDeps_GetProjectItemIDError_ContinuesWithWarning(t *te
 	// ACT
 	err := runBranchCloseWithDeps(cmd, opts, cfg, mock)
 
-	// ASSERT: the close completes, but #41 was not moved — a partial success,
-	// not a clean exit (#938)
-	if !api.IsPartialSuccess(err) {
-		t.Fatalf("Expected a partial-success error, got: %v", err)
+	// ASSERT: #41 has no status to read, so nothing changes (#1151)
+	if err == nil || api.IsPartialSuccess(err) {
+		t.Fatalf("Expected a plain error, got: %v", err)
 	}
-	if !strings.Contains(err.Error(), "#41") {
-		t.Errorf("partial-success error should name #41, got: %v", err)
-	}
-	if len(mock.closeIssueCalls) != 1 {
-		t.Error("the tracker should still be closed")
-	}
-	if !strings.Contains(out.String(), "1 issue(s) moved to backlog") {
-		t.Errorf("expected the moved count to be the 1 issue actually moved, got: %s", out.String())
+	if len(mock.closeIssueCalls) != 0 {
+		t.Error("the tracker should stay open")
 	}
 
 	// Verify warning was shown for issue 41
@@ -3165,15 +3356,8 @@ func TestRunBranchCloseWithDeps_GetProjectItemIDError_ContinuesWithWarning(t *te
 		t.Errorf("Expected warning about issue #41, got stderr: %s", stderrStr)
 	}
 
-	// Verify only 1 issue had status set (the one that succeeded)
-	statusSetCount := 0
-	for _, call := range mock.setFieldCalls {
-		if call.fieldID == "Status" && call.value == "Backlog" {
-			statusSetCount++
-		}
-	}
-	if statusSetCount != 1 {
-		t.Errorf("Expected 1 issue moved to backlog, got %d", statusSetCount)
+	if len(mock.setFieldCalls) != 0 {
+		t.Errorf("Expected nothing moved, got %+v", mock.setFieldCalls)
 	}
 }
 
@@ -3285,6 +3469,188 @@ func TestRunBranchCloseWithDeps_DefaultBacklogValue(t *testing.T) {
 	}
 	if !statusSet {
 		t.Errorf("Expected Status field to be set to default 'Backlog', calls: %+v", mock.setFieldCalls)
+	}
+}
+
+// #1151: with no branch field configured, close clears nothing and says so by
+// not reporting the field cleared.
+func TestRunBranchCloseWithDeps_NoBranchFieldDoesNotReportCleared(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+	}
+	mock.subIssues = []api.SubIssue{{ID: "ISSUE_1", Number: 41, Title: "Incomplete work", State: "OPEN"}}
+	mock.projectItemID = "ITEM_1"
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, testBranchConfig(), mock)
+
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if !strings.Contains(buf.String(), "✓ 1 issue(s) moved to backlog\n") {
+		t.Errorf("Expected the move reported without 'Branch cleared', got %q", buf.String())
+	}
+}
+
+// With a branch field configured, a close whose clear fails cleared nothing.
+func TestRunBranchCloseWithDeps_FailedClearDoesNotReportCleared(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+	}
+	mock.subIssues = []api.SubIssue{{ID: "ISSUE_1", Number: 41, Title: "Incomplete work", State: "OPEN"}}
+	mock.projectItemID = "ITEM_1"
+	mock.setFieldErrs = map[string]error{"Branch": errors.New("write refused")}
+	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Branch"}
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, cfg, mock)
+
+	if !api.IsPartialSuccess(err) {
+		t.Fatalf("Expected a partial-success error, got: %v", err)
+	}
+	if !strings.Contains(buf.String(), "✓ 0 issue(s) moved to backlog\n") {
+		t.Errorf("Expected no 'Branch cleared' when nothing was cleared, got %q", buf.String())
+	}
+}
+
+// #1151: an issue with no sub-issue link is found by its Branch field alone, so
+// the field is kept when the status cannot be written.
+func TestRunBranchCloseWithDeps_FailedStatusWriteKeepsBranchField(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+	}
+	mock.minimalProjectItems = []api.MinimalProjectItem{{
+		IssueID: "ISSUE_2", IssueNumber: 42, IssueState: "OPEN", Repository: "testowner/testrepo",
+		FieldValues: []api.FieldValue{{Field: "Branch", Value: "v1.2.0"}},
+	}}
+	mock.projectItemID = "ITEM_2"
+	mock.setFieldErrs = map[string]error{"Status": errors.New("status refused")}
+	cmd, _ := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, statusUnreadableConfig(), mock)
+
+	if !api.IsPartialSuccess(err) || !strings.Contains(err.Error(), "move #42 to backlog") {
+		t.Fatalf("Expected a partial success naming #42, got: %v", err)
+	}
+	for _, c := range mock.setFieldCalls {
+		if c.fieldID == "Branch" {
+			t.Errorf("Expected the Branch field kept, got %+v", mock.setFieldCalls)
+		}
+	}
+}
+
+// #1151: branch add can set the Branch field and fail to link the sub-issue, so
+// close finds such issues by the field and handles them as sub-issues.
+func TestRunBranchCloseWithDeps_HandlesBranchFieldIssuesThatAreNotSubIssues(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: release/v1.2.0", State: "OPEN"},
+	}
+	here := api.Repository{Owner: "testowner", Name: "testrepo"}
+	mock.subIssues = []api.SubIssue{{ID: "ISSUE_1", Number: 41, Title: "Linked", State: "OPEN", Repository: here}}
+	item := func(id string, number int, title, state, branch string, repo api.Repository) api.ProjectItem {
+		return api.ProjectItem{
+			ID:          "ITEM_" + id,
+			Issue:       &api.Issue{ID: id, Number: number, Title: title, State: state, Repository: repo},
+			FieldValues: []api.FieldValue{{Field: "Branch", Value: branch}},
+		}
+	}
+	mock.projectItems = []api.ProjectItem{
+		item("ISSUE_1", 41, "Linked", "OPEN", "release/v1.2.0", here),
+		item("ISSUE_2", 42, "Unlinked open", "OPEN", "release/v1.2.0", here),
+		item("ISSUE_3", 43, "Unlinked done", "CLOSED", "release/v1.2.0", here),
+		item("ISSUE_4", 44, "Unlinked parked", "OPEN", "release/v1.2.0", here),
+		item("ISSUE_5", 45, "Other branch", "OPEN", "patch/v1.1.1", here),
+		item("ISSUE_6", 46, "Other repository", "OPEN", "release/v1.2.0", api.Repository{Owner: "testowner", Name: "other"}),
+		item("TRACKER_123", 100, "Branch: release/v1.2.0", "OPEN", "release/v1.2.0", here),
+	}
+	mock.projectItemIDs = map[string]string{"ISSUE_1": "ITEM_1", "ISSUE_2": "ITEM_2", "ISSUE_4": "ITEM_4"}
+	mock.projectItemFieldValues = map[string]string{"ITEM_4": "Parking Lot"}
+	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Branch"}
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", yes: true}, cfg, mock)
+
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"Issues in release: 4 (1 done, 3 incomplete)",
+		"Skipping 1 Parking Lot issue",
+		"  #41 - Linked\n",
+		"  #42 - Unlinked open\n",
+		"2 issue(s) moved to backlog (Branch cleared)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("Expected output to contain %q, got %q", want, out)
+		}
+	}
+	var cleared, unlabeled []string
+	for _, c := range mock.setFieldCalls {
+		if c.fieldID == "Branch" && c.value == "" {
+			cleared = append(cleared, c.itemID)
+		}
+	}
+	for _, c := range mock.removeLabelCalls {
+		unlabeled = append(unlabeled, c.issueID)
+	}
+	if !slices.Equal(cleared, []string{"ITEM_1", "ITEM_2"}) {
+		t.Errorf("Expected Branch cleared on ITEM_1 and ITEM_2, got %v", cleared)
+	}
+	if !slices.Equal(unlabeled, []string{"ISSUE_1", "ISSUE_2", "ISSUE_4"}) {
+		t.Errorf("Expected the label removed from the three open branch issues, got %v", unlabeled)
+	}
+}
+
+// The search is what finds unlinked issues, so a close that cannot finish it
+// writes nothing and leaves the tracker open.
+func TestRunBranchCloseWithDeps_BranchFieldSearchFailureStopsTheClose(t *testing.T) {
+	for name, fail := range map[string]func(*mockBranchClient, error){
+		"project scan": func(m *mockBranchClient, err error) { m.getProjectItemsMinimalErr = err },
+		"title lookup": func(m *mockBranchClient, err error) { m.getProjectItemsByIssuesErr = err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := setupMockForBranch()
+			mock.openIssues = []api.Issue{
+				{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+			}
+			mock.minimalProjectItems = []api.MinimalProjectItem{{
+				IssueID: "ISSUE_2", IssueNumber: 42, IssueState: "OPEN", Repository: "testowner/testrepo",
+				FieldValues: []api.FieldValue{{Field: "Branch", Value: "v1.2.0"}},
+			}}
+			fail(mock, errors.New("search refused"))
+			cfg := testBranchConfig()
+			cfg.Fields["branch"] = config.Field{Field: "Branch"}
+			cmd, _ := newTestBranchCmd()
+
+			err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, cfg, mock)
+
+			if err == nil || !strings.Contains(err.Error(), "search refused") {
+				t.Fatalf("Expected the search error, got: %v", err)
+			}
+			if len(mock.setFieldCalls) != 0 || len(mock.closeIssueCalls) != 0 {
+				t.Errorf("Expected nothing written, got setField=%+v close=%+v", mock.setFieldCalls, mock.closeIssueCalls)
+			}
+		})
+	}
+}
+
+// An empty branch name must not match every issue with an unset field.
+func TestFindIssuesByBranchField_EmptyBranchMatchesNothing(t *testing.T) {
+	mock := &mockBranchClient{minimalProjectItems: []api.MinimalProjectItem{
+		{IssueID: "ISSUE_1", IssueNumber: 41, Repository: "testowner/testrepo"},
+	}}
+
+	found, err := findIssuesByBranchField(mock, "PROJECT_1", "Branch", "testowner", "testrepo", "", nil)
+
+	if err != nil || len(found) != 0 {
+		t.Errorf("Expected no issues and no error, got %+v, %v", found, err)
 	}
 }
 
@@ -4379,7 +4745,7 @@ func hostileBranchMock() *mockBranchClient {
 	mock.openIssues = []api.Issue{{ID: "TRACKER_1", Number: 9, Title: "Branch: " + hostileTitle}}
 	mock.issueByNumber = &api.Issue{ID: "ISSUE_5", Number: 5, Title: "Plain", State: "OPEN"}
 	mock.projectItemID = "ITEM_5"
-	mock.projectItemFieldValue = "v1"
+	mock.projectItemFieldValue = hostileTitle
 	return mock
 }
 
