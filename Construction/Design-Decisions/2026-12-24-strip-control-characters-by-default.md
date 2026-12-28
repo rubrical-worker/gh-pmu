@@ -4,6 +4,7 @@
 **Amended:** 2026-12-25, Issue #1139 -- `view --jq` output on a terminal is stripped; `view --json` escapes DEL and the C1 controls
 **Amended:** 2026-12-25, Issue #1141 -- `list --json` escapes DEL and the C1 controls
 **Amended:** 2026-12-25, Issue #1140 -- `list --jq` output on a terminal is stripped
+**Amended:** 2026-12-28, Issue #1146 -- every `--json` command escapes DEL and the C1 controls through `writeJSON`
 **Context:** Issue #1118 -- Enforce control-character stripping of remote text in every command with a hostile-fixture sweep test
 
 ## Decision
@@ -20,7 +21,7 @@ A value printed with `%q` needs neither: Go's quoting escapes every control char
 
 **What keeps its values.** `--json` output, `--jq` output that does not go to a terminal, and the body `view --body-stdout` writes are data for another program and are not stripped. Piped `--json` and `--jq` output keeps its values: a program reading it gets the text GitHub holds.
 
-- `view --json` and `list --json` write DEL and the C1 controls as `\u00XX` escapes (`escapeJSONControls`, `cmd/view.go`), because `encoding/json` escapes only the C0 controls. The escaped output parses to the same values. The other commands with `--json` do not do this: they write DEL and the C1 controls as `encoding/json` does, unescaped.
+- Every `--json` command escapes DEL and the C1 controls as `\u00XX` through one shared function, `writeJSON` (`cmd/view.go`), because `encoding/json` escapes only the C0 controls. The escaped output parses to the same values. `view` and `list` give the same escaped bytes to jq.
 - `--jq` output that does not go to a terminal is the bytes jq wrote.
 
 **jq output on a terminal is stripped** for `view --jq` and `list --jq`. This is needed because jq writes a C1 control in a string as it is. When stdout is a terminal, `applyJQFilter` holds jq's stdout until jq exits and writes it through `controlStripper`. `list --jq` runs jq through its own `applyListJQFilter`; `outputListJSON` (`cmd/list.go`) writes what it returns through `controlStripper`.
@@ -28,7 +29,8 @@ A value printed with `%q` needs neither: Go's quoting escapes every control char
 **Enforcement.** `cmd/control_sweep_test.go` runs each command through the function that takes its dependencies, with hostile text (ESC, OSC, C1, DEL) in the values it reads and with color off. It captures the command's writers and the process's `os.Stdout` and `os.Stderr`. With color off and no terminal the tool adds no control sequences of its own, so any control character but newline and tab came from a value, and the test fails. The sweep has no terminal, so the tests of jq output on a terminal are in `cmd/view_test.go` and `cmd/list_test.go`, where `stdoutIsTerminal` is forced.
 
 - `TestControlCharacterSweep_ListsEveryCommand` walks the command tree and fails for a runnable command with neither a sweep case nor an entry in `sweepExemptions`. A command is exempt only when it prints no API, git or `.gh-pmu.json` value, and the entry states that.
-- `TestControlCharacterSweep_JSONKeepsValues` fails for a command with `--json` that has no JSON case.
+- `TestControlCharacterSweep_JSONKeepsValues` fails for a command with `--json` that has no JSON case, and for a case whose output, other than jq's, holds a control character.
+- `TestControlCharacterSweep_OneJSONWriter` reads the sources in `cmd/` and fails for a function other than `writeJSON` that uses `json.Marshal`, `json.MarshalIndent` or `json.NewEncoder`, unless `jsonEncoderExemptions` names it with the reason its JSON does not reach stdout. This covers a writer on a path no case reaches.
 - `TestControlCharacterSweep_ColumnsLineUp` runs each table or box that pads or truncates a remote value twice, with hostile text and with that text already stripped, and fails when the outputs differ. A new one needs a case there; nothing lists them for it.
 - A new print path in an existing command needs its own case: the sweep checks the paths its cases reach.
 
@@ -54,6 +56,7 @@ The warnings `internal/api` writes itself are outside this decision.
 
 ## Consequences
 - A new command needs a sweep case before the tests pass.
+- A command with `--json` output writes it with `writeJSON`.
 - A command's print logic must be reachable through a function that takes its dependencies; `sub add`, `sub create`, `sub list`, `sub remove`, `history`, `init` and `config verify` gained one.
 - jq does not color its `view --jq` output on a terminal, because its stdout is a buffer there.
 - On a terminal, `view --jq` output appears when jq exits rather than as jq produces it.
