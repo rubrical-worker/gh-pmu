@@ -4457,3 +4457,50 @@ func TestRunMoveWithDeps_ClearOfMappedBranchFieldConflictsWithBranchFlags(t *tes
 		})
 	}
 }
+
+// backlogIssueWithBranchIn is mappedBranchMock with the issue in Backlog,
+// holding release/v1 in field, and an IDPF config mapping the branch field.
+func backlogIssueWithBranchIn(field, mapping string) (*mockMoveClient, *config.Config) {
+	mock := mappedBranchMock()
+	mock.projectItems[0].FieldValues = []api.FieldValue{
+		{Field: "Status", Value: "Backlog"},
+		{Field: field, Value: "release/v1"},
+	}
+	mock.openIssuesByLabel["branch"] = []api.Issue{{Number: 9, Title: "Branch: release/v1", State: "OPEN"}}
+	cfg := mappedBranchConfig(mapping)
+	cfg.Framework = "IDPF"
+	return mock, cfg
+}
+
+func TestRunMoveWithDeps_BacklogToInProgressAcceptsBranchInMappedField(t *testing.T) {
+	// The second mapping differs from the board's name only in case.
+	for _, mapping := range []string{"Target Line", "target line"} {
+		t.Run(mapping, func(t *testing.T) {
+			mock, cfg := backlogIssueWithBranchIn("Target Line", mapping)
+
+			err := runMappedBranchMove(mock, cfg, &moveOptions{status: "in_progress"})
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(mock.fieldUpdates) != 1 || mock.fieldUpdates[0].value != "In Progress" {
+				t.Errorf("field updates = %+v, want Status set to In Progress", mock.fieldUpdates)
+			}
+		})
+	}
+}
+
+// list and view read only the mapped field, so a value left in Branch is no
+// branch assignment either.
+func TestRunMoveWithDeps_BacklogToInProgressIgnoresBranchOutsideMappedField(t *testing.T) {
+	mock, cfg := backlogIssueWithBranchIn("Branch", "Target Line")
+
+	err := runMappedBranchMove(mock, cfg, &moveOptions{status: "in_progress"})
+
+	if err == nil || !strings.Contains(err.Error(), "No branch assignment") {
+		t.Errorf("want a \"No branch assignment\" refusal, got: %v", err)
+	}
+	if len(mock.fieldUpdates) != 0 {
+		t.Errorf("want nothing written, got %+v", mock.fieldUpdates)
+	}
+}

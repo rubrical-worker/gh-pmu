@@ -604,12 +604,13 @@ func validateMove(w io.Writer, opts *moveOptions, cfg *config.Config, client mov
 		activeReleases = discoverActiveReleases(releaseIssues)
 	}
 
+	branchFieldName := cfg.GetFieldNameOr("branch", "")
 	for _, info := range issuesToUpdate {
 		if info.ItemID == "" {
 			v.results[info.Number] = "skip"
 			continue // Skip issues not in project
 		}
-		ctx := buildValidationContext(info.Number, info.Body, info.FieldValues, plan.statusFieldName, activeReleases)
+		ctx := buildValidationContext(info.Number, info.Body, info.FieldValues, plan.statusFieldName, branchFieldName, activeReleases)
 		if err := validateStatusTransition(cfg, ctx, plan.statusValue, plan.releaseValue, opts.force); err != nil {
 			v.errors.Add(*err)
 			v.results[info.Number] = err.Message
