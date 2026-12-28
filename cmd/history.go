@@ -207,6 +207,10 @@ func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions,
 	}
 
 	if len(commits) == 0 {
+		// --json prints an array whatever it holds (#1149).
+		if opts.json {
+			return outputHistoryJSON([]CommitInfo{})
+		}
 		fmt.Println("No commits found for the specified path(s).")
 		return nil
 	}
