@@ -214,12 +214,21 @@ func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions,
 	// Determine if single file mode (detailed view)
 	isSingleFile := len(paths) == 1 && !isDirectory(paths[0])
 
+	// Commit bodies and comments that fail to load are warned about here and
+	// reported in the result once the history is shown, as view does for an
+	// issue's comments.
+	var failures partialFailures
+
 	// Parse references and infer change types
 	for i := range commits {
 		commits[i].ChangeType = inferChangeType(commits[i].Subject)
 		// A body can hold a commit's only reference, so it is read for every
 		// commit.
-		body := getCommitBody(commits[i].Hash)
+		body, err := getCommitBody(commits[i].Hash)
+		if err != nil {
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to read the body of commit %s: %v\n", commits[i].Hash, err)
+			failures.add(fmt.Sprintf("read the body of commit %s", commits[i].Hash), err)
+		}
 		commits[i].References = parseCommitReferences(commits[i].Subject, repoOwner, repoName, body)
 
 		// Fetch additional details for single file mode (or JSON output)
@@ -234,11 +243,8 @@ func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions,
 		}
 	}
 
-	// Commit comments that fail to load are warned about here and reported in
-	// the result once the history is shown, as view does for an issue's.
-	var commentFailures partialFailures
 	if isSingleFile || opts.json {
-		loadCommitCommentsWith(newClient, commits, repoOwner, repoName, os.Stderr, &commentFailures)
+		loadCommitCommentsWith(newClient, commits, repoOwner, repoName, os.Stderr, &failures)
 	}
 
 	// Generate target path string for display
@@ -262,7 +268,7 @@ func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions,
 	if outErr != nil {
 		return outErr
 	}
-	return commentFailures.err(fmt.Sprintf("showed %d commits", len(commits)))
+	return failures.err(fmt.Sprintf("showed %d commits", len(commits)))
 }
 
 // validateHistorySafety checks safety constraints
@@ -453,8 +459,12 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string, body ...st
 		})
 	}
 
-	// Pattern: fixes #123, closes #456, resolves #789
-	actionPattern := regexp.MustCompile(`(?i)\b(fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#(\d+)`)
+	// A number ends at a word boundary, so that a color such as #0d1117 is not
+	// read as issue 0.
+
+	// Pattern: fixes #123, closes #456, resolves #789. The keyword is a whole
+	// word: \b would take the é of "préfix" for a boundary.
+	actionPattern := regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#(\d+)\b`)
 	actionTypeMap := map[string]string{
 		"fix": "fixes", "fixes": "fixes", "fixed": "fixes",
 		"close": "closes", "closes": "closes", "closed": "closes",
@@ -469,14 +479,14 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string, body ...st
 		add(defaultOwner, defaultRepo, match[2], refType)
 	}
 
-	// Pattern: owner/repo#123
-	crossRepoPattern := regexp.MustCompile(`(\w[\w-]*)/(\w[\w-]*)#(\d+)`)
+	// Pattern: owner/repo#123, not the tail of a longer path or a URL
+	crossRepoPattern := regexp.MustCompile(`(?:^|[^\w./-])(\w[\w-]*)/(\w[\w-]*)#(\d+)\b`)
 	for _, match := range submatchesIn(crossRepoPattern, texts) {
 		add(match[1], match[2], match[3], "related")
 	}
 
 	// Pattern: simple #123 (not already captured)
-	simplePattern := regexp.MustCompile(`(?:^|[^/\w])#(\d+)`)
+	simplePattern := regexp.MustCompile(`(?:^|[^/\w])#(\d+)\b`)
 	for _, match := range submatchesIn(simplePattern, texts) {
 		add(defaultOwner, defaultRepo, match[1], "related")
 	}
@@ -818,11 +828,11 @@ func getCommitStats(hash string, paths []string) (int, int) {
 var trailerLine = regexp.MustCompile(`(?i)^(co-authored-by:|signed-off-by:|🤖\s*generated with\b|generated with \[[^\]]*\]\([^)]*\)\s*$)`)
 
 // getCommitBody retrieves the full commit message body (excluding subject)
-func getCommitBody(hash string) string {
+func getCommitBody(hash string) (string, error) {
 	cmd := exec.Command("git", "log", "-1", "--format=%b", hash)
 	output, err := cmd.Output()
 	if err != nil {
-		return ""
+		return "", err
 	}
 	body := strings.TrimSpace(string(output))
 	lines := strings.Split(body, "\n")
@@ -833,7 +843,7 @@ func getCommitBody(hash string) string {
 		}
 		cleanLines = append(cleanLines, line)
 	}
-	return strings.TrimSpace(strings.Join(cleanLines, "\n"))
+	return strings.TrimSpace(strings.Join(cleanLines, "\n")), nil
 }
 
 // commitCommentAPI represents a single commit comment from the GitHub REST API.

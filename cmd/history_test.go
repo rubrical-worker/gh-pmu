@@ -2454,7 +2454,7 @@ func TestRunHistory_LinksReferenceOnlyInCommitBody(t *testing.T) {
 // An action keyword is a whole word: a word that only ends in one leaves the
 // number after it a plain reference.
 func TestRunHistory_WordEndingInKeywordIsNotAnAction(t *testing.T) {
-	for _, word := range []string{"prefix", "disclose", "unresolved"} {
+	for _, word := range []string{"prefix", "disclose", "unresolved", "préfix"} {
 		t.Run(word, func(t *testing.T) {
 			setupHistoryRepo(t)
 			commitHistoryMessage(t, "docs/a.txt", "Add: "+word+" #12")
@@ -2628,5 +2628,50 @@ func TestRenderHistoryScreen_AlignsColoredAuthorsOfDifferingLength(t *testing.T)
 		if want := prefix + author + "  [Change] s\n"; !strings.Contains(plain, want) {
 			t.Errorf("expected %q in the output: %q", want, plain)
 		}
+	}
+}
+
+// Bodies carry colors and URLs, whose "#" and digits are not issue numbers.
+func TestRunHistory_ColorsAndURLFragmentsInBodyAreNotReferences(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryMessage(t, "docs/a.txt",
+		"Add: a file\n\nUse #0d1117 behind it.\nSee https://example.com/guide/setup#3 (other/lib#7).")
+
+	output := screenOfHistory(t, historyOptions{limit: 50}, "docs")
+
+	if want := "Add: a file other/lib#7 (1 files)\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+// A body that cannot be read may hold references, so the history is not passed
+// off as complete. A stand-in for git fails that one request.
+func TestRunHistory_UnreadableCommitBodyReturnsPartialFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in for git is a shell script")
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("failed to find git: %v", err)
+	}
+	setupHistoryRepo(t)
+	useCommentClient(t, &fakeCommentClient{respond: commentPages()}, nil)
+	dir := t.TempDir()
+	script := "#!/bin/sh\ncase \"$*\" in *--format=%b*) exit 128 ;; esac\nexec '" + realGit + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0700); err != nil {
+		t.Fatalf("failed to write the stand-in: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	output := captureScreen(t, func() {
+		err = runHistory(newHistoryCommand(), []string{"."}, &historyOptions{limit: 50, force: true})
+	})
+
+	var partial *api.PartialSuccessError
+	if !errors.As(err, &partial) || len(partial.Steps) != 1 || !strings.HasPrefix(partial.Steps[0], "read the body of commit ") {
+		t.Errorf("expected one failed step for the unread body, got %T: %v", err, err)
+	}
+	if !strings.Contains(output, "Add: notes") {
+		t.Errorf("expected the history to be shown all the same, got: %q", output)
 	}
 }
