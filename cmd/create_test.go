@@ -3590,7 +3590,7 @@ func TestLoadIssueTemplate_LinkToAnotherShareOrDeviceIsRefusedWithoutLookup(t *t
 			dir := t.TempDir()
 			symlinkAt(t, dir, "other.md", ".github/ISSUE_TEMPLATE/bug.md")
 			chdirTemp(t, dir)
-			stubLinkVolumes(t, "", tc.volume)
+			stubLinkVolumes(t, "", tc.volume, "//host/share")
 			looked := stubLinkTarget(t, tc.volume+"/x")
 			fake := &fakeTemplateClient{content: "remote body"}
 			stubTemplateClient(t, fake)
@@ -3612,24 +3612,77 @@ func TestLoadIssueTemplate_LinkToAnotherShareOrDeviceIsRefusedWithoutLookup(t *t
 	}
 }
 
-// A working directory on a share has to load its own absolute links. A doubled
-// leading slash makes a temporary directory stand in for the share, and Windows
-// compares share names without regard to case.
+// The plain form is the one whose volume holds the host and the share, which is
+// what keeps ".." inside them.
+func TestSplitRoot_NamesAShareInItsPlainForm(t *testing.T) {
+	cases := map[string]string{
+		"//?/UNC/server/share/x":  "//server/share/x",
+		"//./unc/server/share/x":  "//server/share/x",
+		"/??/UNC/server/share/x":  "//server/share/x",
+		"//server/share/x":        "//server/share/x",
+		"//?/Volume{x}/y":         "//?/Volume{x}/y",
+		"//?/UNCOMMON/server/sub": "//?/UNCOMMON/server/sub",
+	}
+	for path, want := range cases {
+		root, rest := splitRoot(path)
+
+		if got := filepath.ToSlash(root + rest); got != want {
+			t.Errorf("splitRoot(%q) = %q + %q, want the parts of %q", path, root, rest, want)
+		}
+	}
+}
+
+// Go 1.23 names only \\?\UNC as the volume of a long-form share path, the same
+// for every host, so a working directory in that form must not let them all in.
+func TestLoadIssueTemplate_LongFormWorkingDirectoryRefusesAnotherHostWithoutLookup(t *testing.T) {
+	for _, form := range []string{"//?/UNC", "//?/unc"} {
+		t.Run(form, func(t *testing.T) {
+			dir := t.TempDir()
+			symlinkAt(t, dir, "other.md", ".github/ISSUE_TEMPLATE/bug.md")
+			chdirTemp(t, dir)
+			stubLinkVolumes(t, "", form, "//server/share", "//host/share")
+			origGetwd := templateGetwd
+			templateGetwd = func() (string, error) { return filepath.FromSlash(form + "/server/share/repo"), nil }
+			t.Cleanup(func() { templateGetwd = origGetwd })
+			looked := stubLinkTarget(t, form+"/host/share/x")
+			stubTemplateClient(t, &fakeTemplateClient{content: "remote body"})
+
+			_, err := loadIssueTemplate("owner", "repo", "bug", true)
+
+			if err == nil || !strings.Contains(err.Error(), "it resolves outside .github/ISSUE_TEMPLATE") {
+				t.Errorf("expected the link to be refused as leading outside, got %v", err)
+			}
+			for _, path := range *looked {
+				if strings.Contains(path, "host") {
+					t.Errorf("expected nothing to be looked up on the other host, got %s", path)
+				}
+			}
+		})
+	}
+}
+
+// A working directory on a share has to load its own absolute links, in either
+// form of the share's name. A doubled leading slash makes a temporary directory
+// stand in for the share, and Windows compares share names without regard to case.
 func TestLoadIssueTemplate_LinkOnTheWorkingDirectoryShareIsLoaded(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("a local directory cannot stand in for a share")
 	}
-	dir := t.TempDir()
-	writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local body")
-	symlinkAt(t, dir, "/"+dir+"/.github/ISSUE_TEMPLATE/other.md", ".github/ISSUE_TEMPLATE/bug.md")
-	chdirTemp(t, dir)
-	share := "/" + strings.Join(strings.SplitN(dir, "/", 4)[:3], "/")
-	stubLinkVolumes(t, strings.ToUpper(share), share)
+	for name, prefix := range map[string]string{"plain form": "/", "long form": "//?/UNC"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/other.md", "local body")
+			symlinkAt(t, dir, prefix+dir+"/.github/ISSUE_TEMPLATE/other.md", ".github/ISSUE_TEMPLATE/bug.md")
+			chdirTemp(t, dir)
+			share := "/" + strings.Join(strings.SplitN(dir, "/", 4)[:3], "/")
+			stubLinkVolumes(t, strings.ToUpper(share), "//?/UNC", share)
 
-	content, err := loadIssueTemplate("owner", "repo", "bug", true)
+			content, err := loadIssueTemplate("owner", "repo", "bug", true)
 
-	if err != nil || content != "local body" {
-		t.Fatalf("content = %q, err = %v, want the local template", content, err)
+			if err != nil || content != "local body" {
+				t.Fatalf("content = %q, err = %v, want the local template", content, err)
+			}
+		})
 	}
 }
 

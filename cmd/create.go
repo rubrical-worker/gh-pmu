@@ -886,12 +886,14 @@ func noSuchFile(goos string, err error) bool {
 	return goos == "windows" && errors.Is(err, errWindowsInvalidName)
 }
 
-// templateLstat, templateReadlink and templateVolumeName are how local template
-// links are seen. Tests replace them to stand in for a Windows junction or share.
+// templateLstat, templateReadlink, templateVolumeName and templateGetwd are how
+// local template links are seen. Tests replace them to stand in for a Windows
+// junction or share.
 var (
 	templateLstat      = os.Lstat
 	templateReadlink   = os.Readlink
 	templateVolumeName = filepath.VolumeName
+	templateGetwd      = os.Getwd
 )
 
 // maxTemplateLinks bounds the links followed for one template, so that a cycle
@@ -921,10 +923,23 @@ func readLink(path string, info fs.FileInfo) (string, bool, error) {
 	return target, true, nil
 }
 
+// plainShare rewrites the long and device forms of a share path to
+// \\host\share. Go 1.23 gives \\?\UNC\host\share the volume \\?\UNC, which is the
+// same for every host and lets ".." climb from one share to another.
+func plainShare(path string) string {
+	slashed := filepath.ToSlash(path)
+	for _, prefix := range []string{"//?/UNC/", "//./UNC/", "/??/UNC/"} {
+		if len(slashed) >= len(prefix) && strings.EqualFold(slashed[:len(prefix)], prefix) {
+			return strings.Repeat(string(filepath.Separator), 2) + path[len(prefix):]
+		}
+	}
+	return path
+}
+
 // splitRoot separates path into its root, empty for a relative path, and the
-// rest.
+// rest. A share is named in its plain form.
 func splitRoot(path string) (root, rest string) {
-	path = filepath.FromSlash(path)
+	path = plainShare(filepath.FromSlash(path))
 	root = templateVolumeName(path)
 	rest = path[len(root):]
 	if strings.HasPrefix(rest, string(filepath.Separator)) {
@@ -946,11 +961,11 @@ func checkLinkRoot(root string) error {
 	if !strings.HasPrefix(slashed, "//") && !strings.HasPrefix(slashed, "/??") || strings.HasPrefix(slashed, "//?/Volume{") {
 		return nil
 	}
-	wd, err := os.Getwd()
+	wd, err := templateGetwd()
 	if err != nil {
 		return err
 	}
-	if !strings.EqualFold(volume, templateVolumeName(wd)) {
+	if !strings.EqualFold(volume, templateVolumeName(plainShare(wd))) {
 		return errOutsideTemplateDir
 	}
 	return nil
