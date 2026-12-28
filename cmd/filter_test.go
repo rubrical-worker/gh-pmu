@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -227,6 +229,37 @@ func TestFilterCommand_HelpText(t *testing.T) {
 	// Should have example usage
 	if !strings.Contains(output, "Example") {
 		t.Error("Expected help to have Example section")
+	}
+}
+
+// An input issue is matched in the repository its url names, so an example that
+// pipes another repository's issues has to request url (#1143).
+func TestFilterExamples_OtherRepositoryRequestsURL(t *testing.T) {
+	docs, err := os.ReadFile("../docs/commands.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRepo := regexp.MustCompile(`gh issue list .*(-R|--repo)[ =].*\| *gh pmu filter`)
+	jsonFields := regexp.MustCompile(`gh issue list [^|]*--json[ =](\S+)`)
+
+	for source, text := range map[string]string{
+		"filter help":      newFilterCommand().Long,
+		"docs/commands.md": string(docs),
+	} {
+		examples := 0
+		for _, line := range strings.Split(text, "\n") {
+			if !otherRepo.MatchString(line) {
+				continue
+			}
+			examples++
+			fields := jsonFields.FindStringSubmatch(line)
+			if fields == nil || !slices.Contains(strings.Split(fields[1], ","), "url") {
+				t.Errorf("%s: example does not request url: %s", source, strings.TrimSpace(line))
+			}
+		}
+		if examples == 0 {
+			t.Errorf("%s: no example pipes another repository's issues", source)
+		}
 	}
 }
 

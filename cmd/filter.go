@@ -64,8 +64,8 @@ field values like status and priority. Issues are looked up in the configured
 project to determine their field values.
 
 Example:
-  gh issue list --repo owner/repo --json number,title,state | gh pmu filter --status ready
-  gh issue list -R owner/repo --json number,title --limit 100 | gh pmu filter --status in_progress --json`,
+  gh issue list --repo owner/repo --json number,title,state,url | gh pmu filter --status ready
+  gh issue list -R owner/repo --json number,title,url --limit 100 | gh pmu filter --status in_progress --json`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFilter(cmd, opts)
 		},
