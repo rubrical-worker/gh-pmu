@@ -541,13 +541,19 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 	stopped := func(step string, err error) error {
 		return &api.PartialSuccessError{Done: created, Steps: []string{step}, Err: err}
 	}
+	// The new branch is checked out, so it is left before it is deleted. The
+	// name needs no quoting: GitCheckoutNewBranch refuses shell characters.
+	restart := fmt.Sprintf("'git checkout -', then 'git branch -D %s', then 'gh pmu branch start --name %s'",
+		opts.branchName, opts.branchName)
+	// With a tracker open, start refuses to run, so it is closed first.
+	closeAndRestart := fmt.Sprintf("'gh pmu branch close %s --yes', then %s", opts.branchName, restart)
 	labels := []string{"branch"}
 	issue, err := client.CreateIssue(owner, repo, title, body, labels)
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut,
-			"Partial state: git branch %q was created but has no tracker. "+
-				"Delete it with 'git branch -D %s' and retry, or create the tracker manually.\n",
-			opts.branchName, opts.branchName)
+			"Partial state: git branch %q was created and checked out but has no tracker. "+
+				"Fix the problem, then run %s.\n",
+			opts.branchName, restart)
 		return stopped("create the tracker issue", err)
 	}
 	created += fmt.Sprintf(" and tracker issue #%d", issue.Number)
@@ -557,8 +563,8 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut,
 			"Partial state: git branch %q and tracker issue #%d exist but project setup did not complete. "+
-				"Fix the problem and re-run, or use 'gh pmu branch reopen %s'.\n",
-			opts.branchName, issue.Number, opts.branchName)
+				"Fix the problem, then run %s.\n",
+			opts.branchName, issue.Number, closeAndRestart)
 		return stopped("get the project", err)
 	}
 
@@ -567,8 +573,8 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut,
 			"Partial state: git branch %q and tracker issue #%d exist but the tracker is not on the project board. "+
-				"Add it manually or delete #%d and retry.\n",
-			opts.branchName, issue.Number, issue.Number)
+				"Fix the problem, then run %s.\n",
+			opts.branchName, issue.Number, closeAndRestart)
 		return stopped("add the tracker to the project", err)
 	}
 	created += " on the project"
@@ -582,10 +588,21 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 		}
 		err = client.SetProjectItemField(project.ID, itemID, statusField.Field, statusValue)
 		if err != nil {
+			fix := "Fix the problem"
+			// move resolves in_progress through this alias; without it the
+			// status tried above cannot be named.
+			if statusField.Values["in_progress"] == "" {
+				fix += `: add an "in_progress" value to fields.status.values in .gh-pmu.json`
+			}
+			move := fmt.Sprintf("gh pmu move %d --status in_progress", issue.Number)
+			// Under IDPF an issue leaves backlog only with a branch.
+			if cfg.IsIDPF() {
+				move += " --branch " + opts.branchName
+			}
 			_, _ = fmt.Fprintf(errOut,
 				"Partial state: git branch %q and tracker issue #%d exist and are on the board but the status was not set. "+
-					"Set it manually with 'gh pmu move %d --status in_progress'.\n",
-				opts.branchName, issue.Number, issue.Number)
+					"%s, then run '%s'.\n",
+				opts.branchName, issue.Number, fix, move)
 			return stopped("set the status", err)
 		}
 	}

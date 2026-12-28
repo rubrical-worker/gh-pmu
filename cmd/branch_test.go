@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -602,29 +603,32 @@ func TestRunBranchStartWithDeps_TrackerFailureIncludesRecoveryGuidance(t *testin
 			name:    "creating the tracker issue",
 			fail:    func(m *mockBranchClient, err error) { m.createIssueErr = err },
 			wantErr: "partial success: created git branch release/v1.2.0, but create the tracker issue failed: boom",
-			wantHint: `Partial state: git branch "release/v1.2.0" was created but has no tracker. ` +
-				"Delete it with 'git branch -D release/v1.2.0' and retry, or create the tracker manually.\n",
+			wantHint: `Partial state: git branch "release/v1.2.0" was created and checked out but has no tracker. ` +
+				"Fix the problem, then run 'git checkout -', then 'git branch -D release/v1.2.0', " +
+				"then 'gh pmu branch start --name release/v1.2.0'.\n",
 		},
 		{
 			name:    "getting the project",
 			fail:    func(m *mockBranchClient, err error) { m.getProjectErr = err },
 			wantErr: "partial success: created git branch release/v1.2.0 and tracker issue #100, but get the project failed: boom",
 			wantHint: `Partial state: git branch "release/v1.2.0" and tracker issue #100 exist but project setup did not complete. ` +
-				"Fix the problem and re-run, or use 'gh pmu branch reopen release/v1.2.0'.\n",
+				"Fix the problem, then run 'gh pmu branch close release/v1.2.0 --yes', then 'git checkout -', " +
+				"then 'git branch -D release/v1.2.0', then 'gh pmu branch start --name release/v1.2.0'.\n",
 		},
 		{
 			name:    "adding the issue to the project",
 			fail:    func(m *mockBranchClient, err error) { m.addToProjectErr = err },
 			wantErr: "partial success: created git branch release/v1.2.0 and tracker issue #100, but add the tracker to the project failed: boom",
 			wantHint: `Partial state: git branch "release/v1.2.0" and tracker issue #100 exist but the tracker is not on the project board. ` +
-				"Add it manually or delete #100 and retry.\n",
+				"Fix the problem, then run 'gh pmu branch close release/v1.2.0 --yes', then 'git checkout -', " +
+				"then 'git branch -D release/v1.2.0', then 'gh pmu branch start --name release/v1.2.0'.\n",
 		},
 		{
 			name:    "setting the status",
 			fail:    func(m *mockBranchClient, err error) { m.setFieldErr = err },
 			wantErr: "partial success: created git branch release/v1.2.0 and tracker issue #100 on the project, but set the status failed: boom",
 			wantHint: `Partial state: git branch "release/v1.2.0" and tracker issue #100 exist and are on the board but the status was not set. ` +
-				"Set it manually with 'gh pmu move 100 --status in_progress'.\n",
+				"Fix the problem, then run 'gh pmu move 100 --status in_progress'.\n",
 		},
 	}
 
@@ -656,6 +660,165 @@ func TestRunBranchStartWithDeps_TrackerFailureIncludesRecoveryGuidance(t *testin
 				t.Errorf("expected nothing on stdout, got: %q", stdout.String())
 			}
 		})
+	}
+}
+
+// advisedCommandPattern matches a command a partial-start message quotes.
+var advisedCommandPattern = regexp.MustCompile(`'((?:git|gh pmu) [^']*)'`)
+
+func advisedCommands(t *testing.T, hint string) []string {
+	t.Helper()
+	var commands []string
+	for _, match := range advisedCommandPattern.FindAllStringSubmatch(hint, -1) {
+		commands = append(commands, match[1])
+	}
+	if len(commands) == 0 {
+		t.Fatalf("the message advises no command: %q", hint)
+	}
+	return commands
+}
+
+// realCheckoutClient creates git branches through the real client, in the
+// current directory.
+type realCheckoutClient struct{ *mockBranchClient }
+
+func (realCheckoutClient) GitCheckoutNewBranch(branch string) error {
+	return (&api.Client{}).GitCheckoutNewBranch(branch)
+}
+
+// #1152: the commands a partial start advises, run in order from the state it
+// left, end with the branch started.
+func TestRunBranchStartWithDeps_AdvisedStepsRestartFromPartialState(t *testing.T) {
+	const branch = "release/v1.2.0"
+	cause := errors.New("boom")
+
+	tests := []struct {
+		name string
+		fail func(*mockBranchClient, error)
+	}{
+		{"creating the tracker issue", func(m *mockBranchClient, err error) { m.createIssueErr = err }},
+		{"getting the project", func(m *mockBranchClient, err error) { m.getProjectErr = err }},
+		{"adding the issue to the project", func(m *mockBranchClient, err error) { m.addToProjectErr = err }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := setupMockForBranch()
+			tt.fail(mock, cause)
+			client := realCheckoutClient{mock}
+			cfg := testBranchConfig()
+			cleanup := setupBranchTestDir(t, cfg)
+			defer cleanup()
+			dir, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, dir, "init")
+			runGit(t, dir, "commit", "--allow-empty", "-m", "init")
+
+			cmd, _ := newTestBranchCmd()
+			stderr := new(bytes.Buffer)
+			cmd.SetErr(stderr)
+			if err := runBranchStartWithDeps(cmd, &branchStartOptions{branchName: branch}, cfg, client); !errors.Is(err, cause) {
+				t.Fatalf("expected a partial start, got: %v", err)
+			}
+
+			// The tracker is open unless creating it is what failed.
+			if mock.createIssueErr == nil {
+				mock.openIssues = []api.Issue{{ID: mock.createdIssue.ID, Number: 100, Title: "Branch: " + branch}}
+			}
+			// The problem is fixed, and the advice is followed.
+			tt.fail(mock, nil)
+			restarted := false
+			for _, command := range advisedCommands(t, stderr.String()) {
+				next, _ := newTestBranchCmd()
+				if args, ok := strings.CutPrefix(command, "git "); ok {
+					runGit(t, dir, strings.Fields(args)...)
+				} else if command == "gh pmu branch close "+branch+" --yes" {
+					if err := runBranchCloseWithDeps(next, &branchCloseOptions{branchName: branch, yes: true}, cfg, client); err != nil {
+						t.Fatalf("%q failed: %v", command, err)
+					}
+					if len(mock.closeIssueCalls) != 1 {
+						t.Fatalf("%q did not close the tracker", command)
+					}
+					mock.openIssues = nil
+				} else if command == "gh pmu branch start --name "+branch {
+					if err := runBranchStartWithDeps(next, &branchStartOptions{branchName: branch}, cfg, client); err != nil {
+						t.Fatalf("%q failed: %v", command, err)
+					}
+					restarted = true
+				} else {
+					t.Fatalf("unexpected advised command %q", command)
+				}
+			}
+			if !restarted {
+				t.Errorf("the advice does not start the branch again: %q", stderr.String())
+			}
+		})
+	}
+}
+
+// #1152: under IDPF a tracker the board put in Backlog needs its branch to
+// move to In progress, so the advised move names it.
+func TestRunBranchStartWithDeps_AdvisedMoveSetsStatusFromBacklog(t *testing.T) {
+	const branch = "release/v1.2.0"
+	mock := setupMockForBranch()
+	mock.setFieldErr = errors.New("boom")
+	cfg := testBranchConfig()
+	cfg.Framework = "IDPF"
+	cfg.Fields["status"].Values["backlog"] = "Backlog"
+
+	cmd, _ := newTestBranchCmd()
+	stderr := new(bytes.Buffer)
+	cmd.SetErr(stderr)
+	if err := runBranchStartWithDeps(cmd, &branchStartOptions{branchName: branch}, cfg, mock); err == nil {
+		t.Fatal("expected setting the status to fail")
+	}
+
+	commands := advisedCommands(t, stderr.String())
+	args := strings.Fields(strings.TrimPrefix(commands[0], "gh pmu move "))
+	move := newMoveCommand()
+	if err := move.ParseFlags(args); err != nil {
+		t.Fatalf("%q: %v", commands[0], err)
+	}
+	status, _ := move.Flags().GetString("status")
+	branchFlag, _ := move.Flags().GetString("branch")
+
+	tracker := &api.Issue{ID: "ISSUE_123", Number: 100, Title: "Branch: " + branch,
+		Repository: api.Repository{Owner: "testowner", Name: "testrepo"}}
+	board := newMockMoveClient()
+	board.project = mock.project
+	board.issues["testowner/testrepo#100"] = tracker
+	board.projectItems = []api.ProjectItem{{ID: "ITEM_456", Issue: tracker,
+		FieldValues: []api.FieldValue{{Field: "Status", Value: "Backlog"}}}}
+	board.openIssuesByLabel["branch"] = []api.Issue{*tracker}
+
+	var out bytes.Buffer
+	move.SetOut(&out)
+	opts := &moveOptions{status: status, branch: branchFlag}
+	if err := runMoveWithDeps(move, move.Flags().Args(), opts, cfg, board); err != nil {
+		t.Fatalf("%q failed: %v\n%s", commands[0], err, out.String())
+	}
+}
+
+// #1152: without an in_progress alias, move cannot name the status start tried
+// to set, so the message says to add one first.
+func TestRunBranchStartWithDeps_StatusAdviceNamesMissingAlias(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.setFieldErr = errors.New("boom")
+	cfg := testBranchConfig()
+	cfg.Fields["status"] = config.Field{Field: "Status"}
+
+	cmd, _ := newTestBranchCmd()
+	stderr := new(bytes.Buffer)
+	cmd.SetErr(stderr)
+	if err := runBranchStartWithDeps(cmd, &branchStartOptions{branchName: "release/v1.2.0"}, cfg, mock); err == nil {
+		t.Fatal("expected setting the status to fail")
+	}
+
+	const want = `add an "in_progress" value to fields.status.values in .gh-pmu.json`
+	if !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want it to say to %s", stderr.String(), want)
 	}
 }
 
