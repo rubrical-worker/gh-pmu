@@ -1950,7 +1950,11 @@ func runAdvisedRestore(t *testing.T, dir, output string) string {
 		command := strings.TrimSpace(strings.Trim(line, "│"))
 		if args, ok := strings.CutPrefix(command, "git "); ok {
 			runGit(t, dir, strings.Fields(args)...)
-			content, err := os.ReadFile(filepath.Join(dir, ".gh-pmu.json"))
+			configPath, err := config.FindConfigFile(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			content, err := os.ReadFile(configPath)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2002,6 +2006,49 @@ func TestConfigVerify_CriticalAlert_NamesHEADAndRestoresStagedChange(t *testing.
 	}
 	if got := runAdvisedRestore(t, dir, stderr); got != committed {
 		t.Errorf("the advised command left %s, want %s", got, committed)
+	}
+}
+
+// #1152: run from below the config's directory, the advised command still
+// restores the config, at any depth.
+func TestConfigVerify_CriticalAlert_RestoreRunsFromSubdirectory(t *testing.T) {
+	cases := map[string]string{
+		"one level":  "docs",
+		"ten levels": "a/b/c/d/e/f/g/h/i/j",
+	}
+	for name, sub := range cases {
+		t.Run(name, func(t *testing.T) {
+			committed := identityConfig(t, "test")
+			dir := commitConfig(t, committed)
+			if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "other")), 0644); err != nil {
+				t.Fatal(err)
+			}
+			subDir := filepath.Join(dir, filepath.FromSlash(sub))
+			if err := os.MkdirAll(subDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			originalDir, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chdir(subDir); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(originalDir) })
+
+			cmd := NewRootCommand()
+			stderr := new(bytes.Buffer)
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(stderr)
+			cmd.SetArgs([]string{"config", "verify"})
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := runAdvisedRestore(t, subDir, stderr.String()); got != committed {
+				t.Errorf("the advised command left %s, want %s", got, committed)
+			}
+		})
 	}
 }
 

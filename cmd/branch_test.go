@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -602,29 +604,32 @@ func TestRunBranchStartWithDeps_TrackerFailureIncludesRecoveryGuidance(t *testin
 			name:    "creating the tracker issue",
 			fail:    func(m *mockBranchClient, err error) { m.createIssueErr = err },
 			wantErr: "partial success: created git branch release/v1.2.0, but create the tracker issue failed: boom",
-			wantHint: `Partial state: git branch "release/v1.2.0" was created but has no tracker. ` +
-				"Delete it with 'git branch -D release/v1.2.0' and retry, or create the tracker manually.\n",
+			wantHint: `Partial state: git branch "release/v1.2.0" was created and checked out but has no tracker. ` +
+				"Fix the problem, then run 'git checkout -', then 'git branch -D release/v1.2.0', " +
+				"then 'gh pmu branch start --name release/v1.2.0'.\n",
 		},
 		{
 			name:    "getting the project",
 			fail:    func(m *mockBranchClient, err error) { m.getProjectErr = err },
 			wantErr: "partial success: created git branch release/v1.2.0 and tracker issue #100, but get the project failed: boom",
 			wantHint: `Partial state: git branch "release/v1.2.0" and tracker issue #100 exist but project setup did not complete. ` +
-				"Fix the problem and re-run, or use 'gh pmu branch reopen release/v1.2.0'.\n",
+				"Fix the problem, then run 'gh pmu branch close release/v1.2.0 --yes', then 'git checkout -', " +
+				"then 'git branch -D release/v1.2.0', then 'gh pmu branch start --name release/v1.2.0'.\n",
 		},
 		{
 			name:    "adding the issue to the project",
 			fail:    func(m *mockBranchClient, err error) { m.addToProjectErr = err },
 			wantErr: "partial success: created git branch release/v1.2.0 and tracker issue #100, but add the tracker to the project failed: boom",
 			wantHint: `Partial state: git branch "release/v1.2.0" and tracker issue #100 exist but the tracker is not on the project board. ` +
-				"Add it manually or delete #100 and retry.\n",
+				"Fix the problem, then run 'gh pmu branch close release/v1.2.0 --yes', then 'git checkout -', " +
+				"then 'git branch -D release/v1.2.0', then 'gh pmu branch start --name release/v1.2.0'.\n",
 		},
 		{
 			name:    "setting the status",
 			fail:    func(m *mockBranchClient, err error) { m.setFieldErr = err },
 			wantErr: "partial success: created git branch release/v1.2.0 and tracker issue #100 on the project, but set the status failed: boom",
 			wantHint: `Partial state: git branch "release/v1.2.0" and tracker issue #100 exist and are on the board but the status was not set. ` +
-				"Set it manually with 'gh pmu move 100 --status in_progress'.\n",
+				"Fix the problem, then run 'gh pmu move 100 --status in_progress'.\n",
 		},
 	}
 
@@ -656,6 +661,165 @@ func TestRunBranchStartWithDeps_TrackerFailureIncludesRecoveryGuidance(t *testin
 				t.Errorf("expected nothing on stdout, got: %q", stdout.String())
 			}
 		})
+	}
+}
+
+// advisedCommandPattern matches a command a partial-start message quotes.
+var advisedCommandPattern = regexp.MustCompile(`'((?:git|gh pmu) [^']*)'`)
+
+func advisedCommands(t *testing.T, hint string) []string {
+	t.Helper()
+	var commands []string
+	for _, match := range advisedCommandPattern.FindAllStringSubmatch(hint, -1) {
+		commands = append(commands, match[1])
+	}
+	if len(commands) == 0 {
+		t.Fatalf("the message advises no command: %q", hint)
+	}
+	return commands
+}
+
+// realCheckoutClient creates git branches through the real client, in the
+// current directory.
+type realCheckoutClient struct{ *mockBranchClient }
+
+func (realCheckoutClient) GitCheckoutNewBranch(branch string) error {
+	return (&api.Client{}).GitCheckoutNewBranch(branch)
+}
+
+// #1152: the commands a partial start advises, run in order from the state it
+// left, end with the branch started.
+func TestRunBranchStartWithDeps_AdvisedStepsRestartFromPartialState(t *testing.T) {
+	const branch = "release/v1.2.0"
+	cause := errors.New("boom")
+
+	tests := []struct {
+		name string
+		fail func(*mockBranchClient, error)
+	}{
+		{"creating the tracker issue", func(m *mockBranchClient, err error) { m.createIssueErr = err }},
+		{"getting the project", func(m *mockBranchClient, err error) { m.getProjectErr = err }},
+		{"adding the issue to the project", func(m *mockBranchClient, err error) { m.addToProjectErr = err }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := setupMockForBranch()
+			tt.fail(mock, cause)
+			client := realCheckoutClient{mock}
+			cfg := testBranchConfig()
+			cleanup := setupBranchTestDir(t, cfg)
+			defer cleanup()
+			dir, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, dir, "init")
+			runGit(t, dir, "commit", "--allow-empty", "-m", "init")
+
+			cmd, _ := newTestBranchCmd()
+			stderr := new(bytes.Buffer)
+			cmd.SetErr(stderr)
+			if err := runBranchStartWithDeps(cmd, &branchStartOptions{branchName: branch}, cfg, client); !errors.Is(err, cause) {
+				t.Fatalf("expected a partial start, got: %v", err)
+			}
+
+			// The tracker is open unless creating it is what failed.
+			if mock.createIssueErr == nil {
+				mock.openIssues = []api.Issue{{ID: mock.createdIssue.ID, Number: 100, Title: "Branch: " + branch}}
+			}
+			// The problem is fixed, and the advice is followed.
+			tt.fail(mock, nil)
+			restarted := false
+			for _, command := range advisedCommands(t, stderr.String()) {
+				next, _ := newTestBranchCmd()
+				if args, ok := strings.CutPrefix(command, "git "); ok {
+					runGit(t, dir, strings.Fields(args)...)
+				} else if command == "gh pmu branch close "+branch+" --yes" {
+					if err := runBranchCloseWithDeps(next, &branchCloseOptions{branchName: branch, yes: true}, cfg, client); err != nil {
+						t.Fatalf("%q failed: %v", command, err)
+					}
+					if len(mock.closeIssueCalls) != 1 {
+						t.Fatalf("%q did not close the tracker", command)
+					}
+					mock.openIssues = nil
+				} else if command == "gh pmu branch start --name "+branch {
+					if err := runBranchStartWithDeps(next, &branchStartOptions{branchName: branch}, cfg, client); err != nil {
+						t.Fatalf("%q failed: %v", command, err)
+					}
+					restarted = true
+				} else {
+					t.Fatalf("unexpected advised command %q", command)
+				}
+			}
+			if !restarted {
+				t.Errorf("the advice does not start the branch again: %q", stderr.String())
+			}
+		})
+	}
+}
+
+// #1152: under IDPF a tracker the board put in Backlog needs its branch to
+// move to In progress, so the advised move names it.
+func TestRunBranchStartWithDeps_AdvisedMoveSetsStatusFromBacklog(t *testing.T) {
+	const branch = "release/v1.2.0"
+	mock := setupMockForBranch()
+	mock.setFieldErr = errors.New("boom")
+	cfg := testBranchConfig()
+	cfg.Framework = "IDPF"
+	cfg.Fields["status"].Values["backlog"] = "Backlog"
+
+	cmd, _ := newTestBranchCmd()
+	stderr := new(bytes.Buffer)
+	cmd.SetErr(stderr)
+	if err := runBranchStartWithDeps(cmd, &branchStartOptions{branchName: branch}, cfg, mock); err == nil {
+		t.Fatal("expected setting the status to fail")
+	}
+
+	commands := advisedCommands(t, stderr.String())
+	args := strings.Fields(strings.TrimPrefix(commands[0], "gh pmu move "))
+	move := newMoveCommand()
+	if err := move.ParseFlags(args); err != nil {
+		t.Fatalf("%q: %v", commands[0], err)
+	}
+	status, _ := move.Flags().GetString("status")
+	branchFlag, _ := move.Flags().GetString("branch")
+
+	tracker := &api.Issue{ID: "ISSUE_123", Number: 100, Title: "Branch: " + branch,
+		Repository: api.Repository{Owner: "testowner", Name: "testrepo"}}
+	board := newMockMoveClient()
+	board.project = mock.project
+	board.issues["testowner/testrepo#100"] = tracker
+	board.projectItems = []api.ProjectItem{{ID: "ITEM_456", Issue: tracker,
+		FieldValues: []api.FieldValue{{Field: "Status", Value: "Backlog"}}}}
+	board.openIssuesByLabel["branch"] = []api.Issue{*tracker}
+
+	var out bytes.Buffer
+	move.SetOut(&out)
+	opts := &moveOptions{status: status, branch: branchFlag}
+	if err := runMoveWithDeps(move, move.Flags().Args(), opts, cfg, board); err != nil {
+		t.Fatalf("%q failed: %v\n%s", commands[0], err, out.String())
+	}
+}
+
+// #1152: without an in_progress alias, move cannot name the status start tried
+// to set, so the message says to add one first.
+func TestRunBranchStartWithDeps_StatusAdviceNamesMissingAlias(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.setFieldErr = errors.New("boom")
+	cfg := testBranchConfig()
+	cfg.Fields["status"] = config.Field{Field: "Status"}
+
+	cmd, _ := newTestBranchCmd()
+	stderr := new(bytes.Buffer)
+	cmd.SetErr(stderr)
+	if err := runBranchStartWithDeps(cmd, &branchStartOptions{branchName: "release/v1.2.0"}, cfg, mock); err == nil {
+		t.Fatal("expected setting the status to fail")
+	}
+
+	const want = `add an "in_progress" value to fields.status.values in .gh-pmu.json`
+	if !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want it to say to %s", stderr.String(), want)
 	}
 }
 
@@ -1739,48 +1903,94 @@ func TestRunBranchCloseWithDeps_UsesCorrectSubIssueParams(t *testing.T) {
 // REQ-021: Release Git Tag
 // =============================================================================
 
-// AC-021-1: Given `release close --tag`, Then `git tag -a v1.2.0 -m "Release v1.2.0"` executed
-func TestRunBranchCloseWithDeps_WithTag_CreatesGitTag(t *testing.T) {
-	// ARRANGE
+// taggedBranchMock has one active tracker for branch, with one open issue.
+func taggedBranchMock(branch string) *mockBranchClient {
 	mock := setupMockForBranch()
-	mock.openIssues = []api.Issue{
-		{
-			ID:     "TRACKER_123",
-			Number: 100,
-			Title:  "Branch: v1.2.0",
-			State:  "OPEN",
-		},
+	mock.openIssues = []api.Issue{{ID: "TRACKER_123", Number: 100, Title: "Branch: " + branch, State: "OPEN"}}
+	mock.subIssues = []api.SubIssue{{ID: "ISSUE_5", Number: 5, Title: "Unfinished", State: "OPEN"}}
+	mock.projectItemID = "ITEM_5"
+	return mock
+}
+
+// AC-021-1: Given `release close --tag`, Then `git tag -a v1.2.0 -m "Release v1.2.0"` executed
+// #1152: the tag is named after the part following the branch's prefix, so it
+// never shares the branch's refname.
+func TestRunBranchCloseWithDeps_WithTag_CreatesGitTag(t *testing.T) {
+	cases := []struct{ branch, tag string }{
+		{"release/v1.2.0", "v1.2.0"},
+		{"patch/v1.9.1", "v1.9.1"},
+		{"feature/ui/dark-mode", "ui/dark-mode"},
 	}
+
+	for _, tc := range cases {
+		t.Run(tc.branch, func(t *testing.T) {
+			mock := taggedBranchMock(tc.branch)
+			cfg := testBranchConfig()
+			cleanup := setupBranchTestDir(t, cfg)
+			defer cleanup()
+			cmd, out := newTestBranchCmd()
+
+			err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: tc.branch, yes: true, tag: true}, cfg, mock)
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			want := []gitTagCall{{tag: tc.tag, message: "Release " + tc.tag}}
+			if !slices.Equal(mock.gitTagCalls, want) {
+				t.Errorf("GitTag calls = %+v, want %+v", mock.gitTagCalls, want)
+			}
+			if line := "Tag created: " + tc.tag + "\n"; !strings.Contains(out.String(), line) {
+				t.Errorf("expected %q in output, got:\n%s", line, out.String())
+			}
+		})
+	}
+}
+
+// #1152: the dry run names the tag the close would create.
+func TestRunBranchCloseWithDeps_DryRunNamesTagAfterPrefix(t *testing.T) {
+	mock := taggedBranchMock("release/v1.2.0")
 	cfg := testBranchConfig()
 	cleanup := setupBranchTestDir(t, cfg)
 	defer cleanup()
+	cmd, out := newTestBranchCmd()
 
-	cmd, _ := newTestBranchCmd()
-	opts := &branchCloseOptions{
-		branchName: "v1.2.0",
-		yes:        true,
-		tag:        true,
-	}
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", dryRun: true, tag: true}, cfg, mock)
 
-	// ACT
-	err := runBranchCloseWithDeps(cmd, opts, cfg, mock)
-
-	// ASSERT
 	if err != nil {
 		t.Fatalf("Expected no error, got: %v", err)
 	}
+	if want := "Would create git tag: v1.2.0\n"; !strings.Contains(out.String(), want) {
+		t.Errorf("expected %q in output, got:\n%s", want, out.String())
+	}
+}
 
-	// Verify GitTag was called
-	if len(mock.gitTagCalls) != 1 {
-		t.Fatalf("Expected 1 GitTag call, got %d", len(mock.gitTagCalls))
+// #1152: a name with nothing after a prefix gives the tag no name of its own,
+// so --tag is refused before anything is changed.
+func TestRunBranchCloseWithDeps_TagWithoutPrefixIsRefused(t *testing.T) {
+	cases := map[string]branchCloseOptions{
+		"close":   {branchName: "v1.2.0", yes: true, tag: true},
+		"dry run": {branchName: "v1.2.0", dryRun: true, tag: true},
 	}
 
-	call := mock.gitTagCalls[0]
-	if call.tag != "v1.2.0" {
-		t.Errorf("Expected tag 'v1.2.0', got '%s'", call.tag)
-	}
-	if !strings.Contains(call.message, "Release v1.2.0") {
-		t.Errorf("Expected message to contain 'Release v1.2.0', got '%s'", call.message)
+	for name, opts := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := taggedBranchMock("v1.2.0")
+			cfg := testBranchConfig()
+			cleanup := setupBranchTestDir(t, cfg)
+			defer cleanup()
+			cmd, _ := newTestBranchCmd()
+
+			err := runBranchCloseWithDeps(cmd, &opts, cfg, mock)
+
+			const want = `cannot tag branch v1.2.0: the tag is named after the part following "prefix/", and this name has none; close it without --tag`
+			if err == nil || err.Error() != want {
+				t.Fatalf("error = %v, want %q", err, want)
+			}
+			if len(mock.gitTagCalls)+len(mock.setFieldCalls)+len(mock.removeLabelCalls)+len(mock.closeIssueCalls) != 0 {
+				t.Errorf("refused close wrote: tags=%d fields=%d labels=%d closes=%d",
+					len(mock.gitTagCalls), len(mock.setFieldCalls), len(mock.removeLabelCalls), len(mock.closeIssueCalls))
+			}
+		})
 	}
 }
 
@@ -4173,6 +4383,13 @@ func hostileBranchMock() *mockBranchClient {
 	return mock
 }
 
+// hostilePrefixedMock is hostileBranchMock on a branch that can be tagged.
+func hostilePrefixedMock() *mockBranchClient {
+	mock := hostileBranchMock()
+	mock.openIssues[0].Title = "Branch: release/" + hostileTitle
+	return mock
+}
+
 func hostileBranchConfig() *config.Config {
 	cfg := testBranchConfig()
 	cfg.Fields["branch"] = config.Field{Field: "Branch"}
@@ -4267,27 +4484,27 @@ func runHostileBranchClose(t *testing.T, mock *mockBranchClient, opts *branchClo
 }
 
 func TestRunBranchCloseWithDeps_DryRunStripsControlChars(t *testing.T) {
-	out, err := runHostileBranchClose(t, hostileBranchMock(), &branchCloseOptions{dryRun: true, tag: true})
+	out, err := runHostileBranchClose(t, hostilePrefixedMock(), &branchCloseOptions{dryRun: true, tag: true})
 
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	assertStrippedOutput(t, out,
-		"Closing branch: "+hostileTitleStripped+"\n",
-		"Would close branch: "+hostileTitleStripped+"\n",
+		"Closing branch: release/"+hostileTitleStripped+"\n",
+		"Would close branch: release/"+hostileTitleStripped+"\n",
 		"  #5 - child "+hostileTitleStripped+"\n",
 		"Would create git tag: "+hostileTitleStripped+"\n")
 }
 
 func TestRunBranchCloseWithDeps_CloseStripsControlChars(t *testing.T) {
-	out, err := runHostileBranchClose(t, hostileBranchMock(), &branchCloseOptions{yes: true, tag: true})
+	out, err := runHostileBranchClose(t, hostilePrefixedMock(), &branchCloseOptions{yes: true, tag: true})
 
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	assertStrippedOutput(t, out,
 		"  #5 - child "+hostileTitleStripped+"\n",
-		"Branch closed: "+hostileTitleStripped+"\n",
+		"Branch closed: release/"+hostileTitleStripped+"\n",
 		"Tag created: "+hostileTitleStripped+"\n")
 }
 
@@ -4376,10 +4593,10 @@ func (realTagClient) GitTag(tag, message string) error {
 }
 
 func TestRunBranchCloseWithDeps_TagErrorStripsControlChars(t *testing.T) {
-	mock := hostileBranchMock()
+	mock := hostilePrefixedMock()
 	cmd, _ := newTestBranchCmd()
 
-	opts := &branchCloseOptions{branchName: hostileTitle, yes: true, tag: true}
+	opts := &branchCloseOptions{branchName: "release/" + hostileTitle, yes: true, tag: true}
 	err := runBranchCloseWithDeps(cmd, opts, hostileBranchConfig(), realTagClient{mock})
 
 	if err == nil {

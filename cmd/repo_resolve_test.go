@@ -270,6 +270,7 @@ var slashSplitAllowed = []struct {
 	{slashSplit{"branch.go", `v1 = v1[strings.LastIndex(v1, "/")+1:]`}, "version comparison: drops a branch prefix"},
 	{slashSplit{"branch.go", `v2 = v2[strings.LastIndex(v2, "/")+1:]`}, "version comparison: drops a branch prefix"},
 	{slashSplit{"branch.go", `parts := strings.SplitN(remainder, "/", 2)`}, "tracker title: track/version"},
+	{slashSplit{"branch.go", `_, tagName, _ := strings.Cut(releaseVersion, "/")`}, "branch close --tag: drops the branch prefix"},
 	{slashSplit{"create.go", `if o, n, ok := strings.Cut(ref, "/"); ok {`}, "--project reference: owner/number"},
 	{slashSplit{"filter.go", `parts := strings.Split(url, "/")`}, "issue URL"},
 	{slashSplit{"view.go", `parts := strings.Split(url, "/")`}, "issue URL"},
