@@ -986,9 +986,15 @@ func getCommitFiles(hash string, paths []string) ([]string, int) {
 
 	var files []string
 	for _, name := range strings.Split(string(output), "\x00") {
-		if name != "" {
-			files = append(files, name)
+		if name == "" {
+			continue
 		}
+		// The screen and --json replace a byte that is not valid UTF-8 with
+		// U+FFFD, so such a name is quoted to keep its bytes apart.
+		if !utf8.ValidString(name) {
+			name = strconv.Quote(name)
+		}
+		files = append(files, name)
 	}
 
 	return files, len(files)

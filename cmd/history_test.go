@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1932,6 +1933,35 @@ func TestGetCommitFiles_ShownSignatureIsNotPartOfAFileName(t *testing.T) {
 
 	if count != 1 || len(files) != 1 || files[0] != "notes.txt" {
 		t.Errorf("expected only notes.txt, got %d: %q", count, files)
+	}
+}
+
+// The screen and --json both replace a byte that is not valid UTF-8 with U+FFFD,
+// which would list these two names identically. They are committed through the
+// index, as some file systems refuse them.
+func TestGetCommitFiles_NamesThatAreNotUTF8StayDistinct(t *testing.T) {
+	setupHistoryRepo(t)
+	blob, err := exec.Command("git", "rev-parse", "HEAD:notes.txt").Output()
+	if err != nil {
+		t.Fatalf("failed to read the blob of notes.txt: %v", err)
+	}
+	entry := "100644 " + strings.TrimSpace(string(blob)) + "\t"
+	add := exec.Command("git", "update-index", "-z", "--index-info")
+	add.Stdin = strings.NewReader(entry + "caf\xe8.txt\x00" + entry + "caf\xe9.txt\x00")
+	if out, err := add.CombinedOutput(); err != nil {
+		t.Fatalf("git update-index failed: %v\n%s", err, out)
+	}
+	commit := exec.Command("git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+		"commit", "-q", "-m", "Add: two names")
+	if out, err := commit.CombinedOutput(); err != nil {
+		t.Fatalf("git commit failed: %v\n%s", err, out)
+	}
+
+	files, _ := getCommitFiles("HEAD", []string{"."})
+
+	want := []string{`"caf\xe8.txt"`, `"caf\xe9.txt"`}
+	if !slices.Equal(files, want) {
+		t.Errorf("expected %q, got %q", want, files)
 	}
 }
 
