@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"unicode"
@@ -283,6 +284,17 @@ func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) 
 	return w.Flush()
 }
 
+// sortedFieldKeys returns the keys of a triage rule's fields, sorted: the order
+// the fields are applied, listed and described in, the same on every run.
+func sortedFieldKeys(fields map[string]string) []string {
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func describeActions(tc *config.Triage) string {
 	var actions []string
 
@@ -290,8 +302,8 @@ func describeActions(tc *config.Triage) string {
 		actions = append(actions, fmt.Sprintf("labels: %s", strings.Join(tc.Apply.Labels, ", ")))
 	}
 
-	for field, value := range tc.Apply.Fields {
-		actions = append(actions, fmt.Sprintf("%s: %s", field, value))
+	for _, field := range sortedFieldKeys(tc.Apply.Fields) {
+		actions = append(actions, fmt.Sprintf("%s: %s", field, tc.Apply.Fields[field]))
 	}
 
 	if len(actions) == 0 {
@@ -310,8 +322,8 @@ func describeTriageActions(cmd *cobra.Command, cfg *config.Config, tc *config.Tr
 		_, _ = fmt.Fprintf(out, "  • Add labels: %s\n", strings.Join(tc.Apply.Labels, ", "))
 	}
 
-	for field, value := range tc.Apply.Fields {
-		resolved := cfg.ResolveFieldValue(field, value)
+	for _, field := range sortedFieldKeys(tc.Apply.Fields) {
+		resolved := cfg.ResolveFieldValue(field, tc.Apply.Fields[field])
 		_, _ = fmt.Fprintf(out, "  • Set %s: %s\n", field, resolved)
 	}
 
@@ -649,9 +661,9 @@ func applyTriageRules(client triageClient, cfg *config.Config, project *api.Proj
 	}
 
 	// Apply fields
-	for field, value := range tc.Apply.Fields {
+	for _, field := range sortedFieldKeys(tc.Apply.Fields) {
 		fieldName := cfg.GetFieldName(field)
-		resolvedValue := cfg.ResolveFieldValue(field, value)
+		resolvedValue := cfg.ResolveFieldValue(field, tc.Apply.Fields[field])
 
 		if err := api.WithRetry(func() error {
 			return client.SetProjectItemField(project.ID, itemID, fieldName, resolvedValue)
