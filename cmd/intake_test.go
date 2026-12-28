@@ -755,6 +755,31 @@ func TestParseApplyFields(t *testing.T) {
 	})
 }
 
+// #1158: the check made before writing refuses only what the write would, so
+// every value the project can take passes it.
+func TestCheckFieldWrite_AcceptsWritableValues(t *testing.T) {
+	fields := []api.ProjectField{
+		{Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{Name: "Todo"}, {Name: "Done"}}},
+		{Name: "Points", DataType: "NUMBER"},
+		{Name: "Due", DataType: "DATE"},
+		{Name: "Notes", DataType: "TEXT"},
+		// Cached metadata may record no type.
+		{Name: "Cached"},
+		{Name: "Team", DataType: "TEXT", Options: []api.FieldOption{{Name: "a"}},
+			IssueField: &api.IssueFieldInfo{ID: "IF_1", DataType: "SINGLE_SELECT"}},
+		{Name: "Target", DataType: "TEXT", IssueField: &api.IssueFieldInfo{ID: "IF_2", DataType: "DATE"}},
+	}
+	values := map[string]string{
+		"Status": "Done", "Points": "2.5", "Due": "2026-01-31", "Notes": "anything",
+		"Cached": "anything", "Team": "a", "Target": "2026-01-31",
+	}
+	for name, value := range values {
+		if err := checkFieldWrite(fields, name, value); err != nil {
+			t.Errorf("checkFieldWrite(%q, %q) = %v, want nil", name, value, err)
+		}
+	}
+}
+
 // ============================================================================
 // runIntakeWithDeps Tests
 // ============================================================================

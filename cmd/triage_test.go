@@ -94,10 +94,14 @@ type mockTriageClient struct {
 	setFieldCalls      []struct{ field, value string }
 	// projectFields is the project's fields. When nil, the project takes any
 	// value for a status or priority field under either spelling of its name.
-	projectFields []api.ProjectField
+	projectFields    []api.ProjectField
+	projectFieldsErr error
 }
 
 func (m *mockTriageClient) GetProjectFields(projectID string) ([]api.ProjectField, error) {
+	if m.projectFieldsErr != nil {
+		return nil, m.projectFieldsErr
+	}
 	if m.projectFields != nil {
 		return m.projectFields, nil
 	}
@@ -395,6 +399,31 @@ func TestRunTriageWithDeps_ConflictingSourcesError(t *testing.T) {
 				t.Errorf("writes were made: added=%v labels=%v fields=%v", mock.addToProjectCalled, mock.addLabelCalls, mock.setFieldCalls)
 			}
 		})
+	}
+}
+
+// #1158: fields that cannot be fetched cannot be checked, so nothing is
+// written.
+func TestRunTriageWithDeps_ProjectFieldsErrorWritesNothing(t *testing.T) {
+	mock := &mockTriageClient{
+		project:          &api.Project{ID: "proj-1"},
+		issues:           []api.Issue{{ID: "i1", Number: 1, Title: "One", State: "OPEN"}},
+		projectFieldsErr: errors.New("fields unavailable"),
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "owner", Number: 1},
+		Repositories: []string{"owner/repo"},
+	}
+	cmd := newTriageCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runTriageWithDeps(cmd, nil, &triageOptions{query: "is:open", apply: "status:done"}, cfg, mock)
+
+	if err == nil || !strings.Contains(err.Error(), "failed to get project fields: fields unavailable") {
+		t.Errorf("error = %v, want the project fields failure", err)
+	}
+	if mock.addToProjectCalled || len(mock.setFieldCalls) != 0 {
+		t.Errorf("writes were made: added=%v fields=%v", mock.addToProjectCalled, mock.setFieldCalls)
 	}
 }
 
