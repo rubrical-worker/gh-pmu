@@ -949,11 +949,11 @@ func splitRoot(path string) (root, rest string) {
 }
 
 // checkLinkRoot refuses the root of a link target on a share or device other
-// than the working directory's, or one it cannot show to be that. It is called before anything is looked up there,
-// since a lookup on a share sends a request to a host the repository chose
-// (#1142). A volume GUID path is let through: it names a local volume, and is
-// what Readlink returns for a mounted folder, while a link to a share it returns
-// as \\host\share (normaliseLinkPath in Go's os/file_windows.go).
+// than the working directory's, or one it cannot show to be that. It is called
+// before anything is looked up there, since a lookup on a share sends a request
+// to a host the repository chose (#1142). A volume GUID path is let through: it
+// names a local volume, and is what Readlink returns for a mounted folder, while
+// a link to a share it returns as \\host\share (normaliseLinkPath in Go's os/file_windows.go).
 func checkLinkRoot(root string) error {
 	volume := templateVolumeName(root)
 	slashed := strings.ReplaceAll(volume, `\`, "/")
