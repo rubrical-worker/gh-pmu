@@ -4351,3 +4351,278 @@ func TestMoveCommand_RejectedReferenceMakesNoAPICall(t *testing.T) {
 		t.Errorf("made API requests for a rejected reference: %v", requests)
 	}
 }
+
+// ============================================================================
+// #1162: the config-mapped branch field
+// ============================================================================
+
+// mappedBranchMock holds issue #1 on a board that has a "Target Line" field
+// beside Branch and Release.
+func mappedBranchMock() *mockMoveClient {
+	mock := setupMockWithIssue(1, "Issue", "item-1")
+	mock.projectFields = []api.ProjectField{
+		{ID: "STATUS_FIELD", Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{
+			{ID: "OPT_BACKLOG", Name: "Backlog"},
+			{ID: "OPT_IN_PROGRESS", Name: "In Progress"},
+		}},
+		{ID: "BRANCH_FIELD", Name: "Branch", DataType: "TEXT"},
+		{ID: "RELEASE_FIELD", Name: "Release", DataType: "TEXT"},
+		{ID: "TARGET_FIELD", Name: "Target Line", DataType: "TEXT"},
+	}
+	return mock
+}
+
+func mappedBranchConfig(field string) *config.Config {
+	cfg := testMoveConfig()
+	cfg.Fields["branch"] = config.Field{Field: field}
+	return cfg
+}
+
+// runMappedBranchMove runs move on issue #1, discarding its report.
+func runMappedBranchMove(mock *mockMoveClient, cfg *config.Config, opts *moveOptions) error {
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(new(bytes.Buffer))
+	return runMoveWithDeps(cmd, []string{"1"}, opts, cfg, mock)
+}
+
+func TestRunMoveWithDeps_BranchWritesGoToMappedField(t *testing.T) {
+	// The second mapping differs from the board's name only in case.
+	for _, mapping := range []string{"Target Line", "target line"} {
+		for _, tc := range []struct {
+			name  string
+			opts  moveOptions
+			value string
+		}{
+			{"--branch", moveOptions{branch: "release/v1"}, "release/v1"},
+			{"--backlog", moveOptions{backlog: true}, ""},
+		} {
+			t.Run(tc.name+" "+mapping, func(t *testing.T) {
+				mock := mappedBranchMock()
+				opts := tc.opts
+
+				if err := runMappedBranchMove(mock, mappedBranchConfig(mapping), &opts); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+
+				var written []string
+				for _, u := range mock.fieldUpdates {
+					if u.fieldName != "Status" {
+						written = append(written, u.fieldName+"="+u.value)
+					}
+				}
+				if want := []string{"Target Line=" + tc.value}; !reflect.DeepEqual(written, want) {
+					t.Errorf("branch writes = %q, want %q", written, want)
+				}
+			})
+		}
+
+		for _, alias := range []string{"branch", "release"} {
+			t.Run("--clear "+alias+" "+mapping, func(t *testing.T) {
+				mock := mappedBranchMock()
+
+				err := runMappedBranchMove(mock, mappedBranchConfig(mapping), &moveOptions{clear: []string{alias}})
+
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if len(mock.clearCalls) != 1 || mock.clearCalls[0].fieldName != "Target Line" {
+					t.Errorf("clear calls = %+v, want one of Target Line", mock.clearCalls)
+				}
+			})
+		}
+	}
+}
+
+func TestRunMoveWithDeps_ClearOfMappedBranchFieldConflictsWithBranchFlags(t *testing.T) {
+	for _, tc := range []struct {
+		flag string
+		opts moveOptions
+	}{
+		{"--branch", moveOptions{branch: "release/v1", clear: []string{"Target Line"}}},
+		{"--backlog", moveOptions{backlog: true, clear: []string{"Target Line"}}},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			mock := mappedBranchMock()
+			opts := tc.opts
+
+			err := runMappedBranchMove(mock, mappedBranchConfig("target line"), &opts)
+
+			if err == nil || !strings.Contains(err.Error(), "cannot be combined with "+tc.flag) {
+				t.Errorf("want a conflict with %s, got: %v", tc.flag, err)
+			}
+			if len(mock.fieldUpdates) != 0 || len(mock.clearCalls) != 0 {
+				t.Errorf("want nothing written, got updates %+v and clears %+v", mock.fieldUpdates, mock.clearCalls)
+			}
+		})
+	}
+}
+
+// backlogIssueWithBranchIn is mappedBranchMock with the issue in Backlog,
+// holding release/v1 in field, and an IDPF config mapping the branch field.
+func backlogIssueWithBranchIn(field, mapping string) (*mockMoveClient, *config.Config) {
+	mock := mappedBranchMock()
+	mock.projectItems[0].FieldValues = []api.FieldValue{
+		{Field: "Status", Value: "Backlog"},
+		{Field: field, Value: "release/v1"},
+	}
+	mock.openIssuesByLabel["branch"] = []api.Issue{{Number: 9, Title: "Branch: release/v1", State: "OPEN"}}
+	cfg := mappedBranchConfig(mapping)
+	cfg.Framework = "IDPF"
+	return mock, cfg
+}
+
+func TestRunMoveWithDeps_BacklogToInProgressAcceptsBranchInMappedField(t *testing.T) {
+	// The second mapping differs from the board's name only in case.
+	for _, mapping := range []string{"Target Line", "target line"} {
+		t.Run(mapping, func(t *testing.T) {
+			mock, cfg := backlogIssueWithBranchIn("Target Line", mapping)
+
+			err := runMappedBranchMove(mock, cfg, &moveOptions{status: "in_progress"})
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(mock.fieldUpdates) != 1 || mock.fieldUpdates[0].value != "In Progress" {
+				t.Errorf("field updates = %+v, want Status set to In Progress", mock.fieldUpdates)
+			}
+		})
+	}
+}
+
+// list and view read only the mapped field, so a value left in Branch is no
+// branch assignment either.
+func TestRunMoveWithDeps_BacklogToInProgressIgnoresBranchOutsideMappedField(t *testing.T) {
+	mock, cfg := backlogIssueWithBranchIn("Branch", "Target Line")
+
+	err := runMappedBranchMove(mock, cfg, &moveOptions{status: "in_progress"})
+
+	if err == nil || !strings.Contains(err.Error(), "No branch assignment") {
+		t.Errorf("want a \"No branch assignment\" refusal, got: %v", err)
+	}
+	if len(mock.fieldUpdates) != 0 {
+		t.Errorf("want nothing written, got %+v", mock.fieldUpdates)
+	}
+}
+
+// unmappedBranchBoards are the boards a config with no fields.branch can meet:
+// each with the field the branch commands act on.
+var unmappedBranchBoards = []struct {
+	name   string
+	fields []string
+	want   string
+}{
+	{"Branch and Release", []string{"Release", "Branch"}, "Branch"},
+	{"legacy Release only", []string{"Release"}, "Release"},
+}
+
+func boardWithTextFields(names []string) []api.ProjectField {
+	fields := []api.ProjectField{{ID: "STATUS_FIELD", Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{
+		{ID: "OPT_BACKLOG", Name: "Backlog"},
+		{ID: "OPT_IN_PROGRESS", Name: "In Progress"},
+	}}}
+	for _, name := range names {
+		fields = append(fields, api.ProjectField{ID: name + "_FIELD", Name: name, DataType: "TEXT"})
+	}
+	return fields
+}
+
+func TestRunMoveWithDeps_UnmappedBranchCommandsUseBranchOrLegacyRelease(t *testing.T) {
+	for _, board := range unmappedBranchBoards {
+		for _, tc := range []struct {
+			name string
+			opts moveOptions
+		}{
+			{"--branch", moveOptions{branch: "release/v1"}},
+			{"--backlog", moveOptions{backlog: true}},
+			{"--clear branch", moveOptions{clear: []string{"branch"}}},
+		} {
+			t.Run(tc.name+" on "+board.name, func(t *testing.T) {
+				mock := setupMockWithIssue(1, "Issue", "item-1")
+				mock.projectFields = boardWithTextFields(board.fields)
+				opts := tc.opts
+
+				if err := runMappedBranchMove(mock, testMoveConfig(), &opts); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+
+				var acted []string
+				for _, u := range append(mock.fieldUpdates, mock.clearCalls...) {
+					if u.fieldName != "Status" {
+						acted = append(acted, u.fieldName)
+					}
+				}
+				if want := []string{board.want}; !reflect.DeepEqual(acted, want) {
+					t.Errorf("fields acted on = %q, want %q", acted, want)
+				}
+			})
+		}
+	}
+}
+
+func TestRunMoveWithDeps_UnmappedBacklogToInProgressAcceptsLegacyReleaseValue(t *testing.T) {
+	mock, cfg := backlogIssueWithBranchIn("Release", "")
+
+	err := runMappedBranchMove(mock, cfg, &moveOptions{status: "in_progress"})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// A mapping that only names the default field, as init writes it, still works on
+// a board that has the legacy Release instead.
+func TestRunMoveWithDeps_DefaultBranchMappingUsesLegacyRelease(t *testing.T) {
+	for _, mapping := range []string{"Branch", "branch"} {
+		t.Run("--branch "+mapping, func(t *testing.T) {
+			mock := setupMockWithIssue(1, "Issue", "item-1")
+			mock.projectFields = boardWithTextFields([]string{"Release"})
+
+			if err := runMappedBranchMove(mock, mappedBranchConfig(mapping), &moveOptions{branch: "release/v1"}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(mock.fieldUpdates) != 1 || mock.fieldUpdates[0].fieldName != "Release" {
+				t.Errorf("field updates = %+v, want one of Release", mock.fieldUpdates)
+			}
+		})
+
+		t.Run("backlog to in_progress "+mapping, func(t *testing.T) {
+			mock, cfg := backlogIssueWithBranchIn("Release", mapping)
+			mock.projectFields = boardWithTextFields([]string{"Release"})
+
+			err := runMappedBranchMove(mock, cfg, &moveOptions{status: "in_progress"})
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+// Like --clear, --branch and --backlog refuse a mapped field the board lacks
+// before writing anything, so status does not move without the branch.
+func TestRunMoveWithDeps_MissingMappedBranchFieldRefusesBeforeAnyWrite(t *testing.T) {
+	for _, tc := range []struct {
+		flag string
+		opts moveOptions
+	}{
+		{"--branch", moveOptions{status: "in_progress", branch: "release/v1"}},
+		{"--backlog", moveOptions{backlog: true}},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			mock := mappedBranchMock()
+			opts := tc.opts
+
+			err := runMappedBranchMove(mock, mappedBranchConfig("No Such Field"), &opts)
+
+			want := tc.flag + `: no field named "No Such Field" in the project`
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("want an error containing %q, got: %v", want, err)
+			}
+			if len(mock.fieldUpdates) != 0 || len(mock.addLabelCalls) != 0 || len(mock.removeLabelCalls) != 0 {
+				t.Errorf("want nothing written, got updates %+v, labels added %+v, removed %+v", mock.fieldUpdates, mock.addLabelCalls, mock.removeLabelCalls)
+			}
+		})
+	}
+}

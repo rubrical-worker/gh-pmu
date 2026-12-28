@@ -478,7 +478,8 @@ type movePlan struct {
 	priorityFieldName string
 
 	// Project fields are fetched once for the whole move. --clear needs them
-	// before any change is shown or made, to resolve and vet each field (#995);
+	// before any change is shown or made, to resolve and vet each field (#995),
+	// and so do --branch and --backlog under a fields.branch mapping (#1162);
 	// otherwise executeMove fetches them.
 	projectFields []api.ProjectField
 	fieldsFetched bool
@@ -530,18 +531,35 @@ func planMoveChanges(opts *moveOptions, cfg *config.Config, client moveClient, p
 	plan.statusFieldName = cfg.GetFieldNameOr("status", "Status")
 	plan.priorityFieldName = cfg.GetFieldNameOr("priority", "Priority")
 
-	if len(opts.clear) > 0 {
+	// A mapped branch field the board lacks is refused here: written later, it
+	// would fail alone and leave the status changed without the branch (#1162).
+	vetBranchField := (opts.branch != "" || opts.backlog) && cfg.GetFieldNameOr("branch", "") != ""
+	if vetBranchField || len(opts.clear) > 0 {
 		var err error
 		plan.projectFields, err = client.GetProjectFields(projectID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get project fields: %w", err)
 		}
 		plan.fieldsFetched = true
+	}
+	if vetBranchField {
+		name := resolveConfiguredBranchFieldName(cfg, plan.projectFields)
+		if findProjectField(plan.projectFields, name) == nil {
+			flag := "--branch"
+			if opts.backlog {
+				flag = "--backlog"
+			}
+			return nil, fmt.Errorf("%s: no field named %q in the project; nothing was changed", flag, name)
+		}
+	}
+
+	if len(opts.clear) > 0 {
+		var err error
 		plan.clearFields, err = resolveClearFields(cfg, opts.clear, plan.projectFields)
 		if err != nil {
 			return nil, err
 		}
-		if err := checkClearConflicts(opts, plan.clearFields, ResolveBranchFieldName(plan.projectFields), plan.statusFieldName, plan.priorityFieldName); err != nil {
+		if err := checkClearConflicts(opts, plan.clearFields, resolveConfiguredBranchFieldName(cfg, plan.projectFields), plan.statusFieldName, plan.priorityFieldName); err != nil {
 			return nil, err
 		}
 		for _, name := range plan.clearFields {
@@ -604,12 +622,13 @@ func validateMove(w io.Writer, opts *moveOptions, cfg *config.Config, client mov
 		activeReleases = discoverActiveReleases(releaseIssues)
 	}
 
+	branchFieldName := customBranchMapping(cfg)
 	for _, info := range issuesToUpdate {
 		if info.ItemID == "" {
 			v.results[info.Number] = "skip"
 			continue // Skip issues not in project
 		}
-		ctx := buildValidationContext(info.Number, info.Body, info.FieldValues, plan.statusFieldName, activeReleases)
+		ctx := buildValidationContext(info.Number, info.Body, info.FieldValues, plan.statusFieldName, branchFieldName, activeReleases)
 		if err := validateStatusTransition(cfg, ctx, plan.statusValue, plan.releaseValue, opts.force); err != nil {
 			v.errors.Add(*err)
 			v.results[info.Number] = err.Message
@@ -766,8 +785,7 @@ func executeMove(w io.Writer, cfg *config.Config, client moveClient, projectID s
 		}
 	}
 
-	// Resolve branch field name (Branch for new projects, Release for legacy)
-	branchFieldName := ResolveBranchFieldName(projectFields)
+	branchFieldName := resolveConfiguredBranchFieldName(cfg, projectFields)
 
 	run := &moveRun{
 		client:        client,
@@ -978,8 +996,8 @@ func (r *moveRun) syncAssignedLabel(info issueInfo) {
 
 // resolveClearFields maps each --clear argument to the project field it names,
 // in order and without duplicates (#995). "branch" and "release" name the
-// project's branch field (Branch, or legacy Release); a config field alias
-// names its mapped field; anything else is matched against the project's
+// branch field (the config-mapped one, else Branch or legacy Release); a config
+// field alias names its mapped field; anything else is matched against the project's
 // field names, exactly first, then ignoring case. A name the project lacks,
 // or a field shown from an organization issue field (#932), which
 // ClearProjectV2ItemFieldValue cannot clear, refuses the whole move before
@@ -997,7 +1015,7 @@ func resolveClearFields(cfg *config.Config, names []string, fields []api.Project
 		candidate := name
 		switch {
 		case key == "branch" || key == "release":
-			candidate = ResolveBranchFieldName(fields)
+			candidate = resolveConfiguredBranchFieldName(cfg, fields)
 		case cfg.Fields[name].Field != "":
 			candidate = cfg.Fields[name].Field
 		case cfg.Fields[key].Field != "":

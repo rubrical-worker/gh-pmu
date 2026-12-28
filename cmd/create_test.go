@@ -4998,3 +4998,145 @@ func TestLoadIssueTemplate_IssueFormFileNameIsRefusedWithoutLocalFile(t *testing
 		})
 	}
 }
+
+// ============================================================================
+// #1162: the config-mapped branch field
+// ============================================================================
+
+// mappedBranchCreateCfg maps the branch field to field.
+func mappedBranchCreateCfg(field string) *config.Config {
+	cfg := projectOverrideCfg()
+	cfg.Fields = map[string]config.Field{"branch": {Field: field}}
+	return cfg
+}
+
+func TestRunCreateWithDeps_BranchWritesGoToMappedField(t *testing.T) {
+	// The second mapping differs from the board's name only in case.
+	for _, mapping := range []string{"Target Line", "target line"} {
+		t.Run(mapping, func(t *testing.T) {
+			client := newMockCreateClient()
+			client.projectFields = append(client.projectFields, api.ProjectField{ID: "TARGET_FIELD", Name: "Target Line", DataType: "TEXT"})
+			cmd := NewRootCommand()
+			cmd.SetOut(new(bytes.Buffer))
+
+			err := runCreateWithDeps(cmd, &createOptions{title: "T", release: "release/v1"}, mappedBranchCreateCfg(mapping), client, "owner", "repo")
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want := []createSetFieldCall{{fieldName: "Target Line", value: "release/v1"}}
+			if !reflect.DeepEqual(client.setFieldCalls, want) {
+				t.Errorf("field writes = %+v, want %+v", client.setFieldCalls, want)
+			}
+		})
+	}
+}
+
+// A board without the mapped field is refused before the issue exists, as move
+// refuses it: a branch write failing afterwards would leave an issue behind, and
+// a re-run would create a second one.
+func TestRunCreateWithDeps_MissingMappedBranchFieldRefusesBeforeCreating(t *testing.T) {
+	for name, opts := range map[string]createOptions{
+		"configured board": {title: "T", release: "release/v1"},
+		"--project board":  {title: "T", release: "release/v1", project: "other-org/7"},
+		"from-file":        {fromFile: "issue.yml", parsedFile: &issueFromFile{Title: "T"}, release: "release/v1"},
+		"--dry-run":        {title: "T", release: "release/v1", dryRun: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newMockCreateClient()
+			cmd := NewRootCommand()
+			out := new(bytes.Buffer)
+			cmd.SetOut(out)
+
+			err := runCreateWithDeps(cmd, &opts, mappedBranchCreateCfg("Target Line"), client, "owner", "repo")
+
+			want := `--branch: no field named "Target Line" in the project`
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("want an error containing %q, got: %v", want, err)
+			}
+			if client.createCalls != 0 || len(client.setFieldCalls) != 0 {
+				t.Errorf("want nothing created or written, got %d issue(s) and writes %+v", client.createCalls, client.setFieldCalls)
+			}
+			if out.Len() != 0 {
+				t.Errorf("want no preview, got %q", out.String())
+			}
+		})
+	}
+}
+
+// The default mapping is refused too, as move refuses it, when the board has
+// neither Branch nor the legacy Release.
+func TestRunCreateWithDeps_DefaultBranchMappingOnBoardWithoutBranchFieldRefuses(t *testing.T) {
+	client := newMockCreateClient()
+	client.projectFields = boardWithTextFields(nil)
+	cmd := NewRootCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runCreateWithDeps(cmd, &createOptions{title: "T", release: "release/v1", project: "other-org/7"}, mappedBranchCreateCfg("Branch"), client, "owner", "repo")
+
+	want := `--branch: no field named "Branch" in the project`
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("want an error containing %q, got: %v", want, err)
+	}
+	if client.createCalls != 0 || len(client.setFieldCalls) != 0 {
+		t.Errorf("want nothing created or written, got %d issue(s) and writes %+v", client.createCalls, client.setFieldCalls)
+	}
+}
+
+// Without --branch there is no branch write, so the missing field refuses nothing.
+func TestRunCreateWithDeps_MissingMappedBranchFieldAllowsCreateWithoutBranch(t *testing.T) {
+	client := newMockCreateClient()
+	cmd := NewRootCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runCreateWithDeps(cmd, &createOptions{title: "T"}, mappedBranchCreateCfg("Target Line"), client, "owner", "repo")
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if client.createCalls != 1 {
+		t.Errorf("createCalls = %d, want 1", client.createCalls)
+	}
+}
+
+func TestRunCreateWithDeps_UnmappedBranchUsesBranchOrLegacyRelease(t *testing.T) {
+	for _, board := range unmappedBranchBoards {
+		t.Run(board.name, func(t *testing.T) {
+			client := newMockCreateClient()
+			client.projectFields = boardWithTextFields(board.fields)
+			cmd := NewRootCommand()
+			cmd.SetOut(new(bytes.Buffer))
+
+			err := runCreateWithDeps(cmd, &createOptions{title: "T", release: "release/v1"}, projectOverrideCfg(), client, "owner", "repo")
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want := []createSetFieldCall{{fieldName: board.want, value: "release/v1"}}
+			if !reflect.DeepEqual(client.setFieldCalls, want) {
+				t.Errorf("field writes = %+v, want %+v", client.setFieldCalls, want)
+			}
+		})
+	}
+}
+
+func TestRunCreateWithDeps_DefaultBranchMappingUsesLegacyReleaseOnOverrideBoard(t *testing.T) {
+	for _, mapping := range []string{"Branch", "branch"} {
+		t.Run(mapping, func(t *testing.T) {
+			client := newMockCreateClient()
+			client.projectFields = boardWithTextFields([]string{"Release"})
+			cmd := NewRootCommand()
+			cmd.SetOut(new(bytes.Buffer))
+
+			err := runCreateWithDeps(cmd, &createOptions{title: "T", release: "release/v1", project: "other-org/7"}, mappedBranchCreateCfg(mapping), client, "owner", "repo")
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want := []createSetFieldCall{{fieldName: "Release", value: "release/v1"}}
+			if !reflect.DeepEqual(client.setFieldCalls, want) {
+				t.Errorf("field writes = %+v, want %+v", client.setFieldCalls, want)
+			}
+		})
+	}
+}
