@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -431,7 +432,9 @@ func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api
 	return items, unknown, nil
 }
 
-// groupBoardItemsByStatus groups board items by their status field value
+// groupBoardItemsByStatus groups board items by their status field value. An
+// item goes to the column naming its status in any letter case, as --status
+// reads it (#1150); any other is grouped under its status as written.
 func groupBoardItemsByStatus(items []api.BoardItem, columns []statusColumn) map[string][]api.BoardItem {
 	grouped := make(map[string][]api.BoardItem)
 
@@ -445,6 +448,10 @@ func groupBoardItemsByStatus(items []api.BoardItem, columns []statusColumn) map[
 		status := item.Status
 		if status == "" {
 			status = "(none)"
+		}
+		i := slices.IndexFunc(columns, func(col statusColumn) bool { return strings.EqualFold(col.value, status) })
+		if i >= 0 {
+			status = columns[i].value
 		}
 		grouped[status] = append(grouped[status], item)
 	}

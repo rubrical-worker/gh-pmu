@@ -1645,6 +1645,43 @@ func TestRunBoardWithDeps_CountsEveryIssueInAColumnBeyondTheLimit(t *testing.T) 
 	}
 }
 
+// #1150: status names are read ignoring case, both by --status and when items
+// are grouped into columns.
+func TestRunBoardWithDeps_StatusFindsItemsInAnyCasing(t *testing.T) {
+	tests := []struct {
+		name   string
+		status string // --status
+		onItem string // the status as the board spells it
+	}{
+		{"board cased unlike the config", "in_progress", "In progress"},
+		{"--status cased unlike both", "IN PROGRESS", "In progress"},
+		{"--status naming no configured column", "on hold", "On Hold"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.boardItems = []api.BoardItem{{Number: 101, Title: "found", Status: tt.onItem}}
+			cfg := &config.Config{
+				Project: config.Project{Owner: "test-org", Number: 1},
+				Fields: map[string]config.Field{
+					"status": {Field: "Status", Values: map[string]string{"in_progress": "In Progress"}},
+				},
+			}
+			cmd := newBoardCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			if err := runBoardWithDeps(cmd, &boardOptions{status: tt.status, noBorder: true}, cfg, mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if !strings.Contains(out.String(), "(1)\n  #101 found\n") {
+				t.Errorf("expected the column to hold #101, got:\n%s", out.String())
+			}
+		})
+	}
+}
+
 // ============================================================================
 // Terminal control character stripping (#1101)
 // ============================================================================
