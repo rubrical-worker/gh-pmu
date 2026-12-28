@@ -1175,8 +1175,26 @@ func TestParseRepoFromURL(t *testing.T) {
 			wantRepo:  "",
 		},
 		{
-			name:      "non-github URL",
-			url:       "https://gitlab.com/owner/repo/issues/123",
+			name:      "Enterprise host URL",
+			url:       "https://github.example.com/owner/repo/issues/123",
+			wantOwner: "owner",
+			wantRepo:  "repo",
+		},
+		{
+			name:      "pull request URL",
+			url:       "https://github.example.com/owner/repo/pull/123",
+			wantOwner: "owner",
+			wantRepo:  "repo",
+		},
+		{
+			name:      "REST API URL is not read as a web path",
+			url:       "https://api.github.com/repos/owner/repo/issues/123",
+			wantOwner: "",
+			wantRepo:  "",
+		},
+		{
+			name:      "Enterprise REST API URL is not read as a web path",
+			url:       "https://github.example.com/api/v3/repos/owner/repo/issues/123",
 			wantOwner: "",
 			wantRepo:  "",
 		},
@@ -1452,6 +1470,14 @@ func TestRunFilterWithDeps_MatchesIssuesByRepositoryAndNumber(t *testing.T) {
 			items:      []api.ProjectItem{boardItem("Owner", "a", 1, "Ready"), boardItem("owner", "b", 1, "Done")},
 			fullFetch:  true,
 			want:       []string{"a1"},
+		},
+		{
+			name:       "url on another host names the repository",
+			input:      `[{"number": 1, "title": "b1", "url": "https://github.example.com/owner/b/issues/1"}]`,
+			configRepo: "owner/a",
+			items:      []api.ProjectItem{boardItem("owner", "a", 1, "Done"), boardItem("owner", "b", 1, "Ready")},
+			fullFetch:  true,
+			want:       []string{"b1"},
 		},
 		{
 			name: "input resolving to no repository matches nothing",

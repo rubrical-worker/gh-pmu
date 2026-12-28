@@ -378,7 +378,7 @@ func indexRenamedRepos(client filterClient, refs []api.IssueRef, itemsByIssue ma
 // URL names, otherwise the first configured repository. ok is false when
 // neither gives one.
 func inputIssueRepo(issue FilterInput, cfg *config.Config) (owner, repo string, ok bool) {
-	// Try to parse repo from URL (format: https://github.com/owner/repo/issues/123)
+	// Try to parse repo from URL (format: https://HOST/owner/repo/issues/123)
 	owner, repo = parseRepoFromURL(issue.URL)
 
 	// Fall back to first configured repository if URL parsing fails
@@ -415,8 +415,9 @@ func buildIssueRefsFromInput(issues []FilterInput, cfg *config.Config) []api.Iss
 	return refs
 }
 
-// parseRepoFromURL extracts owner and repo from a GitHub issue URL
-// URL format: https://github.com/owner/repo/issues/123
+// parseRepoFromURL extracts owner and repo from the path of an issue or pull
+// request web URL, on github.com or an Enterprise host:
+// https://HOST/owner/repo/issues/123
 func parseRepoFromURL(url string) (owner, repo string) {
 	if url == "" {
 		return "", ""
@@ -426,9 +427,11 @@ func parseRepoFromURL(url string) (owner, repo string) {
 	url = strings.TrimPrefix(url, "https://")
 	url = strings.TrimPrefix(url, "http://")
 
-	// Expected format: github.com/owner/repo/issues/123
+	// Expected format: HOST/owner/repo/issues/123. The fourth segment is
+	// checked so that a REST API URL (HOST/repos/owner/repo/issues/123) is
+	// not read as repository repos/owner.
 	parts := strings.Split(url, "/")
-	if len(parts) >= 4 && parts[0] == "github.com" {
+	if len(parts) >= 4 && (parts[3] == "issues" || parts[3] == "pull") {
 		return parts[1], parts[2]
 	}
 
