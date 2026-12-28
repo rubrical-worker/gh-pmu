@@ -1196,26 +1196,17 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 // extractTemplateBody extracts the body from a template file, handling YAML frontmatter
 func extractTemplateBody(content string) string {
 	lines := strings.Split(content, "\n")
-	if len(lines) == 0 {
-		return content
-	}
 
 	// Check for YAML frontmatter
 	if strings.TrimSpace(lines[0]) == "---" {
-		inFrontmatter := true
-		var bodyLines []string
 		for i := 1; i < len(lines); i++ {
-			if strings.TrimSpace(lines[i]) == "---" && inFrontmatter {
-				inFrontmatter = false
-				continue
-			}
-			if !inFrontmatter {
-				bodyLines = append(bodyLines, lines[i])
+			if strings.TrimSpace(lines[i]) == "---" {
+				return strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
 			}
 		}
-		return strings.TrimSpace(strings.Join(bodyLines, "\n"))
 	}
 
+	// No frontmatter, or none that ends: the whole content is the body.
 	return content
 }
 

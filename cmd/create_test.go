@@ -4798,3 +4798,21 @@ func TestRunCreate_IssueFormTemplateIsNotPostedAsBody(t *testing.T) {
 		})
 	}
 }
+
+// Frontmatter ends at a second ---. Without one there is none to strip, and
+// dropping the lines after the first would leave nothing (#1157).
+func TestExtractTemplateBody_UnterminatedFrontmatterIsKeptWhole(t *testing.T) {
+	cases := map[string]string{
+		"no closing line":     "---\nname: Bug\n\n## Description",
+		"thematic break only": "---\n## Description\n",
+		"CRLF line endings":   "---\r\nname: Bug\r\n## Description\r\n",
+		"first line only":     "---",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := extractTemplateBody(content); got != content {
+				t.Errorf("extractTemplateBody(%q) = %q, want the content unchanged", content, got)
+			}
+		})
+	}
+}
