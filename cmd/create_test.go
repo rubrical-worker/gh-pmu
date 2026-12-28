@@ -5071,3 +5071,24 @@ func TestRunCreateWithDeps_UnmappedBranchUsesBranchOrLegacyRelease(t *testing.T)
 		})
 	}
 }
+
+func TestRunCreateWithDeps_DefaultBranchMappingUsesLegacyReleaseOnOverrideBoard(t *testing.T) {
+	for _, mapping := range []string{"Branch", "branch"} {
+		t.Run(mapping, func(t *testing.T) {
+			client := newMockCreateClient()
+			client.projectFields = boardWithTextFields([]string{"Release"})
+			cmd := NewRootCommand()
+			cmd.SetOut(new(bytes.Buffer))
+
+			err := runCreateWithDeps(cmd, &createOptions{title: "T", release: "release/v1", project: "other-org/7"}, mappedBranchCreateCfg(mapping), client, "owner", "repo")
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want := []createSetFieldCall{{fieldName: "Release", value: "release/v1"}}
+			if !reflect.DeepEqual(client.setFieldCalls, want) {
+				t.Errorf("field writes = %+v, want %+v", client.setFieldCalls, want)
+			}
+		})
+	}
+}

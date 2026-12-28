@@ -704,8 +704,9 @@ func getFieldValueFromSlice(fieldValues []api.FieldValue, fieldName string) stri
 // buildValidationContext creates a validation context from project item data.
 // The current status is read from statusFieldName, the field the move writes
 // status to (cfg.GetFieldNameOr("status", "Status")), not a literal "Status" (#1055).
-// The branch is read from branchFieldName, the field the config maps, as list and
-// view read it (#1162); when it is empty, from Branch and then the legacy Release.
+// The branch is read from branchFieldName, the custom field the config maps, as
+// list and view read it (#1162); when it is empty (no mapping, or the default
+// one), from Branch and then the legacy Release.
 func buildValidationContext(number int, body string, fieldValues []api.FieldValue, statusFieldName, branchFieldName string, activeReleases []string) *issueValidationContext {
 	var currentBranch string
 	if branchFieldName != "" {

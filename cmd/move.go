@@ -604,7 +604,7 @@ func validateMove(w io.Writer, opts *moveOptions, cfg *config.Config, client mov
 		activeReleases = discoverActiveReleases(releaseIssues)
 	}
 
-	branchFieldName := cfg.GetFieldNameOr("branch", "")
+	branchFieldName := customBranchMapping(cfg)
 	for _, info := range issuesToUpdate {
 		if info.ItemID == "" {
 			v.results[info.Number] = "skip"

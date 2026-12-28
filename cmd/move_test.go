@@ -4569,3 +4569,33 @@ func TestRunMoveWithDeps_UnmappedBacklogToInProgressAcceptsLegacyReleaseValue(t 
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+// A mapping that only names the default field, as init writes it, still works on
+// a board that has the legacy Release instead.
+func TestRunMoveWithDeps_DefaultBranchMappingUsesLegacyRelease(t *testing.T) {
+	for _, mapping := range []string{"Branch", "branch"} {
+		t.Run("--branch "+mapping, func(t *testing.T) {
+			mock := setupMockWithIssue(1, "Issue", "item-1")
+			mock.projectFields = boardWithTextFields([]string{"Release"})
+
+			if err := runMappedBranchMove(mock, mappedBranchConfig(mapping), &moveOptions{branch: "release/v1"}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(mock.fieldUpdates) != 1 || mock.fieldUpdates[0].fieldName != "Release" {
+				t.Errorf("field updates = %+v, want one of Release", mock.fieldUpdates)
+			}
+		})
+
+		t.Run("backlog to in_progress "+mapping, func(t *testing.T) {
+			mock, cfg := backlogIssueWithBranchIn("Release", mapping)
+			mock.projectFields = boardWithTextFields([]string{"Release"})
+
+			err := runMappedBranchMove(mock, cfg, &moveOptions{status: "in_progress"})
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
