@@ -1022,11 +1022,17 @@ func branchSweepCases() []sweepCase {
 		},
 		{
 			command: "branch close", variant: "failed writes", fails: true,
-			want: []string{"read-", "write-", "label-"},
+			want: []string{"write-", "label-"},
 			run: branch(func(m *mockBranchClient) {
-				m.getProjectItemFieldErr = errors.New(hostile("read"))
 				m.setFieldErr = errors.New(hostile("write"))
 				m.removeLabelErr = errors.New(hostile("label"))
+			}, closeBranch(branchCloseOptions{yes: true})),
+		},
+		{
+			command: "branch close", variant: "failed status read", fails: true,
+			want: []string{"read-"},
+			run: branch(func(m *mockBranchClient) {
+				m.getProjectItemFieldErr = errors.New(hostile("read"))
 			}, closeBranch(branchCloseOptions{yes: true})),
 		},
 		{

@@ -418,7 +418,9 @@ will be used. If multiple branches are active, you must specify which one to clo
 
 The branch's issues are the tracker's sub-issues and, when a branch field is
 configured, the tracker repository's issues whose Branch field names the branch.
-Incomplete issues will be moved to backlog with Branch field cleared.
+Incomplete issues will be moved to backlog with Branch field cleared. Parking
+Lot issues are not moved, and neither is an issue whose status cannot be read,
+which is reported as a failure.
 Release artifacts should be created beforehand using /prepare-release.
 
 Examples:
@@ -1221,8 +1223,16 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		len(members), len(doneIssues), len(incompleteIssues))
 	_, _ = fmt.Fprintln(w)
 
-	// Separate incomplete issues into parking lot and to-move categories
+	// Separate incomplete issues into parking lot and to-move categories. One
+	// whose status cannot be read may be parked, so it is left as it is and
+	// reported (#1151).
 	var parkingLotIssues, issuesToMove []api.Issue
+	unknownCount := 0
+	unknownStatus := func(number int, err error) {
+		unknownCount++
+		_, _ = fmt.Fprintf(errOut, "  Warning: could not read status for #%d (not moving it): %v\n", number, err)
+		closeFailures.add(fmt.Sprintf("move #%d to backlog", number), err)
+	}
 	statusFieldName := "Status"
 	if statusField, ok := cfg.Fields["status"]; ok && statusField.Field != "" {
 		statusFieldName = statusField.Field
@@ -1241,14 +1251,14 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		}
 		itemID, err := client.GetProjectItemID(proj.ID, issue.ID)
 		if err != nil {
-			// Can't determine status, include in move list
-			issuesToMove = append(issuesToMove, issue)
+			unknownStatus(issue.Number, err)
 			continue
 		}
 
 		status, _, sErr := client.GetProjectItemFieldValue(proj.ID, itemID, statusFieldName)
 		if sErr != nil {
-			_, _ = fmt.Fprintf(errOut, "  Warning: could not read status for #%d (treating as movable): %v\n", issue.Number, sErr)
+			unknownStatus(issue.Number, sErr)
+			continue
 		}
 		if status == parkingLotValue {
 			parkingLotIssues = append(parkingLotIssues, issue)
@@ -1271,6 +1281,9 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		if len(parkingLotIssues) > 0 {
 			_, _ = fmt.Fprintf(w, "Would skip %d Parking Lot issue(s)\n", len(parkingLotIssues))
 		}
+		if unknownCount > 0 {
+			_, _ = fmt.Fprintf(w, "Would skip %d issue(s) whose status could not be read\n", unknownCount)
+		}
 		if opts.tag {
 			_, _ = fmt.Fprintf(w, "Would create git tag: %s\n", tagName)
 		}
@@ -1285,6 +1298,9 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		}
 		if len(parkingLotIssues) > 0 {
 			_, _ = fmt.Fprintf(w, "ℹ️  Skipping %d Parking Lot issue(s).\n", len(parkingLotIssues))
+		}
+		if unknownCount > 0 {
+			_, _ = fmt.Fprintf(w, "⚠️  Skipping %d issue(s) whose status could not be read.\n", unknownCount)
 		}
 
 		if !opts.yes {

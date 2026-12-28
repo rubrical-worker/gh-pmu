@@ -2897,16 +2897,9 @@ func TestRunBranchCloseWithDeps_SkipsParkingLotIssues(t *testing.T) {
 	}
 }
 
-// TestRunBranchCloseWithDeps_StatusReadFailureWarnsAndTreatsAsMovable covers the
-// path #888 travelled through undetected. GetProjectItemFieldValue sent invalid
-// GraphQL, so every status read failed; the error was discarded, status was "",
-// nothing ever equalled parkingLotValue, and every issue was silently
-// reclassified as movable. Nothing in the output said so.
-//
-// The classification stays fail-safe (an unreadable status means "movable", not
-// "parked"), but it must be announced. A silent read failure here is the exact
-// shape of the original defect: no error, no warning, wrong answer.
-func TestRunBranchCloseWithDeps_StatusReadFailureWarnsAndTreatsAsMovable(t *testing.T) {
+// statusUnreadableMock has one open branch issue, parked in Parking Lot, whose
+// status read fails.
+func statusUnreadableMock() *mockBranchClient {
 	mock := setupMockForBranch()
 	mock.openIssues = []api.Issue{
 		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
@@ -2915,47 +2908,70 @@ func TestRunBranchCloseWithDeps_StatusReadFailureWarnsAndTreatsAsMovable(t *test
 		{ID: "ISSUE_1", Number: 41, Title: "Parked feature idea", State: "OPEN", Repository: api.Repository{Owner: "testowner", Name: "testrepo"}},
 	}
 	mock.projectItemIDs = map[string]string{"ISSUE_1": "ITEM_1"}
-	// The issue really is parked, but the status read fails — as it did against
-	// the live API while the query was malformed.
 	mock.projectItemFieldValues = map[string]string{"ITEM_1": "Parking Lot"}
-	mock.getProjectItemFieldErr = errors.New("failed to get field value: Cannot query field \"name\" on type \"ProjectV2FieldConfiguration\"")
+	mock.getProjectItemFieldErr = errors.New("failed to get field value")
+	return mock
+}
 
+func statusUnreadableConfig() *config.Config {
 	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Branch"}
 	cfg.Fields["status"] = config.Field{
 		Field:  "Status",
 		Values: map[string]string{"backlog": "Backlog", "parking_lot": "Parking Lot"},
 	}
-	cleanup := setupBranchTestDir(t, cfg)
-	defer cleanup()
+	return cfg
+}
 
-	cmd, output := newTestBranchCmd()
-	opts := &branchCloseOptions{branchName: "v1.2.0", yes: true}
+// #1151: an issue whose status is unknown may be parked (#888 made every status
+// read fail), so close leaves it alone and reports it.
+func TestRunBranchCloseWithDeps_DoesNotMoveIssueWithUnreadableStatus(t *testing.T) {
+	for name, setup := range map[string]func(*mockBranchClient){
+		"status read fails": func(*mockBranchClient) {},
+		"project item lookup fails": func(m *mockBranchClient) {
+			m.projectItemIDs = map[string]string{}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := statusUnreadableMock()
+			setup(mock)
+			cmd, buf := newTestBranchCmd()
 
-	if err := runBranchCloseWithDeps(cmd, opts, cfg, mock); err != nil {
-		t.Fatalf("expected the close to proceed despite the status read failure, got: %v", err)
-	}
+			err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, statusUnreadableConfig(), mock)
 
-	out := output.String()
-	if !strings.Contains(out, "Warning") || !strings.Contains(out, "#41") {
-		t.Errorf("expected a warning naming #41 whose status could not be read, got: %s", out)
+			if !api.IsPartialSuccess(err) || !strings.Contains(err.Error(), "#41") {
+				t.Errorf("Expected a partial-success error naming #41, got: %v", err)
+			}
+			if len(mock.setFieldCalls) != 0 {
+				t.Errorf("Expected no field written, got %+v", mock.setFieldCalls)
+			}
+			out := buf.String()
+			for _, want := range []string{"could not read status for #41", "Skipping 1 issue(s) whose status could not be read"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("Expected output to contain %q, got %q", want, out)
+				}
+			}
+			if strings.Contains(out, "moved to backlog") {
+				t.Errorf("Expected no move reported, got %q", out)
+			}
+			if len(mock.closeIssueCalls) != 1 {
+				t.Error("Expected the tracker to be closed")
+			}
+		})
 	}
-	if !strings.Contains(out, "could not read status") {
-		t.Errorf("expected the warning to say the status was unreadable, got: %s", out)
-	}
+}
 
-	// Fail-safe classification: unreadable status means the issue is moved, not
-	// silently left behind as if it were parked.
-	moved := 0
-	for _, call := range mock.setFieldCalls {
-		if call.fieldID == "Status" && call.value == "Backlog" {
-			moved++
-		}
+func TestRunBranchCloseWithDeps_DryRunDoesNotOfferToMoveUnreadableStatus(t *testing.T) {
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", dryRun: true}, statusUnreadableConfig(), statusUnreadableMock())
+
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
 	}
-	if moved != 1 {
-		t.Errorf("expected #41 to be moved to backlog when its status is unreadable, got %d moves: %+v", moved, mock.setFieldCalls)
-	}
-	if strings.Contains(out, "Skipping 1 Parking Lot issue") {
-		t.Errorf("an unreadable status must not be reported as a confirmed Parking Lot skip, got: %s", out)
+	out := buf.String()
+	if !strings.Contains(out, "Would skip 1 issue(s) whose status could not be read") || strings.Contains(out, "Would move") {
+		t.Errorf("Expected the issue reported as skipped, got %q", out)
 	}
 }
 
