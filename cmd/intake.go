@@ -369,10 +369,15 @@ func setIntakeFields(cmd *cobra.Command, client intakeClient, projectID string, 
 	return nil
 }
 
-// outputIntakeNone reports that there is nothing untracked.
+// outputIntakeNone reports that there is nothing untracked to show.
 func outputIntakeNone(cmd *cobra.Command, opts *intakeOptions) error {
 	if !opts.json {
-		cmd.Println("All issues are already tracked in the project")
+		// Under a filter, untracked issues it left out may remain (#1150).
+		if len(opts.label) > 0 || len(opts.assignee) > 0 {
+			cmd.Println("No untracked issue matches the filter")
+		} else {
+			cmd.Println("All issues are already tracked in the project")
+		}
 		return nil
 	}
 	return writeJSON(cmd.OutOrStdout(), map[string]interface{}{"issues": []interface{}{}, "count": 0}, "  ")
