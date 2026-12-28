@@ -29,6 +29,7 @@ type triageClient interface {
 	GetRepositoryIssues(owner, repo, state string) ([]api.Issue, error)
 	SearchRepositoryIssues(owner, repo string, filters api.SearchFilters, limit int) ([]api.Issue, error)
 	GetProject(owner string, number int) (*api.Project, error)
+	GetProjectFields(projectID string) ([]api.ProjectField, error)
 	AddIssueToProject(projectID, issueID string) (string, error)
 	AddLabelToIssue(owner, repo, issueID, labelName string) error
 	SetProjectItemField(projectID, itemID, fieldName, value string) error
@@ -111,6 +112,12 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 		}
 	}
 
+	// A malformed --apply pair is refused before any API call.
+	applyFields, err := parseTriageApplyFields(opts.apply)
+	if err != nil {
+		return err
+	}
+
 	// List mode
 	if opts.list {
 		return listTriageConfigs(cmd, cfg, opts.json)
@@ -118,7 +125,7 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 
 	// Ad-hoc mode with --query flag
 	if opts.query != "" {
-		return runAdHocTriage(cmd, opts, cfg, client)
+		return runAdHocTriage(cmd, opts, applyFields, cfg, client)
 	}
 
 	// Require config name
@@ -190,7 +197,8 @@ func searchTriageTargets(client triageClient, cfg *config.Config, query, targetR
 }
 
 // processTriageIssues applies tc to each issue and writes the summary, for a
-// named triage config and for ad-hoc triage alike (configName "ad-hoc").
+// named triage config and for ad-hoc triage alike (configName "ad-hoc"). A
+// field update the project cannot take is refused before any issue is touched.
 // Per-issue failures are reported as they happen and returned at the end, with
 // those in searchFailures, so the exit code reflects them (#980). An issue is
 // either processed or failed: there is no third outcome to count. A processed
@@ -203,6 +211,10 @@ func processTriageIssues(cmd *cobra.Command, opts *triageOptions, cfg *config.Co
 	}
 	var processedIssues []api.Issue
 	var failedNumbers []int
+
+	if err := checkTriageFields(client, cfg, project.ID, tc); err != nil {
+		return err
+	}
 
 	for _, issue := range issues {
 		if err := applyTriageRules(client, cfg, project, &issue, tc, &failures); err != nil {
@@ -235,6 +247,25 @@ func processTriageIssues(cmd *cobra.Command, opts *triageOptions, cfg *config.Co
 	}
 
 	return failures.result(fmt.Sprintf("triaged %d issue(s)", processed), processed)
+}
+
+// checkTriageFields refuses a triage rule with a field name or value the
+// project cannot take, before anything is written: applyTriageRules would
+// otherwise find it only once the issue was on the board (#1158).
+func checkTriageFields(client triageClient, cfg *config.Config, projectID string, tc *config.Triage) error {
+	if len(tc.Apply.Fields) == 0 {
+		return nil
+	}
+	fields, err := client.GetProjectFields(projectID)
+	if err != nil {
+		return fmt.Errorf("failed to get project fields: %w", err)
+	}
+	for _, key := range sortedKeys(tc.Apply.Fields) {
+		if err := checkFieldWrite(fields, cfg.GetFieldName(key), cfg.ResolveFieldValue(key, tc.Apply.Fields[key])); err != nil {
+			return fmt.Errorf("nothing was changed: %w", err)
+		}
+	}
+	return nil
 }
 
 func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) error {
@@ -801,7 +832,7 @@ func encodeTriageJSON(cmd *cobra.Command, output triageJSONOutput) error {
 }
 
 // runAdHocTriage runs a triage operation using --query and --apply flags instead of a config file entry
-func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config, client triageClient) error {
+func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, applyFields map[string]string, cfg *config.Config, client triageClient) error {
 	// Get project
 	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
 	if err != nil {
@@ -829,7 +860,7 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 	// carries no labels.
 	adHocCfg := config.Triage{
 		Query: opts.query,
-		Apply: config.TriageApply{Fields: parseTriageApplyFields(opts.apply)},
+		Apply: config.TriageApply{Fields: applyFields},
 	}
 
 	// Dry run - show what would be changed
@@ -852,28 +883,7 @@ func runAdHocTriage(cmd *cobra.Command, opts *triageOptions, cfg *config.Config,
 	return processTriageIssues(cmd, opts, cfg, client, project, matchingIssues, "ad-hoc", &adHocCfg, failures)
 }
 
-// parseTriageApplyFields parses a comma-separated list of key:value pairs
-// Example: "status:backlog,priority:p1" -> {"status": "backlog", "priority": "p1"}
-func parseTriageApplyFields(s string) map[string]string {
-	result := make(map[string]string)
-	if s == "" {
-		return result
-	}
-
-	pairs := strings.Split(s, ",")
-	for _, pair := range pairs {
-		pair = strings.TrimSpace(pair)
-		if pair == "" {
-			continue
-		}
-		parts := strings.SplitN(pair, ":", 2)
-		if len(parts) == 2 {
-			key := strings.TrimSpace(parts[0])
-			value := strings.TrimSpace(parts[1])
-			if key != "" && value != "" {
-				result[key] = value
-			}
-		}
-	}
-	return result
+// parseTriageApplyFields parses triage's --apply, which is written as intake's.
+func parseTriageApplyFields(s string) (map[string]string, error) {
+	return parseApplyFields(s)
 }

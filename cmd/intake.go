@@ -3,8 +3,11 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
@@ -121,6 +124,12 @@ func runIntake(cmd *cobra.Command, opts *intakeOptions) error {
 // runIntakeWithDeps is the testable implementation of runIntake. It collects
 // the untracked issues, then runs the selected mode: dry run, apply or list.
 func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Config, client intakeClient) error {
+	// A malformed --apply pair is refused in every mode, before any API call.
+	applyFields, err := parseApplyFields(opts.apply)
+	if err != nil {
+		return err
+	}
+
 	// A malformed configured entry is rejected input, as triage treats it
 	// (#1063): it fails the same way on every attempt, so the command fails
 	// with it, before any repository is searched (#1070).
@@ -176,7 +185,7 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 	// Apply - add issues to project
 	// Check if apply was specified (could be empty string "" for just --apply, or have key:value pairs)
 	if cmd.Flags().Changed("apply") {
-		added, failedCount, err := applyIntake(cmd, opts, cfg, client, project.ID, untrackedIssues, &failures)
+		added, failedCount, err := applyIntake(cmd, cfg, applyFields, client, project.ID, untrackedIssues, &failures)
 		if err != nil {
 			return err
 		}
@@ -235,11 +244,9 @@ func collectUntracked(cmd *cobra.Command, opts *intakeOptions, cfg *config.Confi
 // applyIntake adds the untracked issues to the project and sets their fields.
 // It returns the issues that were added with every field set, and how many
 // were not; each of those is warned about and recorded in failures. It
-// returns an error only when a whole request fails.
-func applyIntake(cmd *cobra.Command, opts *intakeOptions, cfg *config.Config, client intakeClient, projectID string, untrackedIssues []api.Issue, failures *partialFailures) ([]api.Issue, int, error) {
-	// Parse key:value pairs from apply string
-	applyFields := parseApplyFields(opts.apply)
-
+// returns an error when a whole request fails, or when the project cannot take
+// one of the field values, in which case nothing is added.
+func applyIntake(cmd *cobra.Command, cfg *config.Config, applyFields map[string]string, client intakeClient, projectID string, untrackedIssues []api.Issue, failures *partialFailures) ([]api.Issue, int, error) {
 	// Fetch project fields ONCE before the issue loop (#833).
 	// Previously each SetProjectItemField call internally fetched fields,
 	// causing 1 + 3N API calls for N issues.
@@ -247,13 +254,21 @@ func applyIntake(cmd *cobra.Command, opts *intakeOptions, cfg *config.Config, cl
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get project fields: %w", err)
 	}
+	// Checked before the add: a value the project cannot take would otherwise
+	// fail only once the issues were on the board (#1158).
+	fieldValues := intakeFieldValues(cfg, applyFields)
+	for _, fv := range fieldValues {
+		if err := checkFieldWrite(projectFields, fv.name, fv.value); err != nil {
+			return nil, 0, fmt.Errorf("nothing was added to the project: %w", err)
+		}
+	}
 
 	failedIDs := make(map[string]bool)
 	itemIssue, err := addIntakeIssues(cmd, client, projectID, untrackedIssues, failedIDs, failures)
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := setIntakeFields(cmd, client, projectID, projectFields, intakeFieldValues(cfg, applyFields), itemIssue, failedIDs, failures); err != nil {
+	if err := setIntakeFields(cmd, client, projectID, projectFields, fieldValues, itemIssue, failedIDs, failures); err != nil {
 		return nil, 0, err
 	}
 
@@ -524,26 +539,67 @@ func filterIntakeByAssignee(issues []api.Issue, assignees []string) []api.Issue 
 
 // parseApplyFields parses a comma-separated list of key:value pairs
 // Example: "status:backlog,priority:p1" -> {"status": "backlog", "priority": "p1"}
-func parseApplyFields(s string) map[string]string {
+// Blank entries, as a trailing comma leaves, are skipped. Any other entry
+// without both a key and a value is an error.
+func parseApplyFields(s string) (map[string]string, error) {
 	result := make(map[string]string)
-	if s == "" {
-		return result
-	}
-
-	pairs := strings.Split(s, ",")
-	for _, pair := range pairs {
+	for _, pair := range strings.Split(s, ",") {
 		pair = strings.TrimSpace(pair)
 		if pair == "" {
 			continue
 		}
-		parts := strings.SplitN(pair, ":", 2)
-		if len(parts) == 2 {
-			key := strings.TrimSpace(parts[0])
-			value := strings.TrimSpace(parts[1])
-			if key != "" && value != "" {
-				result[key] = value
-			}
+		key, value, found := strings.Cut(pair, ":")
+		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+		if !found || key == "" || value == "" {
+			return nil, fmt.Errorf("invalid --apply pair %q: expected key:value", pair)
+		}
+		result[key] = value
+	}
+	return result, nil
+}
+
+// checkFieldWrite returns why value cannot be written to the project field
+// named name, or nil, by the rules the write itself applies: the field name and
+// a single select option must match exactly. A field whose type is not known,
+// as one from older cached metadata, is left to the write to decide.
+func checkFieldWrite(fields []api.ProjectField, name, value string) error {
+	i := slices.IndexFunc(fields, func(f api.ProjectField) bool { return f.Name == name })
+	if i < 0 {
+		return fmt.Errorf("field %q not found in project", name)
+	}
+	field := fields[i]
+
+	// An organization issue field is written by its own type (#932), and only
+	// single select and date ones can be.
+	dataType := field.DataType
+	if field.IssueField != nil {
+		dataType = field.IssueField.DataType
+		if dataType != "SINGLE_SELECT" && dataType != "DATE" {
+			return fmt.Errorf("field %q is an organization issue field of kind %s, which cannot be set", name, dataType)
 		}
 	}
-	return result
+
+	switch dataType {
+	case "SINGLE_SELECT":
+		options := make([]string, 0, len(field.Options))
+		for _, option := range field.Options {
+			if option.Name == value {
+				return nil
+			}
+			options = append(options, stripControlChars(option.Name))
+		}
+		return fmt.Errorf("option %q not found for field %q\nAvailable options: %s", value, name, strings.Join(options, ", "))
+	case "NUMBER":
+		if _, err := strconv.ParseFloat(value, 64); err != nil {
+			return fmt.Errorf("invalid number value %q for field %q", value, name)
+		}
+	case "DATE":
+		if _, err := time.Parse("2006-01-02", value); err != nil {
+			return fmt.Errorf("invalid date %q for field %q: expected YYYY-MM-DD", value, name)
+		}
+	case "TEXT", "":
+	default:
+		return fmt.Errorf("field %q is of type %s, which cannot be set", name, dataType)
+	}
+	return nil
 }

@@ -136,6 +136,10 @@ func (m *mockIntakeClient) GetProjectFields(projectID string) ([]api.ProjectFiel
 	if m.getProjectFieldsErr != nil {
 		return nil, m.getProjectFieldsErr
 	}
+	if m.projectFields == nil {
+		// Unless a test sets them, Status and Priority take any value.
+		return anyValueFields("Status", "Priority"), nil
+	}
 	return m.projectFields, nil
 }
 
@@ -679,7 +683,10 @@ func TestFilterIntakeByAssignee(t *testing.T) {
 
 func TestParseApplyFields(t *testing.T) {
 	t.Run("parses single field", func(t *testing.T) {
-		result := parseApplyFields("status:backlog")
+		result, err := parseApplyFields("status:backlog")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 1 {
 			t.Errorf("Expected 1 field, got %d", len(result))
 		}
@@ -689,7 +696,10 @@ func TestParseApplyFields(t *testing.T) {
 	})
 
 	t.Run("parses multiple fields", func(t *testing.T) {
-		result := parseApplyFields("status:backlog,priority:p1")
+		result, err := parseApplyFields("status:backlog,priority:p1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 2 {
 			t.Errorf("Expected 2 fields, got %d", len(result))
 		}
@@ -702,14 +712,20 @@ func TestParseApplyFields(t *testing.T) {
 	})
 
 	t.Run("handles empty string", func(t *testing.T) {
-		result := parseApplyFields("")
+		result, err := parseApplyFields("")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 0 {
 			t.Errorf("Expected 0 fields, got %d", len(result))
 		}
 	})
 
 	t.Run("handles whitespace", func(t *testing.T) {
-		result := parseApplyFields(" status : backlog , priority : p1 ")
+		result, err := parseApplyFields(" status : backlog , priority : p1 ")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if result["status"] != "backlog" {
 			t.Errorf("Expected status=backlog, got %s", result["status"])
 		}
@@ -718,15 +734,21 @@ func TestParseApplyFields(t *testing.T) {
 		}
 	})
 
-	t.Run("ignores invalid pairs", func(t *testing.T) {
-		result := parseApplyFields("status:backlog,invalid,priority:p1")
-		if len(result) != 2 {
-			t.Errorf("Expected 2 fields (ignoring invalid), got %d", len(result))
+	t.Run("refuses invalid pairs", func(t *testing.T) {
+		result, err := parseApplyFields("status:backlog,invalid,priority:p1")
+		if err == nil || !strings.Contains(err.Error(), `"invalid"`) {
+			t.Errorf("error = %v, want one naming the pair", err)
+		}
+		if result != nil {
+			t.Errorf("Expected no fields, got %v", result)
 		}
 	})
 
 	t.Run("handles trailing comma", func(t *testing.T) {
-		result := parseApplyFields("status:backlog,")
+		result, err := parseApplyFields("status:backlog,")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 1 {
 			t.Errorf("Expected 1 field, got %d", len(result))
 		}
@@ -736,6 +758,62 @@ func TestParseApplyFields(t *testing.T) {
 // ============================================================================
 // runIntakeWithDeps Tests
 // ============================================================================
+
+// #1158: an --apply pair that is not key:value, or one naming a field or option
+// the project lacks, is refused before any issue is added to the project.
+func TestRunIntakeWithDeps_RefusedApplyWritesNothing(t *testing.T) {
+	cases := map[string]struct {
+		apply    string
+		defaults config.Defaults
+		want     string
+	}{
+		"equals instead of colon": {apply: "status=done", want: `invalid --apply pair "status=done"`},
+		"no value":                {apply: "priority", want: `invalid --apply pair "priority"`},
+		"empty value":             {apply: "status:", want: `invalid --apply pair "status:"`},
+		"empty key":               {apply: "status:done,:p1", want: `invalid --apply pair ":p1"`},
+		"unknown field":           {apply: "Nope:1", want: `field "Nope" not found in project`},
+		"unknown option":          {apply: "status:nosuch", want: `option "nosuch" not found for field "Status"`},
+		"not a number":            {apply: "Points:many", want: `invalid number value "many" for field "Points"`},
+		"not a date":              {apply: "Due:soon", want: `invalid date "soon" for field "Due"`},
+		"unknown default":         {apply: " ", defaults: config.Defaults{Status: "gone"}, want: `option "gone" not found for field "Status"`},
+		"unknown issue option":    {apply: "Team:c", want: `option "c" not found for field "Team"`},
+		"issue field kind":        {apply: "Effort:3", want: `field "Effort" is an organization issue field of kind NUMBER`},
+		"field type":              {apply: "Sprint:one", want: `field "Sprint" is of type ITERATION`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockIntakeClient()
+			mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
+			mock.projectFields = []api.ProjectField{
+				{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{ID: "o1", Name: "done"}}},
+				{ID: "f2", Name: "Points", DataType: "NUMBER"},
+				{ID: "f3", Name: "Due", DataType: "DATE"},
+				{ID: "f4", Name: "Team", DataType: "TEXT", Options: []api.FieldOption{{ID: "o2", Name: "a"}},
+					IssueField: &api.IssueFieldInfo{ID: "IF_1", DataType: "SINGLE_SELECT"}},
+				{ID: "f5", Name: "Effort", DataType: "TEXT", IssueField: &api.IssueFieldInfo{ID: "IF_2", DataType: "NUMBER"}},
+				{ID: "f6", Name: "Sprint", DataType: "ITERATION"},
+			}
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+				Defaults:     tc.defaults,
+			}
+			cmd := newIntakeCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+			_ = cmd.Flags().Set("apply", tc.apply)
+
+			err := runIntakeWithDeps(cmd, &intakeOptions{apply: tc.apply}, cfg, mock)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if len(mock.batchAddCalls) != 0 || len(mock.batchUpdateCalls) != 0 {
+				t.Errorf("writes were made: %d add(s), %d update(s)", len(mock.batchAddCalls), len(mock.batchUpdateCalls))
+			}
+		})
+	}
+}
 
 func TestRunIntakeWithDeps_GetProjectError(t *testing.T) {
 	mock := newMockIntakeClient()
@@ -1401,8 +1479,8 @@ func TestRunIntakeWithDeps_ApplyWithExplicitFields(t *testing.T) {
 func TestRunIntakeWithDeps_ApplyFetchesProjectFieldsOnce(t *testing.T) {
 	mock := newMockIntakeClient()
 	mock.projectFields = []api.ProjectField{
-		{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT"},
-		{ID: "f2", Name: "Priority", DataType: "SINGLE_SELECT"},
+		{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{ID: "o1", Name: "backlog"}}},
+		{ID: "f2", Name: "Priority", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{ID: "o2", Name: "p2"}}},
 	}
 	// 20 untracked issues
 	for i := 1; i <= 20; i++ {
@@ -1453,6 +1531,7 @@ func TestRunIntakeWithDeps_ApplyFetchesProjectFieldsOnce(t *testing.T) {
 
 func TestRunIntakeWithDeps_ApplyBuildsFieldUpdates(t *testing.T) {
 	mock := newMockIntakeClient()
+	mock.projectFields = anyValueFields("Status", "Priority", "Area")
 	mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
 	cfg := &config.Config{
 		Project:      config.Project{Owner: "test-org", Number: 1},
@@ -1494,6 +1573,7 @@ func TestRunIntakeWithDeps_ApplyBuildsFieldUpdates(t *testing.T) {
 // both written under the mapped names, from --apply and from the defaults (#1027).
 func TestRunIntakeWithDeps_ApplyWritesConfiguredStatusAndPriorityFields(t *testing.T) {
 	mock := newMockIntakeClient()
+	mock.projectFields = anyValueFields("Workflow", "Urgency")
 	mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
 	cfg := &config.Config{
 		Project:      config.Project{Owner: "test-org", Number: 1},
@@ -1530,6 +1610,7 @@ func TestRunIntakeWithDeps_ApplyWritesConfiguredStatusAndPriorityFields(t *testi
 // default are written under the mapped names as well (#1027).
 func TestRunIntakeWithDeps_ApplyPriorityAndDefaultStatusWriteConfiguredFields(t *testing.T) {
 	mock := newMockIntakeClient()
+	mock.projectFields = anyValueFields("Workflow", "Urgency")
 	mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
 	cfg := &config.Config{
 		Project:      config.Project{Owner: "test-org", Number: 1},
@@ -1643,7 +1724,7 @@ func TestRunIntakeWithDeps_ApplyWholeBatchFailureReportedOnce(t *testing.T) {
 func TestRunIntakeWithDeps_ApplyPassesPrefetchedFields(t *testing.T) {
 	mock := newMockIntakeClient()
 	mock.projectFields = []api.ProjectField{
-		{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT"},
+		{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{ID: "o1", Name: "backlog"}}},
 	}
 	mock.repositoryIssues = []api.Issue{
 		{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"},
