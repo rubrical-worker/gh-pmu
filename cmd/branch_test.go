@@ -93,6 +93,7 @@ type mockBranchClient struct {
 	getClosedIssuesErr         error
 	addToProjectErr            error
 	setFieldErr                error
+	setFieldErrs               map[string]error // fieldID -> error, ahead of setFieldErr
 	getProjectErr              error
 	getIssueErr                error
 	getProjectItemErr          error
@@ -252,6 +253,9 @@ func (m *mockBranchClient) SetProjectItemField(projectID, itemID, fieldID, value
 		fieldID:   fieldID,
 		value:     value,
 	})
+	if err, ok := m.setFieldErrs[fieldID]; ok {
+		return err
+	}
 	return m.setFieldErr
 }
 
@@ -3489,7 +3493,7 @@ func TestRunBranchCloseWithDeps_NoBranchFieldDoesNotReportCleared(t *testing.T) 
 	}
 }
 
-// With a branch field configured, a close whose writes all fail cleared nothing.
+// With a branch field configured, a close whose clear fails cleared nothing.
 func TestRunBranchCloseWithDeps_FailedClearDoesNotReportCleared(t *testing.T) {
 	mock := setupMockForBranch()
 	mock.openIssues = []api.Issue{
@@ -3497,7 +3501,7 @@ func TestRunBranchCloseWithDeps_FailedClearDoesNotReportCleared(t *testing.T) {
 	}
 	mock.subIssues = []api.SubIssue{{ID: "ISSUE_1", Number: 41, Title: "Incomplete work", State: "OPEN"}}
 	mock.projectItemID = "ITEM_1"
-	mock.setFieldErr = errors.New("write refused")
+	mock.setFieldErrs = map[string]error{"Branch": errors.New("write refused")}
 	cfg := testBranchConfig()
 	cfg.Fields["branch"] = config.Field{Field: "Branch"}
 	cmd, buf := newTestBranchCmd()
@@ -3509,6 +3513,33 @@ func TestRunBranchCloseWithDeps_FailedClearDoesNotReportCleared(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "✓ 0 issue(s) moved to backlog\n") {
 		t.Errorf("Expected no 'Branch cleared' when nothing was cleared, got %q", buf.String())
+	}
+}
+
+// #1151: an issue with no sub-issue link is found by its Branch field alone, so
+// the field is kept when the status cannot be written.
+func TestRunBranchCloseWithDeps_FailedStatusWriteKeepsBranchField(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+	}
+	mock.minimalProjectItems = []api.MinimalProjectItem{{
+		IssueID: "ISSUE_2", IssueNumber: 42, IssueState: "OPEN", Repository: "testowner/testrepo",
+		FieldValues: []api.FieldValue{{Field: "Branch", Value: "v1.2.0"}},
+	}}
+	mock.projectItemID = "ITEM_2"
+	mock.setFieldErrs = map[string]error{"Status": errors.New("status refused")}
+	cmd, _ := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, statusUnreadableConfig(), mock)
+
+	if !api.IsPartialSuccess(err) || !strings.Contains(err.Error(), "move #42 to backlog") {
+		t.Fatalf("Expected a partial success naming #42, got: %v", err)
+	}
+	for _, c := range mock.setFieldCalls {
+		if c.fieldID == "Branch" {
+			t.Errorf("Expected the Branch field kept, got %+v", mock.setFieldCalls)
+		}
 	}
 }
 

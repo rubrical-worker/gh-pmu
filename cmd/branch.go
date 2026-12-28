@@ -1347,17 +1347,6 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 				}
 				moved, wrote := true, false
 
-				// Clear Branch field
-				if branchField, ok := cfg.Fields["branch"]; ok {
-					if err := client.SetProjectItemField(proj.ID, itemID, branchField.Field, ""); err != nil {
-						_, _ = fmt.Fprintf(errOut, "  Warning: failed to clear branch field for #%d: %v\n", issue.Number, err)
-						closeFailures.add(fmt.Sprintf("clear branch field for #%d", issue.Number), err)
-						moved = false
-					} else {
-						wrote = true
-					}
-				}
-
 				// Set status to backlog
 				if statusField, ok := cfg.Fields["status"]; ok {
 					backlogValue := statusField.Values["backlog"]
@@ -1367,6 +1356,18 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 					if err := client.SetProjectItemField(proj.ID, itemID, statusField.Field, backlogValue); err != nil {
 						_, _ = fmt.Fprintf(errOut, "  Warning: failed to move #%d to backlog: %v\n", issue.Number, err)
 						closeFailures.add(fmt.Sprintf("move #%d to backlog", issue.Number), err)
+						moved = false
+					} else {
+						wrote = true
+					}
+				}
+
+				// Clear Branch field, after the status: an issue with no sub-issue
+				// link is found by it alone, so it keeps it if that write failed.
+				if branchField, ok := cfg.Fields["branch"]; ok && (moved || known[issue.ID]) {
+					if err := client.SetProjectItemField(proj.ID, itemID, branchField.Field, ""); err != nil {
+						_, _ = fmt.Fprintf(errOut, "  Warning: failed to clear branch field for #%d: %v\n", issue.Number, err)
+						closeFailures.add(fmt.Sprintf("clear branch field for #%d", issue.Number), err)
 						moved = false
 					} else {
 						wrote = true
