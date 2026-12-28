@@ -1263,22 +1263,16 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		}
 	}
 
-	// `move --branch` writes the board's Branch (or legacy Release) field whether
-	// or not the config maps one, so an unmapped field is looked up as move does.
-	// The name stays empty on a board with neither.
-	branchValueField := cfg.GetFieldNameOr("branch", "")
-	if branchValueField == "" && len(incompleteIssues) > 0 {
+	var branchFields closeBranchFields
+	branchClears := map[string][]string{} // issue ID -> Branch fields to clear
+	if len(incompleteIssues) > 0 {
 		proj, pErr := getProject()
 		if pErr != nil {
 			return pErr
 		}
-		fields, err := client.GetProjectFields(proj.ID)
+		branchFields, err = readCloseBranchFields(client, cfg, proj.ID, incompleteIssues)
 		if err != nil {
-			return fmt.Errorf("failed to get project fields: %w", err)
-		}
-		name := ResolveBranchFieldName(fields)
-		if slices.ContainsFunc(fields, func(f api.ProjectField) bool { return f.Name == name }) {
-			branchValueField = name
+			return err
 		}
 	}
 
@@ -1299,21 +1293,19 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 			continue
 		}
 
-		// Only a sub-issue's value is read: the other issues were found by
-		// this branch's name. Case is ignored, as `branch remove` ignores it.
-		if branchValueField != "" && known[issue.ID] {
-			value, _, bErr := client.GetProjectItemFieldValue(proj.ID, itemID, branchValueField)
-			if bErr != nil {
-				unreadWhat = "status or Branch field"
-				unread("the Branch field", issue.Number, bErr)
-				continue
-			}
-			if value != "" && !strings.EqualFold(value, releaseVersion) {
-				otherBranchLines = append(otherBranchLines,
-					fmt.Sprintf("  #%d - %s (Branch: %s)", issue.Number, issue.Title, value))
-				continue
-			}
+		// An issue that is not a sub-issue was found by the mapped field.
+		other, clears, bErr := branchFields.check(client, proj.ID, itemID, issue.ID, releaseVersion, !known[issue.ID])
+		if bErr != nil {
+			unreadWhat = "status or Branch field"
+			unread("the Branch field", issue.Number, bErr)
+			continue
 		}
+		if other != "" {
+			otherBranchLines = append(otherBranchLines,
+				fmt.Sprintf("  #%d - %s (Branch: %s)", issue.Number, issue.Title, other))
+			continue
+		}
+		branchClears[issue.ID] = clears
 		ownIssues = append(ownIssues, issue)
 
 		if status == parkingLotValue {
@@ -1423,14 +1415,17 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 					}
 				}
 
-				// Clear Branch field, after the status: an issue with no sub-issue
-				// link is found by it alone, so it keeps it if that write failed.
-				if branchField, ok := cfg.Fields["branch"]; ok && (moved || known[issue.ID]) {
-					if err := client.SetProjectItemField(proj.ID, itemID, branchField.Field, ""); err != nil {
-						_, _ = fmt.Fprintf(errOut, "  Warning: failed to clear branch field for #%d: %v\n", issue.Number, err)
-						closeFailures.add(fmt.Sprintf("clear branch field for #%d", issue.Number), err)
-						moved = false
-					} else {
+				// Clear the Branch fields, after the status: an issue with no
+				// sub-issue link is found by the mapped one alone, so it keeps it
+				// if that write failed.
+				if moved || known[issue.ID] {
+					for _, name := range branchClears[issue.ID] {
+						if err := client.SetProjectItemField(proj.ID, itemID, name, ""); err != nil {
+							_, _ = fmt.Fprintf(errOut, "  Warning: failed to clear branch field for #%d: %v\n", issue.Number, err)
+							closeFailures.add(fmt.Sprintf("clear branch field for #%d", issue.Number), err)
+							moved = false
+							break
+						}
 						wrote = true
 					}
 				}
@@ -1494,10 +1489,10 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	// Output confirmation
 	_, _ = fmt.Fprintf(w, "✓ Branch closed: %s\n", releaseVersion)
 	if len(issuesToMove) > 0 {
-		// An issue counts as moved only if every configured field was written,
-		// so the Branch field was cleared when it is configured and any moved.
+		// An issue counts as moved only if every field was written, so the
+		// Branch field was cleared when there is one and any moved.
 		cleared := ""
-		if _, ok := cfg.Fields["branch"]; ok && movedCount > 0 {
+		if len(branchFields.names) > 0 && movedCount > 0 {
 			cleared = " (Branch cleared)"
 		}
 		_, _ = fmt.Fprintf(w, "✓ %d issue(s) moved to backlog%s\n", movedCount, cleared)
@@ -1507,6 +1502,89 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	}
 
 	return closeFailures.err(fmt.Sprintf("closed branch %s", stripControlChars(releaseVersion)))
+}
+
+// closeBranchFields is what close needs to tell which branch an issue is on.
+type closeBranchFields struct {
+	names  []string // the fields that can hold an issue's branch
+	mapped string   // the field the config maps, or ""
+	// issueValues holds each issue's field values by issue ID. It is read only
+	// when one of names may show an organization issue field, which
+	// GetProjectItemFieldValue reads as empty.
+	issueValues map[string][]api.FieldValue
+}
+
+// readCloseBranchFields finds the Branch fields of the project: the one the
+// config maps, and the one `move --branch` writes, which it resolves from the
+// project's fields whatever the config maps (#1163).
+func readCloseBranchFields(client branchClient, cfg *config.Config, projectID string, issues []api.Issue) (closeBranchFields, error) {
+	found := closeBranchFields{mapped: cfg.GetFieldNameOr("branch", "")}
+	if found.mapped != "" {
+		found.names = append(found.names, found.mapped)
+	}
+	fields, err := client.GetProjectFields(projectID)
+	if err != nil {
+		return found, fmt.Errorf("failed to get project fields: %w", err)
+	}
+	written := ResolveBranchFieldName(fields)
+	if written != found.mapped && slices.ContainsFunc(fields, func(f api.ProjectField) bool { return f.Name == written }) {
+		found.names = append(found.names, written)
+	}
+
+	// An unclassified or cached field does not say whether it is an issue field.
+	if !slices.ContainsFunc(fields, func(f api.ProjectField) bool {
+		return slices.Contains(found.names, f.Name) && (f.IssueField != nil || f.Unclassified || f.FromCache)
+	}) {
+		return found, nil
+	}
+	refs := make([]api.IssueRef, len(issues))
+	for i, issue := range issues {
+		refs[i] = api.IssueRef{Owner: issue.Repository.Owner, Repo: issue.Repository.Name, Number: issue.Number}
+	}
+	items, err := client.GetProjectItemsByIssues(projectID, refs)
+	if err != nil {
+		return found, fmt.Errorf("failed to read the Branch values of the branch's issues: %w", err)
+	}
+	found.issueValues = make(map[string][]api.FieldValue, len(items))
+	for _, item := range items {
+		if item.Issue != nil {
+			found.issueValues[item.Issue.ID] = item.FieldValues
+		}
+	}
+	return found, nil
+}
+
+// check reads the issue's Branch fields. other is the value naming a branch
+// other than branch, if one does; otherwise clears are the fields to clear: the
+// mapped one, and any other that holds a value. An unmapped field that reads as
+// empty is not written, since a date field reads so whatever it holds. Case is
+// ignored, as `branch remove` ignores it. foundByMapped says the mapped field
+// is already known to name branch.
+func (f closeBranchFields) check(client branchClient, projectID, itemID, issueID, branch string, foundByMapped bool) (other string, clears []string, err error) {
+	for _, name := range f.names {
+		if foundByMapped && name == f.mapped {
+			clears = append(clears, name)
+			continue
+		}
+		value, _, err := client.GetProjectItemFieldValue(projectID, itemID, name)
+		if err != nil {
+			return "", nil, err
+		}
+		if value == "" && f.issueValues != nil {
+			values, ok := f.issueValues[issueID]
+			if !ok {
+				return "", nil, errors.New("the project item was not returned, so an organization issue field cannot be read")
+			}
+			value = getFieldValueFromSlice(values, name)
+		}
+		if value != "" && !strings.EqualFold(value, branch) {
+			return value, nil, nil
+		}
+		if name == f.mapped || value != "" {
+			clears = append(clears, name)
+		}
+	}
+	return "", clears, nil
 }
 
 // findIssuesByBranchField returns the project's issues in owner/repo whose
