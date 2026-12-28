@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -689,7 +688,5 @@ func outputBoardJSON(cmd *cobra.Command, grouped map[string][]api.BoardItem, col
 		output = append(output, jc)
 	}
 
-	enc := json.NewEncoder(cmd.OutOrStdout())
-	enc.SetIndent("", "  ")
-	return enc.Encode(output)
+	return writeJSON(cmd.OutOrStdout(), output, "  ")
 }

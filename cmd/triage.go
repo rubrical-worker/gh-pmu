@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -240,9 +239,7 @@ func processTriageIssues(cmd *cobra.Command, opts *triageOptions, cfg *config.Co
 func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) error {
 	if len(cfg.Triage) == 0 {
 		if jsonOutput {
-			encoder := json.NewEncoder(cmd.OutOrStdout())
-			encoder.SetIndent("", "  ")
-			return encoder.Encode(map[string]interface{}{"configs": []interface{}{}})
+			return writeJSON(cmd.OutOrStdout(), map[string]interface{}{"configs": []interface{}{}}, "  ")
 		}
 		cmd.Println("No triage configurations defined in .gh-pmu.json")
 		return nil
@@ -266,9 +263,7 @@ func listTriageConfigs(cmd *cobra.Command, cfg *config.Config, jsonOutput bool) 
 			})
 		}
 
-		encoder := json.NewEncoder(cmd.OutOrStdout())
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(map[string]interface{}{"configs": configs})
+		return writeJSON(cmd.OutOrStdout(), map[string]interface{}{"configs": configs}, "  ")
 	}
 
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
@@ -792,9 +787,7 @@ func newTriageJSONOutput(issues []api.Issue, status, configName string) triageJS
 }
 
 func encodeTriageJSON(cmd *cobra.Command, output triageJSONOutput) error {
-	encoder := json.NewEncoder(cmd.OutOrStdout())
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(output)
+	return writeJSON(cmd.OutOrStdout(), output, "  ")
 }
 
 // runAdHocTriage runs a triage operation using --query and --apply flags instead of a config file entry

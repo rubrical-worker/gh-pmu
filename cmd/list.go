@@ -1,7 +1,7 @@
 package cmd
 
 import (
-	"encoding/json"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -635,9 +635,7 @@ func outputJSON(cmd *cobra.Command, items []api.ProjectItem) error {
 		output.Items = append(output.Items, jsonItem)
 	}
 
-	encoder := json.NewEncoder(cmd.OutOrStdout())
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(output)
+	return writeJSON(cmd.OutOrStdout(), output, "  ")
 }
 
 // filterByAssignee filters items by assignee login
@@ -1014,28 +1012,24 @@ func outputListJSON(cmd *cobra.Command, items []api.ProjectItem, opts *listOptio
 		"items": filteredItems,
 	}
 
-	// Encode to JSON
-	data, err := json.MarshalIndent(output, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to encode JSON: %w", err)
-	}
-	data = escapeJSONControls(data)
-
 	out := cmd.OutOrStdout()
-
-	// Apply jq filter if specified
-	if opts.jq != "" {
-		data, err = applyListJQFilter(data, opts.jq)
-		if err != nil {
-			return err
-		}
-		// jq writes the C1 controls in remote text as is, so what a terminal
-		// would read is stripped. Output that goes elsewhere keeps its bytes.
-		if stdoutIsTerminal() {
-			out = controlStripper{out}
-		}
+	if opts.jq == "" {
+		return writeJSON(out, output, "  ")
 	}
 
+	var encoded bytes.Buffer
+	if err := writeJSON(&encoded, output, "  "); err != nil {
+		return err
+	}
+	data, err := applyListJQFilter(encoded.Bytes(), opts.jq)
+	if err != nil {
+		return err
+	}
+	// jq writes the C1 controls in remote text as is, so what a terminal would
+	// read is stripped. Output that goes elsewhere keeps its bytes.
+	if stdoutIsTerminal() {
+		out = controlStripper{out}
+	}
 	if _, err := fmt.Fprintln(out, string(data)); err != nil {
 		return fmt.Errorf("failed to write JSON: %w", err)
 	}
