@@ -112,6 +112,17 @@ func runTriageWithDeps(cmd *cobra.Command, args []string, opts *triageOptions, c
 		}
 	}
 
+	// A config name brings its own query and actions, so --query or --apply
+	// beside it would leave one of the two ignored (#1158).
+	if len(args) > 0 {
+		if opts.query != "" {
+			return fmt.Errorf("cannot use --query with a triage config name; give one or the other")
+		}
+		if opts.apply != "" {
+			return fmt.Errorf("cannot use --apply with a triage config name; --apply is for --query")
+		}
+	}
+
 	// A malformed --apply pair is refused before any API call.
 	applyFields, err := parseTriageApplyFields(opts.apply)
 	if err != nil {

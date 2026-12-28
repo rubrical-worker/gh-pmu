@@ -356,6 +356,48 @@ func TestRunTriageWithDeps_RefusedApplyWritesNothing(t *testing.T) {
 	}
 }
 
+// #1158: a config name brings its own query and actions, so --apply or --query
+// beside it is refused rather than one of the two being ignored.
+func TestRunTriageWithDeps_ConflictingSourcesError(t *testing.T) {
+	cases := map[string]struct {
+		opts triageOptions
+		want string
+	}{
+		"apply with a config name": {triageOptions{apply: "status:done"}, "cannot use --apply with a triage config name"},
+		"config name with query":   {triageOptions{query: "is:open"}, "cannot use --query with a triage config name"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := &mockTriageClient{
+				project:            &api.Project{ID: "proj-1"},
+				issues:             []api.Issue{{ID: "i1", Number: 1, Title: "One", State: "OPEN"}},
+				addToProjectItemID: "item-1",
+			}
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "owner", Number: 1},
+				Repositories: []string{"owner/repo"},
+				Triage: map[string]config.Triage{"mine": {
+					Query: "is:open",
+					Apply: config.TriageApply{Labels: []string{"triaged"}},
+				}},
+			}
+			cmd := newTriageCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+			opts := tc.opts
+
+			err := runTriageWithDeps(cmd, []string{"mine"}, &opts, cfg, mock)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if mock.addToProjectCalled || len(mock.addLabelCalls) != 0 || len(mock.setFieldCalls) != 0 {
+				t.Errorf("writes were made: added=%v labels=%v fields=%v", mock.addToProjectCalled, mock.addLabelCalls, mock.setFieldCalls)
+			}
+		})
+	}
+}
+
 func TestMatchesTriageQuery(t *testing.T) {
 	tests := []struct {
 		name   string
