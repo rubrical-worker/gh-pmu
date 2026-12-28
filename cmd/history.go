@@ -811,6 +811,12 @@ func getCommitStats(hash string, paths []string) (int, int) {
 	return insertions, deletions
 }
 
+// trailerLine matches a line of a commit body that history leaves out: a
+// co-author or sign-off trailer, or the line a tool signs a message with, which
+// opens with a robot or is nothing but "Generated with" and a link. Prose that
+// only mentions generated text is none of these.
+var trailerLine = regexp.MustCompile(`(?i)^(co-authored-by:|signed-off-by:|🤖\s*generated with\b|generated with \[[^\]]*\]\([^)]*\)\s*$)`)
+
 // getCommitBody retrieves the full commit message body (excluding subject)
 func getCommitBody(hash string) string {
 	cmd := exec.Command("git", "log", "-1", "--format=%b", hash)
@@ -819,14 +825,10 @@ func getCommitBody(hash string) string {
 		return ""
 	}
 	body := strings.TrimSpace(string(output))
-	// Remove common trailer lines (Co-Authored-By, Generated with, etc.)
 	lines := strings.Split(body, "\n")
 	var cleanLines []string
 	for _, line := range lines {
-		lower := strings.ToLower(line)
-		if strings.HasPrefix(lower, "co-authored-by:") ||
-			strings.Contains(lower, "generated with") ||
-			strings.HasPrefix(lower, "signed-off-by:") {
+		if trailerLine.MatchString(line) {
 			continue
 		}
 		cleanLines = append(cleanLines, line)

@@ -2582,3 +2582,31 @@ func TestRunHistory_DotFromSubdirectoryListsOnlyThatDirectory(t *testing.T) {
 		t.Errorf("expected one commit listing only docs/a.txt, got: %+v", commits)
 	}
 }
+
+func TestRunHistory_RemovesOnlyTrailerLinesFromBody(t *testing.T) {
+	const prose = "The mocks are generated with mockgen.\n" +
+		"Generated with care, then checked by hand.\n" +
+		"A commit can be signed-off-by: nobody."
+
+	for _, trailers := range []string{
+		"🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n" +
+			"Co-Authored-By: A <a@example.com>\nSigned-off-by: B <b@example.com>",
+		"Generated with [Claude Code](https://claude.ai/code)\n\nco-authored-by: A <a@example.com>",
+		"🤖 Generated with Claude Code",
+	} {
+		t.Run(trailers, func(t *testing.T) {
+			setupHistoryRepo(t)
+			commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\n"+prose+"\n\n"+trailers)
+
+			output := screenOfHistory(t, historyOptions{limit: 50, json: true}, "docs")
+
+			var commits []CommitInfo
+			if err := json.Unmarshal([]byte(output), &commits); err != nil {
+				t.Fatalf("output is not JSON: %v: %q", err, output)
+			}
+			if len(commits) != 1 || commits[0].Body != prose {
+				t.Errorf("expected the body %q, got: %+v", prose, commits)
+			}
+		})
+	}
+}
