@@ -2585,7 +2585,8 @@ func TestSubCreate_DryRunStripsControlCharsFromParentAndProjectTitles(t *testing
 
 // subCreateReportedHandler answers a sub create under parent #10, which has
 // milestone "v1" and label "bug". The repository has the one open milestone
-// "v1" (#3), and the created issue carries createdMilestone, none when empty.
+// "v1" (#3), and the created issue carries createdMilestone; when that is empty
+// its milestone is null, as GitHub answers for an issue without one.
 func subCreateReportedHandler(createdMilestone string) *mockGraphQLHandler {
 	handler := newMockGraphQLHandler()
 	handler.respondTo("GetIssue", gqlData(map[string]interface{}{
@@ -2613,6 +2614,7 @@ func subCreateReportedHandler(createdMilestone string) *mockGraphQLHandler {
 		"id": "issue-node-new", "number": 21, "title": "Child", "body": "", "state": "OPEN",
 		"url": "https://github.com/test-org/test-repo/issues/21",
 	}
+	created["milestone"] = nil
 	if createdMilestone != "" {
 		created["milestone"] = map[string]interface{}{"title": createdMilestone}
 	}
@@ -2722,6 +2724,10 @@ func TestSubCreate_RepoDifferingOnlyInCaseStillInherits(t *testing.T) {
 	input, _ := requests[0].Variables["input"].(map[string]interface{})
 	if got := input["milestoneId"]; got != "milestone-node" {
 		t.Errorf("parent milestone not inherited: milestoneId = %v", got)
+	}
+	if lookups := handler.requestsFor("GetLabelIDs"); len(lookups) != 1 ||
+		lookups[0].Variables["l0"] != "task" || lookups[0].Variables["l1"] != "bug" {
+		t.Errorf("want one lookup of the labels task and bug, got: %v", lookups)
 	}
 	if got := fmt.Sprint(input["labelIds"]); got != "[label-task label-bug]" {
 		t.Errorf("want the requested and inherited labels, got labelIds = %s", got)
