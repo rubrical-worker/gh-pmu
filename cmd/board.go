@@ -7,8 +7,10 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"unicode/utf8"
+	"unicode"
 
+	"github.com/mattn/go-runewidth"
+	"github.com/rivo/uniseg"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -520,17 +522,126 @@ func getTerminalWidth() int {
 	return width
 }
 
-// truncateString truncates a string to maxLen runes (not bytes) with ellipsis,
-// so multi-byte UTF-8 titles are never sliced mid-rune.
-func truncateString(s string, maxLen int) string {
-	if utf8.RuneCountInString(s) <= maxLen {
+// cellWidth measures the terminal columns text takes: two for a CJK character or
+// an emoji, none for a combining mark. An ambiguous-width character counts as one
+// whatever the locale, as the box-drawing borders are counted.
+var cellWidth = &runewidth.Condition{StrictEmojiNeutral: true}
+
+// displayWidth returns the number of terminal columns s takes.
+func displayWidth(s string) int {
+	width := 0
+	for g := uniseg.NewGraphemes(s); g.Next(); {
+		width += clusterWidth(g.Str())
+	}
+	return width
+}
+
+// clusterWidth returns the columns one character, as a reader sees it, takes.
+// go-runewidth gives it the width of its first visible rune, which is short when
+// a later rune has a column of its own, and for a flag, a keycap, and a
+// one-column symbol that U+FE0F or a skin tone turns into an emoji. Terminals
+// vary on these: counting more keeps text within its limit.
+func clusterWidth(cluster string) int {
+	width := cellWidth.StringWidth(cluster)
+	if later := laterRunesWidth(cluster); later > 0 {
+		return width + later
+	}
+	if width == 1 && (uniseg.StringWidth(cluster) == 2 || // flag, U+FE0F
+		strings.HasSuffix(cluster, "\ufe0f\u20e3") || // keycap
+		strings.ContainsFunc(cluster, isSkinTone)) {
+		return 2
+	}
+	return width
+}
+
+// laterRunesWidth returns the columns of the runes after a character's first
+// visible one that a terminal draws on their own, such as a spacing vowel sign
+// or a half-width katakana voiced mark. Non-spacing and enclosing marks and
+// format characters take none, nor do the vowel and final jamo of a Hangul
+// syllable, and the symbols of a joined emoji are part of its one picture.
+func laterRunesWidth(cluster string) int {
+	width, seen := 0, false
+	for _, r := range cluster {
+		switch {
+		case !seen:
+			seen = cellWidth.RuneWidth(r) > 0
+		case !unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf, unicode.S) && !isHangulVowelOrFinal(r):
+			width += cellWidth.RuneWidth(r)
+		}
+	}
+	return width
+}
+
+// isHangulVowelOrFinal reports whether r is a Hangul vowel or final consonant
+// jamo, which is drawn within the syllable it completes.
+func isHangulVowelOrFinal(r rune) bool {
+	return (r >= 0x1160 && r <= 0x11FF) || (r >= 0xD7B0 && r <= 0xD7FF)
+}
+
+// isSkinTone reports whether r is an emoji skin tone modifier.
+func isSkinTone(r rune) bool {
+	return r >= 0x1F3FB && r <= 0x1F3FF
+}
+
+// oneLine writes each tab and line break as a space: how far either moves the
+// cursor cannot be measured, so it would break the column it stands in.
+func oneLine(s string) string {
+	return strings.NewReplacer("\t", " ", "\n", " ").Replace(s)
+}
+
+// padRight adds spaces after s until it takes width terminal columns.
+func padRight(s string, width int) string {
+	return s + strings.Repeat(" ", max(0, width-displayWidth(s)))
+}
+
+// writeTable writes rows of equal length as columns two spaces apart, padding
+// each column but the last to its widest cell. text/tabwriter counts each rune
+// as one column, so it cannot line up wide text.
+func writeTable(w io.Writer, rows [][]string) error {
+	var widths []int
+	for _, row := range rows {
+		if widths == nil {
+			widths = make([]int, len(row))
+		}
+		for i, cell := range row {
+			row[i] = oneLine(cell)
+			widths[i] = max(widths[i], displayWidth(row[i]))
+		}
+	}
+
+	var table strings.Builder
+	for _, row := range rows {
+		last := len(row) - 1
+		for i, cell := range row[:last] {
+			table.WriteString(padRight(cell, widths[i]+2))
+		}
+		table.WriteString(row[last] + "\n")
+	}
+	_, err := io.WriteString(w, table.String())
+	return err
+}
+
+// truncateString truncates a string to maxWidth terminal columns with an
+// ellipsis, on one line. The cut never falls inside a character, so the result
+// can be a column short of maxWidth.
+func truncateString(s string, maxWidth int) string {
+	s = oneLine(s)
+	if displayWidth(s) <= maxWidth {
 		return s
 	}
-	runes := []rune(s)
-	if maxLen <= 3 {
-		return string(runes[:maxLen])
+	tail := "..."
+	if maxWidth <= len(tail) {
+		tail = ""
 	}
-	return string(runes[:maxLen-3]) + "..."
+	width, end := 0, 0
+	for g := uniseg.NewGraphemes(s); g.Next(); {
+		width += clusterWidth(g.Str())
+		if width > maxWidth-len(tail) {
+			break
+		}
+		_, end = g.Positions()
+	}
+	return s[:end] + tail
 }
 
 // outputBoardBox outputs the board with box drawing characters
@@ -583,11 +694,7 @@ func outputBoardBox(cmd *cobra.Command, grouped map[string][]api.BoardItem, colu
 		// titles below, before truncating and padding.
 		header := fmt.Sprintf("%s (%d)", stripControlChars(col.value), len(items))
 		header = truncateString(header, colWidth-2)
-		padding := colWidth - utf8.RuneCountInString(header) - 1
-		if padding < 0 {
-			padding = 0
-		}
-		_, _ = fmt.Fprintf(out, " %s%s", header, strings.Repeat(" ", padding))
+		_, _ = fmt.Fprintf(out, " %s", padRight(header, colWidth-1))
 		_, _ = fmt.Fprint(out, boardVertical)
 	}
 	_, _ = fmt.Fprintln(out)
@@ -610,15 +717,11 @@ func outputBoardBox(cmd *cobra.Command, grouped map[string][]api.BoardItem, colu
 			var cell string
 			if row < len(items) {
 				item := items[row]
-				// Stripped before truncating and padding, which count runes.
+				// Stripped before truncating and padding, which measure it.
 				cell = fmt.Sprintf("#%d %s", item.Number, stripControlChars(item.Title))
 			}
 			cell = truncateString(cell, colWidth-2)
-			padding := colWidth - utf8.RuneCountInString(cell) - 1
-			if padding < 0 {
-				padding = 0
-			}
-			_, _ = fmt.Fprintf(out, " %s%s", cell, strings.Repeat(" ", padding))
+			_, _ = fmt.Fprintf(out, " %s", padRight(cell, colWidth-1))
 			_, _ = fmt.Fprint(out, boardVertical)
 		}
 		_, _ = fmt.Fprintln(out)

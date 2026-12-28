@@ -678,14 +678,10 @@ func ensureIssueInProject(client triageClient, projectID, issueID string) (strin
 }
 
 func outputTriageTable(cmd *cobra.Command, issues []api.Issue) error {
-	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "NUMBER\tTITLE\tSTATE\tLABELS")
+	rows := [][]string{{"NUMBER", "TITLE", "STATE", "LABELS"}}
 
 	for _, issue := range issues {
-		title := stripControlChars(issue.Title)
-		if len(title) > 45 {
-			title = strings.ToValidUTF8(title[:42], "") + "..."
-		}
+		title := truncateString(stripControlChars(issue.Title), 45)
 
 		var labels []string
 		for _, l := range issue.Labels {
@@ -696,10 +692,10 @@ func outputTriageTable(cmd *cobra.Command, issues []api.Issue) error {
 			labelStr = "-"
 		}
 
-		_, _ = fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", issue.Number, title, stripControlChars(issue.State), labelStr)
+		rows = append(rows, []string{fmt.Sprintf("#%d", issue.Number), title, stripControlChars(issue.State), labelStr})
 	}
 
-	return w.Flush()
+	return writeTable(cmd.OutOrStdout(), rows)
 }
 
 type triageJSONOutput struct {

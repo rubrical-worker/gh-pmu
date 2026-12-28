@@ -2595,14 +2595,13 @@ func TestOutputTriageTable_StripsControlCharsFromTitle(t *testing.T) {
 }
 
 // The title is stripped before it is truncated, so what is removed does not
-// count toward the width, and truncation leaves no part of a rune behind:
-// U+26DB is E2 9B 9B, and a lone 9B is the C1 control sequence introducer.
+// count toward the width, and truncation leaves no part of a rune behind.
 func TestOutputTriageTable_TruncatesTheStrippedTitle(t *testing.T) {
 	out := runTriageTableFor(t, "\x1b\u009b\x7f"+strings.Repeat("x", 43))
 	assertStrippedOutput(t, out, strings.Repeat("x", 43)+"  ")
 
-	out = runTriageTableFor(t, strings.Repeat("x", 40)+"\u26db"+strings.Repeat("y", 10))
-	assertStrippedOutput(t, out, strings.Repeat("x", 40)+"...")
+	out = runTriageTableFor(t, strings.Repeat("x", 41)+"日"+strings.Repeat("y", 10))
+	assertStrippedOutput(t, out, strings.Repeat("x", 41)+"...")
 }
 
 func TestProcessTriageIssues_StripsControlCharsFromTitle(t *testing.T) {
@@ -2671,5 +2670,56 @@ func TestOutputTriageJSON_KeepsLabelNamesAsReceived(t *testing.T) {
 	want := []string{"a" + hostileTitle, "b" + hostileTitle}
 	if len(got.Issues) != 1 || !reflect.DeepEqual(got.Issues[0].Labels, want) {
 		t.Errorf("JSON labels changed: %q", buf.String())
+	}
+}
+
+// #1160: the title limit is in terminal columns, two for a CJK character or an
+// emoji, not in bytes.
+func TestOutputTriageTable_TruncatesTitlesByDisplayWidth(t *testing.T) {
+	tests := []struct{ name, title, want string }{
+		{"CJK within the limit", strings.Repeat("漢", 22), strings.Repeat("漢", 22)},
+		{"CJK over the limit", strings.Repeat("漢", 23), strings.Repeat("漢", 21) + "..."},
+		{"emoji over the limit", "a" + strings.Repeat("🚀", 40), "a" + strings.Repeat("🚀", 20) + "..."},
+		{"combining mark stays with its letter", strings.Repeat("e\u0301", 60), strings.Repeat("e\u0301", 42) + "..."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := runTriageTableFor(t, tt.title)
+
+			assertStrippedOutput(t, out, "  "+tt.want+"  ")
+		})
+	}
+}
+
+// #1160: a wide title takes two columns a character, so the columns after it are
+// padded by display width. A tab in a title would move them too, and is shown as
+// a space.
+func TestOutputTriageTable_AlignsColumnsAfterWideTitles(t *testing.T) {
+	cmd := newTriageCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	err := outputTriageTable(cmd, []api.Issue{
+		{Number: 1, Title: "漢字🚀", State: "OPEN"},
+		{Number: 2, Title: "a\tb", State: "OPEN"},
+		// Every cell is kept to its line, not only the title.
+		{Number: 3, Title: "c\nd", State: "OPEN", Labels: []api.Label{{Name: "e\tf\ng"}}},
+		// An emoji written as a symbol and U+FE0F takes two columns.
+		{Number: 4, Title: "\u26a0\ufe0f", State: "OPEN"},
+		// A half-width katakana voiced mark takes a column of its own.
+		{Number: 5, Title: "\uff83\uff9e", State: "OPEN"},
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "NUMBER  TITLE   STATE  LABELS\n" +
+		"#1      漢字🚀  OPEN   -\n" +
+		"#2      a b     OPEN   -\n" +
+		"#3      c d     OPEN   e f g\n" +
+		"#4      \u26a0\ufe0f      OPEN   -\n" +
+		"#5      \uff83\uff9e      OPEN   -\n"
+	if got := buf.String(); got != want {
+		t.Errorf("got:\n%q\nwant:\n%q", got, want)
 	}
 }

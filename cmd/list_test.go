@@ -3436,13 +3436,14 @@ func TestList_JSONLeavesControlCharsInFieldValues(t *testing.T) {
 	}
 }
 
-// Truncation cuts bytes, so it must not leave part of a rune behind: U+26DB is
-// E2 9B 9B, and a lone 9B is the C1 control sequence introducer.
+// Truncation must not leave part of a rune behind: a lone continuation byte such
+// as 9B is the C1 control sequence introducer. The wide rune here straddles the
+// cut, so it is dropped whole.
 func TestList_TableTruncationLeavesNoPartialRune(t *testing.T) {
-	out := runListWithTitle(t, strings.Repeat("x", 45)+"\u26db"+strings.Repeat("y", 10), &listOptions{})
+	out := runListWithTitle(t, strings.Repeat("x", 46)+"日"+strings.Repeat("y", 10), &listOptions{})
 
 	assertNoControlChars(t, out)
-	if want := strings.Repeat("x", 45) + "..."; !strings.Contains(out, want) {
+	if want := strings.Repeat("x", 46) + "..."; !strings.Contains(out, want) {
 		t.Errorf("expected %q in output: %q", want, out)
 	}
 }
@@ -3524,5 +3525,66 @@ func TestList_RealJQOutputStripsC1OnTerminal(t *testing.T) {
 	assertNoControlChars(t, out)
 	if !strings.Contains(out, "a2J") {
 		t.Errorf("want the title, got %q", out)
+	}
+}
+
+// #1160: the title limit is in terminal columns, two for a CJK character or an
+// emoji, not in bytes.
+func TestList_TableTruncatesTitlesByDisplayWidth(t *testing.T) {
+	tests := []struct{ name, title, want string }{
+		{"CJK within the limit", strings.Repeat("漢", 25), strings.Repeat("漢", 25)},
+		{"CJK over the limit", strings.Repeat("漢", 26), strings.Repeat("漢", 23) + "..."},
+		{"emoji over the limit", "a" + strings.Repeat("🚀", 40), "a" + strings.Repeat("🚀", 23) + "..."},
+		{"combining mark stays with its letter", strings.Repeat("e\u0301", 60), strings.Repeat("e\u0301", 47) + "..."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := runListWithTitle(t, tt.title, &listOptions{})
+
+			assertStrippedOutput(t, out, "  "+tt.want+"  ")
+		})
+	}
+}
+
+// #1160: a wide title takes two columns a character, so the columns after it are
+// padded by display width. A tab in a title would move them too, and is shown as
+// a space.
+func TestOutputTable_AlignsColumnsAfterWideTitles(t *testing.T) {
+	buf := new(bytes.Buffer)
+	cmd := createTestCmd(buf)
+	item := func(number int, title string) api.ProjectItem {
+		return api.ProjectItem{
+			Issue:       &api.Issue{Number: number, Title: title},
+			FieldValues: []api.FieldValue{{Field: "Status", Value: "Done"}, {Field: "Priority", Value: "P1"}},
+		}
+	}
+
+	err := outputTable(cmd, []api.ProjectItem{item(1, "漢字🚀"), item(2, "a\tb")}, "Status", "Priority")
+
+	if err != nil {
+		t.Fatalf("outputTable() error = %v", err)
+	}
+	want := "NUMBER  TITLE   STATUS  PRIORITY  ASSIGNEES\n" +
+		"#1      漢字🚀  Done    P1        -\n" +
+		"#2      a b     Done    P1        -\n"
+	if got := buf.String(); got != want {
+		t.Errorf("got:\n%q\nwant:\n%q", got, want)
+	}
+}
+
+// failingWriter fails every write.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+// A failed write of the table is returned, not dropped.
+func TestOutputTable_ReturnsWriteError(t *testing.T) {
+	cmd := &cobra.Command{}
+	cmd.SetOut(failingWriter{})
+
+	err := outputTable(cmd, []api.ProjectItem{{Issue: &api.Issue{Number: 1, Title: "t"}}}, "Status", "Priority")
+
+	if err == nil {
+		t.Error("expected the write error to be returned")
 	}
 }

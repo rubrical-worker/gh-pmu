@@ -510,7 +510,8 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 		// Hash and date
 		hashStr := hashStyle.Render(commit.Hash)
 		dateStr := dateStyle.Render(commit.Date.Format("2006-01-02"))
-		authorStr := authorStyle.Render(truncate(stripControlChars(commit.Author), 12))
+		// Padded before styling: the color codes take no column.
+		authorStr := authorStyle.Render(padRight(truncateString(stripControlChars(commit.Author), 12), 12))
 
 		// Change type badge
 		typeStyle, ok := changeTypeStyles[commit.ChangeType]
@@ -520,7 +521,7 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 		typeStr := typeStyle.Render(fmt.Sprintf("[%s]", commit.ChangeType))
 
 		// Subject (truncated)
-		subjectStr := truncate(stripControlChars(commit.Subject), 45)
+		subjectStr := truncateString(stripControlChars(commit.Subject), 45)
 
 		// Issue references
 		var refStrs []string
@@ -538,7 +539,7 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 			fileCountStr = fileCountStyle.Render(fmt.Sprintf(" (%d files)", commit.FileCount))
 		}
 
-		fmt.Printf("  %s  %s  %-12s  %s %s%s%s\n",
+		fmt.Printf("  %s  %s  %s  %s %s%s%s\n",
 			hashStr, dateStr, authorStr, typeStr, subjectStr, refStr, fileCountStr)
 
 		// Show file list if --files flag is used
@@ -695,19 +696,6 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 	// The file name is made from the paths, which the screen output strips too.
 	fmt.Printf("✓ History written to %s\n", stripControlChars(fullPath))
 	return nil
-}
-
-// truncate shortens a string to maxLen bytes, adding "..." if truncated. The cut
-// falls on a character boundary, so the result can be a few bytes shorter.
-func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	cut := maxLen - 3
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + "..."
 }
 
 // isDirectory checks if a path is a directory

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/mattn/go-runewidth"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -572,8 +573,37 @@ func TestTruncateString_Runes(t *testing.T) {
 		{"multibyte under limit unchanged", "café", 10, "café"},
 		{"multibyte exactly at limit", "café", 4, "café"},
 		{"multibyte truncated by rune", "café latte here", 8, "café ..."},
-		{"cjk under limit unchanged", "日本語", 5, "日本語"},
-		{"cjk truncated by rune", "日本語のテスト", 4, "日..."},
+		{"cjk under limit unchanged", "日本語", 6, "日本語"},
+		{"cjk truncated by width", "日本語のテスト", 5, "日..."},
+		{"cjk not split at an odd limit", "日本語のテスト", 8, "日本..."},
+		{"cjk with no room for the ellipsis", "日本語", 3, "日"},
+		{"flag counted as two columns", "🇺🇸🇫🇷", 3, "🇺🇸"},
+		{"flags under limit unchanged", "🇺🇸🇫🇷", 4, "🇺🇸🇫🇷"},
+		{"flags truncated whole", strings.Repeat("🇺🇸", 10), 10, "🇺🇸🇺🇸🇺🇸..."},
+		// U+FE0F asks for the emoji picture of a one-column symbol.
+		{"emoji selector counted as two columns", "\u26a0\ufe0f\U0001f6e0\ufe0f", 3, "\u26a0\ufe0f"},
+		{"emoji selector under limit unchanged", "\u26a0\ufe0f\u2764\ufe0f", 4, "\u26a0\ufe0f\u2764\ufe0f"},
+		{"emoji selector truncated whole", strings.Repeat("\u26a0\ufe0f", 10), 10, strings.Repeat("\u26a0\ufe0f", 3) + "..."},
+		{"keycap counted as two columns", "1\ufe0f\u20e32\ufe0f\u20e3", 3, "1\ufe0f\u20e3"},
+		{"skin tone counted as two columns", "\u261d\U0001f3fd\u261d\U0001f3fd", 3, "\u261d\U0001f3fd"},
+		{"symbol without a selector stays one column", "\u26a0\u26a0\u26a0\u26a0", 4, "\u26a0\u26a0\u26a0\u26a0"},
+		{"text selector stays one column", strings.Repeat("\u26a0\ufe0e", 4), 4, strings.Repeat("\u26a0\ufe0e", 4)},
+		// A rune that a terminal draws in its own column counts, although it is
+		// part of the character before or after it.
+		{"katakana voiced mark under limit unchanged", strings.Repeat("\uff83\uff9e", 2), 4, strings.Repeat("\uff83\uff9e", 2)},
+		{"katakana voiced mark truncated whole", strings.Repeat("\uff83\uff9e", 10), 10, strings.Repeat("\uff83\uff9e", 3) + "..."},
+		{"katakana semi-voiced mark counted", strings.Repeat("\uff8a\uff9f", 2), 3, "\uff8a\uff9f"},
+		{"Thai sara am counted", strings.Repeat("\u0e01\u0e33", 4), 5, "\u0e01\u0e33..."},
+		{"Lao sara am counted", strings.Repeat("\u0e81\u0eb3", 4), 5, "\u0e81\u0eb3..."},
+		{"Bengali vowel sign counted", strings.Repeat("\u0995\u09be", 4), 5, "\u0995\u09be..."},
+		{"every spacing mark of a character counted", strings.Repeat("\u0915\u093e\u0903", 3), 8, "\u0915\u093e\u0903..."},
+		{"prepended letter counted", strings.Repeat("\u0d4e\u0d15", 4), 5, "\u0d4e\u0d15..."},
+		{"digit after a prepended sign counted", strings.Repeat("\u0600\u0661", 4), 5, "\u0600\u0661..."},
+		// A decomposed Hangul syllable's vowel and final take no column.
+		{"decomposed Hangul under limit unchanged", strings.Repeat("\u1112\u1161\u11ab", 2), 4, strings.Repeat("\u1112\u1161\u11ab", 2)},
+		{"Hangul syllable with a final jamo unchanged", strings.Repeat("\ud55c\u11ab", 2), 4, strings.Repeat("\ud55c\u11ab", 2)},
+		// A joined emoji is one picture, its parts are not added up.
+		{"joined emoji stays two columns", strings.Repeat("\U0001f642\u200d\u2194\ufe0f", 2), 4, strings.Repeat("\U0001f642\u200d\u2194\ufe0f", 2)},
 	}
 
 	for _, tt := range tests {
@@ -581,10 +611,6 @@ func TestTruncateString_Runes(t *testing.T) {
 			result := truncateString(tt.input, tt.maxLen)
 			if result != tt.expected {
 				t.Errorf("truncateString(%q, %d) = %q, want %q", tt.input, tt.maxLen, result, tt.expected)
-			}
-			// Result must never exceed maxLen runes.
-			if got := len([]rune(result)); got > tt.maxLen {
-				t.Errorf("truncateString(%q, %d) produced %d runes, exceeds maxLen", tt.input, tt.maxLen, got)
 			}
 		})
 	}
@@ -1681,5 +1707,83 @@ func TestOutputBoardJSON_LeavesControlCharactersInStatusAndPriority(t *testing.T
 	}
 	if got[0].Issues[0].Priority != jsonHostileText {
 		t.Errorf("--json should keep the priority as is, got %q, want %q", got[0].Issues[0].Priority, jsonHostileText)
+	}
+}
+
+// boardLines returns the lines of a one-column box, 30 columns inside its
+// borders, holding the given header and rows. Each is written with its padding,
+// so every line takes the 32 columns of the borders.
+func boardLines(header string, rows ...string) string {
+	rule := strings.Repeat("─", 30)
+	lines := []string{"┌" + rule + "┐", "│" + header + "│", "├" + rule + "┤"}
+	for _, row := range rows {
+		lines = append(lines, "│"+row+"│")
+	}
+	return strings.Join(append(lines, "└"+rule+"┘"), "\n") + "\n"
+}
+
+// #1160: a CJK character or an emoji takes two columns, so box rows are cut and
+// padded by display width, not rune count.
+func TestOutputBoardBox_KeepsRowsAsWideAsTheBordersWithWideTitles(t *testing.T) {
+	output := printBoard(t, boxLayout,
+		api.BoardItem{Number: 1, Title: "漢字🚀"},
+		api.BoardItem{Number: 2, Title: strings.Repeat("漢", 40)},
+		api.BoardItem{Number: 10, Title: strings.Repeat("漢", 40)},
+		api.BoardItem{Number: 3, Title: "a\tb"},
+		api.BoardItem{Number: 4, Title: "🇺🇸"},
+		api.BoardItem{Number: 5, Title: "\u26a0\ufe0f1\ufe0f\u20e3"},
+		api.BoardItem{Number: 6, Title: strings.Repeat("\uff83\uff9e", 40)},
+	)
+
+	want := boardLines(" Backlog (7)"+strings.Repeat(" ", 18),
+		" #1 漢字🚀"+strings.Repeat(" ", 20),
+		" #2 "+strings.Repeat("漢", 11)+"... ",
+		// One column short: the next character would take two.
+		" #10 "+strings.Repeat("漢", 10)+"...  ",
+		" #3 a b"+strings.Repeat(" ", 23),
+		" #4 🇺🇸"+strings.Repeat(" ", 24),
+		" #5 \u26a0\ufe0f1\ufe0f\u20e3"+strings.Repeat(" ", 22),
+		" #6 "+strings.Repeat("\uff83\uff9e", 11)+"... ",
+	)
+	if output != want {
+		t.Errorf("got:\n%s\nwant:\n%s", output, want)
+	}
+}
+
+func TestOutputBoardBox_KeepsTheHeaderAsWideAsTheBordersWithWideStatuses(t *testing.T) {
+	tests := []struct{ name, status, header string }{
+		{"within the limit", "進行中", " 進行中 (0)" + strings.Repeat(" ", 19)},
+		{"over the limit", strings.Repeat("漢", 20), " " + strings.Repeat("漢", 12) + "...  "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := newBoardCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			err := boxLayout(cmd, nil, []statusColumn{{alias: tt.status, value: tt.status}})
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got, want := buf.String(), boardLines(tt.header); got != want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+}
+
+// The box-drawing borders are counted one column each, so an ambiguous-width
+// character is too, even where the locale would make it two.
+func TestOutputBoardBox_CountsAmbiguousWidthAsOneInAnEastAsianLocale(t *testing.T) {
+	eastAsian := runewidth.DefaultCondition.EastAsianWidth
+	runewidth.DefaultCondition.EastAsianWidth = true
+	t.Cleanup(func() { runewidth.DefaultCondition.EastAsianWidth = eastAsian })
+
+	output := printBoard(t, boxLayout, api.BoardItem{Number: 1, Title: "é±α"})
+
+	want := boardLines(" Backlog (1)"+strings.Repeat(" ", 18), " #1 é±α"+strings.Repeat(" ", 23))
+	if output != want {
+		t.Errorf("got:\n%s\nwant:\n%s", output, want)
 	}
 }
