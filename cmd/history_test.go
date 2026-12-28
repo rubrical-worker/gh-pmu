@@ -2675,3 +2675,18 @@ func TestRunHistory_UnreadableCommitBodyReturnsPartialFailure(t *testing.T) {
 		t.Errorf("expected the history to be shown all the same, got: %q", output)
 	}
 }
+
+func TestRunHistory_ShownSignatureIsNotPartOfTheBody(t *testing.T) {
+	setupHistoryRepo(t)
+	signHeadCommit(t)
+
+	output := screenOfHistory(t, historyOptions{limit: 50, json: true}, "notes.txt")
+
+	var commits []CommitInfo
+	if err := json.Unmarshal([]byte(output), &commits); err != nil {
+		t.Fatalf("output is not JSON: %v: %q", err, output)
+	}
+	if len(commits) != 1 || commits[0].Body != "" {
+		t.Errorf("expected one commit without a body, got: %+v", commits)
+	}
+}

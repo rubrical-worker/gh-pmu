@@ -827,9 +827,10 @@ func getCommitStats(hash string, paths []string) (int, int) {
 // only mentions generated text is none of these.
 var trailerLine = regexp.MustCompile(`(?i)^(co-authored-by:|signed-off-by:|🤖\s*generated with\b|generated with \[[^\]]*\]\([^)]*\)\s*$)`)
 
-// getCommitBody retrieves the full commit message body (excluding subject)
+// getCommitBody retrieves the full commit message body (excluding subject).
+// --no-show-signature keeps the check log.showSignature asks for out of it.
 func getCommitBody(hash string) (string, error) {
-	cmd := exec.Command("git", "log", "-1", "--format=%b", hash)
+	cmd := exec.Command("git", "log", "-1", "--no-show-signature", "--format=%b", hash)
 	output, err := cmd.Output()
 	if err != nil {
 		return "", err
