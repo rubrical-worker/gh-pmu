@@ -1823,6 +1823,78 @@ func setupHistoryRepo(t *testing.T) {
 	}
 }
 
+// commitHistoryFile adds name, which may hold a directory, to the repository
+// setupHistoryRepo made, and commits it.
+func commitHistoryFile(t *testing.T, name string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(name), 0750); err != nil {
+		t.Fatalf("failed to make the directory of %q: %v", name, err)
+	}
+	if err := os.WriteFile(name, []byte("text\n"), 0600); err != nil {
+		t.Fatalf("failed to write %q: %v", name, err)
+	}
+	for _, args := range [][]string{
+		{"add", "--", name},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+			"commit", "-q", "-m", "Add: a file"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+}
+
+func TestRunHistory_ListsNonASCIIFileNameAsItIs(t *testing.T) {
+	const name = "docs/café 日本.txt"
+
+	for _, quotepath := range []string{"true", "false"} {
+		setup := func(t *testing.T) {
+			setupHistoryRepo(t)
+			if out, err := exec.Command("git", "config", "core.quotepath", quotepath).CombinedOutput(); err != nil {
+				t.Fatalf("git config failed: %v\n%s", err, out)
+			}
+			commitHistoryFile(t, name)
+			useCommentClient(t, &fakeCommentClient{respond: commentPages()}, nil)
+		}
+
+		t.Run("--files with core.quotepath "+quotepath, func(t *testing.T) {
+			setup(t)
+
+			var err error
+			output := captureScreen(t, func() {
+				err = runHistory(newHistoryCommand(), []string{"docs"}, &historyOptions{limit: 50, files: true})
+			})
+
+			if err != nil {
+				t.Fatalf("history failed: %v", err)
+			}
+			if !strings.Contains(output, "      "+name+"\n") {
+				t.Errorf("expected the file list to name %q, got: %q", name, output)
+			}
+		})
+
+		t.Run("--json with core.quotepath "+quotepath, func(t *testing.T) {
+			setup(t)
+
+			var err error
+			output := captureScreen(t, func() {
+				err = runHistory(newHistoryCommand(), []string{"docs"}, &historyOptions{limit: 50, json: true})
+			})
+
+			if err != nil {
+				t.Fatalf("history failed: %v", err)
+			}
+			var commits []CommitInfo
+			if err := json.Unmarshal([]byte(output), &commits); err != nil {
+				t.Fatalf("output is not JSON: %v: %q", err, output)
+			}
+			if len(commits) != 1 || len(commits[0].Files) != 1 || commits[0].Files[0] != name {
+				t.Errorf("expected one commit listing %q, got: %+v", name, commits)
+			}
+		})
+	}
+}
+
 func TestRunHistory_FailedCommentsRequestReturnsPartialFailure(t *testing.T) {
 	setupHistoryRepo(t)
 	client := &fakeCommentClient{respond: func(string) ([]commitCommentAPI, error) {

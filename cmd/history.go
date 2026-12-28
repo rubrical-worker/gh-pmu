@@ -964,9 +964,12 @@ func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) 
 	return nil, fmt.Errorf("the comments did not end within %d pages; not returning a partial list", commitCommentsMaxPages)
 }
 
-// getCommitFiles returns the list of files changed in a commit, filtered by paths
+// getCommitFiles returns the list of files changed in a commit, filtered by paths.
+// git ends each name with a NUL (-z), which leaves it as it is: without -z, a
+// name holding non-ASCII characters is quoted and octal-escaped unless
+// core.quotepath is off.
 func getCommitFiles(hash string, paths []string) ([]string, int) {
-	args := []string{"show", "--name-only", "--format=", hash}
+	args := []string{"show", "--name-only", "-z", "--format=", hash}
 	if len(paths) > 0 && (len(paths) != 1 || paths[0] != ".") {
 		args = append(args, "--")
 		args = append(args, paths...)
@@ -978,12 +981,10 @@ func getCommitFiles(hash string, paths []string) ([]string, int) {
 		return nil, 0
 	}
 
-	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
 	var files []string
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			files = append(files, line)
+	for _, name := range strings.Split(string(output), "\x00") {
+		if name != "" {
+			files = append(files, name)
 		}
 	}
 
