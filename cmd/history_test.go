@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1823,6 +1824,147 @@ func setupHistoryRepo(t *testing.T) {
 	}
 }
 
+// commitHistoryFile adds name, which may hold a directory, to the repository
+// setupHistoryRepo made, and commits it.
+func commitHistoryFile(t *testing.T, name string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(name), 0750); err != nil {
+		t.Fatalf("failed to make the directory of %q: %v", name, err)
+	}
+	if err := os.WriteFile(name, []byte("text\n"), 0600); err != nil {
+		t.Fatalf("failed to write %q: %v", name, err)
+	}
+	for _, args := range [][]string{
+		{"add", "--", name},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+			"commit", "-q", "-m", "Add: a file"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+}
+
+func TestRunHistory_ListsNonASCIIFileNameAsItIs(t *testing.T) {
+	const name = "docs/café 日本.txt"
+
+	for _, quotepath := range []string{"true", "false"} {
+		setup := func(t *testing.T) {
+			setupHistoryRepo(t)
+			if out, err := exec.Command("git", "config", "core.quotepath", quotepath).CombinedOutput(); err != nil {
+				t.Fatalf("git config failed: %v\n%s", err, out)
+			}
+			commitHistoryFile(t, name)
+			useCommentClient(t, &fakeCommentClient{respond: commentPages()}, nil)
+		}
+
+		t.Run("--files with core.quotepath "+quotepath, func(t *testing.T) {
+			setup(t)
+
+			var err error
+			output := captureScreen(t, func() {
+				err = runHistory(newHistoryCommand(), []string{"docs"}, &historyOptions{limit: 50, files: true})
+			})
+
+			if err != nil {
+				t.Fatalf("history failed: %v", err)
+			}
+			if !strings.Contains(output, "      "+name+"\n") {
+				t.Errorf("expected the file list to name %q, got: %q", name, output)
+			}
+		})
+
+		t.Run("--json with core.quotepath "+quotepath, func(t *testing.T) {
+			setup(t)
+
+			var err error
+			output := captureScreen(t, func() {
+				err = runHistory(newHistoryCommand(), []string{"docs"}, &historyOptions{limit: 50, json: true})
+			})
+
+			if err != nil {
+				t.Fatalf("history failed: %v", err)
+			}
+			var commits []CommitInfo
+			if err := json.Unmarshal([]byte(output), &commits); err != nil {
+				t.Fatalf("output is not JSON: %v: %q", err, output)
+			}
+			if len(commits) != 1 || len(commits[0].Files) != 1 || commits[0].Files[0] != name {
+				t.Errorf("expected one commit listing %q, got: %+v", name, commits)
+			}
+		})
+	}
+}
+
+// signHeadCommit rewrites HEAD with a signature header, and sets the
+// repository to show signatures. git stands in for gpg: it rejects gpg's
+// options on stderr, which git log and git show print as the result of the
+// check.
+func signHeadCommit(t *testing.T) {
+	t.Helper()
+	commit, err := exec.Command("git", "cat-file", "commit", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("failed to read HEAD: %v", err)
+	}
+	signed := strings.Replace(string(commit), "\n\n",
+		"\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n stand-in\n -----END PGP SIGNATURE-----\n\n", 1)
+	write := exec.Command("git", "hash-object", "-t", "commit", "-w", "--stdin")
+	write.Stdin = strings.NewReader(signed)
+	hash, err := write.Output()
+	if err != nil {
+		t.Fatalf("failed to write the signed commit: %v", err)
+	}
+	for _, args := range [][]string{
+		{"update-ref", "HEAD", strings.TrimSpace(string(hash))},
+		{"config", "log.showSignature", "true"},
+		{"config", "gpg.program", "git"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+}
+
+func TestGetCommitFiles_ShownSignatureIsNotPartOfAFileName(t *testing.T) {
+	setupHistoryRepo(t)
+	signHeadCommit(t)
+
+	files, count := getCommitFiles("HEAD", []string{"."})
+
+	if count != 1 || len(files) != 1 || files[0] != "notes.txt" {
+		t.Errorf("expected only notes.txt, got %d: %q", count, files)
+	}
+}
+
+// The screen and --json both replace a byte that is not valid UTF-8 with U+FFFD,
+// which would list these two names identically. They are committed through the
+// index, as some file systems refuse them.
+func TestGetCommitFiles_NamesThatAreNotUTF8StayDistinct(t *testing.T) {
+	setupHistoryRepo(t)
+	blob, err := exec.Command("git", "rev-parse", "HEAD:notes.txt").Output()
+	if err != nil {
+		t.Fatalf("failed to read the blob of notes.txt: %v", err)
+	}
+	entry := "100644 " + strings.TrimSpace(string(blob)) + "\t"
+	add := exec.Command("git", "update-index", "-z", "--index-info")
+	add.Stdin = strings.NewReader(entry + "caf\xe8.txt\x00" + entry + "caf\xe9.txt\x00")
+	if out, err := add.CombinedOutput(); err != nil {
+		t.Fatalf("git update-index failed: %v\n%s", err, out)
+	}
+	commit := exec.Command("git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+		"commit", "-q", "-m", "Add: two names")
+	if out, err := commit.CombinedOutput(); err != nil {
+		t.Fatalf("git commit failed: %v\n%s", err, out)
+	}
+
+	files, _ := getCommitFiles("HEAD", []string{"."})
+
+	want := []string{`"caf\xe8.txt"`, `"caf\xe9.txt"`}
+	if !slices.Equal(files, want) {
+		t.Errorf("expected %q, got %q", want, files)
+	}
+}
+
 func TestRunHistory_FailedCommentsRequestReturnsPartialFailure(t *testing.T) {
 	setupHistoryRepo(t)
 	client := &fakeCommentClient{respond: func(string) ([]commitCommentAPI, error) {
@@ -2104,6 +2246,21 @@ func TestRenderHistoryScreen_StripsControlCharacters(t *testing.T) {
 		if !strings.Contains(output, want) {
 			t.Errorf("expected %q in the output: %q", want, output)
 		}
+	}
+}
+
+// git returns a file name as it is (-z), so a name holding a line break would
+// otherwise read as two entries of the file list.
+func TestRenderHistoryScreen_ListsFileNameHoldingLineBreakOnOneLine(t *testing.T) {
+	commit := hostileCommit()
+	commit.Files = []string{"docs/first\nsecond.txt"}
+
+	output := captureScreen(t, func() {
+		renderHistoryScreen([]CommitInfo{commit}, "docs", true)
+	})
+
+	if !strings.Contains(output, "      docs/first second.txt\n") {
+		t.Errorf("expected the file name on one line, got: %q", output)
 	}
 }
 
