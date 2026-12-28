@@ -4967,3 +4967,34 @@ func TestParseIssueFromFile_DocumentMarkersWithoutContentAreAccepted(t *testing.
 		})
 	}
 }
+
+// Some editors start a file with a byte order mark, which is not part of the
+// opening --- (#1157).
+func TestExtractTemplateBody_FrontmatterAfterByteOrderMarkIsStripped(t *testing.T) {
+	got := extractTemplateBody("\ufeff---\nname: Bug\n---\n## Description")
+
+	if got != "## Description" {
+		t.Errorf("extractTemplateBody = %q, want the body without the frontmatter", got)
+	}
+}
+
+// Only .md templates are fetched, so a form named by its file is refused for
+// what it is, not reported as not found (#1157).
+func TestLoadIssueTemplate_IssueFormFileNameIsRefusedWithoutLocalFile(t *testing.T) {
+	for _, name := range []string{"bug.yml", "bug.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			chdirTemp(t, t.TempDir())
+			fake := &fakeTemplateClient{err: restError(404, "Not Found")}
+			stubTemplateClient(t, fake)
+
+			_, err := loadIssueTemplate("owner", "repo", name, true)
+
+			if err == nil || !strings.Contains(err.Error(), "issue form") {
+				t.Fatalf("expected %s to be refused as an issue form, got %v", name, err)
+			}
+			if len(fake.paths) != 0 {
+				t.Errorf("expected no REST request, got %v", fake.paths)
+			}
+		})
+	}
+}

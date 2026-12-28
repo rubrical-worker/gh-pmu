@@ -1140,6 +1140,10 @@ func resolveLocalTemplate(path string) (string, error) {
 	return target, nil
 }
 
+// errIssueForm refuses a YAML issue form, whose source describes the fields of a
+// web form and is not an issue body.
+var errIssueForm = errors.New("it is a YAML issue form, which create cannot render; use a .md template or pass the body with --body-file")
+
 // isIssueForm reports whether path names a YAML issue form.
 func isIssueForm(path string) bool {
 	ext := filepath.Ext(path)
@@ -1197,13 +1201,18 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 			if err != nil {
 				return "", fmt.Errorf("cannot use local template %s: %w", path, err)
 			}
-			// A form's source describes the fields of a web form; it is not a
-			// body. A link can lead from a .md name to one.
+			// A link can lead from a .md name to a form.
 			if isIssueForm(path) || isIssueForm(target) {
-				return "", fmt.Errorf("cannot use local template %s: it is a YAML issue form, which create cannot render; use a .md template or pass the body with --body-file", path)
+				return "", fmt.Errorf("cannot use local template %s: %w", path, errIssueForm)
 			}
 			return extractTemplateBody(content), nil
 		}
+	}
+
+	// Only a .md template is fetched, so a form named by its file would be
+	// asked for as name.yml.md and reported as not found.
+	if isIssueForm(templateName) {
+		return "", fmt.Errorf("cannot use template %s: %w", templateName, errIssueForm)
 	}
 
 	// Fall back to fetching from GitHub via go-gh REST client
@@ -1243,7 +1252,7 @@ func extractTemplateBody(content string) string {
 	lines := strings.Split(content, "\n")
 
 	// Check for YAML frontmatter
-	if strings.TrimSpace(lines[0]) == "---" {
+	if strings.TrimSpace(strings.TrimPrefix(lines[0], "\ufeff")) == "---" {
 		for i := 1; i < len(lines); i++ {
 			if strings.TrimSpace(lines[i]) == "---" {
 				return strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
