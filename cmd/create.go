@@ -886,16 +886,21 @@ func noSuchFile(goos string, err error) bool {
 	return goos == "windows" && errors.Is(err, errWindowsInvalidName)
 }
 
-// templateLstat and templateReadlink are how local template links are seen.
-// Tests replace them to stand in for a Windows junction.
+// templateLstat, templateReadlink and templateVolumeName are how local template
+// links are seen. Tests replace them to stand in for a Windows junction or share.
 var (
-	templateLstat    = os.Lstat
-	templateReadlink = os.Readlink
+	templateLstat      = os.Lstat
+	templateReadlink   = os.Readlink
+	templateVolumeName = filepath.VolumeName
 )
 
 // maxTemplateLinks bounds the links followed for one template, so that a cycle
 // ends in an error.
 const maxTemplateLinks = 40
+
+// errOutsideTemplateDir refuses a local template that leads out of
+// .github/ISSUE_TEMPLATE.
+var errOutsideTemplateDir = errors.New("it resolves outside .github/ISSUE_TEMPLATE")
 
 // readLink returns where path, whose Lstat gave info, leads, and whether it is a
 // link. To Go a Windows junction is not a symlink but an irregular file that is
@@ -920,12 +925,34 @@ func readLink(path string, info fs.FileInfo) (string, bool, error) {
 // rest.
 func splitRoot(path string) (root, rest string) {
 	path = filepath.FromSlash(path)
-	root = filepath.VolumeName(path)
+	root = templateVolumeName(path)
 	rest = path[len(root):]
 	if strings.HasPrefix(rest, string(filepath.Separator)) {
 		root, rest = root+string(filepath.Separator), rest[1:]
 	}
 	return root, rest
+}
+
+// checkLinkRoot refuses the root of a link target on a share or device other
+// than the working directory's. It is called before anything is looked up there,
+// since a lookup on a share sends a request to a host the repository chose
+// (#1142). A volume GUID path names a local volume, and is what Readlink returns
+// for a mounted folder.
+func checkLinkRoot(root string) error {
+	volume := templateVolumeName(root)
+	slashed := strings.ReplaceAll(volume, `\`, "/")
+	// \??\ is the object manager's own name for the device prefix.
+	if !strings.HasPrefix(slashed, "//") && !strings.HasPrefix(slashed, "/??") || strings.HasPrefix(slashed, "//?/Volume{") {
+		return nil
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(volume, templateVolumeName(wd)) {
+		return errOutsideTemplateDir
+	}
+	return nil
 }
 
 // followLinks returns path with every link on it followed. It stands in for
@@ -962,6 +989,9 @@ func followLinks(path string) (string, error) {
 		}
 		var root string
 		if root, rest = splitRoot(target); root != "" {
+			if err := checkLinkRoot(root); err != nil {
+				return "", err
+			}
 			resolved = root
 		}
 	}
@@ -1023,7 +1053,7 @@ func resolveLocalTemplate(path string) (string, error) {
 		return "", err
 	}
 	if !liesIn(dir, target) {
-		return "", errors.New("it resolves outside .github/ISSUE_TEMPLATE")
+		return "", errOutsideTemplateDir
 	}
 	return target, nil
 }
