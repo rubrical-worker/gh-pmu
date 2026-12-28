@@ -2536,3 +2536,14 @@ func TestHistoryViews_NameCrossRepositoryReference(t *testing.T) {
 		}
 	})
 }
+
+func TestRunHistory_FilesFlagListsFilesForSingleFile(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryFile(t, "docs/a.txt")
+
+	output := screenOfHistory(t, historyOptions{limit: 50, files: true}, "docs/a.txt")
+
+	if want := "\n      docs/a.txt\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}

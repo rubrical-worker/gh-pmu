@@ -559,11 +559,7 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 
 		// Show file list if --files flag is used
 		if showFiles && len(commit.Files) > 0 {
-			for _, file := range commit.Files {
-				// One name a line: stripControlChars keeps a line break.
-				name := strings.ReplaceAll(stripControlChars(file), "\n", " ")
-				fmt.Printf("      %s\n", filePathStyle.Render(name))
-			}
+			printCommitFiles(commit.Files)
 			fmt.Println()
 		}
 	}
@@ -580,6 +576,15 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 	}
 	if len(summaryParts) > 0 {
 		fmt.Printf("  %s\n\n", strings.Join(summaryParts, " | "))
+	}
+}
+
+// printCommitFiles lists the files of a commit on the screen, indented.
+func printCommitFiles(files []string) {
+	for _, file := range files {
+		// One name a line: stripControlChars keeps a line break.
+		name := strings.ReplaceAll(stripControlChars(file), "\n", " ")
+		fmt.Printf("      %s\n", filePathStyle.Render(name))
 	}
 }
 
@@ -1119,6 +1124,12 @@ func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
 			insStr := insertStyle.Render(fmt.Sprintf("+%d", commit.Insertions))
 			delStr := deleteStyle.Render(fmt.Sprintf("-%d", commit.Deletions))
 			fmt.Printf("Lines: %s %s\n", insStr, delStr)
+		}
+
+		// history fetches the files of a single file's commits only for --files.
+		if len(commit.Files) > 0 {
+			fmt.Println("Files:")
+			printCommitFiles(commit.Files)
 		}
 
 		// GitHub commit comments
