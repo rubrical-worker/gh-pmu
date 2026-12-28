@@ -4748,3 +4748,53 @@ func TestRunCreate_IDPFUnmappedStatusSuggestionIsWritable(t *testing.T) {
 		})
 	}
 }
+
+// A YAML issue form describes the fields of a web form, so its source is not an
+// issue body (#1157).
+func TestRunCreate_IssueFormTemplateIsNotPostedAsBody(t *testing.T) {
+	const form = "name: Bug\nbody:\n  - type: textarea\n"
+	cases := []struct {
+		name     string
+		template string
+		file     string // the candidate the error names
+		prepare  func(t *testing.T, dir string)
+	}{
+		{"yml found by name", "bug", "bug.yml", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.yml", form)
+		}},
+		{"yaml found by name", "bug", "bug.yaml", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.yaml", form)
+		}},
+		{"named with its extension", "bug.yml", "bug.yml", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.yml", form)
+		}},
+		{"extension in capitals", "bug.YAML", "bug.YAML", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/bug.YAML", form)
+		}},
+		{"markdown name linked to a form", "bug", "bug.md", func(t *testing.T, dir string) {
+			writeFileAt(t, dir, ".github/ISSUE_TEMPLATE/form.yml", form)
+			symlinkAt(t, dir, "form.yml", ".github/ISSUE_TEMPLATE/bug.md")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tc.prepare(t, dir)
+			chdirTemp(t, dir)
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+			mock := newMockCreateClient()
+
+			err := createFromTemplate(t, mock, "repo", tc.template)
+
+			file := filepath.Join(".github", "ISSUE_TEMPLATE", tc.file)
+			if err == nil || !strings.Contains(err.Error(), "cannot use local template "+file) ||
+				!strings.Contains(err.Error(), "issue form") {
+				t.Fatalf("expected %s to be refused as an issue form, got %v (body %q)", file, err, mock.lastBody)
+			}
+			if len(fake.paths) != 0 || mock.createCalls != 0 {
+				t.Errorf("expected no request and no issue, got %v and %d", fake.paths, mock.createCalls)
+			}
+		})
+	}
+}

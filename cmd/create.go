@@ -1106,6 +1106,12 @@ func resolveLocalTemplate(path string) (string, error) {
 	return target, nil
 }
 
+// isIssueForm reports whether path names a YAML issue form.
+func isIssueForm(path string) bool {
+	ext := filepath.Ext(path)
+	return strings.EqualFold(ext, ".yml") || strings.EqualFold(ext, ".yaml")
+}
+
 // loadIssueTemplate loads an issue template from owner/repo. useLocal reads the
 // working directory's .github/ISSUE_TEMPLATE first, so it is only for the
 // repository that directory belongs to.
@@ -1149,6 +1155,11 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 			content, err := readLimitedFile(target)
 			if err != nil {
 				return "", fmt.Errorf("cannot use local template %s: %w", path, err)
+			}
+			// A form's source describes the fields of a web form; it is not a
+			// body. A link can lead from a .md name to one.
+			if isIssueForm(path) || isIssueForm(target) {
+				return "", fmt.Errorf("cannot use local template %s: it is a YAML issue form, which create cannot render; use a .md template or pass the body with --body-file", path)
 			}
 			return extractTemplateBody(content), nil
 		}
