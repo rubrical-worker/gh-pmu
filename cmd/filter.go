@@ -48,8 +48,9 @@ type FilterInput struct {
 
 // UnmarshalJSON reads the fields filter matches on and keeps the whole object.
 func (i *FilterInput) UnmarshalJSON(data []byte) error {
-	type fields FilterInput // without this method
-	if err := json.Unmarshal(data, (*fields)(i)); err != nil {
+	// FilterInput without this method, under the name a parse error will show.
+	type issue FilterInput
+	if err := json.Unmarshal(data, (*issue)(i)); err != nil {
 		return err
 	}
 	i.raw = bytes.Clone(data) // the decoder reuses data
