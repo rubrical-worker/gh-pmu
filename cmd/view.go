@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -1072,6 +1073,9 @@ func renderProgressBar(completed, total, width int) string {
 func writeBodyToFile(w io.Writer, number int, body string) error {
 	// Create tmp directory if it doesn't exist
 	tmpDir := "tmp"
+	if err := refuseLink(tmpDir); err != nil {
+		return fmt.Errorf("cannot write body file: %w", err)
+	}
 	if err := os.MkdirAll(tmpDir, 0750); err != nil {
 		return fmt.Errorf("failed to create tmp directory: %w", err)
 	}
@@ -1080,12 +1084,33 @@ func writeBodyToFile(w io.Writer, number int, body string) error {
 	filename := fmt.Sprintf("issue-%d.md", number)
 	filePath := filepath.Join(tmpDir, filename)
 
+	if err := refuseLink(filePath); err != nil {
+		return fmt.Errorf("cannot write body file: %w", err)
+	}
 	if err := os.WriteFile(filePath, []byte(body), 0600); err != nil {
 		return fmt.Errorf("failed to write body file: %w", err)
 	}
 
 	_, _ = fmt.Fprintln(w, filePath)
 	return nil
+}
+
+// refuseLink returns an error when path, about to be written, is a link. A
+// cloned repository can ship one, and a write through it can reach a file
+// outside the project (#1148). A path that no file has is no link.
+func refuseLink(path string) error {
+	info, err := templateLstat(path)
+	if noSuchFile(runtime.GOOS, err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, isLink, err := readLink(path, info)
+	if isLink {
+		return fmt.Errorf("%s is a link", path)
+	}
+	return err
 }
 
 // parseIssueNumber parses a string into an issue number

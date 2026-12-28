@@ -2006,6 +2006,47 @@ func TestRunViewWithDeps_BodyFile(t *testing.T) {
 	}
 }
 
+// A cloned repository can ship tmp, or the file in it, as a link, and a write
+// through it would reach a file outside the project (#1148).
+func TestRunViewWithDeps_BodyFile_LinkIsRefusedAndOutsideFileIsUnchanged(t *testing.T) {
+	tests := map[string]struct {
+		link     string // the link in the project
+		target   string // where it leads, relative to the directory outside
+		junction bool   // the link is seen as a Windows junction is
+	}{
+		"tmp directory":                    {link: "tmp", target: "."},
+		"tmp directory seen as a junction": {link: "tmp", target: ".", junction: true},
+		"target file":                      {link: "tmp/issue-42.md", target: "issue-42.md"},
+		"dangling target file":             {link: "tmp/issue-42.md", target: "missing.md"},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir, outside := t.TempDir(), t.TempDir()
+			writeFileAt(t, outside, "issue-42.md", "keep")
+			symlinkAt(t, dir, filepath.Join(outside, tt.target), tt.link)
+			if tt.junction {
+				seenAsIrregular(t, filepath.Join(dir, tt.link))
+			}
+			chdirTemp(t, dir)
+			mock := newMockViewClient()
+			mock.issue = &api.Issue{Number: 42, Body: "issue text"}
+
+			err := runViewWithDeps(newViewCommand(), &viewOptions{bodyFile: true}, mock, "owner", "repo", 42)
+
+			if err == nil || !strings.Contains(err.Error(), "is a link") {
+				t.Errorf("expected the link to be refused, got %v", err)
+			}
+			if content, readErr := os.ReadFile(filepath.Join(outside, "issue-42.md")); readErr != nil || string(content) != "keep" {
+				t.Errorf("file outside the project = %q, %v, want it unchanged", content, readErr)
+			}
+			if _, statErr := os.Lstat(filepath.Join(outside, "missing.md")); !os.IsNotExist(statErr) {
+				t.Errorf("expected nothing to be created outside the project, got %v", statErr)
+			}
+		})
+	}
+}
+
 // ============================================================================
 // Body Stdout Tests
 // ============================================================================

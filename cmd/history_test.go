@@ -2927,3 +2927,46 @@ func TestRunHistory_JSONNoMatchingCommitIsAnEmptyArray(t *testing.T) {
 		t.Errorf("expected no comment client for no commits, built %d", *built)
 	}
 }
+
+// A cloned repository can ship History, or the report in it, as a link, and a
+// write through it would reach a file outside the project (#1148).
+func TestRunHistory_OutputLinkIsRefusedAndOutsideFileIsUnchanged(t *testing.T) {
+	tests := map[string]struct {
+		link     string // the link in the project
+		target   string // where it leads, relative to the directory outside
+		junction bool   // the link is seen as a Windows junction is
+	}{
+		"History directory":                    {link: "History", target: "."},
+		"History directory seen as a junction": {link: "History", target: ".", junction: true},
+		"target file":                          {link: "History/notes-txt.md", target: "notes-txt.md"},
+		"dangling target file":                 {link: "History/notes-txt.md", target: "missing.md"},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			outside := t.TempDir()
+			writeFileAt(t, outside, "notes-txt.md", "keep")
+			setupHistoryRepo(t)
+			useCommentClient(t, &fakeCommentClient{respond: commentPages()}, nil)
+			symlinkAt(t, ".", filepath.Join(outside, tt.target), tt.link)
+			if tt.junction {
+				seenAsIrregular(t, tt.link)
+			}
+
+			var err error
+			captureScreen(t, func() {
+				err = runHistory(newHistoryCommand(), []string{"notes.txt"}, &historyOptions{limit: 50, output: true})
+			})
+
+			if err == nil || !strings.Contains(err.Error(), "is a link") {
+				t.Errorf("expected the link to be refused, got %v", err)
+			}
+			if content, readErr := os.ReadFile(filepath.Join(outside, "notes-txt.md")); readErr != nil || string(content) != "keep" {
+				t.Errorf("file outside the project = %q, %v, want it unchanged", content, readErr)
+			}
+			if _, statErr := os.Lstat(filepath.Join(outside, "missing.md")); !os.IsNotExist(statErr) {
+				t.Errorf("expected nothing to be created outside the project, got %v", statErr)
+			}
+		})
+	}
+}

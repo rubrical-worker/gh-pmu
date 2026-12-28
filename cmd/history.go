@@ -664,6 +664,9 @@ var reservedDeviceStem = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9¹²³
 func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string) error {
 	// Create History/ directory
 	historyDir := "History"
+	if err := refuseLink(historyDir); err != nil {
+		return fmt.Errorf("cannot write history file: %w", err)
+	}
 	if err := os.MkdirAll(historyDir, 0750); err != nil {
 		return fmt.Errorf("failed to create History directory: %w", err)
 	}
@@ -734,6 +737,9 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 	}
 
 	// Write file
+	if err := refuseLink(fullPath); err != nil {
+		return fmt.Errorf("cannot write history file: %w", err)
+	}
 	if err := os.WriteFile(fullPath, []byte(b.String()), 0600); err != nil {
 		return fmt.Errorf("failed to write history file: %w", err)
 	}
