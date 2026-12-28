@@ -275,8 +275,10 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 
 	// The board fields holding status and priority, as the config maps them
 	// (#1027); the filters and the table columns read the same two fields.
+	// The branch name stays empty when the config maps none (see isBranchField).
 	statusFieldName := cfg.GetFieldNameOr("status", "Status")
 	priorityFieldName := cfg.GetFieldNameOr("priority", "Priority")
+	branchFieldName := cfg.GetFieldNameOr("branch", "")
 
 	// The project field filters below cannot test an issue whose membership is
 	// unknown, so withUnknown restores those they drop.
@@ -322,13 +324,12 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 			}
 			targetBranch = resolved
 		}
-		// Filter by both "Branch" and "Release" field names for backward compatibility
-		items = filterByBranchFieldValue(items, targetBranch)
+		items = filterByBranchFieldValue(items, branchFieldName, targetBranch)
 	}
 
 	// Apply no-branch filter (issues without branch assignment)
 	if opts.noBranch {
-		items = filterByEmptyBranchField(items)
+		items = filterByEmptyBranchField(items, branchFieldName)
 	}
 
 	items = withUnknown(unfiltered, items, unknown, projectItemNumber)
@@ -427,14 +428,23 @@ func resolveCurrentBranchForList(client listClient, repoFilter string) (string, 
 	return trackerBranchValue(tracker.Title), nil
 }
 
-// filterByBranchFieldValue filters items by the branch field value
-// Checks both "Branch" (new) and "Release" (legacy) field names for backward compatibility
-func filterByBranchFieldValue(items []api.ProjectItem, value string) []api.ProjectItem {
+// isBranchField reports whether the board field named name holds an issue's
+// branch: it is the configured field or, when the config maps none, "Branch" or
+// the legacy "Release". Names match ignoring case.
+func isBranchField(name, configured string) bool {
+	if configured != "" {
+		return strings.EqualFold(name, configured)
+	}
+	return strings.EqualFold(name, BranchFieldName) || strings.EqualFold(name, LegacyReleaseFieldName)
+}
+
+// filterByBranchFieldValue filters items by the branch field value. configured
+// is the branch field the config maps, or empty.
+func filterByBranchFieldValue(items []api.ProjectItem, configured, value string) []api.ProjectItem {
 	var filtered []api.ProjectItem
 	for _, item := range items {
 		for _, fv := range item.FieldValues {
-			if (strings.EqualFold(fv.Field, BranchFieldName) || strings.EqualFold(fv.Field, LegacyReleaseFieldName)) &&
-				strings.EqualFold(fv.Value, value) {
+			if isBranchField(fv.Field, configured) && strings.EqualFold(fv.Value, value) {
 				filtered = append(filtered, item)
 				break
 			}
@@ -443,15 +453,14 @@ func filterByBranchFieldValue(items []api.ProjectItem, value string) []api.Proje
 	return filtered
 }
 
-// filterByEmptyBranchField filters items where the branch field is empty or not set
-// Checks both "Branch" (new) and "Release" (legacy) field names for backward compatibility
-func filterByEmptyBranchField(items []api.ProjectItem) []api.ProjectItem {
+// filterByEmptyBranchField filters items where the branch field is empty or not
+// set. configured is the branch field the config maps, or empty.
+func filterByEmptyBranchField(items []api.ProjectItem, configured string) []api.ProjectItem {
 	var filtered []api.ProjectItem
 	for _, item := range items {
 		hasValue := false
 		for _, fv := range item.FieldValues {
-			if (strings.EqualFold(fv.Field, BranchFieldName) || strings.EqualFold(fv.Field, LegacyReleaseFieldName)) &&
-				fv.Value != "" {
+			if isBranchField(fv.Field, configured) && fv.Value != "" {
 				hasValue = true
 				break
 			}

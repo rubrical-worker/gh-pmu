@@ -1234,12 +1234,98 @@ func TestRunViewWithConfig_MultiJSONStatusAndPriorityReadConfiguredFields(t *tes
 	}
 }
 
+// runBranchView runs view from cfg on, as `gh pmu view <args> --json branch`
+// does, and returns what it printed.
+func runBranchView(t *testing.T, mock *mockViewClient, cfg *config.Config, args ...string) []byte {
+	t.Helper()
+	buf := new(bytes.Buffer)
+	cmd := createViewTestCmd(buf)
+	opts := &viewOptions{jsonFields: "branch"}
+	err := runViewWithConfig(cmd, args, opts, cfg, func() (viewProjectClient, error) {
+		return mock, nil
+	})
+	if err != nil {
+		t.Fatalf("runViewWithConfig() error = %v", err)
+	}
+	return buf.Bytes()
+}
+
+// #1156: --json branch reads the board field the config maps the branch key
+// to, matching its name ignoring case.
+func TestRunViewWithConfig_JSONBranchReadsConfiguredField(t *testing.T) {
+	mock := newMockViewClient()
+	mock.fieldValues = []api.FieldValue{
+		{Field: "Branch", Value: "stale"},
+		{Field: "Target Line", Value: "release/v1.0.0"},
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "o", Number: 1},
+		Repositories: []string{"o/r"},
+		Fields:       map[string]config.Field{"branch": {Field: "target line"}},
+	}
+
+	var decoded map[string]interface{}
+	out := runBranchView(t, mock, cfg, "42")
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		t.Fatalf("expected valid JSON, got error: %v\noutput: %s", err, out)
+	}
+	if decoded["branch"] != "release/v1.0.0" {
+		t.Errorf("branch = %v, want the Target Line field's value release/v1.0.0", decoded["branch"])
+	}
+}
+
+// The multi-issue path reads the same configured field.
+func TestRunViewWithConfig_MultiJSONBranchReadsConfiguredField(t *testing.T) {
+	mock := newMultiMockViewClient()
+	mock.fieldValuesMap = map[int][]api.FieldValue{
+		42: {{Field: "Target Line", Value: "release/v1.0.0"}},
+		43: {{Field: "Branch", Value: "stale"}},
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "o", Number: 1},
+		Repositories: []string{"o/r"},
+		Fields:       map[string]config.Field{"branch": {Field: "target line"}},
+	}
+
+	var decoded []map[string]interface{}
+	out := runBranchView(t, mock, cfg, "42", "43")
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		t.Fatalf("expected a JSON array, got error: %v\noutput: %s", err, out)
+	}
+	if len(decoded) != 2 {
+		t.Fatalf("expected 2 issues, got %d: %s", len(decoded), out)
+	}
+	if decoded[0]["branch"] != "release/v1.0.0" || decoded[1]["branch"] != nil {
+		t.Errorf("branch = %v/%v, want release/v1.0.0 and null", decoded[0]["branch"], decoded[1]["branch"])
+	}
+}
+
+// With no branch field mapped, --json branch reads Branch or the legacy Release
+// field, as list does.
+func TestRunViewWithConfig_JSONBranchWithoutMappingReadsDefaultNames(t *testing.T) {
+	for _, name := range []string{"branch", "Release"} {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockViewClient()
+			mock.fieldValues = []api.FieldValue{{Field: name, Value: "release/v1.0.0"}}
+
+			var decoded map[string]interface{}
+			out := runBranchView(t, mock, mappedFieldsViewConfig(), "42")
+			if err := json.Unmarshal(out, &decoded); err != nil {
+				t.Fatalf("expected valid JSON, got error: %v\noutput: %s", err, out)
+			}
+			if decoded["branch"] != "release/v1.0.0" {
+				t.Errorf("branch = %v, want release/v1.0.0 from the %s field", decoded["branch"], name)
+			}
+		})
+	}
+}
+
 // A configured name that differs from the board's field name only in case
 // still finds the field, as list and board do.
 func TestFilterViewJSONFields_ConfiguredFieldNameMatchesIgnoringCase(t *testing.T) {
 	output := ViewJSONOutput{FieldValues: map[string]string{"Workflow": "Ready", "Urgency": "P0"}}
 
-	result := filterViewJSONFields(output, []string{"status", "priority"}, "workflow", "URGENCY")
+	result := filterViewJSONFields(output, []string{"status", "priority"}, "workflow", "URGENCY", "")
 
 	if result["status"] != "Ready" {
 		t.Errorf("status = %v, want Ready from the Workflow field", result["status"])
@@ -2210,7 +2296,7 @@ func TestFilterViewJSONFields_SelectsRequestedFields(t *testing.T) {
 		Author: "testuser",
 	}
 
-	result := filterViewJSONFields(output, []string{"number", "title"}, "", "")
+	result := filterViewJSONFields(output, []string{"number", "title"}, "", "", "")
 
 	if result["number"] != 42 {
 		t.Errorf("expected number 42, got %v", result["number"])
@@ -2279,7 +2365,7 @@ func TestFilterViewJSONFields_StatusFromFieldValues(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"status"}, "", "")
+	result := filterViewJSONFields(output, []string{"status"}, "", "", "")
 
 	if result["status"] != "In Progress" {
 		t.Errorf("expected status 'In Progress', got %v", result["status"])
@@ -2299,7 +2385,7 @@ func TestFilterViewJSONFields_PriorityFromFieldValues(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"priority"}, "", "")
+	result := filterViewJSONFields(output, []string{"priority"}, "", "", "")
 
 	if result["priority"] != "P1" {
 		t.Errorf("expected priority 'P1', got %v", result["priority"])
@@ -2319,7 +2405,7 @@ func TestFilterViewJSONFields_BranchFromFieldValues(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"branch"}, "", "")
+	result := filterViewJSONFields(output, []string{"branch"}, "", "", "")
 
 	if result["branch"] != "release/v1.0" {
 		t.Errorf("expected branch 'release/v1.0', got %v", result["branch"])
@@ -2336,7 +2422,7 @@ func TestFilterViewJSONFields_StatusNullWhenNotInProject(t *testing.T) {
 		FieldValues: map[string]string{}, // No project fields
 	}
 
-	result := filterViewJSONFields(output, []string{"status"}, "", "")
+	result := filterViewJSONFields(output, []string{"status"}, "", "", "")
 
 	if result["status"] != nil {
 		t.Errorf("expected status nil when not in project, got %v", result["status"])
@@ -2356,7 +2442,7 @@ func TestFilterViewJSONFields_PriorityNullWhenNotSet(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"priority"}, "", "")
+	result := filterViewJSONFields(output, []string{"priority"}, "", "", "")
 
 	if result["priority"] != nil {
 		t.Errorf("expected priority nil when not set, got %v", result["priority"])
@@ -2377,7 +2463,7 @@ func TestFilterViewJSONFields_MultipleProjectFields(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"status", "priority", "branch"}, "", "")
+	result := filterViewJSONFields(output, []string{"status", "priority", "branch"}, "", "", "")
 
 	if result["status"] != "Done" {
 		t.Errorf("expected status 'Done', got %v", result["status"])
@@ -2405,7 +2491,7 @@ func TestFilterViewJSONFields_AllStatusValues(t *testing.T) {
 			},
 		}
 
-		result := filterViewJSONFields(output, []string{"status"}, "", "")
+		result := filterViewJSONFields(output, []string{"status"}, "", "", "")
 
 		if result["status"] != status {
 			t.Errorf("expected status %q, got %v", status, result["status"])

@@ -1094,6 +1094,56 @@ func TestRunListWithDeps_BranchCurrentFiltersOnTrackerVersion(t *testing.T) {
 	}
 }
 
+// #1156: --branch and --no-branch read the board field the config maps the
+// branch key to, matching its name ignoring case, and not the default names.
+func TestRunListWithDeps_BranchFiltersReadConfiguredField(t *testing.T) {
+	tests := []struct {
+		name string
+		opts listOptions
+		want []int
+	}{
+		{"branch", listOptions{branch: "release/v1.0.0", jsonFields: "number"}, []int{1}},
+		{"no-branch", listOptions{noBranch: true, jsonFields: "number"}, []int{2}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.projectItems = []api.ProjectItem{
+				{ID: "on", Issue: &api.Issue{Number: 1}, FieldValues: []api.FieldValue{{Field: "Target Line", Value: "release/v1.0.0"}}},
+				{ID: "off", Issue: &api.Issue{Number: 2}, FieldValues: []api.FieldValue{{Field: "Branch", Value: "release/v1.0.0"}}},
+			}
+			cfg := &config.Config{
+				Project: config.Project{Owner: "test-org", Number: 1},
+				Fields:  map[string]config.Field{"branch": {Field: "target line"}},
+			}
+			cmd := newListCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			if err := runListWithDeps(cmd, &tt.opts, cfg, mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var out struct {
+				Items []struct {
+					Number int `json:"number"`
+				} `json:"items"`
+			}
+			if err := json.Unmarshal(buf.Bytes(), &out); err != nil {
+				t.Fatalf("expected valid JSON, got error: %v\noutput: %s", err, buf.String())
+			}
+			var got []int
+			for _, item := range out.Items {
+				got = append(got, item.Number)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("listed issues %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestListCommand_Exists(t *testing.T) {
 	cmd := NewRootCommand()
 	cmd.SetArgs([]string{"list", "--help"})
