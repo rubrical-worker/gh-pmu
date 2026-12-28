@@ -516,6 +516,19 @@ func TestWriteJSON_ReportsFailures(t *testing.T) {
 	}
 }
 
+func TestRunIntake_NothingUntrackedReportsFailedJSONWrite(t *testing.T) {
+	mock := sweepIntakeClient(hostile)
+	mock.repositoryIssues = nil
+	command := newIntakeCommand()
+	command.SetOut(refusingWriter{})
+
+	err := runIntakeWithDeps(command, &intakeOptions{list: true, json: true}, sweepRepoConfig(), mock)
+
+	if err == nil || !strings.Contains(err.Error(), "failed to write JSON") {
+		t.Errorf("a failed write must be reported, got: %v", err)
+	}
+}
+
 // jsonWriter is the function every command writes its --json output through.
 const jsonWriter = "view.go: writeJSON"
 
