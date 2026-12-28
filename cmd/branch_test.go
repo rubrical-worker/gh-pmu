@@ -3415,6 +3415,29 @@ func TestRunBranchCloseWithDeps_NoBranchFieldDoesNotReportCleared(t *testing.T) 
 	}
 }
 
+// With a branch field configured, a close whose writes all fail cleared nothing.
+func TestRunBranchCloseWithDeps_FailedClearDoesNotReportCleared(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+	}
+	mock.subIssues = []api.SubIssue{{ID: "ISSUE_1", Number: 41, Title: "Incomplete work", State: "OPEN"}}
+	mock.projectItemID = "ITEM_1"
+	mock.setFieldErr = errors.New("write refused")
+	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Branch"}
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, cfg, mock)
+
+	if !api.IsPartialSuccess(err) {
+		t.Fatalf("Expected a partial-success error, got: %v", err)
+	}
+	if !strings.Contains(buf.String(), "✓ 0 issue(s) moved to backlog\n") {
+		t.Errorf("Expected no 'Branch cleared' when nothing was cleared, got %q", buf.String())
+	}
+}
+
 // #1151: branch add can set the Branch field and fail to link the sub-issue, so
 // close finds such issues by the field and handles them as sub-issues.
 func TestRunBranchCloseWithDeps_HandlesBranchFieldIssuesThatAreNotSubIssues(t *testing.T) {
