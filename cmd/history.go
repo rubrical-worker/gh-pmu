@@ -852,11 +852,18 @@ var otherTrailerLine = regexp.MustCompile(`(?i)^(` +
 	`|\(cherry picked from commit [0-9a-f]+\)\s*$` +
 	`|(refs|fix(e[sd])?|close[sd]?|resolve[sd]?):?\s+\S*#\d+([\s,]+(and\s+)?\S*#\d+)*\s*$)`)
 
+// isContinuation reports whether line is an indented line with text, which
+// below a trailer continues its value.
+func isContinuation(line string) bool {
+	indented := strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
+	return indented && strings.TrimSpace(line) != ""
+}
+
 // isTrailerParagraph reports whether paragraph holds trailers only. An
 // indented line after the first continues the value of the trailer above it.
 func isTrailerParagraph(paragraph []string) bool {
 	for i, line := range paragraph {
-		continued := i > 0 && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t"))
+		continued := i > 0 && isContinuation(line)
 		if !continued && !trailerLine.MatchString(line) && !otherTrailerLine.MatchString(line) {
 			return false
 		}
@@ -889,10 +896,13 @@ func removeTrailers(body string) string {
 	}
 
 	kept := lines[:start:start]
+	leftOut := false
 	for _, line := range lines[start:] {
+		// The continuation of a trailer left out goes with it.
+		leftOut = trailerLine.MatchString(line) || leftOut && isContinuation(line)
 		// A paragraph removed whole must not leave a second blank line.
 		doubled := isBlank(line) && len(kept) > 0 && isBlank(kept[len(kept)-1])
-		if !doubled && !trailerLine.MatchString(line) {
+		if !leftOut && !doubled {
 			kept = append(kept, line)
 		}
 	}

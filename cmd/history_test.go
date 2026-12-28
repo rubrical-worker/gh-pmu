@@ -2889,3 +2889,14 @@ func TestRemoveTrailers_LooksPastTrailerOnlyParagraphs(t *testing.T) {
 		}
 	}
 }
+
+// A trailer's value can be folded onto indented lines, which go with it.
+func TestRemoveTrailers_RemovesContinuationOfRemovedTrailer(t *testing.T) {
+	const kept = "Reviewed-by: B\n <b@example.com>"
+
+	got := removeTrailers("Prose.\n\nCo-Authored-By: A Long Name\n <a@example.com>\n\t(on two more lines)\n" + kept)
+
+	if want := "Prose.\n\n" + kept; got != want {
+		t.Errorf("expected %q, got %q", want, got)
+	}
+}
