@@ -2588,15 +2588,29 @@ func TestRunHistory_RemovesOnlyTrailerLinesFromBody(t *testing.T) {
 		"Generated with care, then checked by hand.\n" +
 		"A commit can be signed-off-by: nobody."
 
-	for _, trailers := range []string{
-		"🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n" +
-			"Co-Authored-By: A <a@example.com>\nSigned-off-by: B <b@example.com>",
-		"Generated with [Claude Code](https://claude.ai/code)\n\nco-authored-by: A <a@example.com>",
-		"🤖 Generated with Claude Code",
+	// The names stay short: Go 1.23 puts the whole test name in the TempDir path,
+	// and a long one passes the Windows path limit for git.
+	for _, tt := range []struct {
+		name     string
+		trailers string
+	}{
+		{
+			name: "markdown link, co-author and sign-off",
+			trailers: "🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n" +
+				"Co-Authored-By: A <a@example.com>\nSigned-off-by: B <b@example.com>",
+		},
+		{
+			name:     "claude.ai link and lower-case co-author",
+			trailers: "Generated with [Claude Code](https://claude.ai/code)\n\nco-authored-by: A <a@example.com>",
+		},
+		{
+			name:     "emoji generated-with line alone",
+			trailers: "🤖 Generated with Claude Code",
+		},
 	} {
-		t.Run(trailers, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			setupHistoryRepo(t)
-			commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\n"+prose+"\n\n"+trailers)
+			commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\n"+prose+"\n\n"+tt.trailers)
 
 			output := screenOfHistory(t, historyOptions{limit: 50, json: true}, "docs")
 
