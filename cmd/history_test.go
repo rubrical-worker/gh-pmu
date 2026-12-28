@@ -2179,6 +2179,21 @@ func TestRenderHistoryScreen_StripsControlCharacters(t *testing.T) {
 	}
 }
 
+// git returns a file name as it is (-z), so a name holding a line break would
+// otherwise read as two entries of the file list.
+func TestRenderHistoryScreen_ListsFileNameHoldingLineBreakOnOneLine(t *testing.T) {
+	commit := hostileCommit()
+	commit.Files = []string{"docs/first\nsecond.txt"}
+
+	output := captureScreen(t, func() {
+		renderHistoryScreen([]CommitInfo{commit}, "docs", true)
+	})
+
+	if !strings.Contains(output, "      docs/first second.txt\n") {
+		t.Errorf("expected the file name on one line, got: %q", output)
+	}
+}
+
 // Truncation counts what is shown: control characters are removed first, so
 // they cannot push the text out of its column.
 func TestRenderHistoryScreen_StripsBeforeTruncating(t *testing.T) {

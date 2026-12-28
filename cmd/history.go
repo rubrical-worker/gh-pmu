@@ -544,7 +544,9 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 		// Show file list if --files flag is used
 		if showFiles && len(commit.Files) > 0 {
 			for _, file := range commit.Files {
-				fmt.Printf("      %s\n", filePathStyle.Render(stripControlChars(file)))
+				// One name a line: stripControlChars keeps a line break.
+				name := strings.ReplaceAll(stripControlChars(file), "\n", " ")
+				fmt.Printf("      %s\n", filePathStyle.Render(name))
 			}
 			fmt.Println()
 		}
