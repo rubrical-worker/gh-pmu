@@ -485,7 +485,10 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string, body ...st
 	// repository name can hold dots, but is not made of them alone.
 	crossRepoPattern := regexp.MustCompile(`(?:^|[^\w./-])(\w[\w-]*)/([\w.-]*[\w-][\w.-]*)#([1-9]\d*)\b`)
 	for _, match := range submatchesIn(crossRepoPattern, texts) {
-		add(match[1], match[2], match[3], "related")
+		configured := strings.EqualFold(match[1], defaultOwner) && strings.EqualFold(match[2], defaultRepo)
+		if configured || !fileName.MatchString(match[2]) {
+			add(match[1], match[2], match[3], "related")
+		}
 	}
 
 	// Pattern: simple #123 (not already captured)
@@ -496,6 +499,11 @@ func parseCommitReferences(subject, defaultOwner, defaultRepo string, body ...st
 
 	return refs
 }
+
+// fileName matches a name that ends like a document or a source file, so that
+// docs/guide.md#3 is read as a path and not as a repository. .js is not among
+// the endings: repository names such as next.js have it.
+var fileName = regexp.MustCompile(`(?i)\.(md|markdown|mdx|rst|adoc|txt|json|ya?ml|toml|xml|html?|go|py|rb|rs|java|kt|c|h|cpp|cs|sh|tsx?|jsx)$`)
 
 // submatchesIn returns the matches of pattern in each of texts, in order.
 func submatchesIn(pattern *regexp.Regexp, texts []string) [][]string {

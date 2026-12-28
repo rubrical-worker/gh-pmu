@@ -2823,3 +2823,25 @@ func TestRunHistory_DigitsRunningIntoLettersAreNotAReference(t *testing.T) {
 		t.Errorf("expected %q in the output: %q", want, output)
 	}
 }
+
+// A name ending like a document or source file is a path, not a repository.
+func TestRunHistory_FilePathWithAnchorIsNotAReference(t *testing.T) {
+	setupHistoryRepo(t)
+	commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\nSee docs/guide.md#3 (docs/README.MD#2-installation),\n"+
+		"cmd/history.go#42 and ci/build.yml#7. Ported to other/next.js#12.")
+
+	output := screenOfHistory(t, historyOptions{limit: 50}, "docs")
+
+	if want := "Add: a file other/next.js#12 (1 files)\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+// The configured repository is one whatever its name ends in.
+func TestParseCommitReferences_ConfiguredRepositoryNamedLikeAFile(t *testing.T) {
+	refs := parseCommitReferences("see owner/notes.md#12", "owner", "notes.md")
+
+	if len(refs) != 1 || refs[0].label() != "#12" {
+		t.Errorf("expected one reference to the configured repository, got: %+v", refs)
+	}
+}
