@@ -5032,22 +5032,51 @@ func TestRunCreateWithDeps_BranchWritesGoToMappedField(t *testing.T) {
 	}
 }
 
-// A --project board without the mapped field gets no write to Branch, which
-// list would not read: the branch is reported as a failed step.
-func TestRunCreateWithDeps_ProjectWithoutMappedBranchFieldReportsFailedWrite(t *testing.T) {
+// A board without the mapped field is refused before the issue exists, as move
+// refuses it: a branch write failing afterwards would leave an issue behind, and
+// a re-run would create a second one.
+func TestRunCreateWithDeps_MissingMappedBranchFieldRefusesBeforeCreating(t *testing.T) {
+	for name, opts := range map[string]createOptions{
+		"configured board": {title: "T", release: "release/v1"},
+		"--project board":  {title: "T", release: "release/v1", project: "other-org/7"},
+		"from-file":        {fromFile: "issue.yml", parsedFile: &issueFromFile{Title: "T"}, release: "release/v1"},
+		"--dry-run":        {title: "T", release: "release/v1", dryRun: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newMockCreateClient()
+			cmd := NewRootCommand()
+			out := new(bytes.Buffer)
+			cmd.SetOut(out)
+
+			err := runCreateWithDeps(cmd, &opts, mappedBranchCreateCfg("Target Line"), client, "owner", "repo")
+
+			want := `--branch: no field named "Target Line" in the project`
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("want an error containing %q, got: %v", want, err)
+			}
+			if client.createCalls != 0 || len(client.setFieldCalls) != 0 {
+				t.Errorf("want nothing created or written, got %d issue(s) and writes %+v", client.createCalls, client.setFieldCalls)
+			}
+			if out.Len() != 0 {
+				t.Errorf("want no preview, got %q", out.String())
+			}
+		})
+	}
+}
+
+// Without --branch there is no branch write, so the missing field refuses nothing.
+func TestRunCreateWithDeps_MissingMappedBranchFieldAllowsCreateWithoutBranch(t *testing.T) {
 	client := newMockCreateClient()
-	client.setProjectItemFieldErr = fmt.Errorf("field %q not found in project", "Target Line")
 	cmd := NewRootCommand()
 	cmd.SetOut(new(bytes.Buffer))
 
-	err := runCreateWithDeps(cmd, &createOptions{title: "T", release: "release/v1", project: "other-org/7"}, mappedBranchCreateCfg("Target Line"), client, "owner", "repo")
+	err := runCreateWithDeps(cmd, &createOptions{title: "T"}, mappedBranchCreateCfg("Target Line"), client, "owner", "repo")
 
-	want := []createSetFieldCall{{fieldName: "Target Line", value: "release/v1"}}
-	if !reflect.DeepEqual(client.setFieldCalls, want) {
-		t.Errorf("field writes = %+v, want %+v", client.setFieldCalls, want)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if !api.IsPartialSuccess(err) || !strings.Contains(err.Error(), "set branch") || !strings.Contains(err.Error(), "Target Line") {
-		t.Errorf("want a partial success naming the branch step and Target Line, got: %v", err)
+	if client.createCalls != 1 {
+		t.Errorf("createCalls = %d, want 1", client.createCalls)
 	}
 }
 
