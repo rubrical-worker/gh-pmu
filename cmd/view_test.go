@@ -2062,6 +2062,46 @@ func TestRunViewWithDeps_JSONWithCommentsError(t *testing.T) {
 	}
 }
 
+// #1158: two output flags that each take over the output are refused, rather
+// than one of them being ignored.
+func TestRunViewWithDeps_ConflictingOutputFlagsError(t *testing.T) {
+	cases := map[string]struct {
+		opts viewOptions
+		want string
+	}{
+		"body file with body stdout": {viewOptions{bodyFile: true, bodyStdout: true}, "cannot use --body-file with --body-stdout"},
+		"comments with body file":    {viewOptions{comments: true, bodyFile: true}, "cannot use --comments with --body-file"},
+		"comments with body stdout":  {viewOptions{comments: true, bodyStdout: true}, "cannot use --comments with --body-stdout"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			// --body-file writes under the working directory.
+			origDir, err := os.Getwd()
+			if err != nil {
+				t.Fatalf("failed to get the working directory: %v", err)
+			}
+			if err := os.Chdir(t.TempDir()); err != nil {
+				t.Fatalf("failed to change directory: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+			cmd := newViewCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			opts := tc.opts
+
+			err = runViewWithDeps(cmd, &opts, newMockViewClient(), "owner", "repo", 42)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if out.Len() != 0 {
+				t.Errorf("a refused call printed output: %q", out.String())
+			}
+		})
+	}
+}
+
 func TestRunViewWithDeps_JQWithoutJSONError(t *testing.T) {
 	mock := newMockViewClient()
 	cmd := newViewCommand()
