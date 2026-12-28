@@ -283,8 +283,9 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 	// its own warning and is not listed (#1135).
 	var hasCriticalDrift bool
 	var skippedChecks []string
+	restorePath := pathFromDir(dir, configPath)
 	checkReference := func(reference string, content []byte) {
-		differs, ran := checkCriticalFields(errOut, reference, localContent, content)
+		differs, ran := checkCriticalFields(errOut, reference, restorePath, localContent, content)
 		hasCriticalDrift = hasCriticalDrift || differs
 		if !ran {
 			skippedChecks = append(skippedChecks, reference)
@@ -706,11 +707,27 @@ type criticalFieldChange struct {
 	NewValue string
 }
 
+// pathFromDir names path as a command run in dir reaches it, with forward
+// slashes, which every shell takes. The config is in dir or above it, so the
+// result is its name behind zero or more "../".
+func pathFromDir(dir, path string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return path
+	}
+	rel, err := filepath.Rel(abs, path)
+	if err != nil {
+		return path
+	}
+	return filepath.ToSlash(rel)
+}
+
 // checkCriticalFields compares the identity fields of local with content, the
 // config at the git ref reference. It writes the critical-change alert when one
-// differs, or a warning when the comparison could not run. differs reports
-// whether a field differs; ran is false when nothing was compared.
-func checkCriticalFields(w io.Writer, reference string, local, content []byte) (differs, ran bool) {
+// differs, or a warning when the comparison could not run. restorePath is the
+// config file as the advised restore command names it. differs reports whether
+// a field differs; ran is false when nothing was compared.
+func checkCriticalFields(w io.Writer, reference, restorePath string, local, content []byte) (differs, ran bool) {
 	changes, err := compareCriticalFields(local, content)
 	if err != nil {
 		_, _ = fmt.Fprintf(w, "Warning: critical-field check against %s could not run: %v\n", reference, err)
@@ -719,7 +736,7 @@ func checkCriticalFields(w io.Writer, reference string, local, content []byte) (
 	if len(changes) == 0 {
 		return false, true
 	}
-	writeCriticalAlert(w, reference, changes)
+	writeCriticalAlert(w, reference, changes, restorePath)
 	return true, true
 }
 
@@ -1030,8 +1047,16 @@ func writeMissingStatusAlert(w io.Writer, missing []string) {
 
 // writeCriticalAlert writes a boxed warning to the given writer for critical
 // field changes. reference is the git ref the local config was compared with:
-// the alert names it and advises restoring the file from it.
-func writeCriticalAlert(w io.Writer, reference string, changes []criticalFieldChange) {
+// the alert names it and advises restoring the file from it. restorePath names
+// that file in the advised command; without one it is .gh-pmu.json. A command
+// too long for one row is written whole below the box, where it can be copied.
+func writeCriticalAlert(w io.Writer, reference string, changes []criticalFieldChange, restorePath ...string) {
+	path := config.ConfigFileName
+	if len(restorePath) > 0 {
+		path = restorePath[0]
+	}
+	restore := fmt.Sprintf("    git checkout %s -- %s", reference, path)
+	fits := lipgloss.Width(restore) <= alertWidth+1
 	border := strings.Repeat("─", alertWidth)
 	row := func(text string) { writeAlertRow(w, text) }
 
@@ -1047,9 +1072,16 @@ func writeCriticalAlert(w io.Writer, reference string, changes []criticalFieldCh
 	row("")
 	row("  All gh pmu commands target the local values, right of the →.")
 	row("  If this is unintentional, restore with:")
-	row(fmt.Sprintf("    git checkout %s -- .gh-pmu.json", reference))
+	if fits {
+		row(restore)
+	} else {
+		row("    the command below this box")
+	}
 	row("")
 	_, _ = fmt.Fprintf(w, "└─%s─┘\n", border)
+	if !fits {
+		_, _ = fmt.Fprintln(w, restore)
+	}
 }
 
 // gitShowFile runs git show to read a file from a given ref.
