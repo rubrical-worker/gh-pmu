@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -40,6 +41,19 @@ type FilterInput struct {
 	Body      string  `json:"body"`
 	Labels    []Label `json:"labels"`
 	Assignees []User  `json:"assignees"`
+
+	// raw is the object the issue was read from, nil for one built in code.
+	raw json.RawMessage
+}
+
+// UnmarshalJSON reads the fields filter matches on and keeps the whole object.
+func (i *FilterInput) UnmarshalJSON(data []byte) error {
+	type fields FilterInput // without this method
+	if err := json.Unmarshal(data, (*fields)(i)); err != nil {
+		return err
+	}
+	i.raw = bytes.Clone(data) // the decoder reuses data
+	return nil
 }
 
 // Label represents a label in the input JSON
@@ -326,9 +340,19 @@ func hasLabel(issue FilterInput, label string) bool {
 	return false
 }
 
-// outputFilterJSON outputs filtered issues as JSON
+// outputFilterJSON outputs filtered issues as JSON: each as the object it was
+// read from, so that every field gh issue list was asked for is kept, not only
+// those FilterInput names (#1149).
 func outputFilterJSON(cmd *cobra.Command, issues []FilterInput) error {
-	return writeJSON(cmd.OutOrStdout(), issues, "  ")
+	objects := make([]any, 0, len(issues))
+	for _, issue := range issues {
+		if issue.raw != nil {
+			objects = append(objects, issue.raw)
+		} else {
+			objects = append(objects, issue)
+		}
+	}
+	return writeJSON(cmd.OutOrStdout(), objects, "  ")
 }
 
 // outputFilterTable outputs filtered issues as a table

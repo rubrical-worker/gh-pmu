@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -2015,5 +2016,31 @@ func TestRunFilterWithDeps_JSONNothingMatchesIsAnEmptyArray(t *testing.T) {
 
 	if got != "[]\n" {
 		t.Errorf("got %q, want %q", got, "[]\n")
+	}
+}
+
+// #1149: any field gh issue list was asked for reaches the output, and a field
+// it was not asked for is not made up.
+func TestRunFilterWithDeps_JSONKeepsTheFieldsOfMatchedObjects(t *testing.T) {
+	input := `[
+		{"number": 1, "title": "Kept", "milestone": {"title": "v1", "number": 3}, "createdAt": "2026-01-02T03:04:05Z"},
+		{"number": 2, "title": "Not on the board", "milestone": null}
+	]`
+	item := api.ProjectItem{ID: "item-1", Issue: &api.Issue{Number: 1, Repository: testOrgRepo}}
+
+	got := runFilterJSON(t, input, item)
+
+	var objects []map[string]any
+	if err := json.Unmarshal([]byte(got), &objects); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, got)
+	}
+	want := []map[string]any{{
+		"number":    float64(1),
+		"title":     "Kept",
+		"milestone": map[string]any{"title": "v1", "number": float64(3)},
+		"createdAt": "2026-01-02T03:04:05Z",
+	}}
+	if !reflect.DeepEqual(objects, want) {
+		t.Errorf("got %v, want %v", objects, want)
 	}
 }
