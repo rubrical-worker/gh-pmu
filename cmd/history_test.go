@@ -2767,3 +2767,45 @@ func TestRunHistory_RemovesTrailersOnlyFromClosingBlock(t *testing.T) {
 		})
 	}
 }
+
+// What else git and commit conventions put beside a sign-off does not make the
+// block prose.
+func TestRunHistory_RemovesTrailersBesideOtherClosingLines(t *testing.T) {
+	const signed = "Co-Authored-By: A <a@example.com>"
+	for _, line := range []string{
+		"(cherry picked from commit 0a1b2c3d4e5f)",
+		"Refs #1, #2",
+		"Fixes #1, other/lib#2 and #3",
+		"BREAKING CHANGE: the flag is gone",
+		"Reviewed-by: B <b@example.com>\n  and C <c@example.com>",
+	} {
+		t.Run(line, func(t *testing.T) {
+			setupHistoryRepo(t)
+			commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\nProse.\n\n"+signed+"\n"+line)
+
+			output := screenOfHistory(t, historyOptions{limit: 50, json: true}, "docs")
+
+			var commits []CommitInfo
+			if err := json.Unmarshal([]byte(output), &commits); err != nil {
+				t.Fatalf("output is not JSON: %v: %q", err, output)
+			}
+			if want := "Prose.\n\n" + line; len(commits) != 1 || commits[0].Body != want {
+				t.Errorf("expected the body %q, got: %+v", want, commits)
+			}
+		})
+	}
+}
+
+// A closing paragraph of prose stays whole, though it wraps to start a line
+// with a trailer's name and holds lines such as a block of trailers would.
+func TestRemoveTrailers_KeepsClosingProseParagraph(t *testing.T) {
+	for _, body := range []string{
+		"Refs #1, #2 are both covered by the\nSigned-off-by: check.",
+		"BREAKING CHANGE: the hook now wants a\nSigned-off-by: line in every commit,\nas git writes it.",
+		"Git adds (cherry picked from commit abc123) above the\nCo-Authored-By: lines.",
+	} {
+		if got := removeTrailers(body); got != body {
+			t.Errorf("expected %q to stay, got %q", body, got)
+		}
+	}
+}

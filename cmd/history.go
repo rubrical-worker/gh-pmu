@@ -831,17 +831,24 @@ func getCommitStats(hash string, paths []string) (int, int) {
 var trailerLine = regexp.MustCompile(`(?i)^(co-authored-by:|signed-off-by:|🤖\s*generated with\b|generated with \[[^\]]*\]\([^)]*\)\s*$)`)
 
 // otherTrailerLine matches the other lines such a block can hold: a
-// "Token: value" trailer, or a line that only cites an issue.
-var otherTrailerLine = regexp.MustCompile(`(?i)^([a-z0-9][a-z0-9-]*:(\s|$)|(refs|fix(e[sd])?|close[sd]?|resolve[sd]?):?\s+\S*#\d+\s*$)`)
+// "Token: value" trailer, a BREAKING CHANGE footer, the line git cherry-pick -x
+// writes, or a line that only cites issues.
+var otherTrailerLine = regexp.MustCompile(`(?i)^(` +
+	`[a-z0-9][a-z0-9-]*:(\s|$)` +
+	`|(?-i:BREAKING CHANGE):(\s|$)` +
+	`|\(cherry picked from commit [0-9a-f]+\)\s*$` +
+	`|(refs|fix(e[sd])?|close[sd]?|resolve[sd]?):?\s+\S*#\d+([\s,]+(and\s+)?\S*#\d+)*\s*$)`)
 
 // isTrailerParagraph reports whether paragraph holds trailers only, at least
-// one of them a line history leaves out.
+// one of them a line history leaves out. An indented line after the first
+// continues the value of the trailer above it.
 func isTrailerParagraph(paragraph []string) bool {
 	leftOut := false
-	for _, line := range paragraph {
+	for i, line := range paragraph {
 		switch {
 		case trailerLine.MatchString(line):
 			leftOut = true
+		case i > 0 && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")):
 		case !otherTrailerLine.MatchString(line):
 			return false
 		}
