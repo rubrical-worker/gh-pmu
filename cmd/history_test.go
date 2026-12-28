@@ -296,9 +296,9 @@ func TestTruncate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
-			result := truncate(tt.input, tt.maxLen)
+			result := truncateString(tt.input, tt.maxLen)
 			if result != tt.expected {
-				t.Errorf("truncate(%q, %d) = %q, want %q", tt.input, tt.maxLen, result, tt.expected)
+				t.Errorf("truncateString(%q, %d) = %q, want %q", tt.input, tt.maxLen, result, tt.expected)
 			}
 		})
 	}
@@ -2242,7 +2242,8 @@ func TestRenderHistoryScreen_StripsControlCharacters(t *testing.T) {
 	})
 
 	assertNoControlChars(t, output)
-	for _, want := range []string{"path-" + strippedHostileText, "author", "sub]0;\tject", "file-" + strippedHostileText} {
+	// The subject's tab is shown as a space, so that its width can be measured.
+	for _, want := range []string{"path-" + strippedHostileText, "author", "sub]0; ject", "file-" + strippedHostileText} {
 		if !strings.Contains(output, want) {
 			t.Errorf("expected %q in the output: %q", want, output)
 		}
@@ -2300,18 +2301,81 @@ func TestRenderDetailedHistoryScreen_DoesNotPadBodyLines(t *testing.T) {
 
 func TestRenderHistoryScreen_TruncatesOnACharacterBoundary(t *testing.T) {
 	commit := hostileCommit()
-	// Two bytes a letter, so each cut point falls inside one.
-	commit.Author = strings.Repeat("é", 9)
-	commit.Subject = "x" + strings.Repeat("é", 30)
+	// Two bytes and one column a letter.
+	commit.Author = strings.Repeat("é", 13)
+	commit.Subject = "x" + strings.Repeat("é", 60)
 
 	output := captureScreen(t, func() {
 		renderHistoryScreen([]CommitInfo{commit}, "notes.txt", false)
 	})
 
 	assertNoControlChars(t, output) // also fails on invalid UTF-8
-	for _, want := range []string{strings.Repeat("é", 4) + "...", "x" + strings.Repeat("é", 20) + "..."} {
+	for _, want := range []string{strings.Repeat("é", 9) + "...", "x" + strings.Repeat("é", 41) + "..."} {
 		if !strings.Contains(output, want) {
 			t.Errorf("expected %q in the output: %q", want, output)
 		}
+	}
+}
+
+// historyRow is a commit with the given author and subject, and nothing else
+// that would add to its line on the screen.
+func historyRow(author, subject string) CommitInfo {
+	return CommitInfo{
+		Hash:       "abc1234",
+		Author:     author,
+		Date:       time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		Subject:    subject,
+		ChangeType: "Change",
+	}
+}
+
+// #1160: a CJK character or an emoji takes two columns. Authors are limited to
+// 12 columns and padded to them, subjects to 45.
+func TestRenderHistoryScreen_TruncatesAndAlignsByDisplayWidth(t *testing.T) {
+	const prefix = "  abc1234  2026-01-02  "
+	tests := []struct{ name, author, subject, want string }{
+		{"wide author and subject within the limits",
+			strings.Repeat("漢", 6), strings.Repeat("漢", 22),
+			strings.Repeat("漢", 6) + "  [Change] " + strings.Repeat("漢", 22)},
+		{"short wide author is padded",
+			"漢字", "s",
+			"漢字" + strings.Repeat(" ", 8) + "  [Change] s"},
+		// A column short of 12: the next character would take two.
+		{"CJK over the limits",
+			strings.Repeat("漢", 7), strings.Repeat("漢", 23),
+			strings.Repeat("漢", 4) + "...   [Change] " + strings.Repeat("漢", 21) + "..."},
+		{"emoji over the limits",
+			"a" + strings.Repeat("🚀", 10), "a" + strings.Repeat("🚀", 30),
+			"a" + strings.Repeat("🚀", 4) + "...  [Change] a" + strings.Repeat("🚀", 20) + "..."},
+		{"tab in the author",
+			"a\tb", "s",
+			"a b" + strings.Repeat(" ", 9) + "  [Change] s"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			output := captureScreen(t, func() {
+				renderHistoryScreen([]CommitInfo{historyRow(tt.author, tt.subject)}, "notes.txt", false)
+			})
+
+			assertStrippedOutput(t, output, prefix+tt.want+"\n")
+		})
+	}
+}
+
+// The color codes around an author take no column, so they do not count toward
+// its padding.
+func TestRenderHistoryScreen_PadsAColoredAuthor(t *testing.T) {
+	output := captureScreen(t, func() {
+		lipgloss.SetColorProfile(0) // termenv.TrueColor; captureScreen restores it
+		renderHistoryScreen([]CommitInfo{historyRow("漢字", "s")}, "notes.txt", false)
+	})
+
+	if !strings.Contains(output, "\x1b[") {
+		t.Fatalf("expected colored output: %q", output)
+	}
+	plain := regexp.MustCompile("\x1b\\[[0-9;]*m").ReplaceAllString(output, "")
+	want := "  abc1234  2026-01-02  漢字" + strings.Repeat(" ", 8) + "  [Change] s\n"
+	if !strings.Contains(plain, want) {
+		t.Errorf("expected %q in the output: %q", want, plain)
 	}
 }
