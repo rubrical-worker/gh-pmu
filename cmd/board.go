@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -525,9 +526,13 @@ func getTerminalWidth() int {
 // whatever the locale, as the box-drawing borders are counted.
 var cellWidth = &runewidth.Condition{StrictEmojiNeutral: true}
 
+// flagPair matches the two regional indicators a flag emoji is written with,
+// which terminals draw in two columns and go-runewidth counts as one.
+var flagPair = regexp.MustCompile(`[\x{1F1E6}-\x{1F1FF}]{2}`)
+
 // displayWidth returns the number of terminal columns s takes.
 func displayWidth(s string) int {
-	return cellWidth.StringWidth(s)
+	return cellWidth.StringWidth(s) + len(flagPair.FindAllStringIndex(s, -1))
 }
 
 // oneLine writes each tab and line break as a space: how far either moves the
@@ -573,11 +578,22 @@ func writeTable(w io.Writer, rows [][]string) error {
 // can be a column short of maxWidth.
 func truncateString(s string, maxWidth int) string {
 	s = oneLine(s)
+	if displayWidth(s) <= maxWidth {
+		return s
+	}
 	tail := "..."
 	if maxWidth <= len(tail) {
 		tail = ""
 	}
-	return cellWidth.Truncate(s, maxWidth, tail)
+	// Truncate counts a flag as one column: ask it for less until the result
+	// fits.
+	width := maxWidth
+	cut := cellWidth.Truncate(s, width, tail)
+	for width > 0 && displayWidth(cut) > maxWidth {
+		width--
+		cut = cellWidth.Truncate(s, width, tail)
+	}
+	return cut
 }
 
 // outputBoardBox outputs the board with box drawing characters

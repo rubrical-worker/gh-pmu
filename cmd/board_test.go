@@ -577,6 +577,9 @@ func TestTruncateString_Runes(t *testing.T) {
 		{"cjk truncated by width", "日本語のテスト", 5, "日..."},
 		{"cjk not split at an odd limit", "日本語のテスト", 8, "日本..."},
 		{"cjk with no room for the ellipsis", "日本語", 3, "日"},
+		{"flag counted as two columns", "🇺🇸🇫🇷", 3, "🇺🇸"},
+		{"flags under limit unchanged", "🇺🇸🇫🇷", 4, "🇺🇸🇫🇷"},
+		{"flags truncated whole", strings.Repeat("🇺🇸", 10), 10, "🇺🇸🇺🇸🇺🇸..."},
 	}
 
 	for _, tt := range tests {
@@ -1703,14 +1706,16 @@ func TestOutputBoardBox_KeepsRowsAsWideAsTheBordersWithWideTitles(t *testing.T) 
 		api.BoardItem{Number: 2, Title: strings.Repeat("漢", 40)},
 		api.BoardItem{Number: 10, Title: strings.Repeat("漢", 40)},
 		api.BoardItem{Number: 3, Title: "a\tb"},
+		api.BoardItem{Number: 4, Title: "🇺🇸"},
 	)
 
-	want := boardLines(" Backlog (4)"+strings.Repeat(" ", 18),
+	want := boardLines(" Backlog (5)"+strings.Repeat(" ", 18),
 		" #1 漢字🚀"+strings.Repeat(" ", 20),
 		" #2 "+strings.Repeat("漢", 11)+"... ",
 		// One column short: the next character would take two.
 		" #10 "+strings.Repeat("漢", 10)+"...  ",
 		" #3 a b"+strings.Repeat(" ", 23),
+		" #4 🇺🇸"+strings.Repeat(" ", 24),
 	)
 	if output != want {
 		t.Errorf("got:\n%s\nwant:\n%s", output, want)
