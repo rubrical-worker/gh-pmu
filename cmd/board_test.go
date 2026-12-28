@@ -477,6 +477,40 @@ func TestGetStatusColumns_FromConfig(t *testing.T) {
 	}
 }
 
+// Column order, and the JSON order that follows it, must not depend on map
+// iteration (#1159).
+func TestGetStatusColumns_SameOrderOnEveryRun(t *testing.T) {
+	cfg := &config.Config{
+		Fields: map[string]config.Field{
+			"status": {
+				Field: "Status",
+				Values: map[string]string{
+					"backlog":  "Backlog",
+					"done":     "Done",
+					"wont_do":  "Won't do",
+					"triage":   "Triage",
+					"blocked":  "Blocked",
+					"parked":   "Parked",
+					"qa":       "QA",
+					"archived": "Archived",
+				},
+			},
+		},
+	}
+	// The preferred statuses first, then the others sorted by alias.
+	const want = "backlog,done,archived,blocked,parked,qa,triage,wont_do"
+
+	for run := 1; run <= 50; run++ {
+		var aliases []string
+		for _, col := range getStatusColumns(cfg) {
+			aliases = append(aliases, col.alias)
+		}
+		if got := strings.Join(aliases, ","); got != want {
+			t.Fatalf("run %d: column order = %s, want %s", run, got, want)
+		}
+	}
+}
+
 func TestGetStatusColumns_Fallback(t *testing.T) {
 	cfg := &config.Config{
 		Fields: map[string]config.Field{},

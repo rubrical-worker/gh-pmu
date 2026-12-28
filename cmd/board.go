@@ -318,7 +318,9 @@ func getStatusColumns(cfg *config.Config) []statusColumn {
 			}
 		}
 
-		// Add any remaining statuses not in preferred order
+		// Add any remaining statuses not in preferred order, sorted by alias
+		// so that column order does not change between runs
+		preferred := len(columns)
 		for alias, value := range statusField.Values {
 			found := false
 			for _, col := range columns {
@@ -331,6 +333,8 @@ func getStatusColumns(cfg *config.Config) []statusColumn {
 				columns = append(columns, statusColumn{alias: alias, value: value})
 			}
 		}
+		remaining := columns[preferred:]
+		sort.Slice(remaining, func(i, j int) bool { return remaining[i].alias < remaining[j].alias })
 	}
 
 	// Fallback to defaults if no config

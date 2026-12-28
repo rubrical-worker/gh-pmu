@@ -470,6 +470,115 @@ func TestDescribeTriageActions(t *testing.T) {
 	}
 }
 
+// severalTriageFields is a triage rule with enough fields that an order taken
+// from map iteration shows.
+func severalTriageFields() *config.Triage {
+	return &config.Triage{Apply: config.TriageApply{Fields: map[string]string{
+		"status":    "Ready",
+		"priority":  "P1",
+		"size":      "M",
+		"area":      "CLI",
+		"team":      "Core",
+		"iteration": "Now",
+	}}}
+}
+
+// Which fields are written before a failure, and how they are listed and
+// described, must not depend on map iteration (#1159).
+func TestApplyTriageRules_SetsFieldsInTheSameOrderOnEveryRun(t *testing.T) {
+	want := []string{"area", "iteration", "priority", "size", "status", "team"}
+
+	for run := 1; run <= 50; run++ {
+		mock := &mockTriageClient{addToProjectItemID: "item-1"}
+		err := applyTriageRules(mock, &config.Config{}, &api.Project{ID: "proj-1"}, &api.Issue{ID: "i1"}, severalTriageFields())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		var got []string
+		for _, call := range mock.setFieldCalls {
+			got = append(got, call.field)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("run %d: fields set in order %v, want %v", run, got, want)
+		}
+	}
+}
+
+func TestDescribeActions_ListsFieldsInTheSameOrderOnEveryRun(t *testing.T) {
+	const want = "area: CLI; iteration: Now; priority: P1; size: M; status: Ready; team: Core"
+
+	for run := 1; run <= 50; run++ {
+		if got := describeActions(severalTriageFields()); got != want {
+			t.Fatalf("run %d: describeActions = %q, want %q", run, got, want)
+		}
+	}
+}
+
+func TestDescribeTriageActions_DescribesFieldsInTheSameOrderOnEveryRun(t *testing.T) {
+	const want = "Actions to apply:\n" +
+		"  • Set area: CLI\n" +
+		"  • Set iteration: Now\n" +
+		"  • Set priority: P1\n" +
+		"  • Set size: M\n" +
+		"  • Set status: Ready\n" +
+		"  • Set team: Core\n"
+
+	for run := 1; run <= 50; run++ {
+		var out bytes.Buffer
+		cmd := newTriageCommand()
+		cmd.SetOut(&out)
+
+		describeTriageActions(cmd, &config.Config{}, severalTriageFields())
+
+		if got := out.String(); got != want {
+			t.Fatalf("run %d: output = %q, want %q", run, got, want)
+		}
+	}
+}
+
+func TestListTriageConfigs_SameOrderOnEveryRun(t *testing.T) {
+	want := []string{"estimate", "intake", "orphans", "stale", "tracked", "untriaged"}
+	cfg := &config.Config{Triage: map[string]config.Triage{}}
+	for _, name := range want {
+		cfg.Triage[name] = config.Triage{Query: "is:open"}
+	}
+
+	for _, jsonOutput := range []bool{false, true} {
+		for run := 1; run <= 50; run++ {
+			var out bytes.Buffer
+			cmd := newTriageCommand()
+			cmd.SetOut(&out)
+			if err := listTriageConfigs(cmd, cfg, jsonOutput); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var got []string
+			if jsonOutput {
+				var doc struct {
+					Configs []struct {
+						Name string `json:"name"`
+					} `json:"configs"`
+				}
+				if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+					t.Fatalf("invalid JSON %q: %v", out.String(), err)
+				}
+				for _, c := range doc.Configs {
+					got = append(got, c.Name)
+				}
+			} else {
+				// The first line is the header.
+				for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n")[1:] {
+					got = append(got, strings.Fields(line)[0])
+				}
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("json=%v, run %d: configs listed as %v, want %v", jsonOutput, run, got, want)
+			}
+		}
+	}
+}
+
 func TestListTriageConfigs(t *testing.T) {
 	t.Run("table output with configs writes the table to the command writer", func(t *testing.T) {
 		cfg := &config.Config{
