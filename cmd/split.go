@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
@@ -248,9 +247,7 @@ func outputSplitJSON(cmd *cobra.Command, parent *api.Issue, tasks []string, stat
 		"tasks":     tasks,
 	}
 
-	encoder := json.NewEncoder(cmd.OutOrStdout())
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(output)
+	return writeJSON(cmd.OutOrStdout(), output, "  ")
 }
 
 func outputSplitJSONCreated(cmd *cobra.Command, parent *api.Issue, created []api.Issue, failed []string, linkFailed []int) error {
@@ -294,7 +291,5 @@ func outputSplitJSONCreated(cmd *cobra.Command, parent *api.Issue, created []api
 		"linkFailed":      linkFailed,
 	}
 
-	encoder := json.NewEncoder(cmd.OutOrStdout())
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(output)
+	return writeJSON(cmd.OutOrStdout(), output, "  ")
 }

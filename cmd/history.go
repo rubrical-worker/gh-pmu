@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"html"
 	"io"
@@ -568,9 +567,7 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 
 // outputHistoryJSON outputs commits as JSON
 func outputHistoryJSON(commits []CommitInfo) error {
-	encoder := json.NewEncoder(os.Stdout)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(commits)
+	return writeJSON(os.Stdout, commits, "  ")
 }
 
 // mdReplacer backslash-escapes markdown special characters and writes < and >

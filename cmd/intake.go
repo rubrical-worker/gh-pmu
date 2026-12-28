@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
@@ -161,7 +160,9 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 
 	// Handle output
 	if len(untrackedIssues) == 0 {
-		outputIntakeNone(cmd, opts)
+		if err := outputIntakeNone(cmd, opts); err != nil {
+			return err
+		}
 		return failures.result(listed(0), searched)
 	}
 
@@ -354,14 +355,12 @@ func setIntakeFields(cmd *cobra.Command, client intakeClient, projectID string, 
 }
 
 // outputIntakeNone reports that there is nothing untracked.
-func outputIntakeNone(cmd *cobra.Command, opts *intakeOptions) {
+func outputIntakeNone(cmd *cobra.Command, opts *intakeOptions) error {
 	if !opts.json {
 		cmd.Println("All issues are already tracked in the project")
-		return
+		return nil
 	}
-	encoder := json.NewEncoder(cmd.OutOrStdout())
-	encoder.SetIndent("", "  ")
-	_ = encoder.Encode(map[string]interface{}{"issues": []interface{}{}, "count": 0})
+	return writeJSON(cmd.OutOrStdout(), map[string]interface{}{"issues": []interface{}{}, "count": 0}, "  ")
 }
 
 // outputIntakeDryRun shows what --apply would add.
@@ -491,9 +490,7 @@ func outputIntakeJSON(cmd *cobra.Command, issues []api.Issue, status string) err
 		})
 	}
 
-	encoder := json.NewEncoder(cmd.OutOrStdout())
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(output)
+	return writeJSON(cmd.OutOrStdout(), output, "  ")
 }
 
 // filterIntakeByLabel filters issues to only those with at least one of the specified labels

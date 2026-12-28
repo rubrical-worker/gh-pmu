@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -1033,9 +1032,7 @@ func outputSubListJSON(w io.Writer, subIssues []api.SubIssue, parent *api.Issue)
 		}
 	}
 
-	encoder := json.NewEncoder(w)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(output)
+	return writeJSON(w, output, "  ")
 }
 
 func outputSubListTable(w io.Writer, subIssues []api.SubIssue, parent *api.Issue) error {
@@ -1172,9 +1169,7 @@ func outputSubListJSONExtended(w io.Writer, result SubListResult, relation strin
 		}
 	}
 
-	encoder := json.NewEncoder(w)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(output)
+	return writeJSON(w, output, "  ")
 }
 
 func outputSubListTableExtended(w io.Writer, result SubListResult, relation string) error {

@@ -66,12 +66,7 @@ func writeConfigVerifyJSON(w io.Writer, drifted, criticalDrift bool, criticalChe
 		}
 		report.Fixed, report.Skipped = &fixed, &skipped
 	}
-	data, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to encode the verify report: %w", err)
-	}
-	_, err = fmt.Fprintf(w, "%s\n", data)
-	return err
+	return writeJSON(w, report, "  ")
 }
 
 func newConfigCommand() *cobra.Command {

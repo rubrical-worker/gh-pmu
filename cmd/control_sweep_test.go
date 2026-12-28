@@ -15,11 +15,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode"
@@ -279,6 +283,7 @@ type jsonCase struct {
 	command string
 	variant string
 	keeps   []string // values the decoded output must hold unchanged
+	compact bool     // the output is one line, not indented
 	needsJQ bool     // the run starts the jq program
 	run     sweepRun
 }
@@ -344,7 +349,7 @@ func jsonCases() []jsonCase {
 
 	return []jsonCase{
 		{command: "board", variant: "json", keeps: []string{in("title")}, run: board},
-		{command: "branch current", variant: "json", keeps: []string{in("version"), in("child")}, run: branchCurrent},
+		{command: "branch current", variant: "json", keeps: []string{in("version"), in("child")}, compact: true, run: branchCurrent},
 		{command: "config verify", variant: "json", keeps: []string{in("priorityfield")},
 			run: sweepVerify(configVerifyOptions{json: true}, hostileInFile, nil, nil)},
 		{command: "filter", variant: "json", keeps: []string{in("title"), in("state"), in("label"), in("assignee")},
@@ -353,12 +358,18 @@ func jsonCases() []jsonCase {
 			run: sweepHistory(historyOptions{json: true}, "src/file.txt", nil)},
 		{command: "intake", variant: "json", keeps: []string{in("title"), in("state")},
 			run: sweepIntake(intakeOptions{list: true, json: true}, "", in, nil)},
+		{command: "intake", variant: "nothing untracked as json",
+			run: sweepIntake(intakeOptions{list: true, json: true}, "", in, func(m *mockIntakeClient) {
+				m.repositoryIssues = nil
+			})},
 		{command: "list", variant: "json", keeps: []string{in("title"), in("assignee"), in("status")},
 			run: sweepList(listOptions{jsonFields: "title,assignees,fieldValues"}, in, nil)},
 		{command: "list", variant: "jq", keeps: []string{in("title")}, needsJQ: true,
 			run: sweepList(listOptions{jsonFields: "title", jq: ".items[].title"}, in, nil)},
 		{command: "split", variant: "json", keeps: []string{in("parent"), in("child")},
 			run: sweepSplit(splitOptions{from: "body", json: true}, in, nil)},
+		{command: "split", variant: "dry run as json", keeps: []string{in("parent"), in("task")},
+			run: sweepSplit(splitOptions{from: "body", dryRun: true, json: true}, in, nil)},
 		{command: "sub list", variant: "json", keeps: []string{hostileInFile("sub")},
 			run: sweepSubList(subListOptions{relation: "all", json: true}, "15")},
 		{command: "triage", variant: "json", keeps: []string{in("title")},
@@ -367,6 +378,10 @@ func jsonCases() []jsonCase {
 			})},
 		{command: "triage", variant: "list json", keeps: []string{in("applied")},
 			run: sweepTriage(triageOptions{list: true, json: true}, nil, in, nil)},
+		{command: "triage", variant: "no configs as json",
+			run: func(t *testing.T, cmd *cobra.Command) error {
+				return runTriageWithDeps(sweepOn(newTriageCommand(), cmd), nil, &triageOptions{list: true, json: true}, sweepRepoConfig(), &mockTriageClient{})
+			}},
 		{command: "view", variant: "json", keeps: []string{in("title")},
 			run: view(viewOptions{jsonFields: "title,author,comments"}, "42")},
 		{command: "view", variant: "several as json", keeps: []string{in("title"), in("second")},
@@ -385,6 +400,20 @@ func TestControlCharacterSweep_JSONKeepsValues(t *testing.T) {
 			streams, err := captureSweep(t, c.run)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
+			}
+			// --jq output that goes to no terminal is the bytes jq wrote, in
+			// jq's own layout. Otherwise the values are remote text, so DEL and
+			// the C1 controls in them must reach the output as escapes.
+			if !c.needsJQ {
+				for name, text := range streams {
+					for _, line := range strings.SplitAfter(text, "\n") {
+						if controls := controlRunes(line); controls != "" {
+							t.Errorf("control characters %q reached %s in line %q", controls, name, line)
+							break
+						}
+					}
+				}
+				assertJSONLayout(t, streams["the command's writer"]+streams["os.Stdout"], c.compact)
 			}
 			values := jsonStrings(t, streams["the command's writer"])
 			values = append(values, jsonStrings(t, streams["os.Stdout"])...)
@@ -412,6 +441,219 @@ func TestControlCharacterSweep_JSONKeepsValues(t *testing.T) {
 		}
 	}
 	walk(NewRootCommand())
+}
+
+// assertJSONLayout checks that output is one JSON value, indented by two spaces
+// or on one line, and ends in one newline.
+func assertJSONLayout(t *testing.T, output string, compact bool) {
+	t.Helper()
+	var want bytes.Buffer
+	if err := json.Compact(&want, []byte(output)); err != nil {
+		t.Errorf("output is not one JSON value: %v: %q", err, output)
+		return
+	}
+	if !compact {
+		oneLine := want.String()
+		want.Reset()
+		if err := json.Indent(&want, []byte(oneLine), "", "  "); err != nil {
+			t.Fatalf("failed to indent the output: %v", err)
+		}
+	}
+	want.WriteByte('\n')
+	if output != want.String() {
+		t.Errorf("JSON layout differs:\n%q\nwant:\n%q", output, want.String())
+	}
+}
+
+// writeJSON changes only DEL and the C1 controls: the rest of its output is
+// what an encoding/json Encoder writes, in the same key order.
+func TestWriteJSON_WritesWhatAnEncoderWrites(t *testing.T) {
+	value := struct {
+		Zulu  string            `json:"zulu"`
+		Alpha map[string]string `json:"alpha"`
+	}{Zulu: "<a href='x'>&</a> \u00e9 \u2028", Alpha: map[string]string{"b": "2", "a": "1"}}
+
+	for _, indent := range []string{"", "  "} {
+		var got, want bytes.Buffer
+		encoder := json.NewEncoder(&want)
+		encoder.SetIndent("", indent)
+		if err := encoder.Encode(value); err != nil {
+			t.Fatalf("failed to encode: %v", err)
+		}
+		if err := writeJSON(&got, value, indent); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got.String() != want.String() {
+			t.Errorf("indent %q: got %q, want %q", indent, got.String(), want.String())
+		}
+	}
+}
+
+func TestWriteJSON_EscapesDELAndC1InKeysAndValues(t *testing.T) {
+	var got bytes.Buffer
+	if err := writeJSON(&got, map[string]string{"k\x7f": "~\x7f\u0080\u009f\u00a0"}, ""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// The tilde and U+00A0 are the characters either side of the range.
+	want := `{"k\u007f":"~\u007f\u0080\u009f` + "\u00a0" + `"}` + "\n"
+	if got.String() != want {
+		t.Errorf("got %q, want %q", got.String(), want)
+	}
+}
+
+// refusingWriter fails every write.
+type refusingWriter struct{}
+
+func (refusingWriter) Write([]byte) (int, error) { return 0, errors.New("refused") }
+
+func TestWriteJSON_ReportsFailures(t *testing.T) {
+	var got bytes.Buffer
+	if err := writeJSON(&got, func() {}, ""); err == nil || got.Len() != 0 {
+		t.Errorf("a value JSON cannot hold must fail and write nothing: error %v, output %q", err, got.String())
+	}
+	if err := writeJSON(refusingWriter{}, "value", ""); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Errorf("a failed write must be reported, got: %v", err)
+	}
+}
+
+func TestRunIntake_NothingUntrackedReportsFailedJSONWrite(t *testing.T) {
+	mock := sweepIntakeClient(hostile)
+	mock.repositoryIssues = nil
+	command := newIntakeCommand()
+	command.SetOut(refusingWriter{})
+
+	err := runIntakeWithDeps(command, &intakeOptions{list: true, json: true}, sweepRepoConfig(), mock)
+
+	if err == nil || !strings.Contains(err.Error(), "failed to write JSON") {
+		t.Errorf("a failed write must be reported, got: %v", err)
+	}
+}
+
+// jsonWriter is the function every command writes its --json output through.
+const jsonWriter = "view.go: writeJSON"
+
+// jsonEncoderExemptions names the other functions that may encode JSON, each
+// with the reason: none of them writes to stdout.
+var jsonEncoderExemptions = map[string]string{
+	"init.go: FieldMapping.MarshalJSON": "encodes an entry of .gh-pmu.json",
+	"init.go: writeConfig":              "writes .gh-pmu.json",
+	"init.go: writeConfigWithMetadata":  "writes .gh-pmu.json",
+}
+
+// jsonEncoderUses returns the functions in the sources of dir that use an
+// encoding/json encoder, each as "file: function".
+func jsonEncoderUses(t *testing.T, dir string) []string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("no Go sources in %q: %v", dir, err)
+	}
+	var uses []string
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatalf("failed to parse %s: %v", path, err)
+		}
+		imported := ""
+		for _, spec := range file.Imports {
+			if value, err := strconv.Unquote(spec.Path.Value); err == nil && value == "encoding/json" {
+				imported = "json"
+				if spec.Name != nil {
+					imported = spec.Name.Name
+				}
+			}
+		}
+		if imported == "" {
+			continue
+		}
+		if imported == "." {
+			t.Errorf("%s dot-imports encoding/json, which hides its encoder calls from this test", path)
+		}
+		for _, decl := range file.Decls {
+			name := "package level"
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				name = fn.Name.Name
+				if fn.Recv != nil {
+					receiver := fn.Recv.List[0].Type
+					if star, ok := receiver.(*ast.StarExpr); ok {
+						receiver = star.X
+					}
+					if ident, ok := receiver.(*ast.Ident); ok {
+						name = ident.Name + "." + name
+					}
+				}
+			}
+			use := filepath.Base(path) + ": " + name
+			ast.Inspect(decl, func(node ast.Node) bool {
+				selector, ok := node.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				pkg, ok := selector.X.(*ast.Ident)
+				if !ok || pkg.Name != imported {
+					return true
+				}
+				switch selector.Sel.Name {
+				case "Marshal", "MarshalIndent", "NewEncoder":
+					if !slices.Contains(uses, use) {
+						uses = append(uses, use)
+					}
+				}
+				return true
+			})
+		}
+	}
+	return uses
+}
+
+// A command that encoded its own --json output would write DEL and the C1
+// controls raw, so only writeJSON may encode JSON for stdout.
+func TestControlCharacterSweep_OneJSONWriter(t *testing.T) {
+	uses := jsonEncoderUses(t, ".")
+	for _, use := range uses {
+		if use != jsonWriter && jsonEncoderExemptions[use] == "" {
+			t.Errorf("%s encodes JSON itself: write --json output with writeJSON, or add an exemption saying why it does not reach stdout", use)
+		}
+	}
+	if !slices.Contains(uses, jsonWriter) {
+		t.Errorf("%s encodes no JSON", jsonWriter)
+	}
+	for use, reason := range jsonEncoderExemptions {
+		if !slices.Contains(uses, use) {
+			t.Errorf("%q is exempt and encodes no JSON", use)
+		}
+		if reason == "" {
+			t.Errorf("the exemption of %q states no reason", use)
+		}
+	}
+}
+
+func TestControlCharacterSweep_FindsJSONEncoders(t *testing.T) {
+	dir := t.TempDir()
+	source := `package cmd
+
+import enc "encoding/json"
+
+type report struct{}
+
+func (r *report) write() { _ = enc.NewEncoder(os.Stdout).Encode(r) }
+
+func printLine() { b, _ := enc.Marshal(1); fmt.Println(string(b)) }
+
+var indented = enc.MarshalIndent
+
+func decode() { _ = enc.Unmarshal(nil, nil) }
+`
+	if err := os.WriteFile(filepath.Join(dir, "new.go"), []byte(source), 0o600); err != nil {
+		t.Fatalf("failed to write the source: %v", err)
+	}
+	want := []string{"new.go: report.write", "new.go: printLine", "new.go: package level"}
+	if got := jsonEncoderUses(t, dir); !slices.Equal(got, want) {
+		t.Errorf("encoder uses: got %q, want %q", got, want)
+	}
 }
 
 func TestControlCharacterSweep_ViewBodyStdoutKeepsBody(t *testing.T) {

@@ -280,9 +280,7 @@ func hasLabel(issue FilterInput, label string) bool {
 
 // outputFilterJSON outputs filtered issues as JSON
 func outputFilterJSON(cmd *cobra.Command, issues []FilterInput) error {
-	encoder := json.NewEncoder(cmd.OutOrStdout())
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(issues)
+	return writeJSON(cmd.OutOrStdout(), issues, "  ")
 }
 
 // outputFilterTable outputs filtered issues as a table

@@ -468,21 +468,7 @@ func outputViewMultiJSON(cmd *cobra.Command, opts *viewOptions, results []viewRe
 		jsonArray = append(jsonArray, filteredOutput)
 	}
 
-	jsonBytes, err := json.MarshalIndent(jsonArray, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to encode JSON: %w", err)
-	}
-	jsonBytes = escapeJSONControls(jsonBytes)
-
-	if opts.jq != "" {
-		return applyJQFilter(jsonBytes, opts.jq)
-	}
-
-	w := cmd.OutOrStdout()
-	if _, err := fmt.Fprintln(w, string(jsonBytes)); err != nil {
-		return fmt.Errorf("failed to write JSON: %w", err)
-	}
-	return nil
+	return writeViewJSON(cmd, opts, jsonArray)
 }
 
 // outputViewMultiTable outputs multiple issues sequentially with separators
@@ -649,23 +635,20 @@ func outputViewJSON(cmd *cobra.Command, opts *viewOptions, issue *api.Issue, fie
 	// Filter output to only requested fields
 	filteredOutput := filterViewJSONFields(fullOutput, requestedFields, opts.statusField, opts.priorityField)
 
-	// Encode to JSON
-	jsonBytes, err := json.MarshalIndent(filteredOutput, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to encode JSON: %w", err)
-	}
-	jsonBytes = escapeJSONControls(jsonBytes)
+	return writeViewJSON(cmd, opts, filteredOutput)
+}
 
-	// Apply jq filter if specified
-	if opts.jq != "" {
-		return applyJQFilter(jsonBytes, opts.jq)
+// writeViewJSON writes value as view's --json output, through the --jq filter
+// when there is one.
+func writeViewJSON(cmd *cobra.Command, opts *viewOptions, value any) error {
+	if opts.jq == "" {
+		return writeJSON(cmd.OutOrStdout(), value, "  ")
 	}
-
-	// Output JSON
-	if _, err := fmt.Fprintln(cmd.OutOrStdout(), string(jsonBytes)); err != nil {
-		return fmt.Errorf("failed to write JSON: %w", err)
+	var encoded bytes.Buffer
+	if err := writeJSON(&encoded, value, "  "); err != nil {
+		return err
 	}
-	return nil
+	return applyJQFilter(encoded.Bytes(), opts.jq)
 }
 
 // buildViewJSONOutput constructs the full JSON output structure
@@ -873,19 +856,31 @@ func (c controlStripper) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// escapeJSONControls writes DEL and the C1 controls in marshalled JSON as \u00XX
-// escapes. encoding/json escapes the C0 controls but leaves these raw. They can
-// stand only inside a JSON string, so the result parses to the same values.
-func escapeJSONControls(jsonBytes []byte) []byte {
+// writeJSON writes value to w as JSON and a newline, indented by indent, or on
+// one line when indent is empty. Every command writes its --json output through
+// it: encoding/json escapes the C0 controls but leaves DEL and the C1 controls
+// raw, so those are written as \u00XX escapes. They can stand only inside a JSON
+// string, so the output parses to the same values.
+func writeJSON(w io.Writer, value any, indent string) error {
+	var encoded bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
+	encoder.SetIndent("", indent)
+	if err := encoder.Encode(value); err != nil {
+		return fmt.Errorf("failed to encode JSON: %w", err)
+	}
+
 	var escaped bytes.Buffer
-	for _, r := range string(jsonBytes) {
+	for _, r := range encoded.String() {
 		if r >= 0x7f && r <= 0x9f {
 			fmt.Fprintf(&escaped, `\u%04x`, r)
 			continue
 		}
 		escaped.WriteRune(r)
 	}
-	return escaped.Bytes()
+	if _, err := w.Write(escaped.Bytes()); err != nil {
+		return fmt.Errorf("failed to write JSON: %w", err)
+	}
+	return nil
 }
 
 func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.FieldValue, subIssues []api.SubIssue, parentIssue *api.Issue, comments []api.Comment) error {

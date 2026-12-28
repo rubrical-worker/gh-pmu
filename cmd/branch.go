@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -996,14 +995,7 @@ func branchCurrentOutputJSON(cmd *cobra.Command, opts *branchCurrentOptions, own
 		output["issues"] = issueList
 	}
 
-	data, err := json.Marshal(output)
-	if err != nil {
-		return fmt.Errorf("failed to marshal JSON: %w", err)
-	}
-	if _, err := fmt.Fprintln(cmd.OutOrStdout(), string(data)); err != nil {
-		return fmt.Errorf("failed to write JSON: %w", err)
-	}
-	return nil
+	return writeJSON(cmd.OutOrStdout(), output, "")
 }
 
 // generateBranchTrackerTemplate generates the initial body template for a branch tracker issue
