@@ -824,11 +824,65 @@ func getCommitStats(hash string, paths []string) (int, int) {
 	return insertions, deletions
 }
 
-// trailerLine matches a line of a commit body that history leaves out: a
-// co-author or sign-off trailer, or the line a tool signs a message with, which
-// opens with a robot or is nothing but "Generated with" and a link. Prose that
-// only mentions generated text is none of these.
+// trailerLine matches a line that history leaves out of the block of trailers
+// closing a commit body: a co-author or sign-off trailer, or the line a tool
+// signs a message with, which opens with a robot or is nothing but "Generated
+// with" and a link.
 var trailerLine = regexp.MustCompile(`(?i)^(co-authored-by:|signed-off-by:|🤖\s*generated with\b|generated with \[[^\]]*\]\([^)]*\)\s*$)`)
+
+// otherTrailerLine matches the other lines such a block can hold: a
+// "Token: value" trailer, or a line that only cites an issue.
+var otherTrailerLine = regexp.MustCompile(`(?i)^([a-z0-9][a-z0-9-]*:(\s|$)|(refs|fix(e[sd])?|close[sd]?|resolve[sd]?):?\s+\S*#\d+\s*$)`)
+
+// isTrailerParagraph reports whether paragraph holds trailers only, at least
+// one of them a line history leaves out.
+func isTrailerParagraph(paragraph []string) bool {
+	leftOut := false
+	for _, line := range paragraph {
+		switch {
+		case trailerLine.MatchString(line):
+			leftOut = true
+		case !otherTrailerLine.MatchString(line):
+			return false
+		}
+	}
+	return leftOut
+}
+
+// removeTrailers takes the trailerLine lines out of the paragraphs that close
+// body and hold trailers only. git reads trailers nowhere else, so the same
+// words earlier in a message, or beside prose, are prose.
+func removeTrailers(body string) string {
+	lines := strings.Split(body, "\n")
+	isBlank := func(line string) bool { return strings.TrimSpace(line) == "" }
+
+	// Walk back a paragraph at a time to where the trailers start.
+	start := len(lines)
+	for end := len(lines); end > 0; {
+		begin := end
+		for begin > 0 && !isBlank(lines[begin-1]) {
+			begin--
+		}
+		if begin == end { // a blank line between paragraphs
+			end--
+			continue
+		}
+		if !isTrailerParagraph(lines[begin:end]) {
+			break
+		}
+		start, end = begin, begin
+	}
+
+	kept := lines[:start:start]
+	for _, line := range lines[start:] {
+		// A paragraph removed whole must not leave a second blank line.
+		doubled := isBlank(line) && len(kept) > 0 && isBlank(kept[len(kept)-1])
+		if !doubled && !trailerLine.MatchString(line) {
+			kept = append(kept, line)
+		}
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
 
 // getCommitBody retrieves the full commit message body (excluding subject).
 // --no-show-signature keeps the check log.showSignature asks for out of it.
@@ -838,16 +892,7 @@ func getCommitBody(hash string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	body := strings.TrimSpace(string(output))
-	lines := strings.Split(body, "\n")
-	var cleanLines []string
-	for _, line := range lines {
-		if trailerLine.MatchString(line) {
-			continue
-		}
-		cleanLines = append(cleanLines, line)
-	}
-	return strings.TrimSpace(strings.Join(cleanLines, "\n")), nil
+	return removeTrailers(strings.TrimSpace(string(output))), nil
 }
 
 // commitCommentAPI represents a single commit comment from the GitHub REST API.

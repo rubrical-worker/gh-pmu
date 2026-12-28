@@ -2724,3 +2724,46 @@ func TestParseCommitReferences_ConfiguredRepositoryNameHoldingDot(t *testing.T) 
 		t.Errorf("expected one reference to the configured repository, got: %+v", refs)
 	}
 }
+
+// git reads trailers only from the paragraphs that close a message, so the same
+// words elsewhere are prose and stay, with the issues they name.
+func TestRunHistory_RemovesTrailersOnlyFromClosingBlock(t *testing.T) {
+	const signed = "Co-Authored-By: A <a@example.com>"
+	tests := []struct{ name, body, want string }{
+		{"wrapped prose in a middle paragraph",
+			"The hook rejects a commit without a\nSigned-off-by: line, see #12.\n\nNothing else changes.", ""},
+		{"wrapped prose in the last paragraph",
+			"The hook now looks for the\nCo-Authored-By: lines named in #12.", ""},
+		{"generated-with link before more paragraphs",
+			"Generated with [protoc](https://example.com/protoc)\n\nIt covers #12.", ""},
+		{"wrapped prose before a closing trailer",
+			"The hook rejects a commit without a\nSigned-off-by: line, see #12.\n\n" + signed,
+			"The hook rejects a commit without a\nSigned-off-by: line, see #12."},
+		{"other trailers and references in the closing block",
+			"See #12.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n" +
+				"Refs #12\nReviewed-by: B <b@example.com>\n" + signed,
+			"See #12.\n\nRefs #12\nReviewed-by: B <b@example.com>"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.want == "" {
+				tt.want = tt.body // nothing is a trailer
+			}
+			setupHistoryRepo(t)
+			commitHistoryMessage(t, "docs/a.txt", "Add: a file\n\n"+tt.body)
+
+			output := screenOfHistory(t, historyOptions{limit: 50, json: true}, "docs")
+
+			var commits []CommitInfo
+			if err := json.Unmarshal([]byte(output), &commits); err != nil {
+				t.Fatalf("output is not JSON: %v: %q", err, output)
+			}
+			if len(commits) != 1 || commits[0].Body != tt.want {
+				t.Fatalf("expected the body %q, got: %+v", tt.want, commits)
+			}
+			if refs := commits[0].References; len(refs) != 1 || refs[0].Number != 12 {
+				t.Errorf("expected #12 to be linked, got: %+v", refs)
+			}
+		})
+	}
+}
