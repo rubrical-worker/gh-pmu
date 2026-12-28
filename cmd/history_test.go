@@ -1323,6 +1323,36 @@ func TestOpenHistoryInBrowser_ClosesReportBeforeLaunch(t *testing.T) {
 	}
 }
 
+// TestRunHistory_BrowserRefusesLinkedTmpDirectory (#1164): a cloned repository
+// can ship tmp as a link, and the report must not be written where it leads.
+func TestRunHistory_BrowserRefusesLinkedTmpDirectory(t *testing.T) {
+	setupHistoryRepo(t)
+	useCommentClient(t, &fakeCommentClient{respond: commentPages()}, nil)
+	outside := t.TempDir()
+	if err := os.Symlink(outside, "tmp"); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+	origStart := startBrowserCommand
+	t.Cleanup(func() { startBrowserCommand = origStart })
+	startBrowserCommand = func(*exec.Cmd) error { return nil }
+
+	var err error
+	captureScreen(t, func() {
+		err = runHistory(newHistoryCommand(), []string{"notes.txt"}, &historyOptions{limit: 50, browser: true})
+	})
+
+	if err == nil || !strings.Contains(err.Error(), "tmp is a link") {
+		t.Errorf("expected history --browser to refuse the linked tmp directory, got error: %v", err)
+	}
+	entries, readErr := os.ReadDir(outside)
+	if readErr != nil {
+		t.Fatalf("failed to read the link target: %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Errorf("expected nothing written outside the project, found %q", entries[0].Name())
+	}
+}
+
 // ============================================================================
 // getRepoRoot Tests
 // ============================================================================

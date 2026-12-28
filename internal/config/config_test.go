@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -1800,6 +1802,98 @@ func TestGetTempDir_NoConfigFile_ReturnsError(t *testing.T) {
 	// ASSERT: Error returned
 	if err == nil {
 		t.Fatal("Expected error when no config file exists, got nil")
+	}
+}
+
+// A cloned repository can ship .gitignore as a link, and tmp/ must not be
+// appended to the file it leads to (#1164).
+func TestGetTempDir_LinkedGitignoreIsNotWritten(t *testing.T) {
+	testDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(testDir, ConfigFileName), []byte(`{"project":{"owner":"test","number":1}}`), 0600); err != nil {
+		t.Fatalf("Failed to create config file: %v", err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("keep\n"), 0600); err != nil {
+		t.Fatalf("Failed to create the link target: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(testDir, ".gitignore")); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+
+	originalDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Failed to get current dir: %v", err)
+	}
+	if err := os.Chdir(testDir); err != nil {
+		t.Fatalf("Failed to change to test dir: %v", err)
+	}
+	defer func() { _ = os.Chdir(originalDir) }()
+
+	stderr, err := os.Create(filepath.Join(t.TempDir(), "stderr.txt"))
+	if err != nil {
+		t.Fatalf("Failed to create the stderr capture: %v", err)
+	}
+	defer func() { _ = stderr.Close() }()
+	originalStderr := os.Stderr
+	os.Stderr = stderr
+	defer func() { os.Stderr = originalStderr }()
+
+	_, tempErr := GetTempDir()
+
+	os.Stderr = originalStderr
+	if tempErr != nil {
+		t.Fatalf("Expected no error, got: %v", tempErr)
+	}
+	data, err := os.ReadFile(outside)
+	if err != nil {
+		t.Fatalf("Failed to read the link target: %v", err)
+	}
+	if string(data) != "keep\n" {
+		t.Errorf("Expected the file outside the project to be unchanged, got %q", data)
+	}
+	warning, err := os.ReadFile(stderr.Name())
+	if err != nil {
+		t.Fatalf("Failed to read the stderr capture: %v", err)
+	}
+	if !strings.Contains(string(warning), "Warning: could not update .gitignore") || !strings.Contains(string(warning), ".gitignore is a link") {
+		t.Errorf("Expected a warning that .gitignore is a link, got %q", warning)
+	}
+}
+
+// irregularInfo stands in for what Lstat gives for a Windows junction or
+// another reparse point that is not a symlink.
+type irregularInfo struct{ fs.FileInfo }
+
+func (irregularInfo) Mode() fs.FileMode { return fs.ModeIrregular }
+func (irregularInfo) IsDir() bool       { return false }
+
+// useIrregularPath makes refuseLink see an irregular file, for which Readlink
+// answers with readErr.
+func useIrregularPath(t *testing.T, readErr error) {
+	t.Helper()
+	origLstat, origReadlink := linkLstat, linkReadlink
+	t.Cleanup(func() { linkLstat, linkReadlink = origLstat, origReadlink })
+	linkLstat = func(string) (fs.FileInfo, error) { return irregularInfo{}, nil }
+	linkReadlink = func(string) (string, error) { return "target", readErr }
+}
+
+func TestRefuseLink_RefusesWindowsJunction(t *testing.T) {
+	useIrregularPath(t, nil)
+
+	err := refuseLink(TempDirName)
+
+	if err == nil || !strings.Contains(err.Error(), "tmp is a link") {
+		t.Errorf("expected a junction to be refused, got error: %v", err)
+	}
+}
+
+// A cloud placeholder is a reparse point too, but no link: Readlink answers
+// ENOENT for it.
+func TestRefuseLink_AllowsReparsePointThatIsNoLink(t *testing.T) {
+	useIrregularPath(t, syscall.ENOENT)
+
+	if err := refuseLink(TempDirName); err != nil {
+		t.Errorf("expected a reparse point that is no link to be allowed, got: %v", err)
 	}
 }
 
