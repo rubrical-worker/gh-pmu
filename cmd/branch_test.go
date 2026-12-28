@@ -2378,6 +2378,16 @@ func TestBranchCurrentCommand_JSONValueIsRequired(t *testing.T) {
 	}
 }
 
+// #1158: a value of separators alone names no field, and would print {}.
+func TestBranchCurrentCommand_JSONEmptyFieldListRejected(t *testing.T) {
+	for _, value := range []string{",", " , ,"} {
+		err := parseJSONFlagCommand(t, newBranchCurrentCommand(), []string{"--json=" + value})
+		if err == nil || !strings.Contains(err.Error(), "--json-fields") {
+			t.Errorf("--json=%q: error = %v, want the field list to be required", value, err)
+		}
+	}
+}
+
 func TestBranchCurrentCommand_JSONUnknownFieldRejected(t *testing.T) {
 	err := parseJSONFlagCommand(t, newBranchCurrentCommand(), []string{"--json", "status"})
 	if err == nil {
