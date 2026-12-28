@@ -736,7 +736,7 @@ func checkCriticalFields(w io.Writer, reference, restorePath string, local, cont
 	if len(changes) == 0 {
 		return false, true
 	}
-	writeCriticalAlert(w, reference, changes, restorePath)
+	writeCriticalAlert(w, reference, restorePath, changes)
 	return true, true
 }
 
@@ -1048,14 +1048,10 @@ func writeMissingStatusAlert(w io.Writer, missing []string) {
 // writeCriticalAlert writes a boxed warning to the given writer for critical
 // field changes. reference is the git ref the local config was compared with:
 // the alert names it and advises restoring the file from it. restorePath names
-// that file in the advised command; without one it is .gh-pmu.json. A command
-// too long for one row is written whole below the box, where it can be copied.
-func writeCriticalAlert(w io.Writer, reference string, changes []criticalFieldChange, restorePath ...string) {
-	path := config.ConfigFileName
-	if len(restorePath) > 0 {
-		path = restorePath[0]
-	}
-	restore := fmt.Sprintf("    git checkout %s -- %s", reference, path)
+// that file in the advised command. A command too long for one row is written
+// whole below the box, where it can be copied.
+func writeCriticalAlert(w io.Writer, reference, restorePath string, changes []criticalFieldChange) {
+	restore := fmt.Sprintf("    git checkout %s -- %s", reference, restorePath)
 	fits := lipgloss.Width(restore) <= alertWidth+1
 	border := strings.Repeat("─", alertWidth)
 	row := func(text string) { writeAlertRow(w, text) }
