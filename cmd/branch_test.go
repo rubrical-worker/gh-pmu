@@ -3310,6 +3310,27 @@ func TestRunBranchCloseWithDeps_DefaultBacklogValue(t *testing.T) {
 	}
 }
 
+// #1151: with no branch field configured, close clears nothing and says so by
+// not reporting the field cleared.
+func TestRunBranchCloseWithDeps_NoBranchFieldDoesNotReportCleared(t *testing.T) {
+	mock := setupMockForBranch()
+	mock.openIssues = []api.Issue{
+		{ID: "TRACKER_123", Number: 100, Title: "Branch: v1.2.0", State: "OPEN"},
+	}
+	mock.subIssues = []api.SubIssue{{ID: "ISSUE_1", Number: 41, Title: "Incomplete work", State: "OPEN"}}
+	mock.projectItemID = "ITEM_1"
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, testBranchConfig(), mock)
+
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if !strings.Contains(buf.String(), "✓ 1 issue(s) moved to backlog\n") {
+		t.Errorf("Expected the move reported without 'Branch cleared', got %q", buf.String())
+	}
+}
+
 // ============================================================================
 // Release Close Default to Current Tests (Issue #479)
 // ============================================================================

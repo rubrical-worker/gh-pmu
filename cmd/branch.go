@@ -1368,7 +1368,13 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	// Output confirmation
 	_, _ = fmt.Fprintf(w, "✓ Branch closed: %s\n", releaseVersion)
 	if len(issuesToMove) > 0 {
-		_, _ = fmt.Fprintf(w, "✓ %d issue(s) moved to backlog (Branch cleared)\n", movedCount)
+		// An issue counts as moved only if every configured field was written,
+		// so the Branch field was cleared when it is configured and any moved.
+		cleared := ""
+		if _, ok := cfg.Fields["branch"]; ok && movedCount > 0 {
+			cleared = " (Branch cleared)"
+		}
+		_, _ = fmt.Fprintf(w, "✓ %d issue(s) moved to backlog%s\n", movedCount, cleared)
 	}
 	if opts.tag {
 		_, _ = fmt.Fprintf(w, "✓ Tag created: %s\n", tagName)
