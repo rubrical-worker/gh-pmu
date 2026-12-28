@@ -1,5 +1,5 @@
 ---
-version: "v0.132.0"
+version: "v0.133.0"
 description: Produce DTCG-compliant design tokens with a pluggable adapter architecture, using the IDPF framework.
 argument-hint: "[--init | --discover | --export <adapter> | --theme <name> | --from-screenshot <path> | --diff] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -135,10 +135,10 @@ Load `Design-System/adapters/export/`:
 ### Step 8: Token Change Propagation (AC36, AC37)
 After write in update mode:
 1. Compute `changedKeys` = paths whose `$value` differs between original and merged token tree.
-2. `loadCatalog('Mockups/screen-catalog.json')` (from `.claude/scripts/shared/lib/screen-catalog.js`).
-3. `findAffectedMockups(catalog, changedKeys)` from `.claude/scripts/shared/lib/token-propagation.js` — returns screens whose `tokenDependencies` (AC37) overlap.
+2. `loadCatalog('Mockups/screen-catalog.json')` (from `.claude/scripts/shared/lib/screen-catalog.js`). Then `regenerableScreens(projectRoot, catalog)` from `.claude/scripts/shared/lib/mockup-set-deprecation.js` returns `{ catalog: current, targets }`: `current` leaves out the screens of deprecated sets; save the full `catalog`, never `current`. If it throws, report the error and regenerate nothing.
+3. `findAffectedMockups(current, changedKeys)` from `.claude/scripts/shared/lib/token-propagation.js` — returns screens whose `tokenDependencies` (AC37) overlap.
 4. Empty → "No affected mockups."
-5. Non-empty → `AskUserQuestion` yes/no/select → `applyPropagationDecision` → regenerate via `/mockups` for each chosen screen (mockups remain stale on `no`).
+5. Non-empty → `AskUserQuestion` yes/no/select → `applyPropagationDecision` → regenerate via `/mockups` for each chosen screen (mockups remain stale on `no`). Its set and kind are those in `targets[name]`, one run per entry (an empty list: those of its mockup files in a current set), never a file in a deprecated set.
 ---
 ## Directory Structure
 ```

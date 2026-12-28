@@ -1,5 +1,5 @@
 ---
-version: "v0.132.0"
+version: "v0.133.0"
 description: Create text-based or diagrammatic screen mockups, using the IDPF framework.
 argument-hint: "[#NN] [--from-image <path>] [--no-design-system] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -44,7 +44,7 @@ Creates text-based or diagrammatic UI screen mockups. Fully interactive — asks
 2. Extract issue type (labels: bug, enhancement, proposal, prd), screen/feature names in title or body, existing mockup or spec references.
 **Always:** Read `.claude/metadata/screen-spec-schema.json` for spec creation.
 ### Step 1b: Discover Existing Content
-Before any question, scan `Mockups/`: list every `Mockups/{Name}/`, inventory its `Specs/`, `Screens/`, `AsciiScreens/` (names, types, counts). This informs which options Step 1d pre-selects; it never removes a question or an option.
+Before any question, run `node .claude/scripts/shared/lib/mockup-set-deprecation.js list`, which returns every `Mockups/{Name}/` and each folder inside `Mockups/Deprecated/` (itself, in any letter case, never a set). `ok: false` → report its `error` and STOP. Inventory each set's `Specs/`, `Screens/`, `AsciiScreens/` (names, types, counts) and note its `deprecated` flag. **Deprecated mark (#4706):** an empty regular file `Mockups/{Name}/.deprecated` (content never read), which Praxis Hub Manager also reads and writes. A directory or link of that name, or one whose existence cannot be determined, leaves the set current. A set inside `Mockups/Deprecated/` is deprecated with or without it. This informs which options Step 1d pre-selects; it never removes a question or an option, except that Step 1c, Q2 and Q4 "From screen catalog" leave out a deprecated set (not current).
 ### Step 1b-ii: ASCII-Only Detection and Conversion Offer
 ASCII-only set = `Mockups/{Name}/AsciiScreens/` has files AND `Mockups/{Name}/Screens/` holds no `.html` mockups (empty, missing, or other files only).
 **If detected**, use `AskUserQuestion`:
@@ -60,7 +60,7 @@ ASCII-only set = `Mockups/{Name}/AsciiScreens/` has files AND `Mockups/{Name}/Sc
 **If `#NN` provided**, check for other UI pipeline artifacts:
 **Screen specs:**
 1. Issue body or linked proposal has a `## Screen Specs` section with file references
-2. Scan `Mockups/*/Specs/` for specs matching screens named in issue title/body
+2. Scan `Mockups/*/Specs/` of current sets only, never a deprecated set's (Step 1b), for specs matching screens named in issue title/body
 3. Found → at Q4 pre-select "From existing material" (level 1) and "From existing screen specs" (level 2), and list the matches. Report: `"Screen specs found: {names} — available as starting point."`
 **Path analysis:**
 1. Proposal with linked file: read it for a `## Path Analysis` section
@@ -77,34 +77,35 @@ ASCII-only set = `Mockups/{Name}/AsciiScreens/` has files AND `Mockups/{Name}/Sc
 - "Create new mockups"
 - "Modify existing mockups"
 - "View/browse existing mockup sets"
-`#NN` → pre-select by type (enhancement/proposal → "Create new mockups"; bug referencing a screen → "Modify existing mockups"; all three stay listed). No existing mockups → skip Q1, default "Create new mockups".
+`#NN` → pre-select by type (enhancement/proposal → "Create new mockups"; bug referencing a screen → "Modify existing mockups"). No existing mockups → skip Q1, default "Create new mockups". Deprecated sets count as existing mockups (still viewed and unmarked).
+**View/browse flow** (Q1 "View/browse existing mockup sets"): run `node .claude/scripts/shared/lib/mockup-set-deprecation.js view`, print its `lines` (every set, deprecated ones labeled `Deprecated`), and ask its `question` with exactly the labels it returns — the one place a set is marked or unmarked; only the mark is written. Run the chosen option's `run` as given, report `ok: false` by its `error`, and after a `mark` or `unmark` run `view` again until the chosen option has no `run`, `question` is null or `view` itself fails. No other step then runs but 8 and 9. Step 8 covers only the changed marks `git status --porcelain -- <pathArg>…` lists (`pathArg` as `mark` and `unmark` return it): stage those alone; none listed → skip Step 8.
 **Q2: Which mockup set?** Use `AskUserQuestion`:
-- Each existing `Mockups/{Name}/` as an option — **directory name verbatim**. Do NOT annotate with type, count or metadata (not `"sandbox (HTML mockups)"` — that conflates Q2 with Q3).
+- Each current `Mockups/{Name}/` set as an option (here and in "existing set" below: current sets only — deprecated sets are left out of both flows) — **directory name verbatim**. Do NOT annotate with type, count or metadata (not `"sandbox (HTML mockups)"` — that conflates Q2 with Q3).
 - "Create a new mockup set" (Create-new flow only; the Modify existing flow lists existing sets alone). No existing set → Q2 is not asked (`AskUserQuestion` needs 2+ options); the Create-new flow continues at Q2a.
 **More than 4 options:** `AskUserQuestion` accepts at most 4 per question. Over 4 → page the sets alphabetically, **2** per page (Create-new) or **3** (Modify existing). Each page is one `AskUserQuestion`: its sets, "More sets…" (next page; the last returns to the first), then "Create a new mockup set" in Create-new. Every set is on exactly one page; pre-selecting a set opens on its page.
-**Q2a** (if "Create a new mockup set"): ask the name via `AskUserQuestion` free text (`#NN` → derive from the issue title's first noun phrase/feature name and pre-suggest it). Creates `Mockups/{Name}/`.
+**Q2a** (if "Create a new mockup set"): ask the name via `AskUserQuestion` free text (`#NN` → derive from the issue title's first noun phrase/feature name and pre-suggest it). Creates `Mockups/{Name}/`. `Deprecated` and the name of a marked set are refused, in any letter case: report why (`Mockups/Deprecated/` holds retired sets; a marked set is deprecated) and ask Q2a again.
 **Q3: What type of mockups do you need?**
 **Always ask in the Create-new flow.** Never skip on inferred type; existing content may only **pre-select**. Skipping Q3 makes the ASCII and Both paths unreachable on sets already containing HTML.
 Use `AskUserQuestion`:
 - "Interactive HTML mockups" → `Screens/` as `.html`
 - "ASCII/text mockups" → `AsciiScreens/`
 - "Both ASCII + HTML" → `AsciiScreens/` and `Screens/` as `.html`
-`/mockups` produces planning artifacts only (HTML / ASCII). Framework-native component generation (AC15/AC16/AC17 removed per PRD #2333) is out of scope — components are produced during `/work`.
+`/mockups` produces planning artifacts only (HTML / ASCII); framework-native components (AC15/AC16/AC17 removed per PRD #2333) are out of scope, produced during `/work`.
 **Q4: How should screen content be sourced?**
 **Present the full option set verbatim.** Do NOT substitute (e.g., "Regenerate Login and/or Dashboard" in place of "From existing screen specs") or drop options ("From screen catalog" always appears when `Mockups/screen-catalog.json` exists). Only permitted adaptations: spec-documented conditional visibility ("From issue #NN description" only with `#NN`), and **pre-selection** from context, made at both levels below (group at level 1, option at level 2).
-**Q4 level 1 — source group.** `AskUserQuestion` accepts at most 4 options, so the six sources are asked in two levels, never one flat list of six; each source is in exactly one group, reached in two picks. Use `AskUserQuestion`:
+**Q4 level 1 — source group.** `AskUserQuestion` accepts at most 4 options, so the six sources are asked in two levels, never one flat list; each source is in exactly one group, reached in two picks. Use `AskUserQuestion`:
 - "From existing material"
 - "Generate fresh"
 **Q4 level 2 — source** (`AskUserQuestion` with the chosen group's options):
 - Group "From existing material":
   - "From existing screen specs" (replaces `--from-spec`; Q4a lists the specs in `Mockups/{Name}/Specs/`)
-  - "From screen catalog" (AC19 — `loadCatalog` from `.claude/scripts/shared/lib/screen-catalog.js` reads `Mockups/screen-catalog.json`; list entries for selection; bypass screens already seeded via `/catalog-screens`)
+  - "From screen catalog" (AC19 — run `node .claude/scripts/shared/lib/mockup-set-deprecation.js screens` (reads `Mockups/screen-catalog.json` via `loadCatalog` from `.claude/scripts/shared/lib/screen-catalog.js`; omits deprecated sets' screens). `ok: false` → report its `error` and return to Q4; otherwise list its `screens` for selection; bypass screens already seeded via `/catalog-screens`. None to list → report `"The screen catalog has no screen in a current set."` and return to Q4)
   - "From reference image" (AC20 — screenshot/external mockup path, validated via `validateScreenshotFile` from `.claude/scripts/shared/lib/screenshot-input.js`; multimodal Read extracts the target visual)
 - Group "Generate fresh":
   - "From source code discovery"
   - "Describe screens manually"
   - "From issue #NN description" (only shown when `#NN` provided)
-**Q4a** (if "From existing screen specs"): **Which specs should be used?** Use `AskUserQuestion` with `multiSelect: true` listing specs in `Mockups/{Name}/Specs/` (replaces `/mockups Login --from-spec`), paged as Q6 states (specs for files, Q4a for Q6). No specs in `Mockups/{Name}/Specs/` → Q4a is not asked: report `"Mockups/{Name}/Specs/ has no screen specs."` and return to Q4.
+**Q4a** (if "From existing screen specs"): **Which specs should be used?** Use `AskUserQuestion` with `multiSelect: true` listing specs in `Mockups/{Name}/Specs/`, paged as Q6 states (specs for files, Q4a for Q6). No specs in `Mockups/{Name}/Specs/` → Q4a is not asked: report `"Mockups/{Name}/Specs/ has no screen specs."` and return to Q4.
 **Q4b** (if "From source code discovery"): **Which directory should be scanned?** Use `AskUserQuestion` free text. Default full project scan.
 **Q5** (per screen): **Review mockup for {Screen}?** Present the generated mockup (ASCII preview or diagram description). Use `AskUserQuestion`:
 - "Looks good, save it"
@@ -113,7 +114,7 @@ Use `AskUserQuestion`:
 **Q6** ("Modify existing" flow): **Which mockups should be modified?** Use `AskUserQuestion` with `multiSelect: true` listing mockup files in the set (e.g., `Screens/{name}-mockup.html`, `AsciiScreens/{name}-mockup.md`). Over 4 files (`AskUserQuestion` accepts at most 4 options) → page them alphabetically, **3** per page plus "More files…" (the last page's returns to the first); selections are kept across pages: an answer with "More files…" records its picks and shows the next page, one without it ends Q6 with every file picked so far. Every file on exactly one page. Exactly one file → Q6 is not asked; that file is selected.
 **Modify existing flow** (Q1 = "Modify existing mockups"):
 1. **Q1** — chosen (or pre-selected for a bug referencing a screen, and confirmed).
-2. **Q2** — set selection, existing sets only: no "Create a new mockup set" (a new set holds nothing to modify), Q2a never runs. Exactly one existing set → Q2 is not asked (`AskUserQuestion` needs 2+ options): select it and report `"Using mockup set: {Name}"`.
+2. **Q2** — set selection, existing sets only: no "Create a new mockup set" (a new set holds nothing to modify), Q2a never runs. Exactly one existing set → Q2 is not asked (`AskUserQuestion` needs 2+ options): select it and report `"Using mockup set: {Name}"`. No current set (every set deprecated) → report `"Every mockup set is deprecated."` and return to Q1.
 3. **Q6** — mockups to modify. Set holds no mockup files → report `"Mockups/{Name}/ has no mockups to modify."` and return to Q1.
 4. **Change gathering** — per mockup selected in Q6, ask the changes conversationally; with `#NN`, propose changes from the issue body for the user to confirm or edit.
 5. Q3 and Q4 are skipped: each mockup keeps its type (`Screens/*.html` → interactive HTML, `AsciiScreens/*.md` → ASCII) and its source is the existing file plus the changes. Not part of this flow, so skipping them is not an omission under the spec-literal rule.
@@ -128,14 +129,14 @@ const { paletteToCSS } = require('.claude/scripts/shared/mockup-token-styles');
 const decision = decideMockupTokens(projectRoot, { fromImage, noDesignSystem }); // --from-image path or null; true under --no-design-system
 ```
 Branch on `decision.action`:
-- **`'skip'`** — `--no-design-system`: nothing created or read, even with a token file; the palette load passes `noDesignSystem`, reading no token file — built-in fallbacks.
+- **`'skip'`** — `--no-design-system`: nothing created or read, even with a token file; the palette load passes `noDesignSystem` — built-in fallbacks.
 - **`'apply'`** — `Design-System/idpf-design.tokens.json` exists and is valid.
 - **`'stop'`** — the token file fails to parse or DTCG validation. Write nothing (mockup, catalog entry, tokens); never fall back to defaults. Report `decision.message`, each `decision.errors` entry (`{path}: {message}`), and `Run /design-system to repair Design-System/idpf-design.tokens.json, then run /mockups again.` → **STOP**.
 - **`'create'`** — no token file. Create it inline before any mockup, by `decision.source`:
   - **`'init'`:** run `/design-system --init`'s Step 3 walkthrough inline (categories from `.claude/metadata/design-system-init-categories.json`, same `AskUserQuestion` options); build with `buildTokens` (`.claude/scripts/shared/lib/dtcg-init-builder.js`); write with `writeInlineDesignSystem(projectRoot, tokens)`.
   - **`'from-image'`:** the `/design-system --from-screenshot` path: validate with `validateScreenshotFile` (`.claude/scripts/shared/lib/screenshot-input.js`), Read the image for token candidates (color, typography, spacing, gradient), present them, `AskUserQuestion`: accept all, reject all or a subset; `createDesignSystemFromImage(projectRoot, candidates, choice)` applies it with `applyCandidateSelection` (`.claude/scripts/shared/lib/screenshot-token-candidates.js`) and writes only accepted candidates. None accepted (`applied: 0`) → nothing written; report `No token candidates were accepted.` and run `'init'` instead.
   Both writers validate DTCG first: `written: false` (validation, a file that appeared meanwhile, or a filesystem error; never thrown) writes nothing — report `errors` → **STOP**. After a write, `decideMockupTokens` again returns `'apply'`.
-  **Pending mockups** (after an inline creation only; `/design-system` Step 8's yes / no / select). `loadCatalog` (`.claude/scripts/shared/lib/screen-catalog.js`; no catalog → skip silently); `findPendingMockups(catalog)` lists `designTokens: 'pending'` screens (none → skip silently). Otherwise list them and use `AskUserQuestion` — "Regenerate these {N} mockups with the new design tokens?": **Yes** all; **No** none, entries stay `pending`; **Select** choose (`multiSelect: true`, paged as Q6). `pendingRegeneration(catalog, choice)` (`{ decision: 'yes' | 'no' | 'select', selected }`) returns `regenerate` (empty on **No**). After this run's screens, run Steps 2 (tokens applied), 3 (pre-select "Overwrite existing mockup") and 4 for each; the upsert records `designTokens: 'applied'`. With the Agent tool, Step 2 spawns `idpf-mockup-generator` for each with `"mode": "update"` and no `changes` or `elements` (set and kind from the screen's existing files under `Mockups/`), so only the styling moves to the new tokens.
+  **Pending mockups** (after an inline creation only; `/design-system` Step 8's yes / no / select). `loadCatalog` (`.claude/scripts/shared/lib/screen-catalog.js`; no catalog → skip silently). `regenerableScreens(projectRoot, catalog)` from `.claude/scripts/shared/lib/mockup-set-deprecation.js` returns `{ catalog: current, targets }`: `current` omits deprecated sets' screens and feeds both pending functions; upsert and save the full `catalog`, never `current`. `findPendingMockups(current)` lists `designTokens: 'pending'` screens (none → skip silently). Otherwise list them and use `AskUserQuestion` — "Regenerate these {N} mockups with the new design tokens?": **Yes** all; **No** none, entries stay `pending`; **Select** choose (`multiSelect: true`, paged as Q6). `pendingRegeneration(current, choice)` (`{ decision: 'yes' | 'no' | 'select', selected }`) returns `regenerate` (empty on **No**). After this run's screens, run Steps 2 (tokens applied), 3 (pre-select "Overwrite existing mockup") and 4 for each; the upsert records `designTokens: 'applied'`. Each screen's set and kind come from `targets[screen]`, one run per entry (empty list: those of its mockup files in a current set), never a file in a deprecated set. With the Agent tool, Step 2 spawns `idpf-mockup-generator` for each with `"mode": "update"` and no `changes` or `elements`, so only the styling moves to the new tokens.
 Then load the palette:
 ```javascript
 const palette = getMockupPalette(projectRoot, { noDesignSystem: decision.action === 'skip' });

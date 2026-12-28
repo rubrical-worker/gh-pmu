@@ -1,5 +1,5 @@
 ---
-version: "v0.132.0"
+version: "v0.133.0"
 description: Review a proposal with tracked history, using the IDPF framework.
 argument-hint: "#issue [--with ...] [--mode ...] [--force] [--prior-art] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -71,7 +71,7 @@ Trigger: `prior-art-checked` ❌ (absent, or `PARTIAL` — incomplete sweep, tre
 | **Marker** | **Forces a re-sweep** even when `classifyMarker(body)` is already `complete`. A stale marker is the main reason a human asks for a sweep |
 | **Cutoff** | **Overrides** `isExemptFromSweep(createdAt)`. That exemption stops *automatic* sweeping stamping markers into pre-feature proposals; an explicit request is not automatic |
 | **Criterion trigger** | **Sweeps regardless of issue type.** `prior-art-checked` exists for `enhancement` and, via this command, `proposal`; `bug`, `story`, `epic` and `generic` have no such criterion and so no ❌ to fire on. The flag does not depend on it |
-**Sweeping:** run the #2514 procedure reading `.claude/metadata/prior-art-sweep.json` (surfaces, excludes, terms, dispositions, formats) — not restated here. **Output:** findings in the review; write `**Prior Art:**` via `insertPriorArtSection` into both `Proposal/[Name].md` and the tracking issue body.
+**Sweeping:** run the #2514 procedure reading `.claude/metadata/prior-art-sweep.json` (surfaces, excludes, terms, dispositions, formats) — not restated here. **Resolve surfaces first** (`resolveSurfaces`): `node -e "console.log(JSON.stringify(require('./.claude/scripts/shared/lib/prior-art-surfaces.js').resolveSurfaces(require('./.claude/metadata/prior-art-sweep.json'), process.cwd())))"`. An absent surface is skipped, not fatal. **`partial: true` is a failed sweep** — zero surfaces resolved, or only decision-record roots did (`reason` says which): still search what `resolved` lists and issue history, then emit `PARTIAL` (`partialFormat`) in place of the found or none-found line, never a clean result, and never `priorArtVerdict: none-found`; an `already-shipped` verdict still stands. **Output:** findings in the review; write `**Prior Art:**` via `insertPriorArtSection` into both `Proposal/[Name].md` and the tracking issue body.
 **After a sweep, report what it left** (#4613), never the pre-sweep `status`: set findings `priorArtVerdict` to the sweep's verdict (`already-shipped`, `found-but-warranted`, `none-found`: `prior-art-sweep.json` `dispositions`) and report the criterion over the swept body (`pass` over a complete section, `fail` over `PARTIAL` or on `already-shipped`); finalize records `prior-art-checked` as passing over a complete section unless the verdict is `already-shipped`.
 **Ordering is load-bearing.** Write **here, before Step 3** updates `**Reviews:** N`; a write during or after Step 3 races it — both read-modify-write the same content, later wins, loser vanishes silently. **Recommendation:** prior art duplicating the proposal's scope is blocking — `Needs revision`+. **Missing config:** `prior-art-sweep.json` unreadable → report criterion, warn, skip sweep; do not fail the review.
 

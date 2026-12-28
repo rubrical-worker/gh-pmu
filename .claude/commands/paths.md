@@ -1,5 +1,5 @@
 ---
-version: "v0.132.0"
+version: "v0.133.0"
 description: Analyze paths collaboratively for proposals and enhancements, using the IDPF framework.
 argument-hint: "#issue [--quick] [--dry-run] [--auto] [--categories IDs] [--from-code [path]] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -43,8 +43,8 @@ Extract `context`: issue, config (categories+descriptions), flags, proposalFile,
 **Else:** Read `context.proposalFile`. Not found → fall back to issue body.
 **Issue body empty:** `"Issue #$ISSUE has no content to analyze."` → **STOP**
 #### Step 2a: Load Screen Specs (supplementary)
-1. Check proposal/issue body for `## Screen Specs` with file refs (e.g., `Mockups/{Name}/Specs/{Screen}.md`)
-2. None: scan `Mockups/*/Specs/` for specs whose names match issue title/body terms
+1. Check proposal/issue body for `## Screen Specs` with file refs (e.g., `Mockups/{Name}/Specs/{Screen}.md`). A spec named there is loaded even when its set is deprecated: the author chose that reference.
+2. None: run `node .claude/scripts/shared/lib/mockup-set-deprecation.js list`, then scan `Specs/` of the current sets it returns (`deprecated: false`) only, for specs whose names match issue title/body terms. `ok: false` → report its `error` and continue without screen specs — never scan every folder under `Mockups/` instead.
 3. **Found:** Read each, extract element data — types, validation rules (`validationMessage`, `inputRange`), `required`, `dependencies`, `conditionalRender`, `defaultValue`
 4. Hold for Step 4. Element data feeds discovery:
    - **Edge:** boundary values from `inputRange`

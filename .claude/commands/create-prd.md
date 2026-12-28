@@ -1,5 +1,5 @@
 ---
-version: "v0.132.0"
+version: "v0.133.0"
 description: Transform a proposal into an Agile PRD using the IDPF framework.
 argument-hint: "<issue-number> | --extract [<directory>] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -75,9 +75,11 @@ Write proposal title, problem statement and proposed solution to `.tmp-charter-s
 |---------|-------------------|------------|
 | Problem statement | "Problem:", "Issue:", first paragraph | Ask if missing |
 | Proposed solution | "Solution:", "Approach:" | Ask if missing |
-| User stories | "As a...", "User can..." | Generate questions |
+| User stories | "As a...", "User can...", a populated `## Actors and Goals` section | Generate questions |
 | Acceptance criteria | "- [ ]", "Done when" | Generate questions |
 | Priority | A `p<N>` level on the board's priority scale (`node .claude/scripts/shared/lib/priority-scale.js` prints it), "High/Medium/Low" | Ask if missing |
+
+A populated `## Actors and Goals` section (Phase 3.7) counts as user stories present.
 
 <!-- USER-EXTENSION-START: post-analysis -->
 <!-- USER-EXTENSION-END: post-analysis -->
@@ -98,14 +100,19 @@ Check proposal for `## Path Analysis`. **If exists**, extract paths per category
 **If `## Mockups`:** parse refs (e.g. `Mockups/{Screen-Name}-mockup.md`); note availability for cross-reference.
 **Consumption only** — `/create-prd` reads refs, does not discover/create. Missing files: warn, continue. Neither section present: proceed — non-blocking.
 
+### Phase 3.7: Extract Actors and Goals (if present)
+**If the proposal has `## Actors and Goals`:** read each actor's entry (Actor, Goal, Trigger, Preconditions, Success outcome); store for Phases 3, 4, 4.5.
+**Absent, or only the `To be documented` placeholder:** proceed — non-blocking; the Phase 3 gap questions stay.
+
 ### Phase 4: Dynamic Question Generation
-Context-aware questions for missing elements. Reference specific proposal details; only ask truly missing items; allow "skip"/"not sure"; 3-5 questions at a time.
+Context-aware questions for missing elements. Reference specific proposal details; only ask truly missing items; allow "skip"/"not sure"; 3-5 questions at a time. Ask no user-story question that a populated `## Actors and Goals` section (Phase 3.7) answers.
 
 <!-- USER-EXTENSION-START: pre-transform -->
 <!-- USER-EXTENSION-END: pre-transform -->
 
 ### Phase 4.5: Story Transformation
 Transform proposal requirements into Agile stories: identify USER, CAPABILITY, BENEFIT, then transform.
+**With a populated `## Actors and Goals` section (Phase 3.7):** per entry, the story role (`As a …`) is the entry's Actor and the story's want (`I want …`) is that actor's Goal; its Trigger and Preconditions inform its stories' ACs. Requirements no entry covers follow the steps above.
 **Anti-Pattern:** flag implementation details (file operations, internal changes, code-level) and move to Technical Notes.
 
 **E2E Detection (#3490).** Before transforming stories, resolve the gate e2e suites through `framework-config.js` — never a raw read of `framework-config.json`:
