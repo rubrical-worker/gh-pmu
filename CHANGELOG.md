@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-29
+
+Priority now runs from P0 to P3, and `config verify --fix` adds the new level to
+an existing board. `move --clear` unsets a project field. Commands that fail part
+or all of their work now say so in their exit code, and the status and checklist
+checks are applied more consistently across `create`, `move` and `close`. This
+release also hardens how gh-pmu handles issue text, config files and file writes,
+so read the upgrade notes before running it in scripts.
+
+**Upgrade notes:**
+- `triage`, `intake`, `split`, `label sync`, `close` and `move` now exit non-zero when items fail: code 6 for partial success. Scripts that treat any non-zero exit as fatal will now stop on these (#980)
+- Empty-result messages and summaries that went to stderr now go to stdout (#963)
+- `list` and `board` show only issues that are on the project board, not every issue in the repository (#1091)
+- `create` and `close --update-status` now apply the same checkbox and status checks as `move`, and the checkbox check finds unchecked boxes it used to miss. Some calls that succeeded before are now refused (#1090, #1093, #1095, #1097, #1099, #1100, #1128)
+- With strict config integrity, every command now fails while the config has drifted, not just the first one each day, and also when the committed config can't be read (#965, #1036)
+- Conflicting or invalid input that was silently ignored or accepted is now rejected, including malformed issue numbers and unknown `--framework` values (#985, #1018, #1019, #1033, #1158)
+- `--branch current` now fails when several branches are active instead of picking one (#1088, #1103)
+- `sub remove --force` is removed; it never had an effect (#981)
+- A search with more results than GitHub returns (1,000) now fails instead of giving a shortened list (#1040)
+- `view --body-file` and `history --output` refuse to write through a symlink (#1148)
+- When piping issues from more than one repository into `filter`, include `url` in the `--json` fields (#1137, #1143)
+
+### Added
+- A P3 priority level. New projects get it, and `init` adds it to an existing Priority field (#955)
+- `config verify --fix` adds missing default field options to the board and refreshes `.gh-pmu.json`; `config verify --json` writes the result as one JSON object (#958)
+- `move --clear <field>` unsets a project field on one or more issues (#995)
+
+### Changed
+- Connection-level network errors are retried, and a failed project lookup reports the real cause (#957)
+- Control characters are stripped from issue titles, labels, field names and other remote text before it is printed or written as JSON (#1089, #1101, #1106, #1111, #1113, #1114, #1115, #1118, #1139, #1140, #1141, #1146)
+
+### Fixed
+- File writes that could leave the project through a symlink, in `view`, `history`, `create --template`, config saves and the daily integrity check (#1138, #1142, #1148, #1164, #1174, #1176)
+- HTML and Markdown escaping in `history` reports, and arguments to `git`, `jq` and search that could be read as options (#979, #1025, #1094)
+- Forged or misleading `config verify` alerts and results (#1023, #1131, #1135)
+- `init` and config saves keep your edits and unknown keys, write atomically, keep the checksum current and no longer create a nested config from a subdirectory (#971, #972, #1021, #1026, #1037, #1050, #1086, #1087)
+- Branch commands: wrong counts, clearing another branch's assignment, moving Parking Lot issues and unusable recovery advice (#970, #1085, #1151, #1152, #1162, #1163, #1166)
+- Requests time out instead of hanging, `Retry-After` is honored within a limit, non-idempotent batch writes are not retried, and pagination stops on a stalled cursor (#961, #973, #974, #975, #1041)
+- Batch updates report failed or missing results correctly and keep results already sent (#956, #966, #976, #1002, #1004)
+- Status and checklist checks work when a project renames its statuses (#1098, #1107, #1108, #1109)
+- Configured Status, Priority and branch field names are respected (#1027, #1156, #1162)
+- `list`, `board`, `filter`, `sub list` and `history` output: counts and totals, `--json` when empty, stable ordering, truncated titles and non-ASCII file names (#962, #1149, #1150, #1159, #1160, #1161)
+- `create` and `sub create`: template loading, very large bodies, dry-run previews and reported values (#950, #1130, #1136, #1153, #1157)
+- `triage` queries: ignored qualifiers, quoting, label case and label filters on search results (#1028, #1029, #1051, #1052)
+- Organization and GitHub Enterprise cases: servers without organization issue fields, logins with underscores, and references to another repository (#977, #1042, #1092, #1127, #1134)
+
+### Development
+- The CI write token is limited to the release job, and CodeQL also scans GitHub Actions workflows (#1045, #1081)
+- Lint findings cleared; the same golangci-lint version and config run locally and in CI (#1104, #1105)
+- New E2E coverage for `close`, `comment`, branch commands, `init` and control characters, plus a quota and fixture check before live tests (#1007, #1008, #1009, #1120, #1121, #1122, #1123)
+
+### Documentation
+- `docs/commands.md`: `move --clear`, `config verify --fix` and `--json`, and `--dry-run` behavior
+
 ## [1.8.0] - 2026-10-25
 
 `sub add` can now link several children to a parent in one command, and it
