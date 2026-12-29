@@ -5696,3 +5696,57 @@ func TestGetProjectItemsMinimal_ReturnsFieldValuesPastTheFirstPage(t *testing.T)
 		t.Errorf("Expected all 22 field values, got %d: Branch=%q", len(items[0].FieldValues), values["Branch"])
 	}
 }
+
+// Values that cannot all be read fail the call, rather than leaving the item
+// with the ones read so far.
+func TestGetProjectItemsByIssues_UnreadableContinuationIsAnError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		response string
+		want     string
+	}{
+		"the item is gone":  {response: `{"data":{"node":null}}`, want: "the response holds no field values"},
+		"the request fails": {response: `<html>`, want: "could not be decoded"},
+		"cursor not advancing": {
+			response: `{"data":{"node":{` + fieldValuesPageJSON(true, "C20") + `}}}`,
+			want:     errPaginationStalled.Error(),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, _ := newScriptedClient(t, func(req scriptedRequest) string {
+				if req.Variables["itemId"] != nil {
+					return tc.response
+				}
+				return pagedFieldValuesBoard(req)
+			})
+
+			items, err := client.GetProjectItemsByIssues("PVT_org", []IssueRef{{Owner: "acme", Repo: "app", Number: 41}})
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "PVTI_1") {
+				t.Errorf("Expected an error naming the item and %q, got items=%v err=%v", tc.want, items, err)
+			}
+		})
+	}
+}
+
+// A server without organization issue fields rejects a document that selects
+// them, the continuation included.
+func TestFieldValuesContinuation_OmitsIssueFieldsTheServerRejected(t *testing.T) {
+	const rejection = `{"errors":[{"message":"No such type ProjectV2ItemIssueFieldValue, so it can't be a fragment condition"}]}`
+	client, transport := newScriptedClient(t, func(req scriptedRequest) string {
+		if strings.Contains(req.Query, "ProjectV2ItemIssueFieldValue") {
+			return rejection
+		}
+		return pagedFieldValuesBoard(req)
+	})
+	client.warnOut = io.Discard
+
+	items, err := client.GetProjectItemsByIssues("PVT_org", []IssueRef{{Owner: "acme", Repo: "app", Number: 41}})
+
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items=%d err=%v", len(items), err)
+	}
+	// The rejected item query, its repeat, and two continuations.
+	if len(transport.requests) != 4 {
+		t.Errorf("Expected 4 requests, got %d", len(transport.requests))
+	}
+}
