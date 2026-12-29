@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -550,6 +551,9 @@ func (c *Config) ApplyEnvOverrides() {
 // It takes a directory, not a file path. The previous signature accepted a full
 // path and silently discarded the basename, so any caller passing a
 // differently-named path had its data written elsewhere without warning (#874).
+//
+// A config file that is a link is written through to its target only while the
+// target is inside dir; any other link is refused (#1174).
 func (c *Config) Save(dir string) error {
 	// Changing the parameter from a path to a directory is not compile-enforced
 	// — both are strings — so catch the most likely stale call directly.
@@ -563,12 +567,118 @@ func (c *Config) Save(dir string) error {
 	}
 	jsonData = append(jsonData, '\n')
 
-	jsonPath := filepath.Join(dir, ConfigFileName)
+	jsonPath, err := containedWritePath(filepath.Join(dir, ConfigFileName))
+	if err != nil {
+		return fmt.Errorf("failed to write config file: %w", err)
+	}
 	if err := WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
 	return nil
+}
+
+// containedWritePath returns the file a write to path should replace: path
+// itself or, when path is a link, the link's resolved target. A cloned
+// repository can ship a link to a file of the user's, so a target outside the
+// folder that holds the link is an error (#1174). The caller writes to the
+// returned path, not to the link, so that the file written is the one checked.
+func containedWritePath(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return path, nil
+	}
+
+	link, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	folder, err := os.Stat(filepath.Dir(link))
+	if err != nil {
+		return "", err
+	}
+	target, err := followLinks(link)
+	if err != nil {
+		return "", err
+	}
+	if !liesIn(folder, target) {
+		return "", fmt.Errorf("%s is a link to %s, outside the folder that holds it", path, target)
+	}
+	return target, nil
+}
+
+// followLinks returns the absolute path with every link on it followed. A
+// missing last element is kept, because a write creates it.
+//
+// filepath.EvalSymlinks does not serve: it needs the last element to exist, and
+// it fails on a Windows junction inside a path. resolveSymlinkTarget does not
+// either: it cancels a linked folder against a following ".." before the folder
+// is followed, so a target outside can look like one inside (#1173).
+func followLinks(path string) (string, error) {
+	separator := string(filepath.Separator)
+	volume := filepath.VolumeName(path)
+	resolved, rest := volume+separator, strings.TrimLeft(path[len(volume):], separator)
+	for links := 0; rest != ""; {
+		var name string
+		name, rest, _ = strings.Cut(rest, separator)
+		// resolved holds no links, so joining "." or ".." to it is exact.
+		next := filepath.Join(resolved, name)
+		info, err := linkLstat(next)
+		if rest == "" && errors.Is(err, fs.ErrNotExist) {
+			return next, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		target, isLink, err := readLink(next, info)
+		if err != nil {
+			return "", fmt.Errorf("failed to read symlink %s: %w", next, err)
+		}
+		if !isLink {
+			if rest != "" && !info.IsDir() {
+				return "", fmt.Errorf("%s is not a directory", next)
+			}
+			resolved = next
+			continue
+		}
+		if links++; links > maxSymlinkHops {
+			return "", fmt.Errorf("too many levels of symlinks resolving %s", path)
+		}
+		target = filepath.FromSlash(target)
+		// Not filepath.Join, which would clean the target.
+		if rest != "" {
+			target += separator + rest
+		}
+		if !filepath.IsAbs(target) && !strings.HasPrefix(target, separator) {
+			rest = target
+			continue
+		}
+		// A target with a root and no volume, which Windows allows, stays
+		// on the volume of the link.
+		volume = filepath.VolumeName(target)
+		rest = strings.TrimLeft(target[len(volume):], separator)
+		if volume == "" {
+			volume = filepath.VolumeName(resolved)
+		}
+		resolved = volume + separator
+	}
+	return filepath.Clean(resolved), nil
+}
+
+// liesIn reports whether path, which holds no links, is dir or lies under it.
+// Directories are compared by identity, because one directory has several names
+// on Windows, such as a short 8.3 name and a long one.
+func liesIn(dir fs.FileInfo, path string) bool {
+	for {
+		if info, err := os.Stat(path); err == nil && os.SameFile(dir, info) {
+			return true
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return false
+		}
+		path = parent
+	}
 }
 
 // atomicWriteFailpoint, when set, runs after WriteFileAtomic has written and
@@ -810,8 +920,8 @@ func CreateTempFile(pattern string) (*os.File, error) {
 	return os.CreateTemp(tempDir, pattern)
 }
 
-// These are how refuseLink sees a path. Tests replace them to stand in for a
-// Windows junction.
+// These are how refuseLink and followLinks see a path. Tests replace them to
+// stand in for a Windows junction.
 var (
 	linkLstat    = os.Lstat
 	linkReadlink = os.Readlink
@@ -828,21 +938,33 @@ func refuseLink(path string) error {
 	if err != nil {
 		return err
 	}
-	// To Go a Windows junction is not a symlink but an irregular file that is
-	// not a directory. Readlink answers ENOENT for any other kind of reparse
-	// point, such as a cloud placeholder, which is no link.
-	symlink := info.Mode()&os.ModeSymlink != 0
-	if !symlink && (info.Mode()&os.ModeIrregular == 0 || info.IsDir()) {
-		return nil
-	}
-	_, err = linkReadlink(path)
-	if !symlink && errors.Is(err, syscall.ENOENT) {
-		return nil
-	}
+	_, isLink, err := readLink(path, info)
 	if err != nil {
 		return err
 	}
-	return fmt.Errorf("%s is a link", path)
+	if isLink {
+		return fmt.Errorf("%s is a link", path)
+	}
+	return nil
+}
+
+// readLink returns where path, whose Lstat gave info, leads, and whether it is a
+// link. To Go a Windows junction is not a symlink but an irregular file that is
+// not a directory. Readlink answers ENOENT for any other kind of reparse point,
+// such as a cloud placeholder, which is no link.
+func readLink(path string, info fs.FileInfo) (string, bool, error) {
+	symlink := info.Mode()&os.ModeSymlink != 0
+	if !symlink && (info.Mode()&os.ModeIrregular == 0 || info.IsDir()) {
+		return "", false, nil
+	}
+	target, err := linkReadlink(path)
+	if !symlink && errors.Is(err, syscall.ENOENT) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return target, true, nil
 }
 
 // ensureGitignore adds tmp/ to .gitignore if not already present
