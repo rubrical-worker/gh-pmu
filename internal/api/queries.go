@@ -1058,6 +1058,7 @@ func getMinimalProjectItemsPageAs[N typedFieldValue](c *Client, projectID string
 			ProjectV2 struct {
 				Items struct {
 					Nodes []struct {
+						ID      string
 						Content struct {
 							TypeName string `graphql:"__typename"`
 							Issue    struct {
@@ -1070,7 +1071,8 @@ func getMinimalProjectItemsPageAs[N typedFieldValue](c *Client, projectID string
 							} `graphql:"... on Issue"`
 						}
 						FieldValues struct {
-							Nodes []N
+							Nodes    []N
+							PageInfo pageInfo
 						} `graphql:"fieldValues(first: 20)"`
 					}
 					PageInfo struct {
@@ -1111,6 +1113,10 @@ func getMinimalProjectItemsPageAs[N typedFieldValue](c *Client, projectID string
 
 		// Parse field values
 		item.FieldValues = appendTypedFieldValues(item.FieldValues, node.FieldValues.Nodes)
+		item.FieldValues, err = c.appendRemainingFieldValues(item.FieldValues, node.ID, node.FieldValues.PageInfo)
+		if err != nil {
+			return nil, pageInfo{}, err
+		}
 
 		items = append(items, item)
 	}

@@ -5631,6 +5631,18 @@ func pagedFieldValuesBoard(req scriptedRequest) string {
 		}
 		return `{"data":{"node":{` + values + `}}}`
 	}
+	if req.Op == "GetProjectItemsMinimal" {
+		// The query selects the items' pageInfo whether or not it asks for
+		// each item's, and a server returns an item's id only when asked.
+		asked := strings.Count(req.Query, "pageInfo") == 2
+		id := ""
+		if asked {
+			id = `"id":"PVTI_1",`
+		}
+		return `{"data":{"node":{"items":{"nodes":[{` + id + `"content":{"__typename":"Issue","id":"I_kwDOAAAAAA1","number":41,` +
+			`"state":"OPEN","repository":{"nameWithOwner":"acme/app"}},` + fieldValuesPageJSON(asked, "C20", fillerValueNodes(20)...) +
+			`}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`
+	}
 	values := fieldValuesPageJSON(strings.Contains(req.Query, "pageInfo"), "C20", fillerValueNodes(20)...)
 	return `{"data":{"r0":{"i0_0":{"id":"I_kwDOAAAAAA1","number":41,"repository":{"nameWithOwner":"acme/app"},` +
 		`"projectItems":{"nodes":[{"id":"PVTI_1","project":{"id":"PVT_org"},` + values + `}]}}}}}`
@@ -5668,5 +5680,19 @@ func TestFieldValuesContinuationDocument_ValidatesAgainstVendoredSchema(t *testi
 		if _, errs := gqlparser.LoadQueryWithRules(schema, req.Query, nil); len(errs) > 0 {
 			t.Errorf("document does not validate: %v\n%s", errs, req.Query)
 		}
+	}
+}
+
+func TestGetProjectItemsMinimal_ReturnsFieldValuesPastTheFirstPage(t *testing.T) {
+	client, _ := newScriptedClient(t, pagedFieldValuesBoard)
+
+	items, err := client.GetProjectItemsMinimal("PVT_org", nil)
+
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items=%d err=%v", len(items), err)
+	}
+	values := fieldValueMap(items[0].FieldValues)
+	if len(items[0].FieldValues) != 22 || values["Branch"] != "patch/v1.1.1" {
+		t.Errorf("Expected all 22 field values, got %d: Branch=%q", len(items[0].FieldValues), values["Branch"])
 	}
 }
