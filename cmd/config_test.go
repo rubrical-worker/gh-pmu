@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/integrity"
@@ -117,6 +118,70 @@ func TestConfigVerify_DriftedConfig_ReportsChanges(t *testing.T) {
 	// Verify changed/unchanged visual distinction
 	if !containsStr(output, "Changed:") {
 		t.Errorf("Expected 'Changed:' header in drift report, got: %s", output)
+	}
+}
+
+// #1059: the startup integrity warning sends the user to `config verify` "for
+// full details" of a failed HEAD read, so config verify's own warning carries
+// at least that detail: git's reason from stderr, not only "exit status 128".
+func TestConfigVerify_UncommittedConfig_WarningCarriesGitReason(t *testing.T) {
+	dir := t.TempDir()
+	requireRealGit(t, dir)
+	runGit(t, dir, "init")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("x\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", "README.md")
+	runGit(t, dir, "commit", "-m", "init")
+	configContent := []byte(`{"project":{"owner":"test","number":1},"repositories":["test/repo"]}`)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), configContent, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := NewRootCommand()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	cmd.SetArgs([]string{"config", "verify", "--dir", dir})
+	_ = cmd.Execute()
+
+	output := buf.String()
+	if !containsStr(output, "Warning: could not read committed config:") {
+		t.Fatalf("expected the committed-config read warning, got: %s", output)
+	}
+	// git's wording varies by version; its "fatal:" prefix marks that the
+	// stderr reason reached the warning.
+	if !containsStr(output, "fatal:") {
+		t.Errorf("expected the warning to carry git's own reason from stderr, got: %s", output)
+	}
+}
+
+// #1059: the --remote read goes through the same gitShowFile, so its failure
+// carries git's stderr reason too, not only "exit status 128".
+func TestConfigVerify_Remote_UnreadableOriginMain_CarriesGitReason(t *testing.T) {
+	dir := t.TempDir()
+	requireRealGit(t, dir)
+	configContent := []byte(`{"project":{"owner":"test","number":1},"repositories":["test/repo"]}`)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), configContent, 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init")
+	runGit(t, dir, "add", ".gh-pmu.json")
+	runGit(t, dir, "commit", "-m", "init")
+
+	cmd := NewRootCommand()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	cmd.SetArgs([]string{"config", "verify", "--remote", "--dir", dir})
+	_ = cmd.Execute()
+
+	output := buf.String()
+	if !containsStr(output, "Remote: could not read origin/main config:") {
+		t.Fatalf("expected the origin/main read warning, got: %s", output)
+	}
+	if !containsStr(output, "fatal:") {
+		t.Errorf("expected the remote warning to carry git's own reason from stderr, got: %s", output)
 	}
 }
 
@@ -313,6 +378,9 @@ func TestResolveAndPersistView_UpdatesChecksumAfterWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A checksum that matched before the write follows it; with none stored,
+	// none is created (#1060).
+	seedStoredChecksum(t, dir, false)
 
 	// ACT
 	if err := resolveAndPersistView(cfg, path, &stubViewResolver{number: 2, found: true}, new(bytes.Buffer), false); err != nil {
@@ -331,6 +399,41 @@ func TestResolveAndPersistView_UpdatesChecksumAfterWrite(t *testing.T) {
 	if stored != current {
 		t.Errorf("Expected the stored checksum to match the written file\n stored: %s\ncurrent: %s", stored, current)
 	}
+}
+
+// config verify's write path (persistLoadedConfig, shared by --resolve-view and
+// --fix) keeps a stored checksum that already differed from the config before
+// the write, so the mismatch is still there for config verify to report (#1060).
+func TestResolveAndPersistView_PreExistingChecksumMismatch_LeavesStoredChecksum(t *testing.T) {
+	dir := t.TempDir()
+	path := writeViewTestConfig(t, dir, `{"project":{"owner":"o","number":11},"repositories":["o/r"]}`)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := seedStoredChecksum(t, dir, true)
+
+	if err := resolveAndPersistView(cfg, path, &stubViewResolver{number: 2, found: true}, new(bytes.Buffer), false); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	assertStoredChecksum(t, dir, stored, "config verify write over a pre-existing mismatch")
+}
+
+// With no stored checksum, config verify's write path does not create one (#1060).
+func TestResolveAndPersistView_NoStoredChecksum_CreatesNone(t *testing.T) {
+	dir := t.TempDir()
+	path := writeViewTestConfig(t, dir, `{"project":{"owner":"o","number":11},"repositories":["o/r"]}`)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := resolveAndPersistView(cfg, path, &stubViewResolver{number: 2, found: true}, new(bytes.Buffer), false); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	assertNoChecksumFile(t, dir, "config verify write with no stored checksum")
 }
 
 func TestResolveAndPersistView_HandEditedValueIsAuthoritative(t *testing.T) {
@@ -977,6 +1080,8 @@ func TestConfigVerifyFix_AddsP3KeepingIDsAndWritesAliasBeforeComparison(t *testi
 	fake := &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}}
 	useFakeFixClient(t, fake)
 	dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+	// A matching stored checksum, so the write keeps it in step (#1060).
+	seedStoredChecksum(t, dir, false)
 
 	stdout, stderr, err := runVerifyIn(t, dir, "--fix")
 	if err != nil {
@@ -1265,6 +1370,8 @@ func TestConfigVerifyFix_WriteFailuresFailLoud(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			useFakeFixClient(t, &fakeConfigFixClient{fields: []api.ProjectField{priorityP0ToP2()}})
 			dir := commitConfig(t, priorityConfig(p0ToP2Values, fixTestMetadata, ""))
+			// A matching stored checksum, so the write updates it (#1060).
+			seedStoredChecksum(t, dir, false)
 			prefix := "." + tc.failFile + ".tmp-"
 			restore := config.SetAtomicWriteFailpoint(func(tmpPath string) error {
 				if strings.HasPrefix(filepath.Base(tmpPath), prefix) {
@@ -1650,5 +1757,596 @@ func TestConfigVerify_TakenAlias_AdvisoryNamesManualEdit(t *testing.T) {
 	}
 	if a := advisories[0]; a.Repairable || strings.Contains(a.Remedy, "--fix") {
 		t.Errorf("--json must not mark the taken-alias advisory --fix-repairable; got %+v", a)
+	}
+}
+
+// ============================================================================
+// Boxed alerts (#1131)
+// ============================================================================
+
+// identityConfig is a .gh-pmu.json body naming owner as the project owner.
+func identityConfig(t *testing.T, owner string) string {
+	t.Helper()
+	encoded, err := json.Marshal(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return `{"project":{"owner":` + string(encoded) + `,"number":1},"repositories":["test/repo"]}`
+}
+
+// verifyWithLocalConfig commits committed as .gh-pmu.json, overwrites it with
+// local and runs `config verify`, returning stdout and stderr.
+func verifyWithLocalConfig(t *testing.T, committed, local string) (string, string) {
+	t.Helper()
+	dir := commitConfig(t, committed)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(local), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err := runVerifyIn(t, dir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return stdout, stderr
+}
+
+// boxLines returns the non-blank lines of output: the lines of its alert boxes,
+// borders included.
+func boxLines(output string) []string {
+	var lines []string
+	for _, line := range strings.Split(output, "\n") {
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// boxText joins the text of the rows in output, without their sides and the
+// spaces around them, so a value continued over several rows reads whole.
+func boxText(output string) string {
+	var b strings.Builder
+	for _, line := range boxLines(output) {
+		b.WriteString(strings.TrimSpace(strings.Trim(line, "│")))
+	}
+	return b.String()
+}
+
+// assertOneRowWidth fails when a line of an alert box differs in display width
+// from the box's top border, or is not closed by a box character.
+func assertOneRowWidth(t *testing.T, output string) {
+	t.Helper()
+	lines := boxLines(output)
+	if len(lines) == 0 {
+		t.Fatal("expected an alert box, got no output")
+	}
+	const want = 67 // two corners, the 63-column rule and a column inside each
+	for _, line := range lines {
+		last := []rune(line)[len([]rune(line))-1]
+		if got := lipgloss.Width(line); got != want || !strings.ContainsRune("│┐┤┘", last) {
+			t.Errorf("line is %d columns, want %d: %q", got, want, line)
+		}
+	}
+}
+
+func TestConfigVerify_CriticalAlert_RowsShareOneWidth(t *testing.T) {
+	cases := map[string]string{
+		"short value":     "other",
+		"long value":      strings.Repeat("o", 200),
+		"wide characters": strings.Repeat("所", 60),
+	}
+	for name, owner := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, stderr := verifyWithLocalConfig(t, identityConfig(t, "test"), identityConfig(t, owner))
+			assertOneRowWidth(t, stderr)
+			if !strings.Contains(boxText(stderr), owner) {
+				t.Errorf("the whole value must be shown, got:\n%s", stderr)
+			}
+		})
+	}
+}
+
+func TestWriteAlerts_LongValuesKeepTheRowWidth(t *testing.T) {
+	long := strings.Repeat("v", 150)
+	cases := map[string]func(*bytes.Buffer){
+		"missing default options": func(buf *bytes.Buffer) {
+			writeMissingDefaultOptionsAlert(buf, []defaultOptionAdvisory{
+				{Field: long, Missing: []string{"P3"}, Repairable: true, Remedy: remedyConfigVerifyFix},
+				{Field: long, Missing: []string{"P3"}, Remedy: remedyOrgSettings},
+				{Field: "Priority", Missing: []string{long}, Remedy: remedyManualAlias([]string{long})},
+			})
+		},
+		"missing status values": func(buf *bytes.Buffer) {
+			writeMissingStatusAlert(buf, []string{long})
+		},
+	}
+	for name, write := range cases {
+		t.Run(name, func(t *testing.T) {
+			buf := new(bytes.Buffer)
+			write(buf)
+			assertOneRowWidth(t, buf.String())
+			if !strings.Contains(boxText(buf.String()), long) {
+				t.Errorf("the whole value must be shown, got:\n%s", buf.String())
+			}
+		})
+	}
+}
+
+// A value padded with spaces so that it wraps must not put its own text where a
+// field row starts.
+func TestWriteAlertRow_ContinuationRowCannotPassAsFieldRow(t *testing.T) {
+	forged := "project.number:  1  →  1"
+	for pad := 1; pad <= 80; pad++ {
+		buf := new(bytes.Buffer)
+		writeAlertRow(buf, "    project.owner:  test  →  x"+strings.Repeat(" ", pad)+forged)
+		for _, line := range boxLines(buf.String()) {
+			if strings.HasPrefix(line, "│    project.number") || strings.HasPrefix(line, "│  project.number") {
+				t.Fatalf("padding %d put value text at a field row's indent:\n%s", pad, buf.String())
+			}
+		}
+	}
+}
+
+// An owner holding a newline or tab is shown escaped: it adds no line to the
+// box, where it could forge a row of the alert.
+func TestConfigVerify_CriticalAlert_NewlineOrTabAddsNoLine(t *testing.T) {
+	committed := identityConfig(t, "test")
+	_, plain := verifyWithLocalConfig(t, committed, identityConfig(t, "evil"))
+	cases := map[string]struct{ owner, shown string }{
+		"newline": {"ev\nil", `ev\nil`},
+		"tab":     {"ev\til", `ev\til`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, stderr := verifyWithLocalConfig(t, committed, identityConfig(t, tc.owner))
+			if got, want := strings.Count(stderr, "\n"), strings.Count(plain, "\n"); got != want {
+				t.Errorf("alert has %d lines, want %d:\n%s", got, want, stderr)
+			}
+			if strings.Contains(stderr, "\t") || !strings.Contains(stderr, tc.shown) {
+				t.Errorf("expected the owner shown as %s, got:\n%q", tc.shown, stderr)
+			}
+			assertOneRowWidth(t, stderr)
+		})
+	}
+}
+
+// The priority field name, from .gh-pmu.json, goes into the default options box.
+func TestConfigVerify_DefaultOptionsAlert_NewlineInFieldNameAddsNoLine(t *testing.T) {
+	stderrFor := func(field string) string {
+		content := `{"project":{"owner":"test","number":1},"repositories":["test/repo"],` +
+			`"fields":{"priority":{"field":"` + field + `","values":` + p0ToP2Values + `}}}`
+		_, stderr, err := runVerifyOnCommittedConfig(t, content)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return stderr
+	}
+	plain, got := stderrFor("Pri-ority"), stderrFor(`Pri\nority`)
+	if strings.Count(got, "\n") != strings.Count(plain, "\n") {
+		t.Errorf("the field name added a line:\n%s", got)
+	}
+	if !strings.Contains(got, `• Pri\nority: P3`) {
+		t.Errorf("expected the field name shown escaped, got:\n%s", got)
+	}
+}
+
+// commitAndPush commits content as .gh-pmu.json, pushes it to a new origin/main
+// and returns the working directory.
+func commitAndPush(t *testing.T, content string) string {
+	t.Helper()
+	remote := t.TempDir()
+	runGit(t, remote, "init", "--bare")
+	dir := commitConfig(t, content)
+	runGit(t, dir, "branch", "-M", "main")
+	runGit(t, dir, "remote", "add", "origin", remote)
+	runGit(t, dir, "push", "-u", "origin", "main")
+	return dir
+}
+
+// runAdvisedRestore runs the git command the alert in output advises and returns
+// the content .gh-pmu.json then has.
+func runAdvisedRestore(t *testing.T, dir, output string) string {
+	t.Helper()
+	for _, line := range boxLines(output) {
+		command := strings.TrimSpace(strings.Trim(line, "│"))
+		if args, ok := strings.CutPrefix(command, "git "); ok {
+			runGit(t, dir, strings.Fields(args)...)
+			configPath, err := config.FindConfigFile(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			content, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(content)
+		}
+	}
+	t.Fatalf("the alert advises no git command:\n%s", output)
+	return ""
+}
+
+// Local matches HEAD and differs from origin/main only: the alert names
+// origin/main, and its restore command restores that version.
+func TestConfigVerify_Remote_CriticalAlert_NamesOriginMain(t *testing.T) {
+	upstream := identityConfig(t, "upstream-owner")
+	dir := commitAndPush(t, upstream)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "new-owner")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "commit", "-am", "local change")
+
+	_, stderr, err := runVerifyIn(t, dir, "--remote")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(stderr, "differ from origin/main:") || strings.Contains(stderr, "HEAD") {
+		t.Errorf("expected the alert to name origin/main and not HEAD, got:\n%s", stderr)
+	}
+	if got := runAdvisedRestore(t, dir, stderr); got != upstream {
+		t.Errorf("the advised command left %s, want %s", got, upstream)
+	}
+}
+
+// A change from HEAD names HEAD, and the restore command undoes it even when the
+// change is staged.
+func TestConfigVerify_CriticalAlert_NamesHEADAndRestoresStagedChange(t *testing.T) {
+	committed := identityConfig(t, "test")
+	dir := commitConfig(t, committed)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "other")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".gh-pmu.json")
+
+	_, stderr, err := runVerifyIn(t, dir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(stderr, "differ from HEAD:") || strings.Contains(stderr, "origin/main") {
+		t.Errorf("expected the alert to name HEAD only, got:\n%s", stderr)
+	}
+	if got := runAdvisedRestore(t, dir, stderr); got != committed {
+		t.Errorf("the advised command left %s, want %s", got, committed)
+	}
+}
+
+// #1152: run from below the config's directory, the advised command still
+// restores the config, at any depth.
+func TestConfigVerify_CriticalAlert_RestoreRunsFromSubdirectory(t *testing.T) {
+	cases := map[string]string{
+		"one level":  "docs",
+		"ten levels": "a/b/c/d/e/f/g/h/i/j",
+	}
+	for name, sub := range cases {
+		t.Run(name, func(t *testing.T) {
+			committed := identityConfig(t, "test")
+			dir := commitConfig(t, committed)
+			if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "other")), 0644); err != nil {
+				t.Fatal(err)
+			}
+			subDir := filepath.Join(dir, filepath.FromSlash(sub))
+			if err := os.MkdirAll(subDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			originalDir, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chdir(subDir); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(originalDir) })
+
+			cmd := NewRootCommand()
+			stderr := new(bytes.Buffer)
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(stderr)
+			cmd.SetArgs([]string{"config", "verify"})
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := runAdvisedRestore(t, subDir, stderr.String()); got != committed {
+				t.Errorf("the advised command left %s, want %s", got, committed)
+			}
+		})
+	}
+}
+
+// #1131: a config that cannot be parsed leaves the identity fields uncompared,
+// and verify says so instead of showing no alert.
+func TestConfigVerify_UnparsableConfig_SaysCriticalCheckDidNotRun(t *testing.T) {
+	valid := identityConfig(t, "test")
+	cases := map[string]struct{ committed, local, want string }{
+		"HEAD is not JSON": {"{not json", valid, "the reference config cannot be parsed"},
+		"HEAD is empty":    {"", valid, "the reference config cannot be parsed"},
+		"HEAD has a string project number": {`{"project":{"number":"1"}}`, valid,
+			"the reference config cannot be parsed"},
+		"local is not JSON": {valid, "{not json", "the local config cannot be parsed"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, stderr := verifyWithLocalConfig(t, tc.committed, tc.local)
+			want := "critical-field check against HEAD could not run: " + tc.want
+			if !strings.Contains(stderr, want) {
+				t.Errorf("expected %q, got:\n%s", want, stderr)
+			}
+		})
+	}
+}
+
+func TestConfigVerify_Remote_UnparsableOriginMain_SaysCriticalCheckDidNotRun(t *testing.T) {
+	dir := commitAndPush(t, "{not json")
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "test")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "commit", "-am", "repair")
+
+	_, stderr, err := runVerifyIn(t, dir, "--remote")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(stderr, "critical-field check against origin/main could not run: the reference config cannot be parsed") {
+		t.Errorf("expected the origin/main check to say it did not run, got:\n%s", stderr)
+	}
+	if strings.Contains(stderr, "against HEAD could not run") {
+		t.Errorf("HEAD parses, so its check ran; got:\n%s", stderr)
+	}
+}
+
+// ============================================================================
+// config verify --json criticalCheckSkipped (#1135)
+// ============================================================================
+
+// repairedAfterUnparsableOrigin returns a repo whose origin/main config cannot
+// be parsed while HEAD and the local file both hold local.
+func repairedAfterUnparsableOrigin(t *testing.T, local string) string {
+	t.Helper()
+	dir := commitAndPush(t, "{not json")
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(local), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "commit", "-am", "repair")
+	return dir
+}
+
+// skippedChecks returns criticalCheckSkipped from the report in stdout, failing
+// when it is absent or not an array.
+func skippedChecks(t *testing.T, stdout string) []string {
+	t.Helper()
+	raw, ok := decodeVerifyJSON(t, stdout)["criticalCheckSkipped"]
+	if !ok {
+		t.Fatalf("missing key criticalCheckSkipped in %s", stdout)
+	}
+	var skipped []string
+	if err := json.Unmarshal(raw, &skipped); err != nil || skipped == nil {
+		t.Fatalf("criticalCheckSkipped must be an array, got %s (%v)", raw, err)
+	}
+	return skipped
+}
+
+func TestConfigVerifyJSON_Remote_UnparsableOriginMain_ListsSkippedCheck(t *testing.T) {
+	dir := repairedAfterUnparsableOrigin(t, identityConfig(t, "test"))
+
+	stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := strings.Join(skippedChecks(t, stdout), ","); got != "origin/main" {
+		t.Errorf("criticalCheckSkipped = %q, want origin/main", got)
+	}
+}
+
+func TestConfigVerifyJSON_UnparsableConfig_ListsEachSkippedReference(t *testing.T) {
+	valid := identityConfig(t, "test")
+	cases := map[string]struct{ committed, local, want string }{
+		"HEAD is not JSON":  {"{not json", valid, "HEAD"},
+		"HEAD is empty":     {"", valid, "HEAD"},
+		"local is not JSON": {valid, "{not json", "HEAD,origin/main"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			// origin/main holds the valid config, so it is skipped only when
+			// the local file is the one that cannot be parsed.
+			dir := commitAndPush(t, valid)
+			path := filepath.Join(dir, ".gh-pmu.json")
+			if tc.committed != valid {
+				if err := os.WriteFile(path, []byte(tc.committed), 0644); err != nil {
+					t.Fatal(err)
+				}
+				runGit(t, dir, "commit", "-am", "change")
+			}
+			if err := os.WriteFile(path, []byte(tc.local), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := strings.Join(skippedChecks(t, stdout), ","); got != tc.want {
+				t.Errorf("criticalCheckSkipped = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// criticalDrift speaks only for checks that ran: a skipped check does not set
+// it, and it stays true for a difference another check found.
+func TestConfigVerifyJSON_CriticalDriftIsTrueOnlyForARunCheck(t *testing.T) {
+	t.Run("checks ran and found nothing", func(t *testing.T) {
+		dir := commitAndPush(t, identityConfig(t, "test"))
+		stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		obj := decodeVerifyJSON(t, stdout)
+		if got := string(obj["criticalCheckSkipped"]); got != "[]" {
+			t.Errorf("criticalCheckSkipped = %s, want []", got)
+		}
+		if got := string(obj["criticalDrift"]); got != "false" {
+			t.Errorf("criticalDrift = %s, want false", got)
+		}
+	})
+	t.Run("the only attempted check was skipped", func(t *testing.T) {
+		dir := commitConfig(t, "{not json")
+		if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "test")), 0644); err != nil {
+			t.Fatal(err)
+		}
+		stdout, _, err := runVerifyIn(t, dir, "--json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := string(decodeVerifyJSON(t, stdout)["criticalDrift"]); got != "false" {
+			t.Errorf("criticalDrift = %s, want false", got)
+		}
+	})
+	t.Run("HEAD differs while origin/main is skipped", func(t *testing.T) {
+		dir := repairedAfterUnparsableOrigin(t, identityConfig(t, "test"))
+		if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(identityConfig(t, "other")), 0644); err != nil {
+			t.Fatal(err)
+		}
+		stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := string(decodeVerifyJSON(t, stdout)["criticalDrift"]); got != "true" {
+			t.Errorf("criticalDrift = %s, want true", got)
+		}
+		if got := strings.Join(skippedChecks(t, stdout), ","); got != "origin/main" {
+			t.Errorf("criticalCheckSkipped = %q, want origin/main", got)
+		}
+	})
+}
+
+const strictIdentityConfig = `{"project":{"owner":"test","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`
+
+// A strict config fails on a check that could not run, though nothing drifted,
+// after the report is written.
+func TestConfigVerifyJSON_Strict_UnparsableOriginMain_ExitsNonZero(t *testing.T) {
+	dir := repairedAfterUnparsableOrigin(t, strictIdentityConfig)
+
+	stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+	if err == nil {
+		t.Fatalf("expected a strict config to exit non-zero, report: %s", stdout)
+	}
+	if !strings.Contains(err.Error(), "could not run against origin/main") {
+		t.Errorf("the error must name origin/main, got: %v", err)
+	}
+	obj := decodeVerifyJSON(t, stdout)
+	if string(obj["drifted"]) != "false" || string(obj["criticalDrift"]) != "false" {
+		t.Errorf("local matches HEAD, got %s", stdout)
+	}
+	if got := strings.Join(skippedChecks(t, stdout), ","); got != "origin/main" {
+		t.Errorf("criticalCheckSkipped = %q, want origin/main", got)
+	}
+}
+
+// Both checks are skipped when the local file cannot be parsed; the error names
+// both, though the same run also finds drift.
+func TestConfigVerify_Strict_UnparsableLocal_ErrorNamesEachReference(t *testing.T) {
+	dir := commitAndPush(t, strictIdentityConfig)
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte("{not json"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := runVerifyIn(t, dir, "--remote")
+	if err == nil {
+		t.Fatal("expected a strict config to exit non-zero")
+	}
+	if !strings.Contains(err.Error(), "could not run against HEAD and origin/main") {
+		t.Errorf("the error must name each reference, got: %v", err)
+	}
+}
+
+func TestConfigVerifyJSON_Strict_ChecksRanAndFoundNothing_ExitsZero(t *testing.T) {
+	dir := commitAndPush(t, strictIdentityConfig)
+
+	stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := skippedChecks(t, stdout); len(got) != 0 {
+		t.Errorf("criticalCheckSkipped = %v, want empty", got)
+	}
+}
+
+// uncommittedConfig writes content as .gh-pmu.json in a repo with no commit and
+// no origin, so neither HEAD nor origin/main can be read.
+func uncommittedConfig(t *testing.T, content string) string {
+	t.Helper()
+	dir := t.TempDir()
+	runGit(t, dir, "init")
+	if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A config git cannot read is reported as before and is not a skipped check,
+// even when the local file cannot be parsed either.
+func TestConfigVerifyJSON_UnreadableReference_IsNotListedAsSkipped(t *testing.T) {
+	t.Run("neither reference can be read", func(t *testing.T) {
+		dir := uncommittedConfig(t, "{not json")
+		stdout, stderr, err := runVerifyIn(t, dir, "--remote", "--json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := skippedChecks(t, stdout); len(got) != 0 {
+			t.Errorf("criticalCheckSkipped = %v, want empty", got)
+		}
+		for _, want := range []string{"could not read committed config", "could not read origin/main config"} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("expected %q, got:\n%s", want, stderr)
+			}
+		}
+	})
+	t.Run("only origin/main cannot be read", func(t *testing.T) {
+		dir := commitConfig(t, identityConfig(t, "test"))
+		if err := os.WriteFile(filepath.Join(dir, ".gh-pmu.json"), []byte("{not json"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		stdout, _, err := runVerifyIn(t, dir, "--remote", "--json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := strings.Join(skippedChecks(t, stdout), ","); got != "HEAD" {
+			t.Errorf("criticalCheckSkipped = %q, want HEAD", got)
+		}
+	})
+	t.Run("strict config with no committed version fails on drift", func(t *testing.T) {
+		dir := uncommittedConfig(t, strictIdentityConfig)
+		stdout, _, err := runVerifyIn(t, dir, "--json")
+		if err == nil || !strings.Contains(err.Error(), "resolve drift") {
+			t.Errorf("expected the drift failure, got: %v", err)
+		}
+		if got := skippedChecks(t, stdout); len(got) != 0 {
+			t.Errorf("criticalCheckSkipped = %v, want empty", got)
+		}
+	})
+}
+
+func TestConfigVerifyHelp_DescribesCriticalCheckSkipped(t *testing.T) {
+	help := newConfigVerifyCommand().Long
+	_, jsonHelp, found := strings.Cut(help, "\n--json writes")
+	if !found || !strings.Contains(jsonHelp, "criticalCheckSkipped[]") {
+		t.Errorf("the --json help must describe criticalCheckSkipped[], got:\n%s", help)
+	}
+}
+
+// A run of characters that take no columns never fills a row by width, so a row
+// also ends at a length: without that, measuring it costs the square of the run.
+func TestWriteAlertRow_ZeroWidthRunIsSplitIntoBoundedRows(t *testing.T) {
+	value := strings.Repeat("\u0301", 3000)
+	buf := new(bytes.Buffer)
+	writeAlertRow(buf, "  x"+value)
+
+	assertOneRowWidth(t, buf.String())
+	for _, line := range boxLines(buf.String()) {
+		if len(line) > 1200 {
+			t.Errorf("row is %d bytes, want at most 1200", len(line))
+		}
+	}
+	if got := strings.Count(buf.String(), "\u0301"); got != 3000 {
+		t.Errorf("rows hold %d of the value's 3000 characters", got)
 	}
 }

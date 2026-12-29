@@ -168,7 +168,7 @@ func projectFieldsFromMetadataShape(shapes []cachedFieldShape) []ProjectField {
 // calls within one command invocation must not spam — emit once per process."
 func emitFieldsCacheWarning(count int) {
 	fieldsCacheWarning.Do(func() {
-		fmt.Fprintf(fieldsCacheWarningWriter,
+		_, _ = fmt.Fprintf(fieldsCacheWarningWriter,
 			"warning: ProjectV2 field resolver unavailable (GraphQL 5xx); using cached field metadata from .gh-pmu.json (%d fields).\n",
 			count)
 	})

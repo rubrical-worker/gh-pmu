@@ -109,7 +109,8 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 	var created, updated, unchanged, failed int
 	var failures partialFailures
 	fail := func(step string, err error) {
-		u.Warning(fmt.Sprintf("Could not %s: %v", step, err))
+		// The API's error is remote text. u adds its own color around it.
+		u.Warning(stripControlChars(fmt.Sprintf("Could not %s: %v", step, err)))
 		failures.add(step, err)
 		failed++
 	}
@@ -126,7 +127,7 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 			if existing == nil {
 				// Label doesn't exist — create it
 				if dryRun {
-					fmt.Fprintf(out, "  would create: %s (#%s)\n", labelDef.Name, labelDef.Color)
+					_, _ = fmt.Fprintf(out, "  would create: %s (#%s)\n", labelDef.Name, labelDef.Color)
 					created++
 					continue
 				}
@@ -150,12 +151,12 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 				if dryRun {
 					changes := []string{}
 					if colorDiffers {
-						changes = append(changes, fmt.Sprintf("color #%s → #%s", existing.Color, labelDef.Color))
+						changes = append(changes, fmt.Sprintf("color #%s → #%s", stripControlChars(existing.Color), labelDef.Color))
 					}
 					if descDiffers {
 						changes = append(changes, "description")
 					}
-					fmt.Fprintf(out, "  would update: %s (%s)\n", labelDef.Name, strings.Join(changes, ", "))
+					_, _ = fmt.Fprintf(out, "  would update: %s (%s)\n", labelDef.Name, strings.Join(changes, ", "))
 					updated++
 					continue
 				}
@@ -187,7 +188,7 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 			}
 
 			if dryRun {
-				fmt.Fprintf(out, "  would create: %s (#%s)\n", labelDef.Name, labelDef.Color)
+				_, _ = fmt.Fprintf(out, "  would create: %s (#%s)\n", labelDef.Name, labelDef.Color)
 				created++
 				continue
 			}
@@ -206,9 +207,9 @@ func SyncLabels(out io.Writer, u *ui.UI, client labelClient, owner, repo string,
 	}
 
 	if dryRun {
-		fmt.Fprintf(out, "\nDry run: %d to create, %d to update\n", created, updated)
+		_, _ = fmt.Fprintf(out, "\nDry run: %d to create, %d to update\n", created, updated)
 	} else {
-		fmt.Fprintf(out, "\nSync complete: %d created, %d updated, %d failed\n", created, updated, failed)
+		_, _ = fmt.Fprintf(out, "\nSync complete: %d created, %d updated, %d failed\n", created, updated, failed)
 	}
 
 	ok := created + updated + unchanged
@@ -268,18 +269,20 @@ func runLabelListWithDeps(cmd *cobra.Command, opts *labelListOptions, client lab
 		return fmt.Errorf("failed to list labels: %w", err)
 	}
 
-	out := cmd.OutOrStdout()
+	// Label names, colors and descriptions are text from GitHub, and the table
+	// adds no control sequences itself.
+	out := controlStripper{cmd.OutOrStdout()}
 
 	if len(labels) == 0 {
-		fmt.Fprintln(out, "No labels found.")
+		_, _ = fmt.Fprintln(out, "No labels found.")
 		return nil
 	}
 
-	// Find max name length for alignment
+	// Find max name length for alignment, measured as the name is printed
 	maxName := 0
 	for _, l := range labels {
-		if len(l.Name) > maxName {
-			maxName = len(l.Name)
+		if n := len(stripControlChars(l.Name)); n > maxName {
+			maxName = n
 		}
 	}
 
@@ -288,10 +291,12 @@ func runLabelListWithDeps(cmd *cobra.Command, opts *labelListOptions, client lab
 		if defs.IsStandardLabel(l.Name) {
 			kind = "standard"
 		}
-		fmt.Fprintf(out, "  %-*s  #%-6s  %-8s  %s\n", maxName, l.Name, l.Color, kind, l.Description)
+		// The padded values are stripped here too, so that the padding counts
+		// what is printed.
+		_, _ = fmt.Fprintf(out, "  %-*s  #%-6s  %-8s  %s\n", maxName, stripControlChars(l.Name), stripControlChars(l.Color), kind, l.Description)
 	}
 
-	fmt.Fprintf(out, "\n%d labels (%d standard, %d custom)\n",
+	_, _ = fmt.Fprintf(out, "\n%d labels (%d standard, %d custom)\n",
 		len(labels), countStandard(labels, defs), len(labels)-countStandard(labels, defs))
 
 	return nil

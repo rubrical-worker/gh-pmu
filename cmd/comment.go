@@ -92,23 +92,10 @@ func runComment(cmd *cobra.Command, opts *commentOptions) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
-	// Determine repository
-	var owner, repo string
-	if opts.repo != "" {
-		repoParts := strings.Split(opts.repo, "/")
-		if len(repoParts) != 2 {
-			return fmt.Errorf("invalid --repo format: expected owner/repo, got %s", opts.repo)
-		}
-		owner, repo = repoParts[0], repoParts[1]
-	} else {
-		if len(cfg.Repositories) == 0 {
-			return fmt.Errorf("no repository configured")
-		}
-		repoParts := strings.Split(cfg.Repositories[0], "/")
-		if len(repoParts) != 2 {
-			return fmt.Errorf("invalid repository format in config: %s", cfg.Repositories[0])
-		}
-		owner, repo = repoParts[0], repoParts[1]
+	// Determine repository (--repo flag takes precedence over config)
+	owner, repo, err := resolveRepoDefaults(cfg, opts.repo)
+	if err != nil {
+		return err
 	}
 
 	// Create API client
@@ -181,8 +168,8 @@ func runCommentWithDeps(cmd *cobra.Command, opts *commentOptions, client comment
 		return fmt.Errorf("failed to add comment: %w", err)
 	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "Added comment to issue #%d\n", opts.issueNumber)
-	fmt.Fprintf(cmd.OutOrStdout(), "%s#issuecomment-%d\n", issue.URL, comment.DatabaseId)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Added comment to issue #%d\n", opts.issueNumber)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s#issuecomment-%d\n", stripControlChars(issue.URL), comment.DatabaseId)
 
 	return nil
 }

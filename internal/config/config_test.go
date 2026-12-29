@@ -3,11 +3,15 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -599,8 +603,8 @@ func TestApplyEnvOverrides_NoEnvVars_Unchanged(t *testing.T) {
 		},
 	}
 	// Ensure env vars are not set
-	os.Unsetenv("GH_PM_PROJECT_OWNER")
-	os.Unsetenv("GH_PM_PROJECT_NUMBER")
+	_ = os.Unsetenv("GH_PM_PROJECT_OWNER")
+	_ = os.Unsetenv("GH_PM_PROJECT_NUMBER")
 
 	// ACT: Apply overrides
 	cfg.ApplyEnvOverrides()
@@ -1274,6 +1278,403 @@ func TestWriteFileAtomic_SymlinkCycleReturnsError(t *testing.T) {
 	}
 }
 
+// linkOrSkip creates a symlink at link pointing to target, and skips the test
+// where the platform does not allow one.
+func linkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+}
+
+// A cloned repository can ship .gh-pmu.json as a link, and saving must not
+// write to a file outside the folder that holds it (#1174).
+func TestSave_ConfigLinkLeavingItsFolderIsRefused(t *testing.T) {
+	tests := []struct {
+		name string
+		// link creates project/.gh-pmu.json so that it leads to outside.
+		link func(t *testing.T, project, outside string)
+	}{
+		{"absolute target", func(t *testing.T, project, outside string) {
+			linkOrSkip(t, outside, filepath.Join(project, ConfigFileName))
+		}},
+		{"relative target", func(t *testing.T, project, outside string) {
+			linkOrSkip(t, filepath.Join("..", "outside", "notes.json"), filepath.Join(project, ConfigFileName))
+		}},
+		{"chain of links", func(t *testing.T, project, outside string) {
+			linkOrSkip(t, outside, filepath.Join(project, "second.json"))
+			linkOrSkip(t, "second.json", filepath.Join(project, ConfigFileName))
+		}},
+		{"through a linked folder", func(t *testing.T, project, outside string) {
+			linkOrSkip(t, filepath.Dir(outside), filepath.Join(project, "shared"))
+			linkOrSkip(t, filepath.Join("shared", "notes.json"), filepath.Join(project, ConfigFileName))
+		}},
+		{"parent of a linked folder", func(t *testing.T, project, outside string) {
+			sub := filepath.Join(filepath.Dir(outside), "sub")
+			if err := os.Mkdir(sub, 0750); err != nil {
+				t.Fatalf("failed to create %s: %v", sub, err)
+			}
+			linkOrSkip(t, sub, filepath.Join(project, "shared"))
+			// Not filepath.Join, which would cancel "shared" against "..".
+			sep := string(filepath.Separator)
+			linkOrSkip(t, "shared"+sep+".."+sep+"notes.json", filepath.Join(project, ConfigFileName))
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			project := filepath.Join(root, "project")
+			outside := filepath.Join(root, "outside", "notes.json")
+			for _, dir := range []string{project, filepath.Dir(outside)} {
+				if err := os.Mkdir(dir, 0750); err != nil {
+					t.Fatalf("failed to create %s: %v", dir, err)
+				}
+			}
+			if err := os.WriteFile(outside, []byte("keep\n"), 0600); err != nil {
+				t.Fatalf("failed to seed the link target: %v", err)
+			}
+			tt.link(t, project, outside)
+
+			err := (&Config{Version: "1.0.0"}).Save(project)
+
+			if err == nil || !strings.Contains(err.Error(), "outside the folder that holds it") {
+				t.Errorf("expected Save to refuse the link, got %v", err)
+			}
+			got, readErr := os.ReadFile(outside)
+			if readErr != nil {
+				t.Fatalf("failed to read the link target: %v", readErr)
+			}
+			if string(got) != "keep\n" {
+				t.Errorf("expected the link's target to be unchanged, got %q", got)
+			}
+		})
+	}
+}
+
+// A write through a link to a missing file creates that file, so a dangling
+// link must not create one outside the folder either (#1174).
+func TestSave_DanglingConfigLinkLeavingItsFolderCreatesNothing(t *testing.T) {
+	// Not filepath.Join, which would cancel "shared" against "..".
+	sep := string(filepath.Separator)
+	pastLinkedFolder := "shared" + sep + ".." + sep + "new.json"
+
+	tests := []struct {
+		name string
+		// links maps each link in the project folder to its target. "shared"
+		// always leads to outside/sub.
+		links func(outside string) map[string]string
+	}{
+		{"absolute target", func(outside string) map[string]string {
+			return map[string]string{ConfigFileName: filepath.Join(outside, "new.json")}
+		}},
+		{"through a linked folder", func(string) map[string]string {
+			return map[string]string{ConfigFileName: filepath.Join("shared", "new.json")}
+		}},
+		{"parent of a linked folder", func(string) map[string]string {
+			return map[string]string{ConfigFileName: pastLinkedFolder}
+		}},
+		{"chain to the parent of a linked folder", func(string) map[string]string {
+			return map[string]string{ConfigFileName: "second.json", "second.json": pastLinkedFolder}
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			project := filepath.Join(root, "project")
+			outside := filepath.Join(root, "outside")
+			sub := filepath.Join(outside, "sub")
+			for _, dir := range []string{project, sub} {
+				if err := os.MkdirAll(dir, 0750); err != nil {
+					t.Fatalf("failed to create %s: %v", dir, err)
+				}
+			}
+			linkOrSkip(t, sub, filepath.Join(project, "shared"))
+			for name, target := range tt.links(outside) {
+				linkOrSkip(t, target, filepath.Join(project, name))
+			}
+
+			err := (&Config{Version: "1.0.0"}).Save(project)
+
+			if err == nil || !strings.Contains(err.Error(), "outside the folder that holds it") {
+				t.Errorf("expected Save to refuse the link, got %v", err)
+			}
+			for _, path := range []string{
+				filepath.Join(project, "new.json"),
+				filepath.Join(outside, "new.json"),
+				filepath.Join(sub, "new.json"),
+			} {
+				if _, statErr := os.Lstat(path); !errors.Is(statErr, fs.ErrNotExist) {
+					t.Errorf("expected no file at %s, lstat returned %v", path, statErr)
+				}
+			}
+		})
+	}
+}
+
+func TestRefreshVersion_ConfigLinkedOutsideLeavesTargetUnchanged(t *testing.T) {
+	project := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "notes.json")
+	original := []byte(`{"version":"0.0.1"}`)
+	if err := os.WriteFile(outside, original, 0600); err != nil {
+		t.Fatalf("failed to seed the link target: %v", err)
+	}
+	linkOrSkip(t, outside, filepath.Join(project, ConfigFileName))
+
+	wrote, err := RefreshVersion(project, "9.9.9")
+
+	if wrote || err == nil {
+		t.Errorf("expected a refused refresh, got wrote=%v err=%v", wrote, err)
+	}
+	got, readErr := os.ReadFile(outside)
+	if readErr != nil {
+		t.Fatalf("failed to read the link target: %v", readErr)
+	}
+	if !bytes.Equal(got, original) {
+		t.Errorf("expected the link's target to be unchanged, got %q", got)
+	}
+}
+
+// Writing through a link the user made stays supported (#971) while its target
+// is inside the folder that holds the link.
+func TestSave_ConfigLinkedInsideItsFolderIsWrittenThrough(t *testing.T) {
+	tests := []struct {
+		name   string
+		target string // relative to the project folder
+		seed   bool   // whether the target exists before Save
+		// viaLink saves through a link to the project folder.
+		viaLink bool
+		// next, when set, makes target a second link, to next, which leads
+		// to real.json.
+		next string
+	}{
+		{"same folder", "real.json", true, false, ""},
+		{"subfolder", filepath.Join("shared", "real.json"), true, false, ""},
+		{"dangling", filepath.Join("shared", "real.json"), false, false, ""},
+		// Not filepath.Join, which would cancel "shared" against "..".
+		{"dangling chain", "next.json", false, false,
+			"shared" + string(filepath.Separator) + ".." + string(filepath.Separator) + "real.json"},
+		{"name starting with two dots", "..real.json", true, false, ""},
+		{"folder reached through a link", "real.json", true, true, ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			project := t.TempDir()
+			if err := os.Mkdir(filepath.Join(project, "shared"), 0750); err != nil {
+				t.Fatalf("failed to create the subfolder: %v", err)
+			}
+			target := filepath.Join(project, tt.target)
+			if tt.next != "" {
+				linkOrSkip(t, tt.next, target)
+				target = filepath.Join(project, "real.json")
+			}
+			if tt.seed {
+				if err := os.WriteFile(target, []byte("{}"), 0600); err != nil {
+					t.Fatalf("failed to seed the link target: %v", err)
+				}
+			}
+			link := filepath.Join(project, ConfigFileName)
+			linkOrSkip(t, tt.target, link)
+			dir := project
+			if tt.viaLink {
+				dir = filepath.Join(t.TempDir(), "alias")
+				linkOrSkip(t, project, dir)
+			}
+
+			if err := (&Config{Version: "1.2.3"}).Save(dir); err != nil {
+				t.Fatalf("Save returned error: %v", err)
+			}
+
+			info, err := os.Lstat(link)
+			if err != nil {
+				t.Fatalf("failed to lstat link: %v", err)
+			}
+			if info.Mode()&os.ModeSymlink == 0 {
+				t.Error("expected the symlink to remain a symlink")
+			}
+			got, err := os.ReadFile(target)
+			if err != nil {
+				t.Fatalf("failed to read target: %v", err)
+			}
+			if !strings.Contains(string(got), `"version": "1.2.3"`) {
+				t.Errorf("expected the link's target to hold the saved config, got %q", got)
+			}
+		})
+	}
+}
+
+// junctionOrStandIn makes link lead to the directory target as a junction does.
+// On Windows it is a real junction. Elsewhere it is a symlink that linkLstat
+// reports as Go reports a junction, irregular and not a directory, so that code
+// which treats a junction as anything but a link fails on every platform.
+func junctionOrStandIn(t *testing.T, target, link string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+			t.Fatalf("mklink /J: %v: %s", err, out)
+		}
+		return
+	}
+	linkOrSkip(t, target, link)
+	junction, err := os.Lstat(link)
+	if err != nil {
+		t.Fatalf("failed to lstat %s: %v", link, err)
+	}
+	previous := linkLstat
+	t.Cleanup(func() { linkLstat = previous })
+	linkLstat = func(name string) (fs.FileInfo, error) {
+		info, err := previous(name)
+		if err == nil && os.SameFile(info, junction) {
+			return irregularInfo{info}, nil
+		}
+		return info, err
+	}
+}
+
+// junctionLayout is the folders of a junction test. Everything is under root,
+// which is reached through no link.
+type junctionLayout struct{ root, project, outside string }
+
+func newJunctionLayout(t *testing.T) junctionLayout {
+	t.Helper()
+	root := resolvedPath(t, t.TempDir())
+	l := junctionLayout{root, filepath.Join(root, "real", "project"), filepath.Join(root, "outside")}
+	for _, dir := range []string{filepath.Join(l.project, "other"), l.outside} {
+		if err := os.MkdirAll(dir, 0750); err != nil {
+			t.Fatalf("failed to create %s: %v", dir, err)
+		}
+	}
+	return l
+}
+
+// A junction on the way to a target inside the folder does not take it outside,
+// so the link is still written through (#1174).
+func TestSave_ConfigLinkedInsideThroughAJunctionIsWrittenThrough(t *testing.T) {
+	tests := []struct {
+		name string
+		// setup returns the folder to save to and the config link's target.
+		setup func(t *testing.T, l junctionLayout) (dir, target string)
+	}{
+		{"junction above the folder", func(t *testing.T, l junctionLayout) (string, string) {
+			junctionOrStandIn(t, filepath.Join(l.root, "real"), filepath.Join(l.root, "junction"))
+			return filepath.Join(l.root, "junction", "project"), "real.json"
+		}},
+		{"folder that is a junction", func(t *testing.T, l junctionLayout) (string, string) {
+			junctionOrStandIn(t, l.project, filepath.Join(l.root, "junction"))
+			return filepath.Join(l.root, "junction"), "real.json"
+		}},
+		{"absolute target through a junction", func(t *testing.T, l junctionLayout) (string, string) {
+			junctionOrStandIn(t, l.project, filepath.Join(l.root, "junction"))
+			return l.project, filepath.Join(l.root, "junction", "real.json")
+		}},
+		{"junction inside the folder", func(t *testing.T, l junctionLayout) (string, string) {
+			junctionOrStandIn(t, filepath.Join(l.project, "other"), filepath.Join(l.project, "shared"))
+			return l.project, filepath.Join("shared", "real.json")
+		}},
+	}
+
+	for _, tt := range tests {
+		for _, seed := range []bool{true, false} {
+			// No comma: the name goes into the temporary folder's path, and
+			// mklink reads a comma there as a separator.
+			name := tt.name
+			if !seed {
+				name += " dangling"
+			}
+			t.Run(name, func(t *testing.T) {
+				l := newJunctionLayout(t)
+				dir, target := tt.setup(t, l)
+				// Where the target really is, to seed and to read back.
+				written := filepath.Join(l.project, "real.json")
+				if tt.name == "junction inside the folder" {
+					written = filepath.Join(l.project, "other", "real.json")
+				}
+				if seed {
+					if err := os.WriteFile(written, []byte("{}"), 0600); err != nil {
+						t.Fatalf("failed to seed the link target: %v", err)
+					}
+				}
+				linkOrSkip(t, target, filepath.Join(l.project, ConfigFileName))
+
+				if err := (&Config{Version: "1.2.3"}).Save(dir); err != nil {
+					t.Fatalf("Save returned error: %v", err)
+				}
+
+				got, err := os.ReadFile(written)
+				if err != nil {
+					t.Fatalf("failed to read the link target: %v", err)
+				}
+				if !strings.Contains(string(got), `"version": "1.2.3"`) {
+					t.Errorf("expected the link's target to hold the saved config, got %q", got)
+				}
+			})
+		}
+	}
+}
+
+func TestSave_ConfigLinkLeavingThroughAJunctionIsRefused(t *testing.T) {
+	sep := string(filepath.Separator)
+	tests := []struct {
+		name   string
+		target string
+		seed   bool
+	}{
+		{"existing target", "shared" + sep + "notes.json", true},
+		{"dangling", "shared" + sep + "notes.json", false},
+		// shared leads to outside/sub, so ".." is outside.
+		{"parent of the junction", "shared" + sep + ".." + sep + "notes.json", true},
+		{"parent of the junction dangling", "shared" + sep + ".." + sep + "notes.json", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l := newJunctionLayout(t)
+			sub := filepath.Join(l.outside, "sub")
+			if err := os.Mkdir(sub, 0750); err != nil {
+				t.Fatalf("failed to create %s: %v", sub, err)
+			}
+			leadsTo, reached := l.outside, filepath.Join(l.outside, "notes.json")
+			if strings.Contains(tt.target, "..") {
+				leadsTo = sub
+			}
+			junctionOrStandIn(t, leadsTo, filepath.Join(l.project, "shared"))
+			if tt.seed {
+				if err := os.WriteFile(reached, []byte("keep\n"), 0600); err != nil {
+					t.Fatalf("failed to seed the link target: %v", err)
+				}
+			}
+			linkOrSkip(t, tt.target, filepath.Join(l.project, ConfigFileName))
+
+			err := (&Config{Version: "1.0.0"}).Save(l.project)
+
+			if err == nil || !strings.Contains(err.Error(), "outside the folder that holds it") {
+				t.Errorf("expected Save to refuse the link, got %v", err)
+			}
+			got, readErr := os.ReadFile(reached)
+			switch {
+			case tt.seed && (readErr != nil || string(got) != "keep\n"):
+				t.Errorf("expected the link's target to be unchanged, got %q, %v", got, readErr)
+			case !tt.seed && !errors.Is(readErr, fs.ErrNotExist):
+				t.Errorf("expected no file at %s, read returned %v", reached, readErr)
+			}
+		})
+	}
+}
+
+func TestSave_ConfigLinkCycleReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	linkOrSkip(t, "second.json", filepath.Join(dir, ConfigFileName))
+	linkOrSkip(t, ConfigFileName, filepath.Join(dir, "second.json"))
+
+	err := (&Config{}).Save(dir)
+
+	if err == nil || !strings.Contains(err.Error(), "too many levels of symlinks") {
+		t.Fatalf("expected a symlink-cycle error, got %v", err)
+	}
+}
+
 func TestWriteFileAtomic_ReadOnlyTargetIsRefusedAndKept(t *testing.T) {
 	// os.WriteFile fails on a read-only file. A rename needs only directory
 	// write permission, so without an explicit check the atomic write would
@@ -1369,6 +1770,57 @@ func TestConfig_AddFieldMetadata_UpdateExisting(t *testing.T) {
 	}
 	if cfg.Metadata.Fields[0].ID != "new-id" {
 		t.Errorf("Expected field ID 'new-id', got '%s'", cfg.Metadata.Fields[0].ID)
+	}
+}
+
+func TestConfig_AddFieldMetadata_ReplaceKeepsUnmodeledKeys(t *testing.T) {
+	// ARRANGE: A loaded config whose cached field entry carries an unmodeled key
+	dir := t.TempDir()
+	path := filepath.Join(dir, ConfigFileName)
+	original := `{
+  "project": {"owner": "test", "number": 1},
+  "metadata": {
+    "fields": [
+      {"name": "Status", "id": "old-id", "data_type": "SINGLE_SELECT", "future_key": "keep-me"}
+    ]
+  }
+}`
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("failed to load config: %v", err)
+	}
+
+	// ACT: Replace the entry with a freshly built one of the same name, and save
+	cfg.AddFieldMetadata(FieldMetadata{Name: "Status", ID: "new-id", DataType: "SINGLE_SELECT"})
+	if err := cfg.Save(dir); err != nil {
+		t.Fatalf("failed to save config: %v", err)
+	}
+
+	// ASSERT: The serialized entry is the new one and still has the unmodeled key
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("failed to read saved config: %v", err)
+	}
+	var got struct {
+		Metadata struct {
+			Fields []map[string]any `json:"fields"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(saved, &got); err != nil {
+		t.Fatalf("failed to parse saved config: %v", err)
+	}
+	if len(got.Metadata.Fields) != 1 {
+		t.Fatalf("Expected 1 field, got %d", len(got.Metadata.Fields))
+	}
+	entry := got.Metadata.Fields[0]
+	if entry["id"] != "new-id" {
+		t.Errorf("Expected field ID 'new-id', got %v", entry["id"])
+	}
+	if entry["future_key"] != "keep-me" {
+		t.Errorf("Expected unmodeled key future_key to be 'keep-me', got %v", entry["future_key"])
 	}
 }
 
@@ -1671,8 +2123,8 @@ func TestCreateTempFile_CreatesFileInTmpDir(t *testing.T) {
 		t.Fatalf("Expected no error, got: %v", err)
 	}
 	defer func() {
-		file.Close()
-		os.Remove(file.Name())
+		_ = file.Close()
+		_ = os.Remove(file.Name())
 	}()
 
 	// ASSERT: File is in tmp directory
@@ -1711,8 +2163,8 @@ func TestCreateTempFile_UsesPattern(t *testing.T) {
 		t.Fatalf("Expected no error, got: %v", err)
 	}
 	defer func() {
-		file.Close()
-		os.Remove(file.Name())
+		_ = file.Close()
+		_ = os.Remove(file.Name())
 	}()
 
 	// ASSERT: File name matches pattern
@@ -1748,6 +2200,98 @@ func TestGetTempDir_NoConfigFile_ReturnsError(t *testing.T) {
 	// ASSERT: Error returned
 	if err == nil {
 		t.Fatal("Expected error when no config file exists, got nil")
+	}
+}
+
+// A cloned repository can ship .gitignore as a link, and tmp/ must not be
+// appended to the file it leads to (#1164).
+func TestGetTempDir_LinkedGitignoreIsNotWritten(t *testing.T) {
+	testDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(testDir, ConfigFileName), []byte(`{"project":{"owner":"test","number":1}}`), 0600); err != nil {
+		t.Fatalf("Failed to create config file: %v", err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("keep\n"), 0600); err != nil {
+		t.Fatalf("Failed to create the link target: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(testDir, ".gitignore")); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+
+	originalDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Failed to get current dir: %v", err)
+	}
+	if err := os.Chdir(testDir); err != nil {
+		t.Fatalf("Failed to change to test dir: %v", err)
+	}
+	defer func() { _ = os.Chdir(originalDir) }()
+
+	stderr, err := os.Create(filepath.Join(t.TempDir(), "stderr.txt"))
+	if err != nil {
+		t.Fatalf("Failed to create the stderr capture: %v", err)
+	}
+	defer func() { _ = stderr.Close() }()
+	originalStderr := os.Stderr
+	os.Stderr = stderr
+	defer func() { os.Stderr = originalStderr }()
+
+	_, tempErr := GetTempDir()
+
+	os.Stderr = originalStderr
+	if tempErr != nil {
+		t.Fatalf("Expected no error, got: %v", tempErr)
+	}
+	data, err := os.ReadFile(outside)
+	if err != nil {
+		t.Fatalf("Failed to read the link target: %v", err)
+	}
+	if string(data) != "keep\n" {
+		t.Errorf("Expected the file outside the project to be unchanged, got %q", data)
+	}
+	warning, err := os.ReadFile(stderr.Name())
+	if err != nil {
+		t.Fatalf("Failed to read the stderr capture: %v", err)
+	}
+	if !strings.Contains(string(warning), "Warning: could not update .gitignore") || !strings.Contains(string(warning), ".gitignore is a link") {
+		t.Errorf("Expected a warning that .gitignore is a link, got %q", warning)
+	}
+}
+
+// irregularInfo stands in for what Lstat gives for a Windows junction or
+// another reparse point that is not a symlink.
+type irregularInfo struct{ fs.FileInfo }
+
+func (irregularInfo) Mode() fs.FileMode { return fs.ModeIrregular }
+func (irregularInfo) IsDir() bool       { return false }
+
+// useIrregularPath makes refuseLink see an irregular file, for which Readlink
+// answers with readErr.
+func useIrregularPath(t *testing.T, readErr error) {
+	t.Helper()
+	origLstat, origReadlink := linkLstat, linkReadlink
+	t.Cleanup(func() { linkLstat, linkReadlink = origLstat, origReadlink })
+	linkLstat = func(string) (fs.FileInfo, error) { return irregularInfo{}, nil }
+	linkReadlink = func(string) (string, error) { return "target", readErr }
+}
+
+func TestRefuseLink_RefusesWindowsJunction(t *testing.T) {
+	useIrregularPath(t, nil)
+
+	err := refuseLink(TempDirName)
+
+	if err == nil || !strings.Contains(err.Error(), "tmp is a link") {
+		t.Errorf("expected a junction to be refused, got error: %v", err)
+	}
+}
+
+// A cloud placeholder is a reparse point too, but no link: Readlink answers
+// ENOENT for it.
+func TestRefuseLink_AllowsReparsePointThatIsNoLink(t *testing.T) {
+	useIrregularPath(t, syscall.ENOENT)
+
+	if err := refuseLink(TempDirName); err != nil {
+		t.Errorf("expected a reparse point that is no link to be allowed, got: %v", err)
 	}
 }
 
@@ -2062,6 +2606,49 @@ func TestEnsureGitignore_AppendsToExistingFile(t *testing.T) {
 	// Should still have the original content
 	if !strings.Contains(string(content), "node_modules/") {
 		t.Errorf("Expected .gitignore to still contain 'node_modules/', got: %s", string(content))
+	}
+}
+
+// failingWriteCloser fails Write or Close with the given errors.
+type failingWriteCloser struct {
+	writeErr error
+	closeErr error
+	closed   bool
+}
+
+func (f *failingWriteCloser) Write(p []byte) (int, error) {
+	if f.writeErr != nil {
+		return 0, f.writeErr
+	}
+	return len(p), nil
+}
+
+func (f *failingWriteCloser) Close() error {
+	f.closed = true
+	return f.closeErr
+}
+
+func TestAppendAndClose_CloseFailureIsReturned(t *testing.T) {
+	closeErr := errors.New("disk quota exceeded")
+
+	err := appendAndClose(&failingWriteCloser{closeErr: closeErr}, "tmp/\n")
+
+	if !errors.Is(err, closeErr) {
+		t.Fatalf("expected the close failure to be returned, got: %v", err)
+	}
+}
+
+func TestAppendAndClose_WriteFailureWinsAndFileIsClosed(t *testing.T) {
+	writeErr := errors.New("write failed")
+	file := &failingWriteCloser{writeErr: writeErr, closeErr: errors.New("close failed")}
+
+	err := appendAndClose(file, "tmp/\n")
+
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected the write failure to be returned, got: %v", err)
+	}
+	if !file.closed {
+		t.Error("expected the file to be closed after a failed write")
 	}
 }
 

@@ -11,6 +11,8 @@
     "electron-cross-build",
     "electron-development",
     "error-handling-patterns",
+    "install-go",
+    "mermaid-uml",
     "mutation-testing",
     "tdd-failure-recovery",
     "tdd-green-phase",
@@ -21,7 +23,7 @@
     "test-scaffold",
     "test-writing-patterns"
   ],
-  "frameworkVersion": "0.126.0",
+  "frameworkVersion": "0.133.0",
   "frameworkPath": ".claude/framework",
   "$schema": "framework-config.schema.json",
   "reviewSweep": "full",
@@ -167,6 +169,18 @@
         "concurrency": "parallel",
         "note": "Regression tests for coverage.js's single-source threshold (#904); prepare-release.md is matched because the test checks it documents no second threshold.",
         "execution": "gate"
+      },
+      {
+        "id": "gofmt",
+        "role": "compile-check",
+        "kind": "script",
+        "match": [
+          "**/*.go"
+        ],
+        "full": "test -z \"$(gofmt -s -l .)\"",
+        "concurrency": "parallel",
+        "note": "Formatting check; mirrors the ci.yml lint job's Check formatting step. List the offending files with gofmt -s -l .",
+        "execution": "gate"
       }
     ],
     "sweepScope": "all"
@@ -176,9 +190,7 @@
       "exclude": [
         "PRD",
         "Proposal",
-        "Releases",
-        "docs",
-        "testdata"
+        "Releases"
       ]
     }
   },
@@ -186,14 +198,18 @@
     "expansionCap": 20,
     "resolveCap": 20
   },
-  "nonstopFixes": {
-    "attempts": 4,
-    "reviewCycles": 3
-  },
   "reviewAgents": 3,
   "tmpCleanup": true,
   "supplyChainRows": {
     "npmrc": true,
     "dependabot": true
-  }
+  },
+  "nonstopFixes": {
+    "attempts": 2
+  },
+  "reviewCycles": 3,
+  "activeDomains": [
+    "api-design",
+    "security"
+  ]
 }

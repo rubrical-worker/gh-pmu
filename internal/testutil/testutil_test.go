@@ -189,3 +189,17 @@ func TestIssueHelpers_EveryGHSubprocessReceivesTestGHToken(t *testing.T) {
 		t.Errorf("create, close and delete should each receive TEST_GH_TOKEN as GH_TOKEN: want log %q, got %q", want, string(logged))
 	}
 }
+
+func TestGHCommand_SubprocessReceivesTestGHTokenAsGHToken(t *testing.T) {
+	useFakeGH(t)
+	t.Setenv("TEST_GH_TOKEN", "test-gh-token-1062")
+
+	out, err := GHCommand("issue", "create").Output()
+
+	if err != nil {
+		t.Fatalf("fake gh failed: %v", err)
+	}
+	if want := "GH_TOKEN=test-gh-token-1062\n"; !strings.HasPrefix(string(out), want) {
+		t.Errorf("a gh subprocess from GHCommand did not receive TEST_GH_TOKEN as GH_TOKEN: want stdout starting %q, got %q", want, string(out))
+	}
+}

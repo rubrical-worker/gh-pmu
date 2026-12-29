@@ -30,6 +30,38 @@ func TestIsNotFound_WithGraphQLNotFound(t *testing.T) {
 	}
 }
 
+// A raw GraphQL error's message carries only the first rawErrorBodyLimit
+// bytes of its body (#1038); not-found wording past the cut still classifies
+// the error as not found, as it did when the message carried the whole body
+// (#1061).
+func TestIsNotFound_RawHTTPErrorWithNotFoundPastTruncation(t *testing.T) {
+	for _, phrase := range []string{"Could not resolve to a Repository", "NOT_FOUND"} {
+		body := `{"padding":"` + strings.Repeat("x", rawErrorBodyLimit) + `","errors":[{"type":"` + phrase + `"}]}`
+		bare := &rawHTTPError{statusCode: 502, body: body}
+		for name, err := range map[string]error{
+			"bare":    bare,
+			"wrapped": fmt.Errorf("query failed: %w", bare),
+		} {
+			if strings.Contains(err.Error(), phrase) {
+				t.Fatalf("fixture invalid: %q must sit past the truncation cut", phrase)
+			}
+			if !IsNotFound(err) {
+				t.Errorf("Expected IsNotFound true for a %s raw HTTP error whose body carries %q past byte %d", name, phrase, rawErrorBodyLimit)
+			}
+		}
+	}
+}
+
+// A raw GraphQL error whose whole body carries no not-found wording is not a
+// not-found error, however long the body (#1061).
+func TestIsNotFound_RawHTTPErrorWithoutNotFoundWording(t *testing.T) {
+	body := `{"padding":"` + strings.Repeat("x", rawErrorBodyLimit) + `","errors":[{"type":"INTERNAL"}]}`
+	err := fmt.Errorf("query failed: %w", &rawHTTPError{statusCode: 502, body: body})
+	if IsNotFound(err) {
+		t.Error("Expected IsNotFound false for a raw HTTP error whose body carries no not-found wording")
+	}
+}
+
 func TestIsNotFound_WithOtherError(t *testing.T) {
 	err := errors.New("some other error")
 	if IsNotFound(err) {

@@ -2,12 +2,15 @@ package cmd
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -107,17 +110,28 @@ var newInitClient = func() (initClient, error) {
 }
 
 func runInit(cmd *cobra.Command, args []string, opts *initOptions) error {
+	return runInitWithDeps(cmd, args, opts, newInitClient)
+}
+
+// runInitWithDeps is runInit with the client newClient builds. newClient is
+// called only once the flags and the existing config have been accepted.
+func runInitWithDeps(cmd *cobra.Command, args []string, opts *initOptions, newClient func() (initClient, error)) error {
 	// --non-interactive is now a no-op (all modes are non-interactive)
 	if opts.project > 0 {
-		return runInitExistingProject(cmd, opts)
+		return runInitExistingProject(cmd, opts, newClient)
 	}
-	return runInitNonInteractive(cmd, opts)
+	return runInitNonInteractive(cmd, opts, newClient)
 }
 
 // runInitNonInteractive handles init in non-interactive mode (for CI/CD).
 // It copies from a source project specified by --source-project, creates a new
 // project, links the repository, and writes config with the new project number.
-func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
+func runInitNonInteractive(cmd *cobra.Command, opts *initOptions, newClient func() (initClient, error)) error {
+	// The warnings quote API errors and values from GitHub and from the config
+	// being replaced, and carry no control sequences of their own.
+	errOut := controlStripper{cmd.ErrOrStderr()}
+	stderr := controlStripper{os.Stderr}
+
 	// Validate required flags
 	var missingFlags []string
 	if opts.sourceProject == 0 {
@@ -132,9 +146,9 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Validate repo format
-	repoOwner, repoName := splitRepository(opts.repo)
-	if repoOwner == "" || repoName == "" {
-		return fmt.Errorf("invalid repo format: %s (--repo must be in owner/repo format)", opts.repo)
+	repoOwner, repoName, err := splitOwnerRepo(opts.repo, "--repo")
+	if err != nil {
+		return err
 	}
 
 	// Determine owner (from --owner flag or infer from repo)
@@ -168,13 +182,16 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 		return err
 	}
 
-	// Preserve existing framework on re-init
-	if existingFramework != "" {
+	// Preserve existing framework on re-init, unless --framework was given
+	if existingFramework != "" && !cmd.Flags().Changed("framework") {
+		if err := checkPreservedInitFramework(existingFramework, target.ExistingPath); err != nil {
+			return err
+		}
 		framework = existingFramework
 	}
 
 	// Initialize API client
-	client, clientErr := newInitClient()
+	client, clientErr := newClient()
 	if clientErr != nil {
 		return clientErr
 	}
@@ -188,7 +205,7 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	// Fetch source project to copy from
 	sourceProject, err := client.GetProject(owner, opts.sourceProject)
 	if err != nil {
-		printInitFailureTrailer(os.Stderr, 0, FailedStepSourceCopy, false)
+		printInitFailureTrailer(stderr, 0, FailedStepSourceCopy, false)
 		return fmt.Errorf("failed to find source project %s/%d: %w", owner, opts.sourceProject, err)
 	}
 
@@ -198,17 +215,17 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	// failure must roll back via client.DeleteProject (handled by runInitPostCreate).
 	newProject, err := client.CopyProjectFromTemplate(ownerID, sourceProject.ID, projectTitle)
 	if err != nil {
-		printInitFailureTrailer(os.Stderr, 0, FailedStepCreateProject, false)
+		printInitFailureTrailer(stderr, 0, FailedStepCreateProject, false)
 		return fmt.Errorf("failed to create project from source: %w", err)
 	}
 
 	// Link repository — warn-only (non-essential to atomicity).
 	repoID, err := client.GetRepositoryID(repoOwner, repoName)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not get repository ID: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "warning: could not get repository ID: %v\n", err)
 	} else {
 		if linkErr := client.LinkProjectToRepository(newProject.ID, repoID); linkErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not link repository: %v\n", linkErr)
+			_, _ = fmt.Fprintf(stderr, "warning: could not link repository: %v\n", linkErr)
 		}
 	}
 
@@ -216,9 +233,9 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 	if err != nil {
 		// Defaults are embedded; this is a build-time issue, not a runtime one.
 		// Roll back since we can't proceed.
-		printInitFailureTrailer(os.Stderr, newProject.Number, FailedStepGetFields, false)
+		printInitFailureTrailer(stderr, newProject.Number, FailedStepGetFields, false)
 		if delErr := client.DeleteProject(newProject.ID); delErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: rollback DeleteProject(%s) failed: %v\n", newProject.ID, delErr)
+			_, _ = fmt.Fprintf(stderr, "warning: rollback DeleteProject(%s) failed: %v\n", newProject.ID, delErr)
 		}
 		return fmt.Errorf("failed to load embedded defaults: %w", err)
 	}
@@ -239,30 +256,34 @@ func runInitNonInteractive(cmd *cobra.Command, opts *initOptions) error {
 		NewProject: newProject,
 		Cfg:        cfg,
 		Defs:       defs,
-		ErrOut:     cmd.ErrOrStderr(),
+		ErrOut:     errOut,
 	}); err != nil {
 		// Trailer + rollback already emitted by runInitPostCreate.
 		return err
 	}
 
 	// Output success to stdout (minimal for CI/CD parsing)
-	fmt.Fprintf(cmd.OutOrStdout(), "Created .gh-pmu.json for %s (#%d) [copied from source project #%d]\n",
-		newProject.Title, newProject.Number, opts.sourceProject)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Created .gh-pmu.json for %s (#%d) [copied from source project #%d]\n",
+		stripControlChars(newProject.Title), newProject.Number, opts.sourceProject)
 
 	return nil
 }
 
 // runInitExistingProject connects to an existing project (--project flag).
-func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
+func runInitExistingProject(cmd *cobra.Command, opts *initOptions, newClient func() (initClient, error)) error {
+	// As in runInitNonInteractive.
+	errOut := controlStripper{cmd.ErrOrStderr()}
+	stderr := controlStripper{os.Stderr}
+
 	// Validate --repo is required
 	if opts.repo == "" {
 		return fmt.Errorf("missing required flag: --repo (--project requires --repo)")
 	}
 
 	// Validate repo format
-	repoOwner, repoName := splitRepository(opts.repo)
-	if repoOwner == "" || repoName == "" {
-		return fmt.Errorf("invalid repo format: %s (--repo must be in owner/repo format)", opts.repo)
+	repoOwner, repoName, err := splitOwnerRepo(opts.repo, "--repo")
+	if err != nil {
+		return err
 	}
 
 	// Determine owner
@@ -289,13 +310,16 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		return err
 	}
 
-	// Preserve existing framework on re-init
-	if target.Existing.Framework != "" {
+	// Preserve existing framework on re-init, unless --framework was given
+	if target.Existing.Framework != "" && !cmd.Flags().Changed("framework") {
+		if err := checkPreservedInitFramework(target.Existing.Framework, target.ExistingPath); err != nil {
+			return err
+		}
 		framework = target.Existing.Framework
 	}
 
 	// Initialize API client
-	client, clientErr := newInitClient()
+	client, clientErr := newClient()
 	if clientErr != nil {
 		return clientErr
 	}
@@ -327,11 +351,11 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		if errors.Is(err, api.ErrFieldResolverUnavailable) {
 			recovered, missing := client.FetchFieldsByNames(project.ID, api.StandardProjectV2FieldNames)
 			total := len(api.StandardProjectV2FieldNames)
-			fmt.Fprintf(cmd.ErrOrStderr(),
+			_, _ = fmt.Fprintf(errOut,
 				"warning: ProjectV2 fields resolver unavailable (GraphQL 5xx); recovered %d/%d standard fields via per-name lookup.\n",
 				len(recovered), total)
 			if len(missing) > 0 {
-				fmt.Fprintf(cmd.ErrOrStderr(),
+				_, _ = fmt.Fprintf(errOut,
 					"  unreadable: %s\n  re-run 'gh pmu init' once GitHub recovers to capture the full set.\n",
 					strings.Join(missing, ", "))
 			}
@@ -349,17 +373,17 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 		if hint, err := validateRequiredFields(projectFields, defs.Fields.Required); err != nil {
 			return fmt.Errorf("%w%s", err, hint)
 		}
-		if err := reconcileInitStatus(client, projectFields, defs.Fields.Required, cmd.ErrOrStderr()); err != nil {
+		if err := reconcileInitStatus(client, projectFields, defs.Fields.Required, errOut); err != nil {
 			return err
 		}
-		reconcileInitPriority(client, projectFields, defs.Fields.CreateIfMissing, cmd.ErrOrStderr())
+		reconcileInitPriority(client, projectFields, defs.Fields.CreateIfMissing, errOut)
 
 		// Create optional fields if missing (Priority, Branch, …) and refetch
 		// so metadata captures any newly-created field IDs.
-		ensureOptionalProjectFields(client, project.ID, defs.Fields.CreateIfMissing, cmd.ErrOrStderr())
+		ensureOptionalProjectFields(client, project.ID, defs.Fields.CreateIfMissing, errOut)
 		refetched, err := client.GetProjectFields(project.ID)
 		if err != nil {
-			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to refetch project fields: %v\n", err)
+			_, _ = fmt.Fprintf(errOut, "Warning: failed to refetch project fields: %v\n", err)
 		} else {
 			projectFields = refetched
 		}
@@ -368,10 +392,10 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	// Link repository to the project
 	repoID, err := client.GetRepositoryID(repoOwner, repoName)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not get repository ID: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "warning: could not get repository ID: %v\n", err)
 	} else {
 		if linkErr := client.LinkProjectToRepository(project.ID, repoID); linkErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not link repository: %v\n", linkErr)
+			_, _ = fmt.Fprintf(stderr, "warning: could not link repository: %v\n", linkErr)
 		}
 	}
 
@@ -393,12 +417,12 @@ func runInitExistingProject(cmd *cobra.Command, opts *initOptions) error {
 	}
 
 	// Write config
-	if err := writeConfigWithMetadata(target.Dir, cfg, metadata, cmd.ErrOrStderr()); err != nil {
+	if err := writeConfigWithMetadata(target.Dir, cfg, metadata, errOut); err != nil {
 		return fmt.Errorf("failed to write config: %w", err)
 	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "Created .gh-pmu.json for %s (#%d) [connected to existing project]\n",
-		project.Title, project.Number)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Created .gh-pmu.json for %s (#%d) [connected to existing project]\n",
+		stripControlChars(project.Title), project.Number)
 
 	return nil
 }
@@ -412,8 +436,8 @@ var initFrameworks = []string{"IDPF", "none"}
 // default, IDPF. Anything else is an error, an IDPF-prefixed value such as
 // IDPF-Agile included: config.IsIDPFFramework would read such a value as IDPF,
 // but init only ever writes the spellings it documents (#1033). A framework
-// preserved from an existing config on re-init does not pass through here and
-// is written back as found.
+// preserved from an existing config on re-init does not pass through here: it
+// is checked by checkPreservedInitFramework and written back as found.
 func normalizeInitFramework(value string) (string, error) {
 	if value == "" {
 		return initFrameworks[0], nil
@@ -424,6 +448,20 @@ func normalizeInitFramework(value string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("invalid --framework value %q: must be %s", value, strings.Join(initFrameworks, " or "))
+}
+
+// checkPreservedInitFramework vets the framework a re-init without --framework
+// carries over from the existing config at configPath. A value in the accepted
+// set (any case) or an IDPF-prefixed one, which config.IsIDPFFramework reads as
+// IDPF, is kept as found. Anything else, such as the typo ipdf, would skip the
+// IDPF branch on every re-init, so it is an error naming the value, raised
+// before any API call (#1066).
+func checkPreservedInitFramework(value, configPath string) error {
+	if _, err := normalizeInitFramework(value); err == nil || config.IsIDPFFramework(value) {
+		return nil
+	}
+	return fmt.Errorf("invalid framework %q in existing config %s: must be %s (or IDPF-prefixed); rerun with --framework to replace it",
+		value, configPath, strings.Join(initFrameworks, " or "))
 }
 
 // existingConfigRaw is used for JSON unmarshaling to get framework + project number
@@ -518,7 +556,10 @@ func resolveInitTarget(startDir string) (*initTarget, error) {
 // target directory, before any API call. A config that cannot be read or parsed
 // is refused unless --force is passed: its project number and framework are
 // unknown, so the re-init guards cannot be applied to it. A readable one needs
-// --yes to be overwritten.
+// --yes to be overwritten. Either way the config must be one the write can
+// replace: a directory by the config's name, or a file that cannot be opened
+// for writing, is refused here, even with --force, because the write at the end
+// of the run would otherwise fail only after the remote steps had run (#1050).
 func (t *initTarget) guardExisting(yes, force bool) error {
 	if t.ExistingErr != nil && !force {
 		return fmt.Errorf("%w\n  Fix or remove the file, or rerun with --force to replace it", t.ExistingErr)
@@ -526,16 +567,35 @@ func (t *initTarget) guardExisting(yes, force bool) error {
 	if t.ExistingPath != "" && !yes {
 		return fmt.Errorf("config already exists at %s (use --yes to overwrite)", t.ExistingPath)
 	}
+	if t.ExistingPath != "" {
+		if err := probeReplaceable(t.ExistingPath); err != nil {
+			return fmt.Errorf("existing config %s cannot be replaced, even with --force: %w\n  Remove it or make it writable, then rerun", t.ExistingPath, err)
+		}
+	}
 	return nil
 }
 
-// splitRepository splits "owner/repo" into owner and repo parts.
-func splitRepository(repo string) (owner, name string) {
-	parts := strings.SplitN(repo, "/", 2)
-	if len(parts) == 2 {
-		return parts[0], parts[1]
+// probeReplaceable reports whether config.WriteFileAtomic can replace the
+// existing path: it must not be a directory and must open for writing. The
+// open leaves the content untouched (no O_TRUNC), mirroring the write's own
+// probe. A path that no longer resolves (a dangling symlink) is replaceable,
+// as the write's own probe skips it too.
+func probeReplaceable(path string) error {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	return "", ""
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%s is a directory", path)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 // deriveProjectTitle returns the project title for a given repository name.
@@ -581,6 +641,20 @@ type FieldMapping struct {
 	Field      string            `yaml:"field" json:"field"`
 	Values     map[string]string `yaml:"values" json:"values"`
 	IssueField string            `yaml:"issue_field,omitempty" json:"issue_field,omitempty"`
+
+	// existing is the entry re-init carried this alias over from, if any.
+	existing json.RawMessage
+}
+
+// MarshalJSON writes the modeled keys followed by any the existing entry
+// carried that FieldMapping does not model, as config.Field does (#1086).
+func (f FieldMapping) MarshalJSON() ([]byte, error) {
+	type alias FieldMapping
+	encoded, err := json.Marshal(alias(f))
+	if err != nil {
+		return nil, err
+	}
+	return config.MergeUnownedKeys(encoded, f.existing, alias(f))
 }
 
 // ProjectMetadata holds cached project information from GitHub API.
@@ -806,29 +880,12 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 	// Build field mappings dynamically from metadata
 	fieldMappings := buildFieldMappingsFromMetadata(metadata)
 
-	// Read existing acceptance + preserve user-renamed branch alias on re-init
+	// Read existing acceptance on re-init
 	var existingAcceptance *config.Acceptance
 	existingJSONPath := filepath.Join(dir, config.ConfigFileName)
 	if existingCfg, err := config.Load(existingJSONPath); err == nil {
 		if existingCfg.Acceptance != nil && !config.RequiresReAcceptance(existingCfg.Acceptance.Version, getVersion()) {
 			existingAcceptance = existingCfg.Acceptance
-		}
-		if prev, ok := existingCfg.Fields["branch"]; ok && prev.Field != "" {
-			fieldMappings["branch"] = FieldMapping{Field: prev.Field}
-		}
-		// Keep user-set issue field overrides (#932) across re-init. An
-		// override on an alias init does not regenerate keeps its whole alias:
-		// the override means nothing without it (#936).
-		for alias, prev := range existingCfg.Fields {
-			if prev.IssueField == "" {
-				continue
-			}
-			if m, ok := fieldMappings[alias]; ok {
-				m.IssueField = prev.IssueField
-				fieldMappings[alias] = m
-				continue
-			}
-			fieldMappings[alias] = FieldMapping{Field: prev.Field, Values: prev.Values, IssueField: prev.IssueField}
 		}
 	}
 
@@ -864,13 +921,16 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 		},
 	}
 
+	// Re-init rebuilds the file from configFile: the user's edits to the keys it
+	// writes are merged in here (#1086), and keys it does not own, such as
+	// configIntegrity, are carried over from the existing file below (#936).
+	previous, _ := os.ReadFile(existingJSONPath)
+	carryOverConfigEdits(configFile, previous, metadata, warn)
+
 	compact, err := json.Marshal(configFile)
 	if err != nil {
 		return fmt.Errorf("failed to marshal JSON config: %w", err)
 	}
-	// Re-init rebuilds the file from configFile; keys it does not own, such as
-	// configIntegrity, are carried over from the existing file (#936).
-	previous, _ := os.ReadFile(existingJSONPath)
 	if compact, err = config.MergeUnownedKeys(compact, previous, configFile); err != nil {
 		return fmt.Errorf("failed to marshal JSON config: %w", err)
 	}
@@ -890,10 +950,207 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 	// config is already written, and runInitPostCreate rolls back (deleting the
 	// new project) on any error from this function.
 	if err := integrity.UpdateChecksumForConfig(jsonPath); err != nil {
-		fmt.Fprintf(warn, "Warning: config was written but its checksum could not be updated: %v\n", err)
+		_, _ = fmt.Fprintf(warn, "Warning: config was written but its checksum could not be updated: %v\n", err)
 	}
 
 	return nil
+}
+
+// carryOverConfigEdits merges into next, the config re-init rebuilt, what the
+// existing file previous holds under the keys init writes (#1086). defaults and
+// triage are kept as they are when present, repositories and field aliases are
+// merged. A value that cannot be decoded is reported to warn; the rest is still
+// carried over.
+func carryOverConfigEdits(next *ConfigFileWithMetadata, previous []byte, metadata *ProjectMetadata, warn io.Writer) {
+	if len(previous) == 0 {
+		return
+	}
+	var old struct {
+		Repositories []string                   `json:"repositories"`
+		Defaults     *DefaultsConfig            `json:"defaults"`
+		Fields       map[string]json.RawMessage `json:"fields"`
+		Triage       map[string]json.RawMessage `json:"triage"`
+	}
+	// encoding/json skips a value of the wrong type and decodes the others, so
+	// old is used even when this reports an error.
+	readErr := json.Unmarshal(previous, &old)
+	if readErr != nil {
+		_, _ = fmt.Fprintf(warn, "Warning: the existing %s could not be fully read; settings that could not be read were not carried over: %v\n", config.ConfigFileName, readErr)
+	}
+
+	// An entry config loading rejects would make the rewritten file unusable.
+	old.Repositories = slices.DeleteFunc(old.Repositories, func(repo string) bool {
+		if loadableRepository(repo) {
+			return false
+		}
+		_, _ = fmt.Fprintf(warn, "Warning: dropped invalid repository %q from the existing %s\n", repo, config.ConfigFileName)
+		return true
+	})
+	next.Repositories = mergeRepositories(next.Repositories, old.Repositories)
+	if old.Defaults != nil {
+		// A default that could not be read keeps the generated value.
+		if readErr != nil {
+			old.Defaults.Priority = cmp.Or(old.Defaults.Priority, next.Defaults.Priority)
+			old.Defaults.Status = cmp.Or(old.Defaults.Status, next.Defaults.Status)
+		}
+		next.Defaults = *old.Defaults
+	}
+	if old.Triage != nil {
+		next.Triage = decodeEntries[TriageRule]("triage", old.Triage, warn)
+	}
+	fields := decodeEntries[FieldMapping]("fields", old.Fields, warn)
+	for _, alias := range slices.Sorted(maps.Keys(fields)) {
+		mapping := fields[alias]
+		if generated, ok := next.Fields[alias]; ok {
+			mapping = mergeFieldMapping(alias, generated, mapping, metadata, warn)
+		}
+		mapping.existing = old.Fields[alias]
+		next.Fields[alias] = mapping
+		warnUnresolvableAlias(alias, mapping, metadata, warn)
+	}
+}
+
+// decodeEntries decodes each entry of a config section on its own, leaving out,
+// with a warning, one that cannot be read: a partly decoded entry would be
+// written back with the unread members empty (#1086).
+func decodeEntries[T any](section string, raw map[string]json.RawMessage, warn io.Writer) map[string]T {
+	entries := make(map[string]T, len(raw))
+	for _, name := range slices.Sorted(maps.Keys(raw)) {
+		var entry T
+		if err := json.Unmarshal(raw[name], &entry); err != nil {
+			_, _ = fmt.Fprintf(warn, "Warning: %s.%s in the existing %s could not be read and was not carried over: %v\n", section, name, config.ConfigFileName, err)
+			continue
+		}
+		entries[name] = entry
+	}
+	return entries
+}
+
+// warnUnresolvableAlias reports what the carried-over field alias key names that
+// the project does not have. The alias is kept, as it may be deliberate, but
+// commands cannot set what it names (#1086). Only single-select values name
+// options; those of other field types are free text.
+func warnUnresolvableAlias(key string, mapping FieldMapping, metadata *ProjectMetadata, warn io.Writer) {
+	if mapping.Field == "" {
+		return
+	}
+	field := findFieldMetadata(metadata, mapping.Field)
+	if field == nil {
+		_, _ = fmt.Fprintf(warn, "Warning: fields.%s names field %q, which is not among the project's fields; it is kept as written, with no aliases generated from the project\n",
+			key, mapping.Field)
+		return
+	}
+	if field.DataType != "SINGLE_SELECT" {
+		return
+	}
+	for _, alias := range slices.Sorted(maps.Keys(mapping.Values)) {
+		value := mapping.Values[alias]
+		if !slices.ContainsFunc(field.Options, func(o OptionMetadata) bool { return o.Name == value }) {
+			_, _ = fmt.Fprintf(warn, "Warning: fields.%s alias %q names %q, which is not an option of %s; it is kept as written\n",
+				key, alias, value, field.Name)
+		}
+	}
+}
+
+// findFieldMetadata returns the field of metadata named name, ignoring case,
+// or nil.
+func findFieldMetadata(metadata *ProjectMetadata, name string) *FieldMetadata {
+	for i := range metadata.Fields {
+		if strings.EqualFold(metadata.Fields[i].Name, name) {
+			return &metadata.Fields[i]
+		}
+	}
+	return nil
+}
+
+// loadableRepository reports whether config validation accepts repo as a
+// repositories entry.
+func loadableRepository(repo string) bool {
+	probe := config.Config{Project: config.Project{Owner: "owner", Number: 1}, Repositories: []string{repo}}
+	return probe.Validate() == nil
+}
+
+// mergeRepositories returns previous, preceded by any repository of current
+// that it does not list, so a new --repo becomes the one commands act on.
+// Repository names are compared case-insensitively, as GitHub does.
+func mergeRepositories(current, previous []string) []string {
+	var merged []string
+	for _, repo := range current {
+		if !slices.ContainsFunc(previous, func(p string) bool { return strings.EqualFold(p, repo) }) {
+			merged = append(merged, repo)
+		}
+	}
+	return append(merged, previous...)
+}
+
+// mergeFieldMapping lays the existing mapping of an alias init also generates
+// over the generated one, keeping the generated value aliases the user's do not
+// replace (#1086). Value alias names are matched ignoring case, as
+// ResolveFieldValue reads them. An existing value alias takes the board's
+// spelling of its option; one naming no option on the board gives way to a
+// generated alias of the same name, reported to warn, and is otherwise kept,
+// as it may be deliberate.
+func mergeFieldMapping(key string, generated, previous FieldMapping, metadata *ProjectMetadata, warn io.Writer) FieldMapping {
+	merged := FieldMapping{Field: generated.Field, Values: generated.Values, IssueField: previous.IssueField}
+	repointed := previous.Field != "" && !strings.EqualFold(previous.Field, generated.Field)
+	if repointed {
+		merged.Field = previous.Field
+	}
+
+	var options []OptionMetadata
+	if field := findFieldMetadata(metadata, merged.Field); field != nil {
+		options = field.Options
+	}
+	// The generated values are the standard field's: an alias pointed at
+	// another board field takes that field's instead.
+	if repointed {
+		merged.Values = optionAliases(options)
+	}
+
+	if len(previous.Values) == 0 {
+		return merged
+	}
+	generatedValues := merged.Values
+	merged.Values = map[string]string{}
+	for alias, value := range previous.Values {
+		if i := slices.IndexFunc(options, func(o OptionMetadata) bool { return strings.EqualFold(o.Name, value) }); i >= 0 {
+			merged.Values[alias] = options[i].Name
+		} else if replacement, taken := lookupAlias(generatedValues, alias); taken && len(options) > 0 {
+			_, _ = fmt.Fprintf(warn, "Warning: %s alias %q named %q, which is not an option of %s; it now maps to %q\n",
+				key, alias, value, merged.Field, replacement)
+		} else {
+			merged.Values[alias] = value
+		}
+	}
+	for alias, value := range generatedValues {
+		if _, replaced := lookupAlias(merged.Values, alias); !replaced {
+			merged.Values[alias] = value
+		}
+	}
+	return merged
+}
+
+// lookupAlias returns the value of the alias in values named name, ignoring
+// case.
+func lookupAlias(values map[string]string, name string) (string, bool) {
+	for alias, value := range values {
+		if strings.EqualFold(alias, name) {
+			return value, true
+		}
+	}
+	return "", false
+}
+
+// optionAliases maps each option's CLI alias to its name, nil for no options.
+func optionAliases(options []OptionMetadata) map[string]string {
+	if len(options) == 0 {
+		return nil
+	}
+	values := make(map[string]string, len(options))
+	for _, opt := range options {
+		values[optionNameToAlias(opt.Name)] = opt.Name
+	}
+	return values
 }
 
 // buildFieldMappingsFromMetadata builds field mappings dynamically from project metadata.
@@ -906,26 +1163,16 @@ func buildFieldMappingsFromMetadata(metadata *ProjectMetadata) map[string]FieldM
 		fieldNameLower := strings.ToLower(field.Name)
 
 		if fieldNameLower == "status" && len(field.Options) > 0 {
-			values := make(map[string]string)
-			for _, opt := range field.Options {
-				alias := optionNameToAlias(opt.Name)
-				values[alias] = opt.Name
-			}
 			mappings["status"] = FieldMapping{
 				Field:  field.Name,
-				Values: values,
+				Values: optionAliases(field.Options),
 			}
 		}
 
 		if fieldNameLower == "priority" && len(field.Options) > 0 {
-			values := make(map[string]string)
-			for _, opt := range field.Options {
-				alias := optionNameToAlias(opt.Name)
-				values[alias] = opt.Name
-			}
 			mappings["priority"] = FieldMapping{
 				Field:  field.Name,
-				Values: values,
+				Values: optionAliases(field.Options),
 			}
 		}
 
@@ -1005,14 +1252,14 @@ func ensureOptionalProjectFields(client optionalFieldClient, projectID string, d
 	for _, optField := range defs {
 		exists, err := client.FieldExists(projectID, optField.Name)
 		if err != nil {
-			fmt.Fprintf(errOut, "Warning: failed to check field %q: %v\n", optField.Name, err)
+			_, _ = fmt.Fprintf(errOut, "Warning: failed to check field %q: %v\n", optField.Name, err)
 			continue
 		}
 		if exists {
 			continue
 		}
 		if _, err := client.CreateProjectField(projectID, optField.Name, optField.Type, optField.Options); err != nil {
-			fmt.Fprintf(errOut, "Warning: failed to create field %q: %v\n", optField.Name, err)
+			_, _ = fmt.Fprintf(errOut, "Warning: failed to create field %q: %v\n", optField.Name, err)
 		}
 	}
 }
@@ -1071,13 +1318,13 @@ func reconcileInitStatus(client statusOptionsUpdater, projectFields []api.Projec
 	}
 
 	if field.FromCache {
-		fmt.Fprintf(errOut, "Warning: skipping Status reconcile: live field data is unavailable (cached metadata in use); run 'gh pmu status --update' once GitHub recovers\n")
+		_, _ = fmt.Fprintf(errOut, "Warning: skipping Status reconcile: live field data is unavailable (cached metadata in use); run 'gh pmu status --update' once GitHub recovers\n")
 		return nil
 	}
 
 	plan, err := planStatusReconcile(field.Options, canonical, statusReconcileInit)
 	if err != nil {
-		fmt.Fprintf(errOut, "Warning: skipping Status reconcile: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "Warning: skipping Status reconcile: %v\n", err)
 		return nil
 	}
 	if !plan.Changed {
@@ -1090,9 +1337,9 @@ func reconcileInitStatus(client statusOptionsUpdater, projectFields []api.Projec
 	for _, entry := range plan.Entries {
 		switch {
 		case entry.has(statusActionAdded):
-			fmt.Fprintf(errOut, "Status: added %q\n", entry.Name)
+			_, _ = fmt.Fprintf(errOut, "Status: added %q\n", entry.Name)
 		case entry.has(statusActionRenamed):
-			fmt.Fprintf(errOut, "Status: renamed %q to %q\n", entry.Previous, entry.Name)
+			_, _ = fmt.Fprintf(errOut, "Status: renamed %q to %q\n", entry.Previous, entry.Name)
 		}
 	}
 	return nil
@@ -1115,12 +1362,12 @@ func reconcileInitPriority(client statusOptionsUpdater, projectFields []api.Proj
 	res := reconcilePriorityOptions(client, projectFields, "Priority", createIfMissing)
 	switch {
 	case res.Skip != nil:
-		fmt.Fprintf(errOut, "Warning: skipping Priority reconcile: %s%s\n", res.Skip.Detail, res.Skip.retryHint("gh pmu init"))
+		_, _ = fmt.Fprintf(errOut, "Warning: skipping Priority reconcile: %s%s\n", res.Skip.Detail, res.Skip.retryHint("gh pmu init"))
 	case res.Err != nil:
-		fmt.Fprintf(errOut, "Warning: failed to add default Priority values: %v\n", res.Err)
+		_, _ = fmt.Fprintf(errOut, "Warning: failed to add default Priority values: %v\n", res.Err)
 	default:
 		for _, name := range res.Added {
-			fmt.Fprintf(errOut, "Priority: added %q\n", name)
+			_, _ = fmt.Fprintf(errOut, "Priority: added %q\n", name)
 		}
 	}
 }

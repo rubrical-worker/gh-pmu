@@ -60,6 +60,14 @@ func ghCommand(extraEnv map[string]string, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// GHCommand builds a gh subprocess for an integration test outside this
+// package, acting as the same identity as SetupTestClient and the helpers
+// here: TEST_GH_TOKEN, when set, reaches gh as GH_TOKEN. Integration tests
+// start gh through it, never with a bare exec.Command("gh", ...).
+func GHCommand(args ...string) *exec.Cmd {
+	return ghCommand(nil, args...)
+}
+
 // getTestConfigDir finds the testdata/integration directory for test configs.
 // This ensures integration tests use the test config, not the repo root config.
 func getTestConfigDir() string {

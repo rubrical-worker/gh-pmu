@@ -45,7 +45,7 @@ func TestRunInit_Integration_NonInteractiveWithPipedInput(t *testing.T) {
 
 	// Run init with piped input
 	// Input: project selection (1 for first project), repository confirm (empty for default)
-	cmd := exec.Command("gh", "pmu", "init")
+	cmd := testutil.GHCommand("pmu", "init")
 	cmd.Dir = tempDir
 	cmd.Stdin = strings.NewReader("1\n\n") // Select project 1, confirm repo
 
@@ -120,7 +120,7 @@ func TestRunInit_Integration_ProjectValidation(t *testing.T) {
 
 	// Run init - this tests that project fetching/validation works
 	// Input: select first project (or manual entry 0 then valid project)
-	cmd := exec.Command("gh", "pmu", "init")
+	cmd := testutil.GHCommand("pmu", "init")
 	cmd.Dir = tempDir
 	cmd.Stdin = strings.NewReader("1\n\n")
 
@@ -170,7 +170,7 @@ func TestRunInit_Integration_FieldMetadataFetching(t *testing.T) {
 	}
 
 	// Run init
-	cmd := exec.Command("gh", "pmu", "init")
+	cmd := testutil.GHCommand("pmu", "init")
 	cmd.Dir = tempDir
 	cmd.Stdin = strings.NewReader("1\n\n")
 
@@ -247,7 +247,7 @@ func TestRunInit_Integration_ConfigFileCreation(t *testing.T) {
 	}
 
 	// Run init
-	cmd := exec.Command("gh", "pmu", "init")
+	cmd := testutil.GHCommand("pmu", "init")
 	cmd.Dir = tempDir
 	cmd.Stdin = strings.NewReader("1\n\n")
 
@@ -354,7 +354,7 @@ func TestRunInit_Integration_ExistingConfigHandling(t *testing.T) {
 	}
 
 	// Run init and decline to overwrite (answer "n")
-	cmd := exec.Command("gh", "pmu", "init")
+	cmd := testutil.GHCommand("pmu", "init")
 	cmd.Dir = tempDir
 	cmd.Stdin = strings.NewReader("n\n") // Don't overwrite
 
@@ -411,7 +411,7 @@ func TestRunInit_Integration_OutputMessages(t *testing.T) {
 	}
 
 	// Run init
-	cmd := exec.Command("gh", "pmu", "init")
+	cmd := testutil.GHCommand("pmu", "init")
 	cmd.Dir = tempDir
 	cmd.Stdin = strings.NewReader("1\n\n")
 
@@ -466,7 +466,7 @@ func TestRunInit_Integration_NonInteractiveMode(t *testing.T) {
 	}
 
 	// Run init in non-interactive mode
-	cmd := exec.Command("gh", "pmu", "init",
+	cmd := testutil.GHCommand("pmu", "init",
 		"--non-interactive",
 		"--source-project", fmt.Sprintf("%d", env.ProjectNumber),
 		"--repo", fmt.Sprintf("%s/%s", env.RepoOwner, env.RepoName))
@@ -533,7 +533,7 @@ func TestRunInit_Integration_NonInteractiveWithOwner(t *testing.T) {
 	}
 
 	// Run init with explicit --owner (same as repo owner in this test)
-	cmd := exec.Command("gh", "pmu", "init",
+	cmd := testutil.GHCommand("pmu", "init",
 		"--non-interactive",
 		"--source-project", fmt.Sprintf("%d", env.ProjectNumber),
 		"--repo", fmt.Sprintf("%s/%s", env.RepoOwner, env.RepoName),
@@ -574,7 +574,7 @@ func TestRunInit_Integration_NonInteractiveFrameworkNone(t *testing.T) {
 	}
 
 	// Run init with --framework none
-	cmd := exec.Command("gh", "pmu", "init",
+	cmd := testutil.GHCommand("pmu", "init",
 		"--non-interactive",
 		"--source-project", fmt.Sprintf("%d", env.ProjectNumber),
 		"--repo", fmt.Sprintf("%s/%s", env.RepoOwner, env.RepoName),
@@ -636,7 +636,7 @@ func TestRunInit_Integration_NonInteractiveOverwrite(t *testing.T) {
 	}
 
 	// Run init with --yes to overwrite
-	cmd := exec.Command("gh", "pmu", "init",
+	cmd := testutil.GHCommand("pmu", "init",
 		"--non-interactive",
 		"--source-project", fmt.Sprintf("%d", env.ProjectNumber),
 		"--repo", fmt.Sprintf("%s/%s", env.RepoOwner, env.RepoName),
@@ -676,7 +676,7 @@ func TestRunInit_Integration_NonInteractiveMissingFlags(t *testing.T) {
 	defer os.RemoveAll(tempDir)
 
 	// Run init without required flags
-	cmd := exec.Command("gh", "pmu", "init", "--non-interactive")
+	cmd := testutil.GHCommand("pmu", "init", "--non-interactive")
 	cmd.Dir = tempDir
 
 	var stdout, stderr bytes.Buffer

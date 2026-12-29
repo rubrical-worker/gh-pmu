@@ -2,13 +2,18 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/mattn/go-runewidth"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
+	"github.com/spf13/cobra"
 )
 
 // mockBoardClient implements boardClient for testing
@@ -18,6 +23,8 @@ type mockBoardClient struct {
 	issues        []api.Issue
 	issuesByState map[string][]api.Issue // state -> results (for dual-call tests)
 	fieldsByID    map[string][]api.FieldValue
+	unknownIDs    map[string]bool // issues whose membership cannot be determined
+	nonMemberIDs  map[string]bool // issues with no item in the project
 
 	// Call tracking
 	searchCalls                 []api.SearchFilters
@@ -76,10 +83,7 @@ func (m *mockBoardClient) GetProjectFieldsForIssues(projectID string, issueIDs [
 	if m.getFieldsForIssues != nil {
 		return nil, m.getFieldsForIssues
 	}
-	if m.fieldsByID == nil {
-		return make(map[string][]api.FieldValue), nil
-	}
-	return m.fieldsByID, nil
+	return mockFieldLookup(m.fieldsByID, m.nonMemberIDs, m.unknownIDs, issueIDs)
 }
 
 // ============================================================================
@@ -473,6 +477,40 @@ func TestGetStatusColumns_FromConfig(t *testing.T) {
 	}
 }
 
+// Column order, and the JSON order that follows it, must not depend on map
+// iteration (#1159).
+func TestGetStatusColumns_SameOrderOnEveryRun(t *testing.T) {
+	cfg := &config.Config{
+		Fields: map[string]config.Field{
+			"status": {
+				Field: "Status",
+				Values: map[string]string{
+					"backlog":  "Backlog",
+					"done":     "Done",
+					"wont_do":  "Won't do",
+					"triage":   "Triage",
+					"blocked":  "Blocked",
+					"parked":   "Parked",
+					"qa":       "QA",
+					"archived": "Archived",
+				},
+			},
+		},
+	}
+	// The preferred statuses first, then the others sorted by alias.
+	const want = "backlog,done,archived,blocked,parked,qa,triage,wont_do"
+
+	for run := 1; run <= 50; run++ {
+		var aliases []string
+		for _, col := range getStatusColumns(cfg) {
+			aliases = append(aliases, col.alias)
+		}
+		if got := strings.Join(aliases, ","); got != want {
+			t.Fatalf("run %d: column order = %s, want %s", run, got, want)
+		}
+	}
+}
+
 func TestGetStatusColumns_Fallback(t *testing.T) {
 	cfg := &config.Config{
 		Fields: map[string]config.Field{},
@@ -569,8 +607,37 @@ func TestTruncateString_Runes(t *testing.T) {
 		{"multibyte under limit unchanged", "café", 10, "café"},
 		{"multibyte exactly at limit", "café", 4, "café"},
 		{"multibyte truncated by rune", "café latte here", 8, "café ..."},
-		{"cjk under limit unchanged", "日本語", 5, "日本語"},
-		{"cjk truncated by rune", "日本語のテスト", 4, "日..."},
+		{"cjk under limit unchanged", "日本語", 6, "日本語"},
+		{"cjk truncated by width", "日本語のテスト", 5, "日..."},
+		{"cjk not split at an odd limit", "日本語のテスト", 8, "日本..."},
+		{"cjk with no room for the ellipsis", "日本語", 3, "日"},
+		{"flag counted as two columns", "🇺🇸🇫🇷", 3, "🇺🇸"},
+		{"flags under limit unchanged", "🇺🇸🇫🇷", 4, "🇺🇸🇫🇷"},
+		{"flags truncated whole", strings.Repeat("🇺🇸", 10), 10, "🇺🇸🇺🇸🇺🇸..."},
+		// U+FE0F asks for the emoji picture of a one-column symbol.
+		{"emoji selector counted as two columns", "\u26a0\ufe0f\U0001f6e0\ufe0f", 3, "\u26a0\ufe0f"},
+		{"emoji selector under limit unchanged", "\u26a0\ufe0f\u2764\ufe0f", 4, "\u26a0\ufe0f\u2764\ufe0f"},
+		{"emoji selector truncated whole", strings.Repeat("\u26a0\ufe0f", 10), 10, strings.Repeat("\u26a0\ufe0f", 3) + "..."},
+		{"keycap counted as two columns", "1\ufe0f\u20e32\ufe0f\u20e3", 3, "1\ufe0f\u20e3"},
+		{"skin tone counted as two columns", "\u261d\U0001f3fd\u261d\U0001f3fd", 3, "\u261d\U0001f3fd"},
+		{"symbol without a selector stays one column", "\u26a0\u26a0\u26a0\u26a0", 4, "\u26a0\u26a0\u26a0\u26a0"},
+		{"text selector stays one column", strings.Repeat("\u26a0\ufe0e", 4), 4, strings.Repeat("\u26a0\ufe0e", 4)},
+		// A rune that a terminal draws in its own column counts, although it is
+		// part of the character before or after it.
+		{"katakana voiced mark under limit unchanged", strings.Repeat("\uff83\uff9e", 2), 4, strings.Repeat("\uff83\uff9e", 2)},
+		{"katakana voiced mark truncated whole", strings.Repeat("\uff83\uff9e", 10), 10, strings.Repeat("\uff83\uff9e", 3) + "..."},
+		{"katakana semi-voiced mark counted", strings.Repeat("\uff8a\uff9f", 2), 3, "\uff8a\uff9f"},
+		{"Thai sara am counted", strings.Repeat("\u0e01\u0e33", 4), 5, "\u0e01\u0e33..."},
+		{"Lao sara am counted", strings.Repeat("\u0e81\u0eb3", 4), 5, "\u0e81\u0eb3..."},
+		{"Bengali vowel sign counted", strings.Repeat("\u0995\u09be", 4), 5, "\u0995\u09be..."},
+		{"every spacing mark of a character counted", strings.Repeat("\u0915\u093e\u0903", 3), 8, "\u0915\u093e\u0903..."},
+		{"prepended letter counted", strings.Repeat("\u0d4e\u0d15", 4), 5, "\u0d4e\u0d15..."},
+		{"digit after a prepended sign counted", strings.Repeat("\u0600\u0661", 4), 5, "\u0600\u0661..."},
+		// A decomposed Hangul syllable's vowel and final take no column.
+		{"decomposed Hangul under limit unchanged", strings.Repeat("\u1112\u1161\u11ab", 2), 4, strings.Repeat("\u1112\u1161\u11ab", 2)},
+		{"Hangul syllable with a final jamo unchanged", strings.Repeat("\ud55c\u11ab", 2), 4, strings.Repeat("\ud55c\u11ab", 2)},
+		// A joined emoji is one picture, its parts are not added up.
+		{"joined emoji stays two columns", strings.Repeat("\U0001f642\u200d\u2194\ufe0f", 2), 4, strings.Repeat("\U0001f642\u200d\u2194\ufe0f", 2)},
 	}
 
 	for _, tt := range tests {
@@ -578,10 +645,6 @@ func TestTruncateString_Runes(t *testing.T) {
 			result := truncateString(tt.input, tt.maxLen)
 			if result != tt.expected {
 				t.Errorf("truncateString(%q, %d) = %q, want %q", tt.input, tt.maxLen, result, tt.expected)
-			}
-			// Result must never exceed maxLen runes.
-			if got := len([]rune(result)); got > tt.maxLen {
-				t.Errorf("truncateString(%q, %d) produced %d runes, exceeds maxLen", tt.input, tt.maxLen, got)
 			}
 		})
 	}
@@ -604,7 +667,7 @@ func TestOutputBoardSimple(t *testing.T) {
 	var buf bytes.Buffer
 	cmd.SetOut(&buf)
 
-	err := outputBoardSimple(cmd, grouped, columns)
+	err := outputBoardSimple(cmd, grouped, columns, 10)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -646,7 +709,7 @@ func TestOutputBoardJSON(t *testing.T) {
 	var buf bytes.Buffer
 	cmd.SetOut(&buf)
 
-	err := outputBoardJSON(cmd, grouped, columns)
+	err := outputBoardJSON(cmd, grouped, columns, 10)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -900,6 +963,94 @@ func TestRunBoardWithDeps_StateFilterInFallbackPath(t *testing.T) {
 	}
 }
 
+// mixedCaseStates lists --state values in other letter cases, with the states
+// each one must select.
+var mixedCaseStates = []struct {
+	state      string
+	wantStates []string
+}{
+	{"Open", []string{"open"}},
+	{"OPEN", []string{"open"}},
+	{"Closed", []string{"closed"}},
+	{"cLOSED", []string{"closed"}},
+	{"All", []string{"open", "closed"}},
+	{"ALL", []string{"open", "closed"}},
+}
+
+// assertBoardShowsStates fails unless the output holds exactly the issues of
+// the wanted states.
+func assertBoardShowsStates(t *testing.T, output string, wantStates []string) {
+	t.Helper()
+	for state, title := range map[string]string{"open": "Open Issue", "closed": "Closed Issue"} {
+		want := slices.Contains(wantStates, state)
+		if got := strings.Contains(output, title); got != want {
+			t.Errorf("%q shown = %v, want %v; output:\n%s", title, got, want, output)
+		}
+	}
+}
+
+func TestRunBoardWithDeps_StateIgnoresCaseInSearchPath(t *testing.T) {
+	for _, tt := range mixedCaseStates {
+		t.Run(tt.state, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.issuesByState = map[string][]api.Issue{
+				"open":   {membershipIssue("issue-1", 1, "Open Issue")},
+				"closed": {membershipIssue("issue-2", 2, "Closed Issue")},
+			}
+			mock.fieldsByID = map[string][]api.FieldValue{
+				"issue-1": {{Field: "Status", Value: "Backlog"}},
+				"issue-2": {{Field: "Status", Value: "Backlog"}},
+			}
+
+			cmd := newBoardCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			err := runBoardWithDeps(cmd, &boardOptions{state: tt.state, noBorder: true}, membershipConfig(), mock)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var searched []string
+			for _, call := range mock.searchCalls {
+				searched = append(searched, call.State)
+			}
+			if !slices.Equal(searched, tt.wantStates) {
+				t.Errorf("searched states = %q, want %q", searched, tt.wantStates)
+			}
+			assertBoardShowsStates(t, buf.String(), tt.wantStates)
+		})
+	}
+}
+
+func TestRunBoardWithDeps_StateIgnoresCaseInFallbackPath(t *testing.T) {
+	for _, tt := range mixedCaseStates {
+		t.Run(tt.state, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.boardItems = []api.BoardItem{
+				{Number: 1, Title: "Open Issue", Status: "Backlog", State: "OPEN"},
+				{Number: 2, Title: "Closed Issue", Status: "Backlog", State: "CLOSED"},
+			}
+			cfg := membershipConfig()
+			cfg.Repositories = nil // no repository: the full project scan
+
+			cmd := newBoardCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			err := runBoardWithDeps(cmd, &boardOptions{state: tt.state, noBorder: true}, cfg, mock)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if !mock.getBoardItemsForBoardCalled {
+				t.Error("expected GetProjectItemsForBoard when no repository is set")
+			}
+			assertBoardShowsStates(t, buf.String(), tt.wantStates)
+		})
+	}
+}
+
 func TestRunBoardWithDeps_SearchAPIError(t *testing.T) {
 	mock := newMockBoardClient()
 	mock.searchIssuesErr = errors.New("search API error")
@@ -987,7 +1138,7 @@ func TestEnrichIssuesToBoardItems(t *testing.T) {
 		{ID: "issue-2", Number: 2, Title: "Issue Two", State: "CLOSED"},
 	}
 
-	items, err := enrichIssuesToBoardItems(mock, "proj-1", issues, "test-org/test-repo", "Status", "Priority")
+	items, _, err := enrichIssuesToBoardItems(mock, "proj-1", issues, "test-org/test-repo", "Status", "Priority")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1139,7 +1290,7 @@ func TestEnrichIssuesToBoardItems_ReadsNamedFields(t *testing.T) {
 	}
 	issues := []api.Issue{{ID: "issue-1", Number: 1, Title: "Issue One", State: "OPEN"}}
 
-	items, err := enrichIssuesToBoardItems(mock, "proj-1", issues, "test-org/test-repo", "Workflow", "Urgency")
+	items, _, err := enrichIssuesToBoardItems(mock, "proj-1", issues, "test-org/test-repo", "Workflow", "Urgency")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1157,7 +1308,7 @@ func TestEnrichIssuesToBoardItems_ReadsNamedFields(t *testing.T) {
 func TestEnrichIssuesToBoardItems_EmptyInput(t *testing.T) {
 	mock := newMockBoardClient()
 
-	items, err := enrichIssuesToBoardItems(mock, "proj-1", []api.Issue{}, "test-org/test-repo", "Status", "Priority")
+	items, _, err := enrichIssuesToBoardItems(mock, "proj-1", []api.Issue{}, "test-org/test-repo", "Status", "Priority")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1301,5 +1452,461 @@ func TestSafeFdToInt(t *testing.T) {
 				t.Errorf("safeFdToInt(%d) = %d, want %d", tt.fd, got, tt.want)
 			}
 		})
+	}
+}
+
+// ============================================================================
+// Project membership (#1091)
+// ============================================================================
+
+// membershipIssue is a search result for the membership tests.
+func membershipIssue(id string, number int, title string) api.Issue {
+	return api.Issue{ID: id, Number: number, Title: title, State: "OPEN", Repository: api.Repository{Owner: "test-org", Name: "test-repo"}}
+}
+
+// membershipConfig configures a repository, which selects the search path.
+func membershipConfig() *config.Config {
+	return &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"test-org/test-repo"},
+		Fields: map[string]config.Field{
+			"status": {Field: "Status", Values: map[string]string{"backlog": "Backlog"}},
+		},
+	}
+}
+
+func TestRunBoardWithDeps_UnknownMembershipIsKeptAndWarned(t *testing.T) {
+	for _, state := range []string{"open", "all"} {
+		t.Run(state, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.issuesByState = map[string][]api.Issue{
+				"open": {membershipIssue("issue-7", 7, "Unsure")},
+			}
+			mock.unknownIDs = map[string]bool{"issue-7": true}
+
+			cmd := newBoardCommand()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			err := runBoardWithDeps(cmd, &boardOptions{state: state, noBorder: true}, membershipConfig(), mock)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(out.String(), "#7 Unsure") {
+				t.Errorf("expected the unknown-membership issue to stay on the board, got: %s", out.String())
+			}
+			if !strings.Contains(errOut.String(), "could not determine project membership for #7;") {
+				t.Errorf("expected a warning naming #7, got: %q", errOut.String())
+			}
+		})
+	}
+}
+
+func TestRunBoardWithDeps_OmitsIssuesNotOnTheProject(t *testing.T) {
+	for _, state := range []string{"open", "all"} {
+		t.Run(state, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.issuesByState = map[string][]api.Issue{
+				"open": {
+					membershipIssue("issue-1", 1, "Not on board"),
+					membershipIssue("issue-2", 2, "No status"),
+				},
+			}
+			mock.nonMemberIDs = map[string]bool{"issue-1": true}
+
+			cmd := newBoardCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			err := runBoardWithDeps(cmd, &boardOptions{state: state, noBorder: true}, membershipConfig(), mock)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if strings.Contains(out.String(), "Not on board") {
+				t.Errorf("expected the issue with no project item to be omitted, got: %s", out.String())
+			}
+			if !strings.Contains(out.String(), "## (none) (1)\n  #2 No status") {
+				t.Errorf("expected the project item with an empty status under (none), got: %s", out.String())
+			}
+		})
+	}
+}
+
+func TestRunBoardWithDeps_UnknownMembershipSurvivesFilters(t *testing.T) {
+	tests := []struct {
+		name string
+		opts boardOptions
+	}{
+		{"status", boardOptions{status: "backlog"}},
+		{"priority", boardOptions{priority: "p1"}},
+		{"status and priority", boardOptions{status: "backlog", priority: "p1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.issues = []api.Issue{
+				membershipIssue("issue-1", 1, "No status"),
+				membershipIssue("issue-7", 7, "Unsure"),
+			}
+			mock.unknownIDs = map[string]bool{"issue-7": true}
+
+			cmd := newBoardCommand()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			opts := tt.opts
+			opts.state, opts.noBorder = "open", true
+			if err := runBoardWithDeps(cmd, &opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if !strings.Contains(out.String(), "## (none) (1)\n  #7 Unsure") {
+				t.Errorf("expected only the unknown-membership issue under (none), got: %s", out.String())
+			}
+			if strings.Contains(out.String(), "#1 No status") {
+				t.Errorf("expected the filters to still drop the member, got: %s", out.String())
+			}
+			if !strings.Contains(errOut.String(), "could not determine project membership for #7;") {
+				t.Errorf("expected a warning naming #7, got: %q", errOut.String())
+			}
+		})
+	}
+}
+
+// The warning names only issues that are in the output.
+func TestRunBoardWithDeps_UnknownMembershipBeyondTheLimitIsNotNamed(t *testing.T) {
+	mock := newMockBoardClient()
+	mock.issues = []api.Issue{
+		membershipIssue("issue-1", 1, "No status"),
+		membershipIssue("issue-7", 7, "Unsure"),
+	}
+	mock.unknownIDs = map[string]bool{"issue-7": true}
+
+	cmd := newBoardCommand()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+
+	if err := runBoardWithDeps(cmd, &boardOptions{state: "open", noBorder: true, limit: 1}, membershipConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if strings.Contains(out.String(), "#7") {
+		t.Fatalf("expected #7 to be cut by the column limit, got: %s", out.String())
+	}
+	if errOut.Len() != 0 {
+		t.Errorf("expected no warning for an issue cut by --limit, got: %q", errOut.String())
+	}
+}
+
+// #1150: --limit cuts what a column shows, not what it counts.
+func TestRunBoardWithDeps_CountsEveryIssueInAColumnBeyondTheLimit(t *testing.T) {
+	tests := []struct {
+		name string
+		opts boardOptions
+		want string // the column's count as the layout writes it
+	}{
+		{"box", boardOptions{limit: 2}, "Backlog (3)"},
+		{"simple", boardOptions{limit: 2, noBorder: true}, "## Backlog (3)\n"},
+		{"json", boardOptions{limit: 2, json: true}, `"count": 3`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.boardItems = []api.BoardItem{
+				{Number: 101, Title: "first", Status: "Backlog"},
+				{Number: 102, Title: "second", Status: "Backlog"},
+				{Number: 103, Title: "third", Status: "Backlog"},
+			}
+			cfg := &config.Config{
+				Project: config.Project{Owner: "test-org", Number: 1},
+				Fields: map[string]config.Field{
+					"status": {Field: "Status", Values: map[string]string{"backlog": "Backlog"}},
+				},
+			}
+			cmd := newBoardCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			opts := tt.opts
+			if err := runBoardWithDeps(cmd, &opts, cfg, mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if !strings.Contains(out.String(), tt.want) {
+				t.Errorf("expected the column to count all 3 issues (%q), got:\n%s", tt.want, out.String())
+			}
+			if !strings.Contains(out.String(), "102") || strings.Contains(out.String(), "103") {
+				t.Errorf("expected --limit 2 to show #101 and #102 only, got:\n%s", out.String())
+			}
+		})
+	}
+}
+
+// #1150: status names are read ignoring case, both by --status and when items
+// are grouped into columns.
+func TestRunBoardWithDeps_StatusFindsItemsInAnyCasing(t *testing.T) {
+	tests := []struct {
+		name   string
+		status string // --status
+		onItem string // the status as the board spells it
+	}{
+		{"board cased unlike the config", "in_progress", "In progress"},
+		{"--status cased unlike both", "IN PROGRESS", "In progress"},
+		{"--status naming no configured column", "on hold", "On Hold"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockBoardClient()
+			mock.boardItems = []api.BoardItem{{Number: 101, Title: "found", Status: tt.onItem}}
+			cfg := &config.Config{
+				Project: config.Project{Owner: "test-org", Number: 1},
+				Fields: map[string]config.Field{
+					"status": {Field: "Status", Values: map[string]string{"in_progress": "In Progress"}},
+				},
+			}
+			cmd := newBoardCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			if err := runBoardWithDeps(cmd, &boardOptions{status: tt.status, noBorder: true}, cfg, mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if !strings.Contains(out.String(), "(1)\n  #101 found\n") {
+				t.Errorf("expected the column to hold #101, got:\n%s", out.String())
+			}
+		})
+	}
+}
+
+// ============================================================================
+// Terminal control character stripping (#1101)
+// ============================================================================
+
+// printBoard returns what layout prints for a single column holding items.
+func printBoard(t *testing.T, layout func(*cobra.Command, map[string][]api.BoardItem, []statusColumn) error, items ...api.BoardItem) string {
+	t.Helper()
+	cmd := newBoardCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	columns := []statusColumn{{alias: "backlog", value: "Backlog"}}
+	if err := layout(cmd, map[string][]api.BoardItem{"Backlog": items}, columns); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return buf.String()
+}
+
+func boxLayout(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn) error {
+	return outputBoardBox(cmd, grouped, columns, 10)
+}
+
+func simpleLayout(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn) error {
+	return outputBoardSimple(cmd, grouped, columns, 10)
+}
+
+func jsonLayout(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn) error {
+	return outputBoardJSON(cmd, grouped, columns, 10)
+}
+
+func TestOutputBoardSimple_StripsControlCharactersFromTitles(t *testing.T) {
+	output := printBoard(t, simpleLayout, api.BoardItem{Number: 1, Title: hostileText})
+
+	assertNoControlChars(t, output)
+	if want := "  #1 " + strippedHostileText + "\n"; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+func TestOutputBoardBox_StripsControlCharactersFromTitles(t *testing.T) {
+	output := printBoard(t, boxLayout, api.BoardItem{Number: 1, Title: hostileText})
+
+	assertNoControlChars(t, output)
+	if want := "#1 " + strippedHostileText[:10]; !strings.Contains(output, want) {
+		t.Errorf("expected %q in the output: %q", want, output)
+	}
+}
+
+// Control characters take no column, so the box truncates and pads what is left
+// once they are gone: a title that fits without them is shown whole, and every
+// line stays as wide as the border.
+func TestOutputBoardBox_TruncatesAndPadsTheStrippedTitle(t *testing.T) {
+	output := printBoard(t, boxLayout,
+		api.BoardItem{Number: 1, Title: strings.Repeat("\x1b", 40) + "real title"},
+		api.BoardItem{Number: 2, Title: "\x1b\u009b\x7fshort"},
+	)
+
+	lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+	width := utf8.RuneCountInString(lines[0])
+	for _, line := range lines {
+		if got := utf8.RuneCountInString(line); got != width {
+			t.Errorf("line is %d runes wide, the border is %d: %q", got, width, line)
+		}
+	}
+	for _, want := range []string{"│ #1 real title ", "│ #2 short "} {
+		if !strings.Contains(output, want) {
+			t.Errorf("expected %q in the output: %q", want, output)
+		}
+	}
+}
+
+func TestOutputBoardJSON_LeavesControlCharactersInTitles(t *testing.T) {
+	output := printBoard(t, jsonLayout, api.BoardItem{Number: 1, Title: jsonHostileText})
+
+	var got []struct {
+		Issues []struct {
+			Title string `json:"title"`
+		} `json:"issues"`
+	}
+	if err := json.Unmarshal([]byte(output), &got); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if len(got) != 1 || len(got[0].Issues) != 1 {
+		t.Fatalf("expected one column holding one issue: %s", output)
+	}
+	if title := got[0].Issues[0].Title; title != jsonHostileText {
+		t.Errorf("--json should keep the title as is, got %q, want %q", title, jsonHostileText)
+	}
+}
+
+// #1115: a column header for a status the config does not name is the board's
+// own option name, which project admins can write.
+func TestOutputBoard_StripsControlCharsFromColumnHeaders(t *testing.T) {
+	layouts := map[string]func(*cobra.Command, map[string][]api.BoardItem, []statusColumn) error{
+		"bordered": boxLayout,
+		"simple":   simpleLayout,
+	}
+	for name, layout := range layouts {
+		t.Run(name, func(t *testing.T) {
+			// The leading ESCs would use up the header's width if it were
+			// truncated before they were stripped.
+			status := strings.Repeat("\x1b", 40) + hostileTitle
+			cmd := newBoardCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			grouped := map[string][]api.BoardItem{status: {{Number: 1, Title: "title"}}}
+
+			if err := layout(cmd, grouped, []statusColumn{{alias: status, value: status}}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			output := buf.String()
+			assertNoControlChars(t, output)
+			if want := hostileTitleStripped + " (1)"; !strings.Contains(output, want) {
+				t.Errorf("expected %q in the output: %q", want, output)
+			}
+		})
+	}
+}
+
+// #1115: stripping is for the column layouts only; --json keeps the values.
+func TestOutputBoardJSON_LeavesControlCharactersInStatusAndPriority(t *testing.T) {
+	cmd := newBoardCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	grouped := map[string][]api.BoardItem{jsonHostileText: {{Number: 1, Title: "title", Priority: jsonHostileText}}}
+
+	if err := jsonLayout(cmd, grouped, []statusColumn{{alias: jsonHostileText, value: jsonHostileText}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got []struct {
+		Status string `json:"status"`
+		Issues []struct {
+			Priority string `json:"priority"`
+		} `json:"issues"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if len(got) != 1 || len(got[0].Issues) != 1 {
+		t.Fatalf("expected one column holding one issue: %s", buf.String())
+	}
+	if got[0].Status != jsonHostileText {
+		t.Errorf("--json should keep the status as is, got %q, want %q", got[0].Status, jsonHostileText)
+	}
+	if got[0].Issues[0].Priority != jsonHostileText {
+		t.Errorf("--json should keep the priority as is, got %q, want %q", got[0].Issues[0].Priority, jsonHostileText)
+	}
+}
+
+// boardLines returns the lines of a one-column box, 30 columns inside its
+// borders, holding the given header and rows. Each is written with its padding,
+// so every line takes the 32 columns of the borders.
+func boardLines(header string, rows ...string) string {
+	rule := strings.Repeat("─", 30)
+	lines := []string{"┌" + rule + "┐", "│" + header + "│", "├" + rule + "┤"}
+	for _, row := range rows {
+		lines = append(lines, "│"+row+"│")
+	}
+	return strings.Join(append(lines, "└"+rule+"┘"), "\n") + "\n"
+}
+
+// #1160: a CJK character or an emoji takes two columns, so box rows are cut and
+// padded by display width, not rune count.
+func TestOutputBoardBox_KeepsRowsAsWideAsTheBordersWithWideTitles(t *testing.T) {
+	output := printBoard(t, boxLayout,
+		api.BoardItem{Number: 1, Title: "漢字🚀"},
+		api.BoardItem{Number: 2, Title: strings.Repeat("漢", 40)},
+		api.BoardItem{Number: 10, Title: strings.Repeat("漢", 40)},
+		api.BoardItem{Number: 3, Title: "a\tb"},
+		api.BoardItem{Number: 4, Title: "🇺🇸"},
+		api.BoardItem{Number: 5, Title: "\u26a0\ufe0f1\ufe0f\u20e3"},
+		api.BoardItem{Number: 6, Title: strings.Repeat("\uff83\uff9e", 40)},
+	)
+
+	want := boardLines(" Backlog (7)"+strings.Repeat(" ", 18),
+		" #1 漢字🚀"+strings.Repeat(" ", 20),
+		" #2 "+strings.Repeat("漢", 11)+"... ",
+		// One column short: the next character would take two.
+		" #10 "+strings.Repeat("漢", 10)+"...  ",
+		" #3 a b"+strings.Repeat(" ", 23),
+		" #4 🇺🇸"+strings.Repeat(" ", 24),
+		" #5 \u26a0\ufe0f1\ufe0f\u20e3"+strings.Repeat(" ", 22),
+		" #6 "+strings.Repeat("\uff83\uff9e", 11)+"... ",
+	)
+	if output != want {
+		t.Errorf("got:\n%s\nwant:\n%s", output, want)
+	}
+}
+
+func TestOutputBoardBox_KeepsTheHeaderAsWideAsTheBordersWithWideStatuses(t *testing.T) {
+	tests := []struct{ name, status, header string }{
+		{"within the limit", "進行中", " 進行中 (0)" + strings.Repeat(" ", 19)},
+		{"over the limit", strings.Repeat("漢", 20), " " + strings.Repeat("漢", 12) + "...  "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := newBoardCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			err := boxLayout(cmd, nil, []statusColumn{{alias: tt.status, value: tt.status}})
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got, want := buf.String(), boardLines(tt.header); got != want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+}
+
+// The box-drawing borders are counted one column each, so an ambiguous-width
+// character is too, even where the locale would make it two.
+func TestOutputBoardBox_CountsAmbiguousWidthAsOneInAnEastAsianLocale(t *testing.T) {
+	eastAsian := runewidth.DefaultCondition.EastAsianWidth
+	runewidth.DefaultCondition.EastAsianWidth = true
+	t.Cleanup(func() { runewidth.DefaultCondition.EastAsianWidth = eastAsian })
+
+	output := printBoard(t, boxLayout, api.BoardItem{Number: 1, Title: "é±α"})
+
+	want := boardLines(" Backlog (1)"+strings.Repeat(" ", 18), " #1 é±α"+strings.Repeat(" ", 23))
+	if output != want {
+		t.Errorf("got:\n%s\nwant:\n%s", output, want)
 	}
 }

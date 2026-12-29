@@ -530,7 +530,7 @@ gh pmu sub create --parent 10 --title "Task" --inherit-assignees
 | `--inherit-milestone` | Copy milestone from parent (default: true) |
 | `--inherit-assignees` | Copy assignees from parent (default: false) |
 | `--project` | Add the new sub-issue to a project: a bare number under the configured owner, or `owner/number`. Without it the sub-issue is added to no project. |
-| `--dry-run` | Resolve the parent, labels, assignees and milestone and print what would be created, without creating anything |
+| `--dry-run` | Resolve the parent, assignees and project and print what would be created, without creating anything. Labels and milestone are not checked: they are printed as requested or inherited |
 
 **Flags matching `gh issue create`:**
 | Flag | Purpose |
@@ -667,7 +667,7 @@ gh issue list --json number,title | gh pmu filter --status ready
 gh issue list --json number,title | gh pmu filter --status in_progress --json
 
 # From another repository
-gh issue list -R owner/repo --json number,title | gh pmu filter --priority p0
+gh issue list -R owner/repo --json number,title,url | gh pmu filter --priority p0
 
 # Filter to your own issues
 gh issue list --json number,title,assignees | gh pmu filter --assignee @me
@@ -910,6 +910,12 @@ gh pmu config verify --dir /path/to/repo
 
 # Resolve and persist the Backlog board view number
 gh pmu config verify --resolve-view
+
+# Add missing default field options (such as Priority P3) to the board
+gh pmu config verify --fix
+
+# Write the result as one JSON object
+gh pmu config verify --json
 ```
 
 **Flags:**
@@ -918,6 +924,10 @@ gh pmu config verify --resolve-view
 | `--remote` | Also compare against origin/main |
 | `--dir` | Directory to search for config (default: current directory) |
 | `--resolve-view` | Resolve the Backlog board view number and persist it as `project.view` |
+| `--fix` | Add missing default field options to the project board and refresh `.gh-pmu.json` |
+| `--json` | Write the result to stdout as one JSON object; the human report goes to stderr |
+
+`--fix` only adds options, so existing options keep their IDs and items keep their values. It runs before the comparison, so the rewritten `.gh-pmu.json` shows as drift until you commit it. Without `--fix`, missing default options are reported as an advisory that never changes the exit code.
 
 **Required Status Values:**
 When `.gh-pmu.json` `fields.status.values` lacks any of the 9 required Status values (matched case-insensitively), `config verify` writes a boxed `REQUIRED STATUS VALUES MISSING` alert to stderr naming each one and recommending `gh pmu status --update`. The check reads the local config only, so `config verify` stays offline. The alert is advisory: it never changes the exit code, including in strict mode.
@@ -979,7 +989,7 @@ These flags work with most commands:
 | `6` | Partial success: the command completed part of its work, then a later step failed. The error message names what completed and each failed step. |
 
 Exit code 6 comes from:
-- `create` and `sub create`, when the issue was created but a later step (adding it to the project, setting a field) failed. **Do not retry**: the issue already exists, and re-running creates a duplicate.
+- `create` and `sub create`, when the issue was created but a later step (linking it to its parent, adding it to the project, setting a field) failed. **Do not retry**: the issue already exists, and re-running creates a duplicate. A `sub create` whose link fails does not attempt `--project`; link the issue with `sub add` and add it to the project yourself.
 - `field create`, when the field was created but `.gh-pmu.json` was not updated.
 - `init`, when the project was set up but the final refetch of its fields failed.
 - `view`, when some issues, sub-issues, parents or comments could not be loaded.

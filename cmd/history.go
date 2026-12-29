@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"html"
 	"io"
@@ -15,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/rubrical-works/gh-pmu/internal/api"
@@ -64,6 +64,17 @@ type IssueReference struct {
 	Repo   string `json:"repo,omitempty"`
 	Type   string `json:"type"` // fixes, closes, related
 	URL    string `json:"url"`
+
+	external bool // the issue is in a repository other than the configured one
+}
+
+// label names the referenced issue: #12, or owner/repo#12 where the number
+// alone would read as an issue of the configured repository.
+func (r IssueReference) label() string {
+	if r.external {
+		return fmt.Sprintf("%s/%s#%d", r.Owner, r.Repo, r.Number)
+	}
+	return fmt.Sprintf("#%d", r.Number)
 }
 
 // Lipgloss styles
@@ -159,10 +170,29 @@ func runHistory(cmd *cobra.Command, args []string, opts *historyOptions) error {
 		return fmt.Errorf("failed to load configuration: %w\nRun 'gh pmu init' to create a configuration file", err)
 	}
 
+	return runHistoryWithDeps(cmd, args, opts, cfg, newCommitCommentClient)
+}
+
+// runHistoryWithDeps is runHistory from the loaded configuration on. The
+// commits come from git in the working directory and their comments from the
+// client newClient builds.
+func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions, cfg *config.Config, newClient func() (commitCommentFetcher, error)) error {
+	// git reads a negative --max-count as no limit and 0 as no commits (#1158).
+	if opts.limit < 1 {
+		return fmt.Errorf("invalid --limit value %d: must be 1 or greater", opts.limit)
+	}
+
 	// Default to current directory if no args
 	paths := args
 	if len(paths) == 0 {
 		paths = []string{"."}
+	}
+
+	// history does not run cfg.Validate, so a malformed configured repository
+	// is rejected here: the issue links and the commit comments both need it.
+	repoOwner, repoName, err := parseRepoFromConfig(cfg)
+	if err != nil {
+		return err
 	}
 
 	// Safety validation
@@ -177,25 +207,38 @@ func runHistory(cmd *cobra.Command, args []string, opts *historyOptions) error {
 	}
 
 	if len(commits) == 0 {
+		// --json prints an array whatever it holds (#1149).
+		if opts.json {
+			return outputHistoryJSON([]CommitInfo{})
+		}
 		fmt.Println("No commits found for the specified path(s).")
 		return nil
 	}
 
-	// Get repo info for issue URLs
-	repoOwner, repoName := parseRepoFromConfig(cfg)
-
 	// Determine if single file mode (detailed view)
 	isSingleFile := len(paths) == 1 && !isDirectory(paths[0])
+
+	// Commit bodies and comments that fail to load are warned about here and
+	// reported in the result once the history is shown, as view does for an
+	// issue's comments.
+	var failures partialFailures
 
 	// Parse references and infer change types
 	for i := range commits {
 		commits[i].ChangeType = inferChangeType(commits[i].Subject)
-		commits[i].References = parseCommitReferences(commits[i].Subject, repoOwner, repoName)
+		// A body can hold a commit's only reference, so it is read for every
+		// commit.
+		body, err := getCommitBody(commits[i].Hash)
+		if err != nil {
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to read the body of commit %s: %v\n", commits[i].Hash, err)
+			failures.add(fmt.Sprintf("read the body of commit %s", commits[i].Hash), err)
+		}
+		commits[i].References = parseCommitReferences(commits[i].Subject, repoOwner, repoName, body)
 
 		// Fetch additional details for single file mode (or JSON output)
 		if isSingleFile || opts.json {
 			commits[i].Insertions, commits[i].Deletions = getCommitStats(commits[i].Hash, paths)
-			commits[i].Body = getCommitBody(commits[i].Hash)
+			commits[i].Body = body
 		}
 
 		// Fetch file info for directory mode (or when --files flag is used)
@@ -204,11 +247,8 @@ func runHistory(cmd *cobra.Command, args []string, opts *historyOptions) error {
 		}
 	}
 
-	// Commit comments that fail to load are warned about here and reported in
-	// the result once the history is shown, as view does for an issue's.
-	var commentFailures partialFailures
 	if isSingleFile || opts.json {
-		loadCommitComments(commits, repoOwner, repoName, os.Stderr, &commentFailures)
+		loadCommitCommentsWith(newClient, commits, repoOwner, repoName, os.Stderr, &failures)
 	}
 
 	// Generate target path string for display
@@ -232,7 +272,7 @@ func runHistory(cmd *cobra.Command, args []string, opts *historyOptions) error {
 	if outErr != nil {
 		return outErr
 	}
-	return commentFailures.err(fmt.Sprintf("showed %d commits", len(commits)))
+	return failures.err(fmt.Sprintf("showed %d commits", len(commits)))
 }
 
 // validateHistorySafety checks safety constraints
@@ -353,7 +393,7 @@ func parseCommitLog(output string) []CommitInfo {
 
 		date, err := time.Parse(time.RFC3339, parts[2])
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to parse commit date %q: %v\n", parts[2], err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to parse commit date %q: %v\n", parts[2], err)
 		}
 		commits = append(commits, CommitInfo{
 			Hash:    parts[0],
@@ -398,98 +438,104 @@ func inferChangeType(subject string) string {
 	return "Change"
 }
 
-// parseCommitReferences extracts all issue/PR references from commit message
-func parseCommitReferences(subject, defaultOwner, defaultRepo string) []IssueReference {
+// parseCommitReferences extracts all issue/PR references from a commit message:
+// its subject and, where given, its body. Each is matched on its own, so that a
+// keyword ending the subject does not join a number opening the body.
+func parseCommitReferences(subject, defaultOwner, defaultRepo string, body ...string) []IssueReference {
+	texts := append([]string{subject}, body...)
 	var refs []IssueReference
-	seen := make(map[int]bool)
+	// GitHub ignores case in owner and repository names.
+	seen := make(map[string]bool)
+	add := func(owner, repo, digits, refType string) {
+		num, _ := strconv.Atoi(digits)
+		key := strings.ToLower(fmt.Sprintf("%s/%s#%d", owner, repo, num))
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		refs = append(refs, IssueReference{
+			Number:   num,
+			Owner:    owner,
+			Repo:     repo,
+			Type:     refType,
+			URL:      issueReferenceURL(owner, repo, num),
+			external: !strings.EqualFold(owner, defaultOwner) || !strings.EqualFold(repo, defaultRepo),
+		})
+	}
 
-	// Pattern: fixes #123, closes #456, resolves #789
-	actionPattern := regexp.MustCompile(`(?i)(fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#(\d+)`)
+	// No issue number starts with 0, and a number ends at a word boundary, so
+	// that colors such as #000000 and #1a2b3c are not read as issues. A color of
+	// digits only that starts with another, such as #333333, cannot be told from
+	// an issue number and is read as one.
+
+	// Pattern: fixes #123, closes #456, resolves #789. The keyword is a whole
+	// word: \b would take the é of "préfix" for a boundary.
+	actionPattern := regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#([1-9]\d*)\b`)
 	actionTypeMap := map[string]string{
 		"fix": "fixes", "fixes": "fixes", "fixed": "fixes",
 		"close": "closes", "closes": "closes", "closed": "closes",
 		"resolve": "resolves", "resolves": "resolves", "resolved": "resolves",
 	}
-	actionMatches := actionPattern.FindAllStringSubmatch(subject, -1)
-	for _, match := range actionMatches {
-		num, _ := strconv.Atoi(match[2])
-		if !seen[num] {
-			seen[num] = true
-			keyword := strings.ToLower(match[1])
-			refType := actionTypeMap[keyword]
-			if refType == "" {
-				refType = keyword
-			}
-			refs = append(refs, IssueReference{
-				Number: num,
-				Owner:  defaultOwner,
-				Repo:   defaultRepo,
-				Type:   refType,
-				URL:    issueReferenceURL(defaultOwner, defaultRepo, num),
-			})
+	for _, match := range submatchesIn(actionPattern, texts) {
+		keyword := strings.ToLower(match[1])
+		refType := actionTypeMap[keyword]
+		if refType == "" {
+			refType = keyword
 		}
+		add(defaultOwner, defaultRepo, match[2], refType)
 	}
 
-	// Pattern: owner/repo#123
-	crossRepoPattern := regexp.MustCompile(`(\w[\w-]*)/(\w[\w-]*)#(\d+)`)
-	crossMatches := crossRepoPattern.FindAllStringSubmatch(subject, -1)
-	for _, match := range crossMatches {
-		num, _ := strconv.Atoi(match[3])
-		if !seen[num] {
-			seen[num] = true
-			refs = append(refs, IssueReference{
-				Number: num,
-				Owner:  match[1],
-				Repo:   match[2],
-				Type:   "related",
-				URL:    issueReferenceURL(match[1], match[2], num),
-			})
+	// Pattern: owner/repo#123, not the tail of a longer path or a URL. A
+	// repository name can hold dots, but is not made of them alone.
+	crossRepoPattern := regexp.MustCompile(`(?:^|[^\w./-])(\w[\w-]*)/([\w.-]*[\w-][\w.-]*)#([1-9]\d*)\b`)
+	for _, match := range submatchesIn(crossRepoPattern, texts) {
+		configured := strings.EqualFold(match[1], defaultOwner) && strings.EqualFold(match[2], defaultRepo)
+		if configured || !fileName.MatchString(match[2]) {
+			add(match[1], match[2], match[3], "related")
 		}
 	}
 
 	// Pattern: simple #123 (not already captured)
-	simplePattern := regexp.MustCompile(`(?:^|[^/\w])#(\d+)`)
-	simpleMatches := simplePattern.FindAllStringSubmatch(subject, -1)
-	for _, match := range simpleMatches {
-		num, _ := strconv.Atoi(match[1])
-		if !seen[num] {
-			seen[num] = true
-			refs = append(refs, IssueReference{
-				Number: num,
-				Owner:  defaultOwner,
-				Repo:   defaultRepo,
-				Type:   "related",
-				URL:    issueReferenceURL(defaultOwner, defaultRepo, num),
-			})
-		}
+	simplePattern := regexp.MustCompile(`(?:^|[^/\w])#([1-9]\d*)\b`)
+	for _, match := range submatchesIn(simplePattern, texts) {
+		add(defaultOwner, defaultRepo, match[1], "related")
 	}
 
 	return refs
 }
 
+// fileName matches a name that ends like a document or a source file, so that
+// docs/guide.md#3 is read as a path and not as a repository. .js is not among
+// the endings: repository names such as next.js have it.
+var fileName = regexp.MustCompile(`(?i)\.(md|markdown|mdx|rst|adoc|txt|json|ya?ml|toml|xml|html?|go|py|rb|rs|java|kt|c|h|cpp|cs|sh|tsx?|jsx)$`)
+
+// submatchesIn returns the matches of pattern in each of texts, in order.
+func submatchesIn(pattern *regexp.Regexp, texts []string) [][]string {
+	var matches [][]string
+	for _, text := range texts {
+		matches = append(matches, pattern.FindAllStringSubmatch(text, -1)...)
+	}
+	return matches
+}
+
 // issueReferenceURL builds the GitHub issue URL for a reference. Owner and
-// repo come from the project config or a commit subject, so each is
+// repo come from the project config or a commit message, so each is
 // path-escaped, as the commit URL in generateHistoryHTML is.
 func issueReferenceURL(owner, repo string, number int) string {
 	return fmt.Sprintf("https://github.com/%s/%s/issues/%d",
 		url.PathEscape(owner), url.PathEscape(repo), number)
 }
 
-// parseRepoFromConfig extracts owner and repo from config
-func parseRepoFromConfig(cfg *config.Config) (string, string) {
-	if len(cfg.Repositories) > 0 {
-		parts := strings.Split(cfg.Repositories[0], "/")
-		if len(parts) == 2 {
-			return parts[0], parts[1]
-		}
-	}
-	return "", ""
+// parseRepoFromConfig extracts owner and repo from config. Both are empty when
+// no repository is configured; a malformed one is an error.
+func parseRepoFromConfig(cfg *config.Config) (string, string, error) {
+	return resolveRepoFilter(cfg, "")
 }
 
 // renderHistoryScreen outputs styled history to terminal
 func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool) {
 	// Header
-	header := historyHeaderStyle.Render(fmt.Sprintf(" %s ", targetPath))
+	header := historyHeaderStyle.Render(fmt.Sprintf(" %s ", stripControlChars(targetPath)))
 	commitCount := fmt.Sprintf("%d commits", len(commits))
 
 	fmt.Printf("\n%s  %s\n\n", header, summaryStyle.Render(commitCount))
@@ -504,7 +550,8 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 		// Hash and date
 		hashStr := hashStyle.Render(commit.Hash)
 		dateStr := dateStyle.Render(commit.Date.Format("2006-01-02"))
-		authorStr := authorStyle.Render(truncate(commit.Author, 12))
+		// Padded before styling: the color codes take no column.
+		authorStr := authorStyle.Render(padRight(truncateString(stripControlChars(commit.Author), 12), 12))
 
 		// Change type badge
 		typeStyle, ok := changeTypeStyles[commit.ChangeType]
@@ -514,12 +561,12 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 		typeStr := typeStyle.Render(fmt.Sprintf("[%s]", commit.ChangeType))
 
 		// Subject (truncated)
-		subjectStr := truncate(commit.Subject, 45)
+		subjectStr := truncateString(stripControlChars(commit.Subject), 45)
 
 		// Issue references
 		var refStrs []string
 		for _, ref := range commit.References {
-			refStrs = append(refStrs, issueRefStyle.Render(fmt.Sprintf("#%d", ref.Number)))
+			refStrs = append(refStrs, issueRefStyle.Render(ref.label()))
 		}
 		refStr := ""
 		if len(refStrs) > 0 {
@@ -532,14 +579,12 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 			fileCountStr = fileCountStyle.Render(fmt.Sprintf(" (%d files)", commit.FileCount))
 		}
 
-		fmt.Printf("  %s  %s  %-12s  %s %s%s%s\n",
+		fmt.Printf("  %s  %s  %s  %s %s%s%s\n",
 			hashStr, dateStr, authorStr, typeStr, subjectStr, refStr, fileCountStr)
 
 		// Show file list if --files flag is used
 		if showFiles && len(commit.Files) > 0 {
-			for _, file := range commit.Files {
-				fmt.Printf("      %s\n", filePathStyle.Render(file))
-			}
+			printCommitFiles(commit.Files)
 			fmt.Println()
 		}
 	}
@@ -559,15 +604,32 @@ func renderHistoryScreen(commits []CommitInfo, targetPath string, showFiles bool
 	}
 }
 
-// outputHistoryJSON outputs commits as JSON
-func outputHistoryJSON(commits []CommitInfo) error {
-	encoder := json.NewEncoder(os.Stdout)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(commits)
+// printCommitFiles lists the files of a commit on the screen, indented.
+func printCommitFiles(files []string) {
+	for _, file := range files {
+		// One name a line: stripControlChars keeps a line break.
+		name := strings.ReplaceAll(stripControlChars(file), "\n", " ")
+		fmt.Printf("      %s\n", filePathStyle.Render(name))
+	}
 }
 
-// escapeMarkdown escapes markdown special characters for use in table cells.
+// outputHistoryJSON outputs commits as JSON
+func outputHistoryJSON(commits []CommitInfo) error {
+	return writeJSON(os.Stdout, commits, "  ")
+}
+
+// mdReplacer backslash-escapes markdown special characters and writes < and >
+// as entities so that raw HTML stays text. A line break, which a path argument
+// can hold, becomes a space. It makes one pass over the input, so the
+// backslashes and entities it adds are not escaped again, while a backslash
+// already in the input cannot cancel the escape added after it.
 var mdReplacer = strings.NewReplacer(
+	"\r\n", " ",
+	"\r", " ",
+	"\n", " ",
+	`\`, `\\`,
+	`<`, `&lt;`,
+	`>`, `&gt;`,
 	`|`, `\|`,
 	`[`, `\[`,
 	`]`, `\]`,
@@ -576,8 +638,14 @@ var mdReplacer = strings.NewReplacer(
 	"`", "\\`",
 )
 
+// entityReference matches input that markdown would decode as an entity.
+var entityReference = regexp.MustCompile(`&(#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);`)
+
+// escapeMarkdown escapes text from commits and arguments for the markdown report.
+// Only an & that starts an entity is rewritten, so that the entity is shown as
+// typed; any other & stays, so that a bare URL's query string is not altered.
 func escapeMarkdown(s string) string {
-	return mdReplacer.Replace(s)
+	return mdReplacer.Replace(entityReference.ReplaceAllString(s, "&amp;${1};"))
 }
 
 // reservedFilenameRun matches a run of path separators, dots and the characters
@@ -596,6 +664,9 @@ var reservedDeviceStem = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9¹²³
 func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string) error {
 	// Create History/ directory
 	historyDir := "History"
+	if err := refuseLink(historyDir); err != nil {
+		return fmt.Errorf("cannot write history file: %w", err)
+	}
 	if err := os.MkdirAll(historyDir, 0750); err != nil {
 		return fmt.Errorf("failed to create History directory: %w", err)
 	}
@@ -619,8 +690,8 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 
 	// Generate markdown content
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("# History: %s\n\n", targetPath))
-	b.WriteString(fmt.Sprintf("Generated: %s\n\n", time.Now().Format("2006-01-02 15:04:05")))
+	fmt.Fprintf(&b, "# History: %s\n\n", escapeMarkdown(targetPath))
+	fmt.Fprintf(&b, "Generated: %s\n\n", time.Now().Format("2006-01-02 15:04:05"))
 	b.WriteString("---\n\n")
 
 	// Summary counts
@@ -630,11 +701,11 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 	}
 
 	b.WriteString("## Summary\n\n")
-	b.WriteString(fmt.Sprintf("**Total Commits:** %d\n\n", len(commits)))
+	fmt.Fprintf(&b, "**Total Commits:** %d\n\n", len(commits))
 	typeOrder := []string{"Fix", "Add", "Update", "Remove", "Refactor", "Docs", "Test", "Chore", "Change"}
 	for _, t := range typeOrder {
 		if count, ok := typeCounts[t]; ok && count > 0 {
-			b.WriteString(fmt.Sprintf("- **%s:** %d\n", t, count))
+			fmt.Fprintf(&b, "- **%s:** %d\n", t, count)
 		}
 	}
 	b.WriteString("\n---\n\n")
@@ -648,38 +719,34 @@ func outputMarkdown(commits []CommitInfo, targetPath, repoOwner, repoName string
 		// Issue references as links
 		var issueLinks []string
 		for _, ref := range commit.References {
-			issueLinks = append(issueLinks, fmt.Sprintf("[#%d](%s)", ref.Number, ref.URL))
+			issueLinks = append(issueLinks, fmt.Sprintf("[%s](%s)", escapeMarkdown(ref.label()), ref.URL))
 		}
 		issuesStr := "-"
 		if len(issueLinks) > 0 {
 			issuesStr = strings.Join(issueLinks, ", ")
 		}
 
-		b.WriteString(fmt.Sprintf("| `%s` | %s | %s | %s | %s | %s |\n",
+		fmt.Fprintf(&b, "| `%s` | %s | %s | %s | %s | %s |\n",
 			escapeMarkdown(commit.Hash),
 			commit.Date.Format("2006-01-02"),
 			escapeMarkdown(commit.Author),
 			escapeMarkdown(commit.ChangeType),
 			escapeMarkdown(commit.Subject),
 			issuesStr,
-		))
+		)
 	}
 
 	// Write file
+	if err := refuseLink(fullPath); err != nil {
+		return fmt.Errorf("cannot write history file: %w", err)
+	}
 	if err := os.WriteFile(fullPath, []byte(b.String()), 0600); err != nil {
 		return fmt.Errorf("failed to write history file: %w", err)
 	}
 
-	fmt.Printf("✓ History written to %s\n", fullPath)
+	// The file name is made from the paths, which the screen output strips too.
+	fmt.Printf("✓ History written to %s\n", stripControlChars(fullPath))
 	return nil
-}
-
-// truncate shortens a string to maxLen, adding "..." if truncated
-func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen-3] + "..."
 }
 
 // isDirectory checks if a path is a directory
@@ -775,27 +842,92 @@ func getCommitStats(hash string, paths []string) (int, int) {
 	return insertions, deletions
 }
 
-// getCommitBody retrieves the full commit message body (excluding subject)
-func getCommitBody(hash string) string {
-	cmd := exec.Command("git", "log", "-1", "--format=%b", hash)
-	output, err := cmd.Output()
-	if err != nil {
-		return ""
+// trailerLine matches a line that history leaves out of the block of trailers
+// closing a commit body: a co-author or sign-off trailer, or the line a tool
+// signs a message with, which opens with a robot or is nothing but "Generated
+// with" and a link.
+var trailerLine = regexp.MustCompile(`(?i)^(co-authored-by:|signed-off-by:|🤖\s*generated with\b|generated with \[[^\]]*\]\([^)]*\)\s*$)`)
+
+// otherTrailerLine matches the other lines such a block can hold. A word and a
+// colon open sentences too, so a "Token: value" line counts only where the
+// token or the value marks it: a "-by" trailer, an address copied in, or a
+// hyphenated or known token with a value of one word. A BREAKING
+// CHANGE footer, the line git cherry-pick -x writes and a line that only cites
+// issues count too.
+var otherTrailerLine = regexp.MustCompile(`(?i)^(` +
+	`([a-z]+-)+by:(\s|$)` +
+	`|cc:[^<>]*<\S+@\S+>\s*$` +
+	`|([a-z]+(-[a-z]+)+|cc|link|bug|issue|refs?|fix(e[sd])?|close[sd]?|resolve[sd]?):\s+\S+\s*$` +
+	`|(?-i:BREAKING[ -]CHANGE):(\s|$)` +
+	`|\(cherry picked from commit [0-9a-f]+\)\s*$` +
+	`|(refs|fix(e[sd])?|close[sd]?|resolve[sd]?):?\s+\S*#\d+([\s,]+(and\s+)?\S*#\d+)*\s*$)`)
+
+// isContinuation reports whether line is an indented line with text, which
+// below a trailer continues its value.
+func isContinuation(line string) bool {
+	indented := strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
+	return indented && strings.TrimSpace(line) != ""
+}
+
+// isTrailerParagraph reports whether paragraph holds trailers only. An
+// indented line after the first continues the value of the trailer above it.
+func isTrailerParagraph(paragraph []string) bool {
+	for i, line := range paragraph {
+		continued := i > 0 && isContinuation(line)
+		if !continued && !trailerLine.MatchString(line) && !otherTrailerLine.MatchString(line) {
+			return false
+		}
 	}
-	body := strings.TrimSpace(string(output))
-	// Remove common trailer lines (Co-Authored-By, Generated with, etc.)
+	return true
+}
+
+// removeTrailers takes the trailerLine lines out of the paragraphs that close
+// body and hold trailers only, up to the first one that holds anything else.
+// The same words before that, or beside prose, are prose.
+func removeTrailers(body string) string {
 	lines := strings.Split(body, "\n")
-	var cleanLines []string
-	for _, line := range lines {
-		lower := strings.ToLower(line)
-		if strings.HasPrefix(lower, "co-authored-by:") ||
-			strings.Contains(lower, "generated with") ||
-			strings.HasPrefix(lower, "signed-off-by:") {
+	isBlank := func(line string) bool { return strings.TrimSpace(line) == "" }
+
+	// Walk back a paragraph at a time to where the trailers start.
+	start := len(lines)
+	for end := len(lines); end > 0; {
+		begin := end
+		for begin > 0 && !isBlank(lines[begin-1]) {
+			begin--
+		}
+		if begin == end { // a blank line between paragraphs
+			end--
 			continue
 		}
-		cleanLines = append(cleanLines, line)
+		if !isTrailerParagraph(lines[begin:end]) {
+			break
+		}
+		start, end = begin, begin
 	}
-	return strings.TrimSpace(strings.Join(cleanLines, "\n"))
+
+	kept := lines[:start:start]
+	leftOut := false
+	for _, line := range lines[start:] {
+		// The continuation of a trailer left out goes with it.
+		leftOut = trailerLine.MatchString(line) || leftOut && isContinuation(line)
+		// A paragraph removed whole must not leave a second blank line.
+		doubled := isBlank(line) && len(kept) > 0 && isBlank(kept[len(kept)-1])
+		if !leftOut && !doubled {
+			kept = append(kept, line)
+		}
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+// getCommitBody retrieves the full commit message body (excluding subject).
+// --no-show-signature keeps the check log.showSignature asks for out of it.
+func getCommitBody(hash string) (string, error) {
+	cmd := exec.Command("git", "log", "-1", "--no-show-signature", "--format=%b", hash)
+	output, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return removeTrailers(strings.TrimSpace(string(output))), nil
 }
 
 // commitCommentAPI represents a single commit comment from the GitHub REST API.
@@ -842,14 +974,31 @@ var newCommitCommentClient = func() (commitCommentFetcher, error) {
 // nobody commented on: a warning on warn and a step in failures. A client that
 // cannot be built is reported once, for every commit. Without a configured
 // repository there is nothing to ask.
+//
+// Every error is reported, with no exception for a commit the repository does
+// not have, which getCommitHistory returns for local work not yet pushed. The
+// endpoint (https://docs.github.com/en/rest/commits/comments#list-comments-for-a-commit)
+// answers such a SHA with HTTP 200 and the body [], not an error status:
+// observed against the live API on 2026-12-06 (#1065); that observation, not
+// the documentation page, is the source for it. So an unpushed commit reads as one
+// with no comments, and TestRunHistory_CommitTheRemoteDoesNotHaveReportsNoWarningOrFailure
+// pins that response. Were GitHub to start answering it with an error, that
+// error would become a warning and a partial failure here.
 func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer, failures *partialFailures) {
+	loadCommitCommentsWith(newCommitCommentClient, commits, owner, repo, warn, failures)
+}
+
+// loadCommitCommentsWith is loadCommitComments with the client newClient builds.
+func loadCommitCommentsWith(newClient func() (commitCommentFetcher, error), commits []CommitInfo, owner, repo string, warn io.Writer, failures *partialFailures) {
+	// A warning quotes the API's error, which is remote text.
+	warn = controlStripper{warn}
 	if owner == "" || repo == "" || len(commits) == 0 {
 		return
 	}
 
-	client, err := newCommitCommentClient()
+	client, err := newClient()
 	if err != nil {
-		fmt.Fprintf(warn, "Warning: failed to fetch commit comments: could not create REST client: %v\n", err)
+		_, _ = fmt.Fprintf(warn, "Warning: failed to fetch commit comments: could not create REST client: %v\n", err)
 		failures.add("create REST client for commit comments", err)
 		return
 	}
@@ -857,7 +1006,7 @@ func loadCommitComments(commits []CommitInfo, owner, repo string, warn io.Writer
 	for i := range commits {
 		comments, err := fetchCommitComments(client, commits[i].Hash, owner, repo)
 		if err != nil {
-			fmt.Fprintf(warn, "Warning: failed to fetch comments for commit %s: %v\n", commits[i].Hash, err)
+			_, _ = fmt.Fprintf(warn, "Warning: failed to fetch comments for commit %s: %v\n", commits[i].Hash, err)
 			failures.add(fmt.Sprintf("fetch comments for commit %s", commits[i].Hash), err)
 			continue
 		}
@@ -907,7 +1056,8 @@ func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) 
 		for _, c := range apiComments {
 			date, parseErr := time.Parse(time.RFC3339, c.CreatedAt)
 			if parseErr != nil {
-				fmt.Fprintf(os.Stderr, "Warning: failed to parse comment date %q: %v\n", c.CreatedAt, parseErr)
+				// The parse error quotes the date and keeps its DEL characters.
+				_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to parse comment date %q: %v\n", c.CreatedAt, parseErr)
 			}
 			comments = append(comments, CommitComment{
 				Author: c.User.Login,
@@ -920,10 +1070,15 @@ func fetchCommitComments(client commitCommentFetcher, hash, owner, repo string) 
 	return nil, fmt.Errorf("the comments did not end within %d pages; not returning a partial list", commitCommentsMaxPages)
 }
 
-// getCommitFiles returns the list of files changed in a commit, filtered by paths
+// getCommitFiles returns the list of files changed in a commit, filtered by paths.
+// git ends each name with a NUL (-z), which leaves it as it is: without -z, a
+// name holding non-ASCII characters is quoted and octal-escaped unless
+// core.quotepath is off. --no-show-signature holds off log.showSignature, whose
+// check text git writes ahead of the names with no NUL after it.
 func getCommitFiles(hash string, paths []string) ([]string, int) {
-	args := []string{"show", "--name-only", "--format=", hash}
-	if len(paths) > 0 && !(len(paths) == 1 && paths[0] == ".") {
+	args := []string{"show", "--no-show-signature", "--name-only", "-z", "--format=", hash}
+	// "." is a pathspec too: from a subdirectory it means that directory.
+	if len(paths) > 0 {
 		args = append(args, "--")
 		args = append(args, paths...)
 	}
@@ -934,13 +1089,17 @@ func getCommitFiles(hash string, paths []string) ([]string, int) {
 		return nil, 0
 	}
 
-	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
 	var files []string
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			files = append(files, line)
+	for _, name := range strings.Split(string(output), "\x00") {
+		if name == "" {
+			continue
 		}
+		// The screen and --json replace a byte that is not valid UTF-8 with
+		// U+FFFD, so such a name is quoted to keep its bytes apart.
+		if !utf8.ValidString(name) {
+			name = strconv.Quote(name)
+		}
+		files = append(files, name)
 	}
 
 	return files, len(files)
@@ -979,10 +1138,12 @@ var (
 			Italic(true)
 
 	bodyStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("252"))
+			Foreground(lipgloss.Color("252")).
+			TabWidth(lipgloss.NoTabConversion)
 
 	commentStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("229"))
+			Foreground(lipgloss.Color("229")).
+			TabWidth(lipgloss.NoTabConversion)
 
 	commentAuthorStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.Color("117")).
@@ -998,6 +1159,10 @@ var (
 
 // renderDetailedHistoryScreen outputs detailed history for single file
 func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
+	// Text from git and GitHub, which others can write, goes through
+	// stripControlChars before the styles add their own sequences.
+	targetPath = stripControlChars(targetPath)
+
 	// Header box
 	headerContent := fmt.Sprintf("%s\n%d commits", targetPath, len(commits))
 	if len(commits) > 0 {
@@ -1015,18 +1180,23 @@ func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
 		// Header line: hash | date | author
 		hashStr := hashStyle.Render(commit.Hash)
 		dateStr := dateStyle.Render(commit.Date.Format("2006-01-02"))
-		authorStr := authorStyle.Render(commit.Author)
+		authorStr := authorStyle.Render(stripControlChars(commit.Author))
 		relTime := relTimeStyle.Render(fmt.Sprintf("(%s)", relativeTime(commit.Date)))
 
 		fmt.Printf("%s | %s | %s %s\n", hashStr, dateStr, authorStr, relTime)
 		fmt.Println(separator)
 
 		// Full subject (not truncated)
-		fmt.Printf("%s\n", commit.Subject)
+		fmt.Printf("%s\n", stripControlChars(commit.Subject))
 
 		// Commit body (if present)
 		if commit.Body != "" {
-			fmt.Printf("\n%s\n", bodyStyle.Render(commit.Body))
+			fmt.Println()
+			// A line at a time: rendered as one block, every line is padded to
+			// the widest, with a kept tab measured as no width.
+			for _, line := range strings.Split(stripControlChars(commit.Body), "\n") {
+				fmt.Println(bodyStyle.Render(line))
+			}
 		}
 		fmt.Println()
 
@@ -1041,7 +1211,7 @@ func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
 		if len(commit.References) > 0 {
 			for _, ref := range commit.References {
 				fmt.Printf("Issue: %s %s\n",
-					issueRefStyle.Render(fmt.Sprintf("#%d", ref.Number)),
+					issueRefStyle.Render(ref.label()),
 					urlStyle.Render(fmt.Sprintf("(%s)", ref.URL)))
 			}
 		}
@@ -1053,15 +1223,21 @@ func renderDetailedHistoryScreen(commits []CommitInfo, targetPath string) {
 			fmt.Printf("Lines: %s %s\n", insStr, delStr)
 		}
 
+		// history fetches the files of a single file's commits only for --files.
+		if len(commit.Files) > 0 {
+			fmt.Println("Files:")
+			printCommitFiles(commit.Files)
+		}
+
 		// GitHub commit comments
 		if len(commit.Comments) > 0 {
 			fmt.Printf("\n💬 Comments (%d):\n", len(commit.Comments))
 			for _, comment := range commit.Comments {
-				authorStr := commentAuthorStyle.Render("@" + comment.Author)
+				authorStr := commentAuthorStyle.Render("@" + stripControlChars(comment.Author))
 				dateStr := relTimeStyle.Render(fmt.Sprintf("(%s)", relativeTime(comment.Date)))
 				fmt.Printf("  %s %s:\n", authorStr, dateStr)
 				// Indent comment body
-				for _, line := range strings.Split(comment.Body, "\n") {
+				for _, line := range strings.Split(stripControlChars(comment.Body), "\n") {
 					fmt.Printf("    %s\n", commentStyle.Render(line))
 				}
 			}
@@ -1272,8 +1448,8 @@ func generateHistoryHTML(commits []CommitInfo, targetPath, repoOwner, repoName s
 `)
 
 	// Header
-	sb.WriteString(fmt.Sprintf("  <h1>📜 History: %s</h1>\n", html.EscapeString(targetPath)))
-	sb.WriteString(fmt.Sprintf("  <p class=\"summary\">%d commits</p>\n\n", len(commits)))
+	fmt.Fprintf(&sb, "  <h1>📜 History: %s</h1>\n", html.EscapeString(targetPath))
+	fmt.Fprintf(&sb, "  <p class=\"summary\">%d commits</p>\n\n", len(commits))
 
 	// Count types and totals for summary
 	typeCounts := make(map[string]int)
@@ -1291,43 +1467,43 @@ func generateHistoryHTML(commits []CommitInfo, targetPath, repoOwner, repoName s
 		// Hash with link to GitHub
 		commitURL := fmt.Sprintf("https://github.com/%s/%s/commit/%s",
 			url.PathEscape(repoOwner), url.PathEscape(repoName), url.PathEscape(commit.Hash))
-		sb.WriteString(fmt.Sprintf("      <a href=\"%s\" class=\"hash\" target=\"_blank\">%s</a>\n",
-			commitURL, html.EscapeString(commit.Hash)))
+		fmt.Fprintf(&sb, "      <a href=\"%s\" class=\"hash\" target=\"_blank\">%s</a>\n",
+			html.EscapeString(commitURL), html.EscapeString(commit.Hash))
 
 		// Meta info
-		sb.WriteString(fmt.Sprintf("      <span class=\"meta\"> | %s | <span class=\"author\">%s</span> | %s</span>\n",
+		fmt.Fprintf(&sb, "      <span class=\"meta\"> | %s | <span class=\"author\">%s</span> | %s</span>\n",
 			commit.Date.Format("2006-01-02"),
 			html.EscapeString(commit.Author),
-			relativeTime(commit.Date)))
+			relativeTime(commit.Date))
 
 		sb.WriteString("    </div>\n")
 		sb.WriteString("    <div class=\"commit-body\">\n")
 
 		// Subject
-		sb.WriteString(fmt.Sprintf("      <div class=\"subject\">%s</div>\n", html.EscapeString(commit.Subject)))
+		fmt.Fprintf(&sb, "      <div class=\"subject\">%s</div>\n", html.EscapeString(commit.Subject))
 
 		// Body
 		if commit.Body != "" {
-			sb.WriteString(fmt.Sprintf("      <div class=\"body-text\">%s</div>\n", html.EscapeString(commit.Body)))
+			fmt.Fprintf(&sb, "      <div class=\"body-text\">%s</div>\n", html.EscapeString(commit.Body))
 		}
 
 		// Details row
 		sb.WriteString("      <div class=\"details\">\n")
 
 		// Type badge
-		sb.WriteString(fmt.Sprintf("        <div class=\"detail-row\"><span class=\"type type-%s\">%s</span></div>\n",
-			commit.ChangeType, commit.ChangeType))
+		fmt.Fprintf(&sb, "        <div class=\"detail-row\"><span class=\"type type-%s\">%s</span></div>\n",
+			commit.ChangeType, commit.ChangeType)
 
 		// Issue references
 		for _, ref := range commit.References {
-			sb.WriteString(fmt.Sprintf("        <div class=\"detail-row\">Issue: <a href=\"%s\" class=\"issue-link\" target=\"_blank\">#%d</a></div>\n",
-				html.EscapeString(ref.URL), ref.Number))
+			fmt.Fprintf(&sb, "        <div class=\"detail-row\">Issue: <a href=\"%s\" class=\"issue-link\" target=\"_blank\">%s</a></div>\n",
+				html.EscapeString(ref.URL), html.EscapeString(ref.label()))
 		}
 
 		// Stats
 		if commit.Insertions > 0 || commit.Deletions > 0 {
-			sb.WriteString(fmt.Sprintf("        <div class=\"detail-row stats\"><span class=\"ins\">+%d</span> <span class=\"del\">-%d</span></div>\n",
-				commit.Insertions, commit.Deletions))
+			fmt.Fprintf(&sb, "        <div class=\"detail-row stats\"><span class=\"ins\">+%d</span> <span class=\"del\">-%d</span></div>\n",
+				commit.Insertions, commit.Deletions)
 		}
 
 		sb.WriteString("      </div>\n")
@@ -1336,9 +1512,9 @@ func generateHistoryHTML(commits []CommitInfo, targetPath, repoOwner, repoName s
 		if len(commit.Comments) > 0 {
 			for _, comment := range commit.Comments {
 				sb.WriteString("      <div class=\"comment\">\n")
-				sb.WriteString(fmt.Sprintf("        <span class=\"comment-author\">@%s</span> <span class=\"comment-date\">%s</span>\n",
-					html.EscapeString(comment.Author), relativeTime(comment.Date)))
-				sb.WriteString(fmt.Sprintf("        <div class=\"comment-body\">%s</div>\n", html.EscapeString(comment.Body)))
+				fmt.Fprintf(&sb, "        <span class=\"comment-author\">@%s</span> <span class=\"comment-date\">%s</span>\n",
+					html.EscapeString(comment.Author), relativeTime(comment.Date))
+				fmt.Fprintf(&sb, "        <div class=\"comment-body\">%s</div>\n", html.EscapeString(comment.Body))
 				sb.WriteString("      </div>\n")
 			}
 		}
@@ -1359,8 +1535,8 @@ func generateHistoryHTML(commits []CommitInfo, targetPath, repoOwner, repoName s
 	}
 	sb.WriteString(strings.Join(parts, " "))
 	if totalIns > 0 || totalDel > 0 {
-		sb.WriteString(fmt.Sprintf("<br><span class=\"stats\">Total changes: <span class=\"ins\">+%d</span> <span class=\"del\">-%d</span></span>",
-			totalIns, totalDel))
+		fmt.Fprintf(&sb, "<br><span class=\"stats\">Total changes: <span class=\"ins\">+%d</span> <span class=\"del\">-%d</span></span>",
+			totalIns, totalDel)
 	}
 	sb.WriteString("\n  </div>\n")
 

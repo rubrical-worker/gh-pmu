@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -387,19 +388,48 @@ func TestHeadCommit_Unreadable_ReturnsEmpty(t *testing.T) {
 		}
 	})
 
-	t.Run("malformed HEAD", func(t *testing.T) {
-		unsetGitEnv(t)
-		dir := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: ../../outside\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if got := HeadCommit(dir); got != "" {
-			t.Errorf("HeadCommit = %q, want empty for a ref outside refs/", got)
-		}
-	})
+	// #1072, #1080: a symbolic HEAD naming a ref that is not a local path
+	// under refs/ in the git directory reads as "". Where the ref's target stays inside the test
+	// dir, a commit id is planted there, so only the guard keeps it from being
+	// returned.
+	malformed := []struct {
+		name    string
+		ref     string
+		plant   bool // write a commit id at the file the ref reaches
+		windows bool // the ref is non-local only on Windows
+	}{
+		{name: "ref outside refs/", ref: "../../outside"},
+		{name: "traversal under refs/", ref: "refs/../../outside", plant: true},
+		{name: "Windows reserved name", ref: "refs/heads/NUL", windows: true},
+		// #1080: these clean to a local path inside the git directory but no
+		// longer under refs/.
+		{name: "traversal to packed-refs", ref: "refs/../packed-refs", plant: true},
+		{name: "traversal to config", ref: "refs/heads/../../config", plant: true},
+	}
+	for _, tc := range malformed {
+		t.Run("malformed HEAD/"+tc.name, func(t *testing.T) {
+			if tc.windows && runtime.GOOS != "windows" {
+				t.Skip("reserved device names are non-local only on Windows")
+			}
+			unsetGitEnv(t)
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, ".git"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: "+tc.ref+"\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.plant {
+				target := filepath.Join(dir, ".git", filepath.FromSlash(tc.ref))
+				if err := os.WriteFile(target, []byte(testHead+"\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := HeadCommit(dir); got != "" {
+				t.Errorf("HeadCommit = %q, want empty for ref %q outside refs/", got, tc.ref)
+			}
+		})
+	}
 }
 
 func TestRecordCheck_WritesTimestamp(t *testing.T) {
@@ -433,6 +463,49 @@ func TestRecordCheck_WritesTimestamp(t *testing.T) {
 	if time.Since(parsed) > time.Minute {
 		t.Errorf("Timestamp too old: %v", parsed)
 	}
+}
+
+// assertLinkTargetUnchanged ships name in a fresh project directory as a link
+// to a file outside it, runs write, and asserts the write was refused and the
+// target kept its content (#1176).
+func assertLinkTargetUnchanged(t *testing.T, name string, write func(dir string) error) {
+	t.Helper()
+	dir := t.TempDir()
+	target := filepath.Join(t.TempDir(), "notes.txt")
+	previous := []byte("previous content\n")
+	if err := os.WriteFile(target, previous, 0600); err != nil {
+		t.Fatalf("failed to seed the link target: %v", err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+
+	writeErr := write(dir)
+
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("failed to read the link target: %v", err)
+	}
+	if string(got) != string(previous) {
+		t.Errorf("link target of %s was overwritten:\n got: %q\nwant: %q", name, got, previous)
+	}
+	if writeErr == nil || !strings.Contains(writeErr.Error(), "is a link") {
+		t.Errorf("expected the write of %s to be refused as a link, got: %v", name, writeErr)
+	}
+}
+
+// #1176: a repository can ship the checksum file as a link.
+func TestSaveChecksum_Link_LeavesTargetUnchanged(t *testing.T) {
+	assertLinkTargetUnchanged(t, ChecksumFileName, func(dir string) error {
+		return SaveChecksum(dir, "next-checksum")
+	})
+}
+
+// #1176: a repository can ship the throttle state file as a link.
+func TestRecordCheck_Link_LeavesTargetUnchanged(t *testing.T) {
+	assertLinkTargetUnchanged(t, ThrottleFileName, func(dir string) error {
+		return RecordCheck(dir, []byte(`{}`), testHead)
+	})
 }
 
 // assertFailedWriteLeavesPrevious seeds name in a fresh directory, forces

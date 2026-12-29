@@ -3,6 +3,7 @@ package cmd
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -639,6 +640,78 @@ func TestValidateStatusTransition_UppercaseXCountsAsChecked(t *testing.T) {
 	err := validateStatusTransition(cfg, ctx, "done", "", false)
 	if err != nil {
 		t.Fatalf("expected no error for checked '- [X]' checkbox, got: %v", err)
+	}
+}
+
+// =============================================================================
+// #1128: More than one space, or a tab, between list marker and box
+// =============================================================================
+
+// taskItemMarkers and taskItemPaddings cross into the bulleted and ordered task
+// items GitHub renders with more than one column before the box.
+var (
+	taskItemMarkers  = []string{"-", "*", "+", "1.", "12)"}
+	taskItemPaddings = []struct{ name, text string }{
+		{"two spaces", "  "},
+		{"three spaces", "   "},
+		{"four spaces", "    "},
+		{"tab", "\t"},
+		{"space and tab", " \t"},
+	}
+)
+
+func TestValidateStatusTransition_BlocksUncheckedBoxAfterWiderPadding(t *testing.T) {
+	cfg := &config.Config{Framework: "IDPF-Agile"}
+
+	for _, marker := range taskItemMarkers {
+		for _, padding := range taskItemPaddings {
+			t.Run(marker+" "+padding.name, func(t *testing.T) {
+				ctx := &issueValidationContext{
+					Number:        1128,
+					CurrentStatus: "In progress",
+					Body:          "## Acceptance Criteria\r\n" + marker + padding.text + "[ ] Not done yet\r\n",
+				}
+
+				err := validateStatusTransition(cfg, ctx, "done", "", false)
+				if err == nil {
+					t.Fatalf("expected %q to block the move, got nil", ctx.Body)
+				}
+				want := "Has 1 unchecked checkbox(es):\n  [ ] Not done yet"
+				if err.Message != want {
+					t.Errorf("Message = %q, want %q", err.Message, want)
+				}
+				if got := countUncheckedBoxes(ctx.Body); got != 1 {
+					t.Errorf("countUncheckedBoxes() = %d, want 1", got)
+				}
+			})
+		}
+	}
+}
+
+func TestCountCheckedBoxes_WiderPadding(t *testing.T) {
+	for _, marker := range taskItemMarkers {
+		for _, padding := range taskItemPaddings {
+			t.Run(marker+" "+padding.name, func(t *testing.T) {
+				body := marker + padding.text + "[x] Lower\r\n" + marker + padding.text + "[X] Upper\r\n"
+
+				if got := countCheckedBoxes(body); got != 2 {
+					t.Errorf("countCheckedBoxes(%q) = %d, want 2", body, got)
+				}
+				if got := countUncheckedBoxes(body); got != 0 {
+					t.Errorf("countUncheckedBoxes(%q) = %d, want 0", body, got)
+				}
+			})
+		}
+	}
+}
+
+// Five or more columns after the marker make the box indented code inside the
+// item, which GitHub does not render as a task item.
+func TestCountBoxes_FiveSpacesBeforeBoxIsNotATaskItem(t *testing.T) {
+	for _, body := range []string{"-     [ ] code", "1.     [ ] code", "-     [x] code"} {
+		if got := countUncheckedBoxes(body) + countCheckedBoxes(body); got != 0 {
+			t.Errorf("boxes counted in %q = %d, want 0", body, got)
+		}
 	}
 }
 
@@ -1331,7 +1404,7 @@ func TestBuildValidationContext(t *testing.T) {
 	}
 	activeReleases := []string{"v1.0.0", "v2.0.0"}
 
-	ctx := buildValidationContext(42, "Issue body content", fieldValues, activeReleases)
+	ctx := buildValidationContext(42, "Issue body content", fieldValues, "Status", "", activeReleases)
 
 	if ctx.Number != 42 {
 		t.Errorf("Expected number 42, got %d", ctx.Number)
@@ -1391,13 +1464,11 @@ func TestStripCodeBlocks_FenceDelimiterRules(t *testing.T) {
 			expected: "Before\nAfter",
 		},
 		{
-			// The case that keeps this criterion earning its place after #911
-			// strips blockquoted lines: the fence lines carry the > prefix but
-			// the content does not, so a blockquote-stripping rule would leave
-			// the checkbox behind and only fence recognition reaches it.
-			name:     "blockquote-prefixed fence strips non-blockquoted content",
-			body:     "> ```\n- [ ] example\n> ```",
-			expected: "",
+			// Fenced code has no lazy continuation, so an unquoted line ends
+			// the blockquote and the fence in it (#1099).
+			name:     "blockquote-prefixed fence ends where its quote does",
+			body:     "> ```\n- [ ] real\n> ```",
+			expected: "- [ ] real",
 		},
 	}
 
@@ -1417,15 +1488,14 @@ func TestStripCodeBlocks_FenceDelimiterRules(t *testing.T) {
 // change in stripping moves both of its operands.
 func TestFenceRulesReachTheCountingFunctions(t *testing.T) {
 	// One real unchecked criterion, one real checked one, and two examples
-	// inside a blockquoted fence that the old delimiter test never recognized.
+	// inside a fence that the old delimiter test closed early: it did not
+	// compare the length of a closer with its opener.
 	//
-	// The example lines deliberately carry NO blockquote prefix. Prefixing them
-	// would make them invisible to the checkbox patterns themselves (#911), and
-	// countCodeBlockCheckboxes would then correctly report 0 — it counts boxes
-	// the patterns can see that stripping removed, so a box the patterns never
-	// matched cannot be one of them. Leaving them unprefixed also makes this the
-	// mixed-fence case, which is the one blockquote stripping alone cannot reach.
-	body := "- [ ] real unchecked\n- [x] real checked\n> ```\n- [ ] example one\n- [x] example two\n> ```"
+	// The fence is not blockquoted on purpose. countCodeBlockCheckboxes counts
+	// boxes the patterns can see that stripping removed, and a quoted box is one
+	// they never match (#911), while an unquoted line is outside a quoted fence
+	// (#1099).
+	body := "- [ ] real unchecked\n- [x] real checked\n````\n```\n- [ ] example one\n- [x] example two\n````"
 
 	if got := countUncheckedBoxes(body); got != 1 {
 		t.Errorf("countUncheckedBoxes() = %d, want 1", got)
@@ -1599,11 +1669,10 @@ func TestStripCodeBlocks_BlockquotedContent(t *testing.T) {
 			expected: "- [ ] real",
 		},
 		{
-			// The rule must not consume a blockquoted FENCE, which is a delimiter
-			// (#907). Consuming it here would leave the block unclosed and swallow
-			// everything after it.
-			name:     "blockquoted fence still delimits rather than being stripped",
-			body:     "Before\n> ```\n- [ ] example\n> ```\nAfter",
+			// A blockquoted fence is a delimiter (#907), but it ends with its
+			// quote (#1099), so it swallows nothing after the quote.
+			name:     "blockquoted fence does not outlast its quote",
+			body:     "Before\n> ```\n> log\nAfter",
 			expected: "Before\nAfter",
 		},
 	}
@@ -1657,4 +1726,503 @@ func TestBlockquoteRuleDoesNotChangeAnyCount(t *testing.T) {
 	if got := stripCodeBlocks(body); got != "- [ ] real unchecked\n- [x] real checked" {
 		t.Errorf("stripCodeBlocks() = %q, want the quoted lines removed", got)
 	}
+}
+
+// A line that merely starts with a backtick run is not always a fence (#1090).
+// Reading it as one opens a block that may never close, dropping every later
+// unchecked box, or closes an open block early and inverts the block state.
+func TestGetUncheckedItems_FenceInfoStrings(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     string
+		expected []string
+	}{
+		{
+			name:     "backtick run with a backtick in its info string opens no block",
+			body:     "```x``` is the syntax\n- [ ] real",
+			expected: []string{"  [ ] real"},
+		},
+		{
+			name:     "fence line with an info string does not close an open block",
+			body:     "```\n```go\n- [ ] example\n```\n- [ ] real",
+			expected: []string{"  [ ] real"},
+		},
+		{
+			name:     "closer followed by whitespace and a carriage return still closes",
+			body:     "```\r\n- [ ] example\r\n``` \t\r\n- [ ] real\r",
+			expected: []string{"  [ ] real"},
+		},
+		{
+			name:     "tilde opener may carry a backtick in its info string",
+			body:     "~~~ a`b\n- [ ] example\n~~~\n- [ ] real",
+			expected: []string{"  [ ] real"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := getUncheckedItems(tt.body); !reflect.DeepEqual(got, tt.expected) {
+				t.Errorf("getUncheckedItems() = %q, want %q", got, tt.expected)
+			}
+		})
+	}
+}
+
+// GitHub renders ordered task-list items too, so a criterion written in a
+// numbered list has to be counted like a bulleted one (#1090).
+func TestCheckboxCounts_OrderedMarkers(t *testing.T) {
+	body := "1. [ ] dot\n2) [ ] paren\n  10. [ ] indented\n3. [x] done dot\n4) [X] done paren\n1.[ ] no space\nv1. [ ] not a marker"
+
+	if got := countUncheckedBoxes(body); got != 3 {
+		t.Errorf("countUncheckedBoxes() = %d, want 3", got)
+	}
+	if got := countCheckedBoxes(body); got != 2 {
+		t.Errorf("countCheckedBoxes() = %d, want 2", got)
+	}
+	want := []string{"  [ ] dot", "  [ ] paren", "  [ ] indented"}
+	if got := getUncheckedItems(body); !reflect.DeepEqual(got, want) {
+		t.Errorf("getUncheckedItems() = %q, want %q", got, want)
+	}
+}
+
+// An indented checkbox belongs to the list it sits in even when blank lines and
+// continuation text separate it from the enclosing item (#1090).
+func TestCountUncheckedBoxes_NestedUnderListItem(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"after a blank line under a numbered item", "1. parent\n\n    - [ ] child"},
+		{"after a blank line under a parenthesis-numbered item", "1) parent\n\n    - [ ] child"},
+		{"numbered child under a bulleted item", "- parent\n\n    1. [ ] child"},
+		{"after an indented continuation paragraph", "- parent\n\n  more about the parent\n\n    - [ ] child"},
+		{"after a four-space continuation paragraph", "1. parent\n\n    more about the parent\n\n    - [ ] child"},
+		{"after a tab-indented continuation paragraph", "- parent\r\n\r\n\tmore about the parent\r\n\r\n\t- [ ] child\r"},
+		{"after a lazy continuation line", "- parent that wraps\nonto a second line\n\n    - [ ] child"},
+		{"after a fenced block belonging to the item", "- parent\n\n  ```\n  code\n  ```\n\n    - [ ] child"},
+		{"second of two loose nested items", "- parent\n\n    - [x] first\n\n    - [ ] child"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != 1 {
+				t.Errorf("countUncheckedBoxes() = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// An item's reach must stop where the list has ended, or an indented code
+// example below a list would be counted as a criterion (#1090).
+func TestCountUncheckedBoxes_CodeAfterAListEnds(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"after a spaced dash thematic break", "- item\n- - -\n\n    - [ ] example"},
+		{"after a spaced asterisk thematic break", "- item\n* * *\n\n    - [ ] example"},
+		{"list-like line inside the code opens no list", "- item\n\nExample:\n\n    - name: a\n      values:\n        - [ ] b"},
+		{"later lines of that code block stay code", "- item\n\nExample:\n\n    - name: a\n      values:\n    other\n    - [ ] c"},
+		{"code six columns past the item content", "- item\n\n  Example:\n\n        - [ ] sample"},
+		{"code directly inside an item", "- item\n\n      - [ ] sample"},
+		{"after a paragraph left of the content column", "1. parent\n\n  Prose\n\n    - [ ] example"},
+		{"fenced block indented under an item", "- item\n\n    ```\n    - [ ] example\n    ```"},
+		{"after a paragraph that follows a blank line", "- item\n\nProse.\n\n    - [ ] example"},
+		{"after two code lines below prose", "- item\n\nProse.\n\n    - [ ] one\n\n    - [ ] two"},
+		{"after a heading", "- item\n## Heading\n\n    - [ ] example"},
+		{"directly after a heading with no blank line", "## Heading\n    - [ ] example"},
+		{"directly after a closing fence with no blank line", "```\ncode\n```\n    - [ ] example"},
+		{"after an unindented fenced block", "- item\n```\ncode\n```\n\n    - [ ] example"},
+		{"after a thematic break", "- item\n---\n\n    - [ ] example"},
+		{"after a blockquote", "- item\n> quoted\n\n    - [ ] example"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != 0 {
+				t.Errorf("countUncheckedBoxes() = %d, want 0", got)
+			}
+		})
+	}
+}
+
+// Each case pins one rule of the block structure that decides whether an
+// indented line is code (#1090): 0 means the box is example text, 1 that it is a
+// nested criterion or continues a paragraph.
+func TestCountUncheckedBoxes_BlockStructure(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		// Where an item's content starts.
+		{"four spaces after a marker all belong to it", "-    text\n\n    - [ ] x", 0},
+		{"five or more spaces after a marker count as one", "-     code\n\n      - [ ] x", 0},
+		{"spaces after an empty item count as one", "-    \n  text\n\n      - [ ] x", 0},
+		{"a tab after a marker runs to the next tab stop", "1.\tparent\n\n    - [ ] child", 1},
+		{"a tab in an indent runs to the next tab stop", "- a\n\n  \t- [ ] c", 1},
+		{"each marker on a line opens its own item", "- - item\n\n      - [ ] child", 1},
+		// A fence opened on the item line.
+		{"its indented closer is not read as an opener", "1. ```\n   cmd\n   ```\n\n   - [ ] child", 1},
+		{"code directly after it is not a continuation", "- ```\n  ```\n      - [ ] example", 0},
+		// What leaves a paragraph open.
+		{"a line directly after a quoted line continues it", "> note\n    - [ ] x", 1},
+		{"a blank quoted line ends it", "> note\n>\n    - [ ] example", 0},
+		{"a quoted heading leaves none open", "> ## Note\n    - [ ] example", 0},
+		{"a === underline ends it", "Title\n===\n    - [ ] example", 0},
+		{"a short dash underline ends it", "Title\n--\n    - [ ] example", 0},
+		{"=== under no paragraph is text", "===\n    - [ ] x", 1},
+		{"a lazy === is text, not an underline", "- item\n===\n        - [ ] x", 1},
+		{"an indented === is text, not an underline", "Text\n    ===\n    - [ ] x", 1},
+		{"= signs followed by words are text", "Text\n=== x\n    - [ ] x", 1},
+		{"= signs after words are text", "Text\na =\n    - [ ] x", 1},
+		{"a heading ends it", "Text\n## Heading\n    - [ ] example", 0},
+		{"a bare # is a heading", "#\n    - [ ] example", 0},
+		{"a tag without a space is text", "Text\n#tag\n    - [ ] x", 1},
+		{"seven # signs are text", "Text\n####### x\n    - [ ] x", 1},
+		// What counts as a thematic break.
+		{"underscores make a break", "___\n    - [ ] example", 0},
+		{"a break followed by words is text", "Text\n*** note\n    - [ ] x", 1},
+		{"dashes after words are text", "Text ---\n    - [ ] x", 1},
+		{"dashes indented as code are not a break", "Text\n    ---\n    - [ ] x", 1},
+		// Where items and code start.
+		{"a list marker after words opens no item", "see - note\n\n    - [ ] x", 0},
+		{"an item interrupts a paragraph", "Prose\n- parent\n\n    - [ ] child", 1},
+		{"three spaces are not yet code", "Prose\n\n   - [ ] x", 1},
+		{"a tab before a quoted fence opens no block", "Prose\n\t> ```\n- [ ] real", 1},
+		// Where a fence ends.
+		{"the other fence character does not close", "```\n~~~\n- [ ] a\n- [ ] b\n```\n- [ ] real", 1},
+		{"a blank line does not end a fence in an item", "- item\n\n  ```\n\n  - [ ] example\n  ```\n- [ ] real", 1},
+		{"a closer is read relative to its item", "- item\n\n    ```\n    ```\n\n    - [ ] child", 1},
+		{"a fence opened on the item line ends with the item", "- ```\n  code\n- [ ] real", 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != tt.want {
+				t.Errorf("countUncheckedBoxes() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// A fence may sit at a list item's content column, four or more spaces in. It
+// ends with the item, so it must not swallow the criteria that follow (#1090).
+func TestGetUncheckedItems_FenceInsideListItem(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"closed fence", "1. item\n\n      ```\n      - [ ] example\n      ```\n- [ ] real"},
+		{"unclosed fence ends with its item", "- item\n\n    ```\n    code\n- [ ] real"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want := []string{"  [ ] real"}
+			if got := getUncheckedItems(tt.body); !reflect.DeepEqual(got, want) {
+				t.Errorf("getUncheckedItems() = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// A marker alone on its line, with nothing after it, opens an empty item, so a
+// box nested under it is a criterion and not indented code (#1100).
+func TestCountUncheckedBoxes_LoneMarkerOpensItem(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"ordered marker", "1.\n   Step description\n\n    - [ ] sub"},
+		{"ordered marker with CRLF", "1.\r\n   Step description\r\n\r\n    - [ ] sub\r"},
+		{"parenthesis marker", "1)\n   Step description\n\n    - [ ] sub"},
+		{"bullet marker", "-\n  Step description\n\n    - [ ] sub"},
+		{"bullet marker with CRLF", "-\r\n  Step description\r\n\r\n    - [ ] sub\r"},
+		{"after a heading", "## Steps\n1.\n   Step description\n\n    - [ ] sub"},
+		{"after an earlier item and a blank line", "- a\n\n100.\n     Step description\n\n        - [ ] sub"},
+		{"each of two nested markers", "- -\n    Step description\n\n       - [ ] sub"},
+		{"filled by a fence on the next line", "-\n  ```\n  ```\n\n    - [ ] sub"},
+		{"filled by a quote on the next line", "-\n  > note\n\n    - [ ] sub"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != 1 {
+				t.Errorf("countUncheckedBoxes() = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// An empty item cannot interrupt a paragraph, and a blank line directly after
+// its marker ends it (#1100). 0 means the box is example text, 1 that it is a
+// nested criterion.
+func TestCountUncheckedBoxes_LoneMarkerBoundaries(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"an ordered marker does not interrupt a paragraph", "Prose\n1.\n   more\n\n    - [ ] x", 0},
+		{"an asterisk does not interrupt a paragraph", "Prose\n*\n  more\n\n    - [ ] x", 0},
+		{"nor inside an item", "- text\n  1.\n     more\n\n       - [ ] x", 0},
+		{"a blank line ends an empty ordered item", "1.\n\n    - [ ] x", 0},
+		{"a blank line ends an empty bullet item", "-\r\n\r\n    - [ ] x\r", 0},
+		{"a blank line keeps the parent of an empty item", "- -\n\n    - [ ] x", 1},
+		{"text left of the content column does not fill it", "1.\ntext\n\n    - [ ] x", 0},
+		{"nor does it leave the item open for later lines", "-\ntext\n  more\n\n    - [ ] x", 0},
+		{"a spaced dash break opens no items", "- - -\n\n    - [ ] x", 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != tt.want {
+				t.Errorf("countUncheckedBoxes() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// Recognizing a bare marker must not lower a count. A marker followed by
+// whitespace was already an item and may interrupt anything, and a bare one
+// leaves open the paragraph that later lines continue (#1100).
+func TestCountUncheckedBoxes_LoneMarkerKeepsEarlierCounts(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"a marker and a space after a multi-line comment", "<!--\nhint\n-->\n1. \n   d\n\n    - [ ] x"},
+		{"a marker and spaces after prose", "Prose\n1.  \n   more\n\n    - [ ] x"},
+		{"a box indented as code under a bare marker", "-\n      - [ ] x"},
+		{"a bare sibling under a tight item", "- a\n-\n\n    - [ ] x"},
+		{"a fence after text left of a bare item", "-\nSample output:\n    ```\n\n  - [ ] real"},
+		{"a fence after text left of a bare item with CRLF", "1.\r\nSample output:\r\n    ```\r\n\r\n   - [ ] real\r"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != 1 {
+				t.Errorf("countUncheckedBoxes() = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// A quoted fence ends with its blockquote, as GitHub ends it: fenced code has no
+// lazy continuation, so an unquoted line is outside both (#1099). 0 means the
+// box is example text, 1 that it is a criterion.
+func TestCountUncheckedBoxes_FenceEndsWithItsBlockquote(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"an unclosed fence before a blank line", "> ```\n> log\n\n- [ ] real", 1},
+		{"an unclosed fence with no blank line", "> ```\n> log\n- [ ] real", 1},
+		{"an unclosed fence with CRLF", "> ```\r\n> log\r\n\r\n- [ ] real\r", 1},
+		{"a fence in a nested quote", "> > ```\n> > log\n\n- [ ] real", 1},
+		{"a tab between nested markers keeps the depth", "> > ```\n>\t> log\n    - [ ] example", 0},
+		{"a quote inside a list item", "- item\n\n  > ```\n  > log\n\n  - [ ] real", 1},
+		{"a fence opened on the item line", "- > ```\n  > log\n\n  - [ ] real", 1},
+		{"indented code after the quote stays code", "> ```\n> log\n    - [ ] example", 0},
+		{"a tab-indented quote in a list item goes on", "- item\n\n\t> ```\n\t> log\n      - [ ] example", 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != tt.want {
+				t.Errorf("countUncheckedBoxes() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// Only a delimiter quoted as deeply as the opener closes a fence; one quoted
+// more deeply is content (#1099).
+func TestCountUncheckedBoxes_CloserAtTheOpenersQuoteDepth(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"a quoted delimiter does not close an unquoted fence", "```\n> ```\n```\n- [ ] real", 1},
+		{"so what follows it is still code", "```\n> ```\n- [ ] example\n```", 0},
+		{"a deeper delimiter does not close a quoted fence", "> ```\n> > ```\n> text\n    - [ ] example", 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := countUncheckedBoxes(tt.body); got != tt.want {
+				t.Errorf("countUncheckedBoxes() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// remappedStatusConfig maps done and in_review to board option names the rules
+// do not know by themselves (#1098).
+func remappedStatusConfig() *config.Config {
+	return &config.Config{
+		Framework: "IDPF",
+		Fields: map[string]config.Field{
+			"status": {Field: "Status", Values: map[string]string{"done": "Shipped", "in_review": "QA"}},
+		},
+		CheckboxGateMarkers: []string{"→ GATE: review"},
+	}
+}
+
+// move passes the board option name, so the rules have to apply to it (#1098).
+func TestValidateStatusTransition_RemappedDone(t *testing.T) {
+	assertRemappedTargetRefused(t, "Shipped")
+}
+
+func TestValidateStatusTransition_RemappedInReview(t *testing.T) {
+	assertRemappedTargetRefused(t, "QA")
+}
+
+// assertRemappedTargetRefused checks both refusals for one board option name.
+func assertRemappedTargetRefused(t *testing.T, target string) {
+	t.Helper()
+	cases := map[string]struct {
+		body        string
+		wantMessage string
+	}{
+		"empty body":    {body: "  \n", wantMessage: "Empty body"},
+		"unchecked box": {body: "- [x] one\n- [ ] two\n- [ ] ok → GATE: review\n", wantMessage: "1 unchecked checkbox(es)"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := &issueValidationContext{Number: 1, Body: tc.body}
+
+			err := validateStatusTransition(remappedStatusConfig(), ctx, target, "", false)
+
+			if err == nil || !strings.Contains(err.Message, tc.wantMessage) {
+				t.Errorf("expected a refusal containing %q, got: %v", tc.wantMessage, err)
+			}
+		})
+	}
+}
+
+// The branch requirement leaving backlog has to apply to the board option names
+// move passes when backlog, ready and in_progress are renamed (#1108).
+func TestValidateStatusTransition_RemappedBacklogRequiresBranch(t *testing.T) {
+	cfg := &config.Config{
+		Framework: "IDPF",
+		Fields: map[string]config.Field{
+			"status": {Field: "Status", Values: map[string]string{"backlog": "Icebox", "ready": "Up Next", "in_progress": "Doing"}},
+		},
+	}
+	tests := map[string]struct{ current, target string }{
+		"to ready":                  {current: "Icebox", target: "Up Next"},
+		"to in_progress":            {current: "Icebox", target: "Doing"},
+		"options differing in case": {current: "icebox", target: "DOING"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx := &issueValidationContext{Number: 1, CurrentStatus: tc.current}
+
+			err := validateStatusTransition(cfg, ctx, tc.target, "", false)
+
+			if err == nil || !strings.Contains(err.Message, "No branch assignment") {
+				t.Errorf("expected a move from %q to %q without a branch to be refused, got: %v", tc.current, tc.target, err)
+			}
+		})
+	}
+}
+
+// A board with fewer columns maps several statuses to one option. The branch
+// requirement applies whichever of them the option is also mapped to (#1108).
+func TestValidateStatusTransition_SharedOptionRequiresBranch(t *testing.T) {
+	tests := map[string]struct {
+		values          map[string]string
+		current, target string
+	}{
+		"backlog shared with ready": {
+			values:  map[string]string{"backlog": "Todo", "ready": "Todo"},
+			current: "Todo", target: "in_progress",
+		},
+		"in_progress shared with in_review": {
+			values:  map[string]string{"in_progress": "In progress", "in_review": "In progress"},
+			current: "Backlog", target: "In progress",
+		},
+		"ready shared with in_review": {
+			values:  map[string]string{"ready": "Next", "in_review": "Next"},
+			current: "Backlog", target: "Next",
+		},
+		"in_progress shared with done": {
+			values:  map[string]string{"in_progress": "Active", "done": "Active"},
+			current: "Backlog", target: "Active",
+		},
+		"in_review mapped to an option named Ready": {
+			values:  map[string]string{"in_review": "Ready"},
+			current: "Backlog", target: "Ready",
+		},
+		"done mapped to an option named In progress": {
+			values:  map[string]string{"done": "In progress"},
+			current: "Backlog", target: "In progress",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{
+				Framework: "IDPF",
+				Fields:    map[string]config.Field{"status": {Field: "Status", Values: tc.values}},
+			}
+			ctx := &issueValidationContext{Number: 1, CurrentStatus: tc.current, Body: "Description"}
+
+			err := validateStatusTransition(cfg, ctx, tc.target, "", false)
+
+			if err == nil || !strings.Contains(err.Message, "No branch assignment") {
+				t.Errorf("expected a move from %q to %q without a branch to be refused, got: %v", tc.current, tc.target, err)
+			}
+		})
+	}
+}
+
+// move --backlog sets the backlog option and clears the branch, so an option
+// backlog shares with ready must not ask for one (#1108).
+func TestValidateStatusTransition_ToSharedBacklogOptionNeedsNoBranch(t *testing.T) {
+	cfg := &config.Config{
+		Framework: "IDPF",
+		Fields: map[string]config.Field{
+			"status": {Field: "Status", Values: map[string]string{"backlog": "Todo", "ready": "Todo"}},
+		},
+	}
+	ctx := &issueValidationContext{Number: 1, CurrentStatus: "Todo"}
+
+	if err := validateStatusTransition(cfg, ctx, "Todo", "", false); err != nil {
+		t.Errorf("expected a move to the backlog option to be allowed, got: %v", err)
+	}
+}
+
+// #1111: branch names come from tracker titles and the Branch field, which
+// other users can write.
+func TestValidateStatusTransition_UnknownBranchErrorStripsControlChars(t *testing.T) {
+	ctx := &issueValidationContext{
+		Number:         1,
+		CurrentStatus:  "Backlog",
+		ActiveReleases: []string{"a" + hostileTitle, "b" + hostileTitle},
+	}
+
+	err := validateStatusTransition(&config.Config{Framework: "IDPF"}, ctx, "In progress", "c"+hostileTitle, false)
+
+	if err == nil {
+		t.Fatal("expected an unknown branch to be refused")
+	}
+	assertStrippedOutput(t, err.Error(),
+		"Branch \"c"+hostileTitleStripped+"\" not found",
+		"Available branches: a"+hostileTitleStripped+", b"+hostileTitleStripped+"\n")
+}
+
+// #1113: checkbox lines come from issue bodies, which other users can write.
+func TestValidateStatusTransition_UncheckedBoxErrorStripsControlChars(t *testing.T) {
+	ctx := &issueValidationContext{Number: 1, Body: "- [ ] " + hostileTitle}
+
+	err := validateStatusTransition(&config.Config{Framework: "IDPF"}, ctx, "done", "", false)
+
+	if err == nil {
+		t.Fatal("expected the unchecked box to be refused")
+	}
+	assertStrippedOutput(t, err.Error(), "  [ ] "+hostileTitleStripped+"\n")
 }

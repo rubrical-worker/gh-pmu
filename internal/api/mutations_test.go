@@ -3346,7 +3346,8 @@ func TestGetProjectItemID_Pagination_FindsItemOnPage2(t *testing.T) {
 
 				nodeType := nodes.Type().Elem()
 
-				if callCount == 1 {
+				switch callCount {
+				case 1:
 					// Page 1: item with different issue ID, hasNextPage=true
 					newNodes := reflect.MakeSlice(nodes.Type(), 1, 1)
 					n1 := reflect.New(nodeType).Elem()
@@ -3359,7 +3360,7 @@ func TestGetProjectItemID_Pagination_FindsItemOnPage2(t *testing.T) {
 
 					pageInfoField.FieldByName("HasNextPage").SetBool(true)
 					pageInfoField.FieldByName("EndCursor").SetString("cursor-1")
-				} else if callCount == 2 {
+				case 2:
 					// Page 2: target item, hasNextPage=false
 					newNodes := reflect.MakeSlice(nodes.Type(), 1, 1)
 					n2 := reflect.New(nodeType).Elem()
@@ -4422,6 +4423,7 @@ func TestBatchAddIssuesToProject_InvalidIDInLaterChunkSendsNothing(t *testing.T)
 // setFieldValueNode populates one fieldValues node as a text field with the
 // given name/value, via reflection.
 func setFieldValueNode(node reflect.Value, fieldName, text string) {
+	node.FieldByName("TypeName").SetString("ProjectV2ItemFieldTextValue")
 	tv := node.FieldByName("ProjectV2ItemFieldTextValue")
 	tv.FieldByName("Text").SetString(text)
 	// The field name lives behind the ProjectV2FieldCommon inline fragment —
@@ -4564,6 +4566,63 @@ func TestGetProjectItemFieldValue_UnchangedCursorReturnsError(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Errorf("expected the loop to stop on the second page, got %d calls", calls)
+	}
+}
+
+// ============================================================================
+// #1085: GetProjectItemFieldValue against the real response decoder
+// ============================================================================
+
+// fieldValueNodeJSON renders one fieldValues node as GitHub answers query:
+// __typename is present only when the document selects it.
+func fieldValueNodeJSON(query, typeName, members string) string {
+	if !strings.Contains(query, "__typename") {
+		return "{" + members + "}"
+	}
+	if members == "" {
+		return fmt.Sprintf(`{"__typename":%q}`, typeName)
+	}
+	return fmt.Sprintf(`{"__typename":%q,%s}`, typeName, members)
+}
+
+// The decoder fills every inline fragment that shares a response key, so a
+// single-select node's `field` also reaches the text fragment.
+func TestGetProjectItemFieldValue_DecodesSingleSelectValue(t *testing.T) {
+	client, _ := newScriptedClient(t, func(req scriptedRequest) string {
+		node := fieldValueNodeJSON(req.Query, "ProjectV2ItemFieldSingleSelectValue",
+			`"name":"Parking Lot","field":{"name":"Status"}`)
+		return `{"data":{"node":{"fieldValues":{"nodes":[` + node + `],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`
+	})
+
+	value, found, err := client.GetProjectItemFieldValue("PVT", "PVTI", "Status")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !found || value != "Parking Lot" {
+		t.Errorf("expected found Status=%q, got found=%v value=%q", "Parking Lot", found, value)
+	}
+}
+
+// A text value is still read, past a single-select node and a number node the
+// function does not read.
+func TestGetProjectItemFieldValue_DecodesTextValueAmongOtherTypes(t *testing.T) {
+	client, _ := newScriptedClient(t, func(req scriptedRequest) string {
+		nodes := []string{
+			fieldValueNodeJSON(req.Query, "ProjectV2ItemFieldNumberValue", ""),
+			fieldValueNodeJSON(req.Query, "ProjectV2ItemFieldSingleSelectValue",
+				`"name":"Parking Lot","field":{"name":"Status"}`),
+			fieldValueNodeJSON(req.Query, "ProjectV2ItemFieldTextValue",
+				`"text":"release/v1.2.0","field":{"name":"Branch"}`),
+		}
+		return `{"data":{"node":{"fieldValues":{"nodes":[` + strings.Join(nodes, ",") + `],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`
+	})
+
+	value, found, err := client.GetProjectItemFieldValue("PVT", "PVTI", "Branch")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !found || value != "release/v1.2.0" {
+		t.Errorf("expected found Branch=%q, got found=%v value=%q", "release/v1.2.0", found, value)
 	}
 }
 

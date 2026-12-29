@@ -1,10 +1,11 @@
 package cmd
 
 import (
-	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,11 +20,7 @@ func parseOwnerRepo(cfg *config.Config) (string, string, error) {
 	if len(cfg.Repositories) == 0 {
 		return "", "", fmt.Errorf("no repositories configured")
 	}
-	parts := strings.SplitN(cfg.Repositories[0], "/", 2)
-	if len(parts) != 2 {
-		return "", "", fmt.Errorf("invalid repository format: %s", cfg.Repositories[0])
-	}
-	return parts[0], parts[1], nil
+	return splitOwnerRepo(cfg.Repositories[0], "configured repository")
 }
 
 // semverRegex matches valid semver versions with optional v prefix
@@ -33,7 +30,7 @@ var semverRegex = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)$`)
 // Accepts X.Y.Z or vX.Y.Z format
 func validateVersion(version string) error {
 	if !semverRegex.MatchString(version) {
-		return fmt.Errorf("Invalid version format. Use semver: X.Y.Z")
+		return fmt.Errorf("invalid version format. Use semver: X.Y.Z")
 	}
 	return nil
 }
@@ -120,6 +117,8 @@ type branchClient interface {
 	SetProjectItemField(projectID, itemID, fieldID, value string) error
 	// GetProject returns project details
 	GetProject(owner string, number int) (*api.Project, error)
+	// GetProjectFields returns the fields a project has
+	GetProjectFields(projectID string) ([]api.ProjectField, error)
 	// GetIssueByNumber returns an issue by its number
 	GetIssueByNumber(owner, repo string, number int) (*api.Issue, error)
 	// GetProjectItemID returns the project item ID for an issue
@@ -295,7 +294,7 @@ func newBranchRemoveCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "remove <issue-number>",
 		Short: "Remove an issue from the current branch",
-		Long:  `Clears the Branch field from an issue.`,
+		Long:  `Clears the Branch field from an issue assigned to the active branch.`,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			issueNum, err := strconv.Atoi(args[0])
@@ -383,11 +382,13 @@ func validateBranchCurrentJSONFlag(cmd *cobra.Command, opts *branchCurrentOption
 	if opts.jsonFlag == "" {
 		return nil
 	}
+	named := false
 	for _, f := range strings.Split(opts.jsonFlag, ",") {
 		field := strings.TrimSpace(f)
 		if field == "" {
 			continue
 		}
+		named = true
 		known := false
 		for _, available := range branchCurrentJSONFields {
 			if field == available {
@@ -398,6 +399,10 @@ func validateBranchCurrentJSONFlag(cmd *cobra.Command, opts *branchCurrentOption
 		if !known {
 			return fmt.Errorf("unknown field %q in --json=%s. Run 'gh pmu branch current --json-fields' to see available fields", field, opts.jsonFlag)
 		}
+	}
+	// Separators alone name no field, and would print {} (#1158).
+	if !named {
+		return fmt.Errorf("--json requires a comma-separated field list; run '%s --json-fields' to list available fields", cmd.CommandPath())
 	}
 	return nil
 }
@@ -414,7 +419,13 @@ func newBranchCloseCommand() *cobra.Command {
 If no branch name is specified and exactly one branch is active, that branch
 will be used. If multiple branches are active, you must specify which one to close.
 
-Incomplete issues will be moved to backlog with Branch field cleared.
+The branch's issues are the tracker's sub-issues and, when a branch field is
+configured, the tracker repository's issues whose Branch field names the branch.
+Incomplete issues will be moved to backlog with Branch field cleared. Parking
+Lot issues are not moved. A sub-issue whose Branch field names another branch
+is listed and left unchanged. If the status or Branch field of any incomplete
+issue cannot be read, nothing is changed: fix the cause and run the command
+again.
 Release artifacts should be created beforehand using /prepare-release.
 
 Examples:
@@ -457,7 +468,7 @@ Examples:
 		},
 	}
 
-	cmd.Flags().BoolVar(&opts.tag, "tag", false, "Create a git tag for the release")
+	cmd.Flags().BoolVar(&opts.tag, "tag", false, "Create a git tag named after the part of the branch name following its prefix")
 	cmd.Flags().BoolVarP(&opts.yes, "yes", "y", false, "Skip confirmation prompt")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Preview what would happen without making changes")
 
@@ -509,12 +520,17 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 	// Find any active branch tracker
 	activeBranch := findActiveBranch(existingIssues)
 	if activeBranch != nil {
-		return fmt.Errorf("active branch exists: %s", activeBranch.Title)
+		return fmt.Errorf("active branch exists: %s", stripControlChars(activeBranch.Title))
 	}
 
 	if opts.dryRun {
 		return printBranchStartDryRun(cmd, opts, cfg, client, owner, repo)
 	}
+
+	// The confirmation and the recovery advice repeat the branch name, so both
+	// are stripped, as the dry run's output is.
+	w := controlStripper{cmd.OutOrStdout()}
+	errOut := controlStripper{cmd.ErrOrStderr()}
 
 	// Create the git branch
 	err = client.GitCheckoutNewBranch(opts.branchName)
@@ -527,34 +543,50 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 	body := generateBranchTrackerTemplate(opts.branchName)
 
 	// Create tracker issue with branch label. From here on the git branch already
-	// exists, so failures leave partial state — surface recovery guidance naming
-	// the branch rather than a bare error.
+	// exists, so failures leave partial state — print recovery guidance naming
+	// the branch to stderr, then return a partial success naming what was
+	// created (#1133).
+	created := "created git branch " + stripControlChars(opts.branchName)
+	stopped := func(step string, err error) error {
+		return &api.PartialSuccessError{Done: created, Steps: []string{step}, Err: err}
+	}
+	// The new branch is checked out, so it is left before it is deleted. The
+	// name needs no quoting: GitCheckoutNewBranch refuses shell characters.
+	restart := fmt.Sprintf("'git checkout -', then 'git branch -D %s', then 'gh pmu branch start --name %s'",
+		opts.branchName, opts.branchName)
+	// With a tracker open, start refuses to run, so it is closed first.
+	closeAndRestart := fmt.Sprintf("'gh pmu branch close %s --yes', then %s", opts.branchName, restart)
 	labels := []string{"branch"}
 	issue, err := client.CreateIssue(owner, repo, title, body, labels)
 	if err != nil {
-		return fmt.Errorf("failed to create tracker issue: %w\n"+
-			"Partial state: git branch %q was created but has no tracker. "+
-			"Delete it with 'git branch -D %s' and retry, or create the tracker manually.",
-			err, opts.branchName, opts.branchName)
+		_, _ = fmt.Fprintf(errOut,
+			"Partial state: git branch %q was created and checked out but has no tracker. "+
+				"Fix the problem, then run %s.\n",
+			opts.branchName, restart)
+		return stopped("create the tracker issue", err)
 	}
+	created += fmt.Sprintf(" and tracker issue #%d", issue.Number)
 
 	// Get project
 	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
 	if err != nil {
-		return fmt.Errorf("failed to get project: %w\n"+
+		_, _ = fmt.Fprintf(errOut,
 			"Partial state: git branch %q and tracker issue #%d exist but project setup did not complete. "+
-			"Fix the problem and re-run, or use 'gh pmu branch reopen %s'.",
-			err, opts.branchName, issue.Number, opts.branchName)
+				"Fix the problem, then run %s.\n",
+			opts.branchName, issue.Number, closeAndRestart)
+		return stopped("get the project", err)
 	}
 
 	// Add issue to project
 	itemID, err := client.AddIssueToProject(project.ID, issue.ID)
 	if err != nil {
-		return fmt.Errorf("failed to add issue to project: %w\n"+
+		_, _ = fmt.Fprintf(errOut,
 			"Partial state: git branch %q and tracker issue #%d exist but the tracker is not on the project board. "+
-			"Add it manually or delete #%d and retry.",
-			err, opts.branchName, issue.Number, issue.Number)
+				"Fix the problem, then run %s.\n",
+			opts.branchName, issue.Number, closeAndRestart)
+		return stopped("add the tracker to the project", err)
 	}
+	created += " on the project"
 
 	// Set status to In Progress
 	statusField, ok := cfg.Fields["status"]
@@ -565,17 +597,29 @@ func runBranchStartWithDeps(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 		}
 		err = client.SetProjectItemField(project.ID, itemID, statusField.Field, statusValue)
 		if err != nil {
-			return fmt.Errorf("failed to set status: %w\n"+
+			fix := "Fix the problem"
+			// move resolves in_progress through this alias; without it the
+			// status tried above cannot be named.
+			if statusField.Values["in_progress"] == "" {
+				fix += `: add an "in_progress" value to fields.status.values in .gh-pmu.json`
+			}
+			move := fmt.Sprintf("gh pmu move %d --status in_progress", issue.Number)
+			// Under IDPF an issue leaves backlog only with a branch.
+			if cfg.IsIDPF() {
+				move += " --branch " + opts.branchName
+			}
+			_, _ = fmt.Fprintf(errOut,
 				"Partial state: git branch %q and tracker issue #%d exist and are on the board but the status was not set. "+
-				"Set it manually with 'gh pmu move %d --status in_progress'.",
-				err, opts.branchName, issue.Number, issue.Number)
+					"%s, then run '%s'.\n",
+				opts.branchName, issue.Number, fix, move)
+			return stopped("set the status", err)
 		}
 	}
 
 	// Output confirmation
-	fmt.Fprintf(cmd.OutOrStdout(), "Created branch: %s\n", opts.branchName)
-	fmt.Fprintf(cmd.OutOrStdout(), "Started tracking: %s\n", title)
-	fmt.Fprintf(cmd.OutOrStdout(), "Tracker issue: #%d\n", issue.Number)
+	_, _ = fmt.Fprintf(w, "Created branch: %s\n", opts.branchName)
+	_, _ = fmt.Fprintf(w, "Started tracking: %s\n", title)
+	_, _ = fmt.Fprintf(w, "Tracker issue: #%d\n", issue.Number)
 
 	return nil
 }
@@ -596,13 +640,15 @@ func printBranchStartDryRun(cmd *cobra.Command, opts *branchStartOptions, cfg *c
 		}
 	}
 
-	w := cmd.OutOrStdout()
-	fmt.Fprintln(w, "Dry run: no git branch or tracker issue will be created.")
-	fmt.Fprintf(w, "  Git branch: %s\n", opts.branchName)
-	fmt.Fprintf(w, "  Tracker:    Branch: %s (in %s/%s)\n", opts.branchName, owner, repo)
-	fmt.Fprintln(w, "  Labels:     branch")
-	fmt.Fprintf(w, "  Project:    %s (%s #%d)\n", project.Title, cfg.Project.Owner, cfg.Project.Number)
-	fmt.Fprintf(w, "  Status:     %s\n", status)
+	// The project, its owner and the status come from GitHub and .gh-pmu.json,
+	// and the preview adds no control sequences of its own.
+	w := controlStripper{cmd.OutOrStdout()}
+	_, _ = fmt.Fprintln(w, "Dry run: no git branch or tracker issue will be created.")
+	_, _ = fmt.Fprintf(w, "  Git branch: %s\n", opts.branchName)
+	_, _ = fmt.Fprintf(w, "  Tracker:    Branch: %s (in %s/%s)\n", opts.branchName, owner, repo)
+	_, _ = fmt.Fprintln(w, "  Labels:     branch")
+	_, _ = fmt.Fprintf(w, "  Project:    %s (%s #%d)\n", stripControlChars(project.Title), cfg.Project.Owner, cfg.Project.Number)
+	_, _ = fmt.Fprintf(w, "  Status:     %s\n", status)
 	return nil
 }
 
@@ -641,7 +687,7 @@ func findAllActiveBranches(issues []api.Issue) []api.Issue {
 func errMultipleActiveBranches(branches []api.Issue) error {
 	names := make([]string, 0, len(branches))
 	for i := range branches {
-		names = append(names, extractBranchVersion(branches[i].Title))
+		names = append(names, stripControlChars(extractBranchVersion(branches[i].Title)))
 	}
 	return fmt.Errorf("multiple active branches. Specify one: %s", strings.Join(names, ", "))
 }
@@ -740,12 +786,15 @@ func runBranchAddWithDeps(cmd *cobra.Command, opts *branchAddOptions, cfg *confi
 	// enumerates via GetSubIssues) sees it. Keeps add/close membership symmetric —
 	// without this, an added issue is orphaned at close with a stale Branch field.
 	if err := client.AddSubIssue(activeRelease.ID, issue.ID); err != nil {
-		return fmt.Errorf("failed to link issue #%d as a sub-issue of tracker #%d: %w",
-			opts.issueNumber, activeRelease.Number, err)
+		return &api.PartialSuccessError{
+			Done:  fmt.Sprintf("set the Branch field of #%d to %s", opts.issueNumber, stripControlChars(releaseVersion)),
+			Steps: []string{fmt.Sprintf("link #%d as a sub-issue of tracker #%d", opts.issueNumber, activeRelease.Number)},
+			Err:   err,
+		}
 	}
 
 	// Output confirmation (AC-019-2)
-	fmt.Fprintf(cmd.OutOrStdout(), "Added #%d to release %s\n", opts.issueNumber, releaseVersion)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Added #%d to release %s\n", opts.issueNumber, stripControlChars(releaseVersion))
 
 	return nil
 }
@@ -761,7 +810,7 @@ func extractBranchVersion(title string) string {
 	if idx := strings.Index(version, " ("); idx > 0 {
 		version = version[:idx]
 	}
-	return version
+	return strings.TrimSpace(version)
 }
 
 // runBranchRemoveWithDeps is the testable entry point for release remove
@@ -820,8 +869,15 @@ func runBranchRemoveWithDeps(cmd *cobra.Command, opts *branchRemoveOptions, cfg 
 
 	// If not assigned to a release, warn and return
 	if currentValue == "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Issue #%d is not assigned to a release\n", opts.issueNumber)
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Issue #%d is not assigned to a release\n", opts.issueNumber)
 		return nil
+	}
+
+	// Another branch's assignment is not this command's to clear (#1151). Case
+	// is ignored, as `list --branch` ignores it.
+	if !strings.EqualFold(currentValue, releaseVersion) {
+		return fmt.Errorf("issue #%d is assigned to branch %s, not to the active branch %s",
+			opts.issueNumber, stripControlChars(currentValue), stripControlChars(releaseVersion))
 	}
 
 	// Clear the Branch text field (AC-039-1)
@@ -830,22 +886,25 @@ func runBranchRemoveWithDeps(cmd *cobra.Command, opts *branchRemoveOptions, cfg 
 		return fmt.Errorf("failed to clear branch field: %w", err)
 	}
 
+	// The warnings below quote API errors.
+	errOut := controlStripper{cmd.ErrOrStderr()}
+
 	// Unlink the sub-issue relationship established by `branch add`. Non-fatal: an
 	// issue assigned by field only (legacy, or another tool) may not be a sub-issue.
 	if err := client.RemoveSubIssue(activeRelease.ID, issue.ID); err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to unlink #%d from tracker #%d: %v\n",
+		_, _ = fmt.Fprintf(errOut, "Warning: failed to unlink #%d from tracker #%d: %v\n",
 			opts.issueNumber, activeRelease.Number, err)
 	}
 
 	// Remove 'assigned' label if issue is open
 	if issue.State == "OPEN" || issue.State == "open" {
 		if err := client.RemoveLabelFromIssue(owner, repo, issue.ID, "assigned"); err != nil {
-			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to remove 'assigned' label from #%d: %v\n", opts.issueNumber, err)
+			_, _ = fmt.Fprintf(errOut, "Warning: failed to remove 'assigned' label from #%d: %v\n", opts.issueNumber, err)
 		}
 	}
 
 	// Output confirmation (AC-039-2)
-	fmt.Fprintf(cmd.OutOrStdout(), "Removed #%d from release %s\n", opts.issueNumber, releaseVersion)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed #%d from release %s\n", opts.issueNumber, stripControlChars(releaseVersion))
 
 	return nil
 }
@@ -883,6 +942,7 @@ func runBranchCurrentWithDeps(cmd *cobra.Command, opts *branchCurrentOptions, cf
 	}
 
 	// Fallback: scan all branch-labeled issues by title pattern
+	foundByTitle := false
 	if activeRelease == nil {
 		fallbackIssues, err := client.GetOpenIssuesByLabel(owner, repo, "branch")
 		if err != nil {
@@ -892,6 +952,7 @@ func runBranchCurrentWithDeps(cmd *cobra.Command, opts *branchCurrentOptions, cf
 		switch len(fallbackTrackers) {
 		case 1:
 			activeRelease = &fallbackTrackers[0]
+			foundByTitle = true
 		case 0:
 			// no active branch
 		default:
@@ -900,7 +961,7 @@ func runBranchCurrentWithDeps(cmd *cobra.Command, opts *branchCurrentOptions, cf
 	}
 
 	if activeRelease == nil {
-		fmt.Fprintf(cmd.OutOrStdout(), "No active release\n")
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "No active release\n")
 		return nil
 	}
 
@@ -913,10 +974,20 @@ func runBranchCurrentWithDeps(cmd *cobra.Command, opts *branchCurrentOptions, cf
 		return branchCurrentOutputJSON(cmd, opts, owner, repo, activeRelease, releaseVersion, issueCount, client)
 	}
 
+	// Only the active-label query fills SubIssueCount; branch start adds the
+	// "branch" label alone, so a tracker found by title is counted here (#1151).
+	if foundByTitle {
+		subIssues, err := client.GetSubIssues(owner, repo, activeRelease.Number)
+		if err != nil {
+			return fmt.Errorf("failed to get sub-issues: %w", err)
+		}
+		issueCount = len(subIssues)
+	}
+
 	// Default text output (unchanged format)
-	fmt.Fprintf(cmd.OutOrStdout(), "Current Branch: %s\n", releaseVersion)
-	fmt.Fprintf(cmd.OutOrStdout(), "Tracker: #%d\n", activeRelease.Number)
-	fmt.Fprintf(cmd.OutOrStdout(), "Issues: %d\n", issueCount)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Current Branch: %s\n", stripControlChars(releaseVersion))
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Tracker: #%d\n", activeRelease.Number)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Issues: %d\n", issueCount)
 
 	return nil
 }
@@ -975,12 +1046,7 @@ func branchCurrentOutputJSON(cmd *cobra.Command, opts *branchCurrentOptions, own
 		output["issues"] = issueList
 	}
 
-	data, err := json.Marshal(output)
-	if err != nil {
-		return fmt.Errorf("failed to marshal JSON: %w", err)
-	}
-	fmt.Fprintln(cmd.OutOrStdout(), string(data))
-	return nil
+	return writeJSON(cmd.OutOrStdout(), output, "")
 }
 
 // generateBranchTrackerTemplate generates the initial body template for a branch tracker issue
@@ -1019,9 +1085,50 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	if err != nil {
 		return err
 	}
+	// The branch name may come from the tracker title, and the issue lines
+	// hold titles: text other users can write (#1111).
+	w := controlStripper{cmd.OutOrStdout()}
+	// The warnings quote API errors.
+	errOut := controlStripper{cmd.ErrOrStderr()}
 	// The close carries on past per-issue failures, then reports them (#938).
 	var closeFailures partialFailures
-	movedCount := 0
+	// What has been written, so that a step that stops the close can name it
+	// (#1133). An issue counts in partlyMoved when only one of its two field
+	// writes succeeded.
+	movedCount, partlyMoved, unlabeledCount, maybeUnlabeled := 0, 0, 0, 0
+	tag := ""
+	written := func() []string {
+		var done []string
+		if movedCount > 0 {
+			done = append(done, fmt.Sprintf("moved %d issue(s) to backlog", movedCount))
+		}
+		if partlyMoved > 0 {
+			done = append(done, fmt.Sprintf("updated %d issue(s) in part", partlyMoved))
+		}
+		if unlabeledCount > 0 {
+			done = append(done, fmt.Sprintf("removed the 'assigned' label from %d issue(s)", unlabeledCount))
+		}
+		if maybeUnlabeled > 0 {
+			done = append(done, fmt.Sprintf("may have removed the 'assigned' label from %d issue(s)", maybeUnlabeled))
+		}
+		if tag != "" {
+			done = append(done, "created tag "+tag)
+		}
+		return done
+	}
+	// stopped is the error of a step the close cannot go past: plain when
+	// nothing has been written, otherwise a partial success naming what has.
+	stopped := func(plain error, step string, cause error) error {
+		done := written()
+		if len(done) == 0 {
+			return plain
+		}
+		return &api.PartialSuccessError{
+			Done:  strings.Join(done, ", "),
+			Steps: append(closeFailures.steps, step),
+			Err:   cause,
+		}
+	}
 
 	// Get open release issues
 	issues, err := client.GetOpenIssuesByLabel(owner, repo, "branch")
@@ -1042,45 +1149,29 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		}
 	}
 	if targetBranch == nil {
-		return fmt.Errorf("branch not found: %s", opts.branchName)
+		return fmt.Errorf("branch not found: %s", stripControlChars(opts.branchName))
 	}
 
 	// Extract version from title
 	releaseVersion := extractBranchVersion(targetBranch.Title)
 
-	// Get branch issues from tracker sub-issues (no project scan needed)
+	// The tag is named after what follows the branch's prefix: named as the
+	// branch, it would leave that refname ambiguous (#1152). Refused before
+	// anything is written.
+	_, tagName, _ := strings.Cut(releaseVersion, "/")
+	if opts.tag && tagName == "" {
+		return fmt.Errorf("cannot tag branch %s: the tag is named after the part following \"prefix/\", "+
+			"and this name has none; close it without --tag", stripControlChars(releaseVersion))
+	}
+
+	// Get branch issues from tracker sub-issues
 	subIssues, err := client.GetSubIssues(owner, repo, targetBranch.Number)
 	if err != nil {
 		return fmt.Errorf("failed to get branch issues: %w", err)
 	}
 
-	// Convert sub-issues to Issue structs and separate done vs incomplete
-	var doneIssues, incompleteIssues []api.Issue
-	for _, si := range subIssues {
-		issue := api.Issue{
-			ID:         si.ID,
-			Number:     si.Number,
-			Title:      si.Title,
-			State:      si.State,
-			URL:        si.URL,
-			Repository: si.Repository,
-		}
-		if si.State == "CLOSED" || si.State == "closed" {
-			doneIssues = append(doneIssues, issue)
-		} else {
-			incompleteIssues = append(incompleteIssues, issue)
-		}
-	}
-	releaseIssues := append(doneIssues, incompleteIssues...)
-
-	// Show branch summary
-	fmt.Fprintf(cmd.OutOrStdout(), "Closing branch: %s\n", opts.branchName)
-	fmt.Fprintf(cmd.OutOrStdout(), "  Tracker issue: #%d\n", targetBranch.Number)
-	fmt.Fprintf(cmd.OutOrStdout(), "  Issues in release: %d (%d done, %d incomplete)\n",
-		len(releaseIssues), len(doneIssues), len(incompleteIssues))
-	fmt.Fprintln(cmd.OutOrStdout())
-
-	// Lazy-load project only when needed for field operations on incomplete issues
+	// Lazy-load project: needed to search the Branch field and for field
+	// operations on incomplete issues
 	var project *api.Project
 	getProject := func() (*api.Project, error) {
 		if project == nil {
@@ -1093,8 +1184,74 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		return project, nil
 	}
 
-	// Separate incomplete issues into parking lot and to-move categories
-	var parkingLotIssues, issuesToMove []api.Issue
+	var members []api.Issue
+	known := map[string]bool{targetBranch.ID: true}
+	for _, si := range subIssues {
+		known[si.ID] = true
+		members = append(members, api.Issue{
+			ID:         si.ID,
+			Number:     si.Number,
+			Title:      si.Title,
+			State:      si.State,
+			URL:        si.URL,
+			Repository: si.Repository,
+		})
+	}
+
+	// branch add sets the Branch field before it links the sub-issue, and the
+	// link can fail, so the field is searched too (#1151).
+	if branchField, ok := cfg.Fields["branch"]; ok {
+		proj, pErr := getProject()
+		if pErr != nil {
+			return pErr
+		}
+		byField, err := findIssuesByBranchField(client, proj.ID, branchField.Field, owner, repo, releaseVersion, known)
+		if err != nil {
+			return fmt.Errorf("failed to find branch issues by the Branch field: %w", err)
+		}
+		members = append(members, byField...)
+	}
+
+	var doneIssues, incompleteIssues []api.Issue
+	for _, issue := range members {
+		if issue.State == "CLOSED" || issue.State == "closed" {
+			doneIssues = append(doneIssues, issue)
+		} else {
+			incompleteIssues = append(incompleteIssues, issue)
+		}
+	}
+
+	// Show branch summary
+	_, _ = fmt.Fprintf(w, "Closing branch: %s\n", opts.branchName)
+	_, _ = fmt.Fprintf(w, "  Tracker issue: #%d\n", targetBranch.Number)
+	_, _ = fmt.Fprintf(w, "  Issues in release: %d (%d done, %d incomplete)\n",
+		len(members), len(doneIssues), len(incompleteIssues))
+	_, _ = fmt.Fprintln(w)
+
+	// Separate incomplete issues into parking lot and to-move categories.
+	// `move --branch` reassigns a sub-issue without unlinking it, so a sub-issue
+	// may name another branch: it is only reported (#1163).
+	var parkingLotIssues, issuesToMove, ownIssues []api.Issue
+	var otherBranchLines []string
+	unreadCount := 0
+	var unreadErr error // the first one
+	unreadWhat := "status"
+	unread := func(what string, number int, err error) {
+		unreadCount++
+		if unreadErr == nil {
+			unreadErr = err
+		}
+		_, _ = fmt.Fprintf(errOut, "  Warning: could not read %s for #%d: %v\n", what, number, err)
+	}
+	reportOtherBranch := func(verb string) {
+		if len(otherBranchLines) == 0 {
+			return
+		}
+		_, _ = fmt.Fprintf(w, "%s %d issue(s) assigned to another branch unchanged:\n", verb, len(otherBranchLines))
+		for _, line := range otherBranchLines {
+			_, _ = fmt.Fprintln(w, line)
+		}
+	}
 	statusFieldName := "Status"
 	if statusField, ok := cfg.Fields["status"]; ok && statusField.Field != "" {
 		statusFieldName = statusField.Field
@@ -1106,6 +1263,19 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		}
 	}
 
+	var branchFields closeBranchFields
+	branchClears := map[string][]string{} // issue ID -> Branch fields to clear
+	if len(incompleteIssues) > 0 {
+		proj, pErr := getProject()
+		if pErr != nil {
+			return pErr
+		}
+		branchFields, err = readCloseBranchFields(client, cfg, proj.ID, incompleteIssues)
+		if err != nil {
+			return err
+		}
+	}
+
 	for _, issue := range incompleteIssues {
 		proj, pErr := getProject()
 		if pErr != nil {
@@ -1113,15 +1283,31 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		}
 		itemID, err := client.GetProjectItemID(proj.ID, issue.ID)
 		if err != nil {
-			// Can't determine status, include in move list
-			issuesToMove = append(issuesToMove, issue)
+			unread("status", issue.Number, err)
 			continue
 		}
 
 		status, _, sErr := client.GetProjectItemFieldValue(proj.ID, itemID, statusFieldName)
 		if sErr != nil {
-			fmt.Fprintf(cmd.ErrOrStderr(), "  Warning: could not read status for #%d (treating as movable): %v\n", issue.Number, sErr)
+			unread("status", issue.Number, sErr)
+			continue
 		}
+
+		// An issue that is not a sub-issue was found by the mapped field.
+		other, clears, bErr := branchFields.check(client, proj.ID, itemID, issue.ID, releaseVersion, !known[issue.ID])
+		if bErr != nil {
+			unreadWhat = "status or Branch field"
+			unread("the Branch field", issue.Number, bErr)
+			continue
+		}
+		if other != "" {
+			otherBranchLines = append(otherBranchLines,
+				fmt.Sprintf("  #%d - %s (Branch: %s)", issue.Number, issue.Title, other))
+			continue
+		}
+		branchClears[issue.ID] = clears
+		ownIssues = append(ownIssues, issue)
+
 		if status == parkingLotValue {
 			parkingLotIssues = append(parkingLotIssues, issue)
 		} else {
@@ -1129,44 +1315,75 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		}
 	}
 
+	// An issue whose status cannot be read may be parked, so it cannot be
+	// moved, and a closed branch cannot be closed again to finish the job. A
+	// second run would also move again whatever the first had moved, over
+	// changes made in between. So nothing is changed (#1151).
+	if unreadCount > 0 {
+		if opts.dryRun {
+			_, _ = fmt.Fprintln(w, "[DRY RUN] Preview of changes:")
+			_, _ = fmt.Fprintln(w)
+			_, _ = fmt.Fprintf(w, "Would change nothing: the %s of %d issue(s) could not be read\n", unreadWhat, unreadCount)
+			_, _ = fmt.Fprintf(w, "Would leave tracker issue #%d open until every %s can be read\n", targetBranch.Number, unreadWhat)
+			return nil
+		}
+		rerun := "gh pmu branch close " + opts.branchName + " --yes"
+		if opts.tag {
+			rerun += " --tag"
+		}
+		_, _ = fmt.Fprintf(errOut,
+			"Branch not closed: nothing was changed, and tracker issue #%d stays open. Fix the cause of "+
+				"the warnings above (an issue that is not on the project board must be added to it, or "+
+				"unlinked with 'gh pmu sub remove %d <issue>'), then run '%s' again.\n",
+			targetBranch.Number, targetBranch.Number, rerun)
+		return fmt.Errorf("branch %s not closed: could not read the %s of %d issue(s): %w",
+			stripControlChars(releaseVersion), unreadWhat, unreadCount, unreadErr)
+	}
+	// From here on the other branches' issues are left out: the label removal
+	// below takes every incomplete issue.
+	incompleteIssues = ownIssues
+
 	// Dry-run mode: show preview and exit
 	if opts.dryRun {
-		fmt.Fprintln(cmd.OutOrStdout(), "[DRY RUN] Preview of changes:")
-		fmt.Fprintln(cmd.OutOrStdout())
-		fmt.Fprintf(cmd.OutOrStdout(), "Would close branch: %s\n", opts.branchName)
+		_, _ = fmt.Fprintln(w, "[DRY RUN] Preview of changes:")
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintf(w, "Would close branch: %s\n", opts.branchName)
 		if len(issuesToMove) > 0 {
-			fmt.Fprintf(cmd.OutOrStdout(), "Would move %d incomplete issue(s) to backlog:\n", len(issuesToMove))
+			_, _ = fmt.Fprintf(w, "Would move %d incomplete issue(s) to backlog:\n", len(issuesToMove))
 			for _, issue := range issuesToMove {
-				fmt.Fprintf(cmd.OutOrStdout(), "  #%d - %s\n", issue.Number, issue.Title)
+				_, _ = fmt.Fprintf(w, "  #%d - %s\n", issue.Number, issue.Title)
 			}
 		}
 		if len(parkingLotIssues) > 0 {
-			fmt.Fprintf(cmd.OutOrStdout(), "Would skip %d Parking Lot issue(s)\n", len(parkingLotIssues))
+			_, _ = fmt.Fprintf(w, "Would skip %d Parking Lot issue(s)\n", len(parkingLotIssues))
 		}
+		reportOtherBranch("Would leave")
 		if opts.tag {
-			fmt.Fprintf(cmd.OutOrStdout(), "Would create git tag: %s\n", releaseVersion)
+			_, _ = fmt.Fprintf(w, "Would create git tag: %s\n", tagName)
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "Would close tracker issue #%d\n", targetBranch.Number)
+		_, _ = fmt.Fprintf(w, "Would close tracker issue #%d\n", targetBranch.Number)
 		return nil
 	}
+
+	reportOtherBranch("Leaving")
 
 	// Warn about incomplete issues and confirm
 	if len(incompleteIssues) > 0 {
 		if len(issuesToMove) > 0 {
-			fmt.Fprintf(cmd.OutOrStdout(), "⚠️  %d issue(s) are not done. They will be moved to backlog.\n", len(issuesToMove))
+			_, _ = fmt.Fprintf(w, "⚠️  %d issue(s) are not done. They will be moved to backlog.\n", len(issuesToMove))
 		}
 		if len(parkingLotIssues) > 0 {
-			fmt.Fprintf(cmd.OutOrStdout(), "ℹ️  Skipping %d Parking Lot issue(s).\n", len(parkingLotIssues))
+			_, _ = fmt.Fprintf(w, "ℹ️  Skipping %d Parking Lot issue(s).\n", len(parkingLotIssues))
 		}
 
 		if !opts.yes {
 			return fmt.Errorf("use --yes to confirm branch close")
 		}
-		fmt.Fprintln(cmd.OutOrStdout())
+		_, _ = fmt.Fprintln(w)
 
 		// Move non-parking-lot incomplete issues to backlog and clear Branch field
 		if len(issuesToMove) > 0 {
-			fmt.Fprintln(cmd.OutOrStdout(), "Moving incomplete issues to backlog...")
+			_, _ = fmt.Fprintln(w, "Moving incomplete issues to backlog...")
 
 			proj, pErr := getProject()
 			if pErr != nil {
@@ -1177,20 +1394,11 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 				// Get project item ID
 				itemID, err := client.GetProjectItemID(proj.ID, issue.ID)
 				if err != nil {
-					fmt.Fprintf(cmd.ErrOrStderr(), "  Warning: could not find project item for #%d: %v\n", issue.Number, err)
+					_, _ = fmt.Fprintf(errOut, "  Warning: could not find project item for #%d: %v\n", issue.Number, err)
 					closeFailures.add(fmt.Sprintf("move #%d to backlog", issue.Number), err)
 					continue
 				}
-				moved := true
-
-				// Clear Branch field
-				if branchField, ok := cfg.Fields["branch"]; ok {
-					if err := client.SetProjectItemField(proj.ID, itemID, branchField.Field, ""); err != nil {
-						fmt.Fprintf(cmd.ErrOrStderr(), "  Warning: failed to clear branch field for #%d: %v\n", issue.Number, err)
-						closeFailures.add(fmt.Sprintf("clear branch field for #%d", issue.Number), err)
-						moved = false
-					}
-				}
+				moved, wrote := true, false
 
 				// Set status to backlog
 				if statusField, ok := cfg.Fields["status"]; ok {
@@ -1199,56 +1407,235 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 						backlogValue = "Backlog"
 					}
 					if err := client.SetProjectItemField(proj.ID, itemID, statusField.Field, backlogValue); err != nil {
-						fmt.Fprintf(cmd.ErrOrStderr(), "  Warning: failed to move #%d to backlog: %v\n", issue.Number, err)
+						_, _ = fmt.Fprintf(errOut, "  Warning: failed to move #%d to backlog: %v\n", issue.Number, err)
 						closeFailures.add(fmt.Sprintf("move #%d to backlog", issue.Number), err)
 						moved = false
+					} else {
+						wrote = true
+					}
+				}
+
+				// Clear the Branch fields, after the status: an issue with no
+				// sub-issue link is found by the mapped one alone, so it keeps it
+				// if that write failed.
+				if moved || known[issue.ID] {
+					for _, name := range branchClears[issue.ID] {
+						if err := client.SetProjectItemField(proj.ID, itemID, name, ""); err != nil {
+							_, _ = fmt.Fprintf(errOut, "  Warning: failed to clear branch field for #%d: %v\n", issue.Number, err)
+							closeFailures.add(fmt.Sprintf("clear branch field for #%d", issue.Number), err)
+							moved = false
+							break
+						}
+						wrote = true
 					}
 				}
 
 				if moved {
 					movedCount++
-					fmt.Fprintf(cmd.OutOrStdout(), "  #%d - %s\n", issue.Number, issue.Title)
+					_, _ = fmt.Fprintf(w, "  #%d - %s\n", issue.Number, issue.Title)
+				} else if wrote {
+					partlyMoved++
 				}
 			}
-			fmt.Fprintln(cmd.OutOrStdout())
+			_, _ = fmt.Fprintln(w)
 		}
 	} else if !opts.yes {
 		return fmt.Errorf("use --yes to confirm branch close")
 	}
 
-	// Remove 'assigned' label from all open branch issues
+	// Remove 'assigned' label from all open branch issues. The removal succeeds
+	// whether or not an issue has the label, so the issues that do are read
+	// first: only those are named as changed if a later step fails (#1133).
+	// assigned stays nil when they cannot be read.
+	var assigned map[string]bool
+	if len(incompleteIssues) > 0 {
+		if labeled, err := client.GetOpenIssuesByLabel(owner, repo, "assigned"); err == nil {
+			assigned = make(map[string]bool, len(labeled))
+			for _, issue := range labeled {
+				assigned[issue.ID] = true
+			}
+		}
+	}
 	for _, issue := range incompleteIssues {
 		if err := client.RemoveLabelFromIssue(owner, repo, issue.ID, "assigned"); err != nil {
-			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to remove 'assigned' label from #%d: %v\n", issue.Number, err)
+			_, _ = fmt.Fprintf(errOut, "Warning: failed to remove 'assigned' label from #%d: %v\n", issue.Number, err)
 			closeFailures.add(fmt.Sprintf("remove 'assigned' label from #%d", issue.Number), err)
+		} else if assigned == nil {
+			maybeUnlabeled++
+		} else if assigned[issue.ID] {
+			unlabeledCount++
 		}
 	}
 
 	// Create git tag if requested
 	if opts.tag {
-		tagMessage := fmt.Sprintf("Release %s", releaseVersion)
-		err = client.GitTag(releaseVersion, tagMessage)
+		tagMessage := fmt.Sprintf("Release %s", tagName)
+		err = client.GitTag(tagName, tagMessage)
 		if err != nil {
-			return fmt.Errorf("failed to create git tag: %w", err)
+			// A refused tag name is quoted in the error as it was received.
+			cause := errors.New(stripControlChars(err.Error()))
+			return stopped(fmt.Errorf("failed to create git tag: %s", cause), "create git tag", cause)
 		}
+		tag = stripControlChars(tagName)
 	}
 
 	// Close the tracker issue
 	err = client.CloseIssue(targetBranch.ID, "")
 	if err != nil {
-		return fmt.Errorf("failed to close tracker issue: %w", err)
+		return stopped(fmt.Errorf("failed to close tracker issue: %w", err),
+			fmt.Sprintf("close tracker issue #%d", targetBranch.Number), err)
 	}
 
 	// Output confirmation
-	fmt.Fprintf(cmd.OutOrStdout(), "✓ Branch closed: %s\n", releaseVersion)
+	_, _ = fmt.Fprintf(w, "✓ Branch closed: %s\n", releaseVersion)
 	if len(issuesToMove) > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "✓ %d issue(s) moved to backlog (Branch cleared)\n", movedCount)
+		// An issue counts as moved only if every field was written, so the
+		// Branch field was cleared when there is one and any moved.
+		cleared := ""
+		if len(branchFields.names) > 0 && movedCount > 0 {
+			cleared = " (Branch cleared)"
+		}
+		_, _ = fmt.Fprintf(w, "✓ %d issue(s) moved to backlog%s\n", movedCount, cleared)
 	}
 	if opts.tag {
-		fmt.Fprintf(cmd.OutOrStdout(), "✓ Tag created: %s\n", releaseVersion)
+		_, _ = fmt.Fprintf(w, "✓ Tag created: %s\n", tagName)
 	}
 
-	return closeFailures.err(fmt.Sprintf("closed branch %s", releaseVersion))
+	return closeFailures.err(fmt.Sprintf("closed branch %s", stripControlChars(releaseVersion)))
+}
+
+// closeBranchFields is what close needs to tell which branch an issue is on.
+type closeBranchFields struct {
+	names  []string // the fields that can hold an issue's branch
+	mapped string   // the field the config maps, or ""
+	// issueValues holds each issue's field values by issue ID. It is read only
+	// when one of names may show an organization issue field, which
+	// GetProjectItemFieldValue reads as empty.
+	issueValues map[string][]api.FieldValue
+}
+
+// readCloseBranchFields finds the Branch fields of the project: the one the
+// config maps, and the one `move --branch` writes, which it resolves from the
+// project's fields whatever the config maps (#1163).
+func readCloseBranchFields(client branchClient, cfg *config.Config, projectID string, issues []api.Issue) (closeBranchFields, error) {
+	found := closeBranchFields{mapped: cfg.GetFieldNameOr("branch", "")}
+	if found.mapped != "" {
+		found.names = append(found.names, found.mapped)
+	}
+	fields, err := client.GetProjectFields(projectID)
+	if err != nil {
+		return found, fmt.Errorf("failed to get project fields: %w", err)
+	}
+	written := ResolveBranchFieldName(fields)
+	if written != found.mapped && slices.ContainsFunc(fields, func(f api.ProjectField) bool { return f.Name == written }) {
+		found.names = append(found.names, written)
+	}
+
+	// An unclassified or cached field does not say whether it is an issue field.
+	if !slices.ContainsFunc(fields, func(f api.ProjectField) bool {
+		return slices.Contains(found.names, f.Name) && (f.IssueField != nil || f.Unclassified || f.FromCache)
+	}) {
+		return found, nil
+	}
+	refs := make([]api.IssueRef, len(issues))
+	for i, issue := range issues {
+		refs[i] = api.IssueRef{Owner: issue.Repository.Owner, Repo: issue.Repository.Name, Number: issue.Number}
+	}
+	items, err := client.GetProjectItemsByIssues(projectID, refs)
+	if err != nil {
+		return found, fmt.Errorf("failed to read the Branch values of the branch's issues: %w", err)
+	}
+	found.issueValues = make(map[string][]api.FieldValue, len(items))
+	for _, item := range items {
+		if item.Issue != nil {
+			found.issueValues[item.Issue.ID] = item.FieldValues
+		}
+	}
+	return found, nil
+}
+
+// check reads the issue's Branch fields. other is the value naming a branch
+// other than branch, if one does; otherwise clears are the fields to clear: the
+// mapped one, and any other that holds a value. An unmapped field that reads as
+// empty is not written, since a date field reads so whatever it holds. Case is
+// ignored, as `branch remove` ignores it. foundByMapped says the mapped field
+// is already known to name branch.
+func (f closeBranchFields) check(client branchClient, projectID, itemID, issueID, branch string, foundByMapped bool) (other string, clears []string, err error) {
+	for _, name := range f.names {
+		if foundByMapped && name == f.mapped {
+			clears = append(clears, name)
+			continue
+		}
+		value, _, err := client.GetProjectItemFieldValue(projectID, itemID, name)
+		if err != nil {
+			return "", nil, err
+		}
+		if value == "" && f.issueValues != nil {
+			values, ok := f.issueValues[issueID]
+			if !ok {
+				return "", nil, errors.New("the project item was not returned, so an organization issue field cannot be read")
+			}
+			value = getFieldValueFromSlice(values, name)
+		}
+		if value != "" && !strings.EqualFold(value, branch) {
+			return value, nil, nil
+		}
+		if name == f.mapped || value != "" {
+			clears = append(clears, name)
+		}
+	}
+	return "", clears, nil
+}
+
+// findIssuesByBranchField returns the project's issues in owner/repo whose
+// fieldName field holds branch, leaving out the issue IDs in known. Values are
+// compared without regard to case, as `list --branch` compares them.
+func findIssuesByBranchField(client branchClient, projectID, fieldName, owner, repo, branch string, known map[string]bool) ([]api.Issue, error) {
+	// An unset field reads as "", which must never count as a branch.
+	if branch == "" {
+		return nil, nil
+	}
+	items, err := client.GetProjectItemsMinimal(projectID, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var found []api.Issue
+	var refs []api.IssueRef
+	for _, item := range items {
+		// The board can hold other repositories, whose branches share names.
+		if known[item.IssueID] ||
+			!strings.EqualFold(item.Repository, owner+"/"+repo) ||
+			!strings.EqualFold(getFieldValueFromSlice(item.FieldValues, fieldName), branch) {
+			continue
+		}
+		found = append(found, api.Issue{
+			ID:         item.IssueID,
+			Number:     item.IssueNumber,
+			State:      item.IssueState,
+			Repository: api.Repository{Owner: owner, Name: repo},
+		})
+		refs = append(refs, api.IssueRef{Owner: owner, Repo: repo, Number: item.IssueNumber})
+	}
+	if len(refs) == 0 {
+		return nil, nil
+	}
+
+	// The minimal items carry no title.
+	detailed, err := client.GetProjectItemsByIssues(projectID, refs)
+	if err != nil {
+		return nil, err
+	}
+	titles := make(map[string]string, len(detailed))
+	for _, item := range detailed {
+		if item.Issue != nil {
+			titles[item.Issue.ID] = item.Issue.Title
+		}
+	}
+	for i := range found {
+		found[i].Title = titles[found[i].ID]
+	}
+	return found, nil
 }
 
 // newBranchReopenCommand creates the release reopen subcommand
@@ -1329,7 +1716,7 @@ func runBranchReopenWithDeps(cmd *cobra.Command, branchName string, cfg *config.
 	}
 
 	branchVersion := extractBranchVersion(targetBranch.Title)
-	fmt.Fprintf(cmd.OutOrStdout(), "Reopened branch %s (tracker #%d)\n", branchVersion, targetBranch.Number)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Reopened branch %s (tracker #%d)\n", stripControlChars(branchVersion), targetBranch.Number)
 
 	return nil
 }
@@ -1379,7 +1766,7 @@ func runBranchListWithDeps(cmd *cobra.Command, opts *branchListOptions, cfg *con
 	}
 
 	if len(branches) == 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "No branches found\n")
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "No branches found\n")
 		return nil
 	}
 
@@ -1387,14 +1774,15 @@ func runBranchListWithDeps(cmd *cobra.Command, opts *branchListOptions, cfg *con
 	sortBranchesByVersionDesc(branches)
 
 	// Display table
-	fmt.Fprintf(cmd.OutOrStdout(), "%-12s %-15s %-10s %-10s\n", "VERSION", "CODENAME", "TRACKER", "STATUS")
-	fmt.Fprintf(cmd.OutOrStdout(), "%-12s %-15s %-10s %-10s\n", "-------", "--------", "-------", "------")
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-12s %-15s %-10s %-10s\n", "VERSION", "CODENAME", "TRACKER", "STATUS")
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-12s %-15s %-10s %-10s\n", "-------", "--------", "-------", "------")
 	for _, b := range branches {
-		codenameDisplay := b.codename
+		// Stripped before padding, so the columns keep their width.
+		codenameDisplay := stripControlChars(b.codename)
 		if codenameDisplay == "" {
 			codenameDisplay = "-"
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "%-12s %-15s #%-9d %-10s\n", b.version, codenameDisplay, b.trackerNum, b.status)
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-12s %-15s #%-9d %-10s\n", stripControlChars(b.version), codenameDisplay, b.trackerNum, b.status)
 	}
 
 	return nil

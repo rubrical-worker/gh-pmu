@@ -8,7 +8,6 @@ import (
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
-	"github.com/rubrical-works/gh-pmu/internal/integrity"
 	"github.com/spf13/cobra"
 )
 
@@ -156,11 +155,11 @@ func runFieldCreateWithDeps(cmd *cobra.Command, fieldName string, opts *fieldCre
 
 	// Require --yes for confirmation
 	if !opts.yes {
-		fmt.Fprintf(cmd.OutOrStdout(), "Create field in project %q:\n", project.Title)
-		fmt.Fprintf(cmd.OutOrStdout(), "  Name: %s\n", fieldName)
-		fmt.Fprintf(cmd.OutOrStdout(), "  Type: %s\n", dataType)
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Create field in project %q:\n", project.Title)
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Name: %s\n", fieldName)
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Type: %s\n", dataType)
 		if len(opts.options) > 0 {
-			fmt.Fprintf(cmd.OutOrStdout(), "  Options: %s\n", strings.Join(opts.options, ", "))
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Options: %s\n", strings.Join(opts.options, ", "))
 		}
 		return fmt.Errorf("use --yes to confirm field creation")
 	}
@@ -171,7 +170,7 @@ func runFieldCreateWithDeps(cmd *cobra.Command, fieldName string, opts *fieldCre
 		return fmt.Errorf("failed to create field: %w", err)
 	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "✓ Created field %q (type: %s)\n", createdField.Name, createdField.DataType)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "✓ Created field %q (type: %s)\n", createdField.Name, stripControlChars(createdField.DataType))
 
 	// Update config metadata. The field already exists, so a failure here is a
 	// partial success: re-running would create a duplicate (#938).
@@ -184,20 +183,28 @@ func runFieldCreateWithDeps(cmd *cobra.Command, fieldName string, opts *fieldCre
 	}
 	configPath, err := config.FindConfigFile(mustGetwd())
 	if err != nil {
-		fmt.Fprintf(cmd.OutOrStdout(), "⚠ Could not find config file to update metadata\n")
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "⚠ Could not find config file to update metadata\n")
 		return created(err)
 	}
+
+	// Read before the save: afterwards a mismatch that was already there cannot
+	// be told from the one the save causes (#1060).
+	configDir := filepath.Dir(configPath)
+	checksumState := preStampChecksumState(configDir)
 
 	cfg.AddFieldMetadata(configFieldMetadata(*createdField, createdField.Options))
-	if err := cfg.Save(filepath.Dir(configPath)); err != nil {
-		fmt.Fprintf(cmd.OutOrStdout(), "⚠ Created field but failed to update config: %v\n", err)
+	if err := cfg.Save(configDir); err != nil {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "⚠ Created field but failed to update config: %v\n", err)
 		return created(err)
 	}
 
-	// Update checksum after saving config
-	_ = integrity.UpdateChecksumForConfig(configPath)
+	// Keep the stored checksum in step with the save, unless it already
+	// mismatched (#1060).
+	if err := syncChecksumAfterWrite(configDir, checksumState, "field create", cmd.ErrOrStderr()); err != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
+	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "✓ Updated .gh-pmu.json metadata\n")
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "✓ Updated .gh-pmu.json metadata\n")
 
 	return nil
 }
@@ -240,26 +247,30 @@ func runFieldListWithDeps(cmd *cobra.Command, cfg *config.Config, client fieldCl
 		return fmt.Errorf("failed to get project fields: %w", err)
 	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "Fields in project %q:\n\n", project.Title)
+	// Field and option names are text project admins can write, and the list
+	// adds no control sequences itself.
+	out := controlStripper{cmd.OutOrStdout()}
+
+	_, _ = fmt.Fprintf(out, "Fields in project %q:\n\n", project.Title)
 
 	for _, f := range fields {
 		if f.IssueField != nil {
 			// Options of an org issue field are the issue field's own (#932);
 			// the project's view of the field has none.
-			fmt.Fprintf(cmd.OutOrStdout(), "  %s (%s, org issue field)\n", f.Name, f.IssueField.DataType)
+			_, _ = fmt.Fprintf(out, "  %s (%s, org issue field)\n", f.Name, f.IssueField.DataType)
 		} else {
-			fmt.Fprintf(cmd.OutOrStdout(), "  %s (%s)\n", f.Name, f.DataType)
+			_, _ = fmt.Fprintf(out, "  %s (%s)\n", f.Name, f.DataType)
 		}
 		if len(f.Options) > 0 {
 			var optNames []string
 			for _, opt := range f.Options {
 				optNames = append(optNames, opt.Name)
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "    Options: %s\n", strings.Join(optNames, ", "))
+			_, _ = fmt.Fprintf(out, "    Options: %s\n", strings.Join(optNames, ", "))
 		}
 	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "\nTotal: %d fields\n", len(fields))
+	_, _ = fmt.Fprintf(out, "\nTotal: %d fields\n", len(fields))
 
 	return nil
 }

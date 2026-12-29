@@ -1,5 +1,5 @@
 ---
-version: "v0.126.0"
+version: "v0.133.0"
 description: Review a proposal with tracked history, using the IDPF framework.
 argument-hint: "#issue [--with ...] [--mode ...] [--force] [--prior-art] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -40,7 +40,7 @@ Reviews a proposal document linked from a GitHub issue. Delegates setup to `revi
 ```bash
 node ./.claude/scripts/shared/review-preamble.js $ISSUE --no-redirect [--with extensions] [--mode mode] [--force]
 ```
-Parse JSON. `ok: false` → report `errors[0].message`, **STOP**. `earlyExit: true` → report review count, **STOP**. Extract `context` (issue, reviewNumber, `**File:**` path), `criteria`, `extensions`, `warnings`. Read proposal; not found → **STOP**.
+Parse JSON. `ok: false` → report `errors[0].message`, **STOP**. `earlyExit: true` → report review count, **STOP**. Extract `context` (issue, reviewNumber, `**File:**` path), `criteria`, `extensions`, `warnings`. **`$N`** ← `context.issue.number`: build every `.tmp-` scratch name from `$N`, never `$ISSUE` — the argument may be `owner/repo#N` or an issue URL, whose `/`, `#` and `:` cannot go in a file name (#4309); the scripts still take `$ISSUE`. `$N` is the issue, not the review number `N`. Read proposal; not found → **STOP**.
 **Extension Loading:** preamble loads from `.claude/metadata/review-extensions.json`. Unknown IDs → warnings. Missing/malformed → fall back to standard review only.
 
 <!-- USER-EXTENSION-START: pre-review -->
@@ -62,7 +62,7 @@ Re-read `.claude/metadata/proposal-review-criteria.json` from disk (not memory).
 After evaluating `path-analysis-present`, if ⚠️ or ❌ (section missing): (1) **STOP** evaluation; (2) `AskUserQuestion` with options "Run /paths now (Recommended)" — invoke `/paths #N`, wait, re-read proposal, re-evaluate (now present: ✅; still missing: ⚠️) — and "Continue without" — record ⚠️ and resume; (3) already ✅ → no prompt, continue normally.
 
 **Step 2a-iv: Prior-Art Sweep When Marker Absent (#2517)**
-Trigger: `prior-art-checked` ❌ (absent, or `PARTIAL` — incomplete sweep, treated as absent, re-swept), **OR `--prior-art` was passed** (#2725). Covers `proposal`-labeled issues redirected here, carrying the flag, which that redirect must not drop. Delegate, do not re-derive: `node -e "console.log(JSON.stringify(require('./.claude/scripts/shared/lib/prior-art-marker.js').decideSweep({body:BODY,createdAt:CREATED_AT,reviewSweep:REVIEW_SWEEP})))"` → `{sweep, status, reason}`; report the criterion with that `status`.
+Trigger: `prior-art-checked` ❌ (absent, or `PARTIAL` — incomplete sweep, treated as absent, re-swept), **OR `--prior-art` was passed** (#2725). Covers `proposal`-labeled issues redirected here, carrying the flag, which that redirect must not drop. Delegate, do not re-derive: `node -e "console.log(JSON.stringify(require('./.claude/scripts/shared/lib/prior-art-marker.js').decideSweep({body:BODY,createdAt:CREATED_AT,reviewSweep:REVIEW_SWEEP})))"` → `{sweep, status, reason}`; report the criterion with that `status` when no sweep runs.
 `pass` = complete marker, no sweep/write. `fail` = absent/`PARTIAL` under mode `full`, sweep. `recommend` ⊘ = absent/`PARTIAL` under mode `recommend` (default) — **no sweep/write**; report ⊘ with the `formatSweepAdvisory()` text naming the runnable command as the evidence — **not** ❌, which would downgrade nearly every review since `--prior-art` is opt-in and rarely passed, and **not** ⚠️ (#2989): it needs no action, and the evidence string, not the symbol, keeps it distinct from an opt-out skip. `skip` ⊘ = mode `flag-only`/`off`, no sweep/write — report ⊘, **not** ❌, which downgrades every review in an opted-out project. `not-applicable` = predates the feature (pinned cutoff).
 **Arguments — substitute from the named source; never a literal placeholder.** `BODY` ← `context.issue.body`; `CREATED_AT` ← **`context.issue.createdAt`** (ISO 8601, added #2539); `REVIEW_SWEEP` ← `framework-config.json` `reviewSweep` (absent = `recommend`, #2564; call `require('./.claude/scripts/shared/lib/framework-config.js').ensureReviewSweep(process.cwd())` first to materialize it — second writer alongside Praxis Hub Manager; fills a missing key only, leaves a legacy boolean for read-time migration). Reached through the preamble's redirect branch, which carries the same `context.issue`, so no second call is needed. **`createdAt` decides whether the criterion means anything.** `isExemptFromSweep` treats absent/unparseable as exempt — safe, but it makes `decideSweep` return `not-applicable` for *every* unmarked proposal; before #2539 the preamble emitted no such field, so that is what happened. Never substitute a hand-entered date. A `CREATED_AT_UNAVAILABLE` preamble warning → say so in the criterion rather than reporting a bare `not-applicable`. **Explicit `--prior-art` — this decides, not the statuses above (#2725).** `decideFlagSweep({reviewSweep:REVIEW_SWEEP})` from the same helper → `{sweep, refused, mode, message}`. `full`/`recommend`/`flag-only`/absent → **sweep**. `off` → no sweep, no write to either artifact; report ⊘ with `message` **verbatim**, then **continue the review** — never halt. A refusal the user cannot see is the silent no-op the flag exists to remove.
 **Three interactions, decided identically to `/review-issue`** — same command's semantics, reached by redirect — all following from `decideFlagSweep` taking **only** `reviewSweep`: it never receives the body or the timestamp, so no automatic short-circuit fires on the explicit path.
@@ -71,7 +71,8 @@ Trigger: `prior-art-checked` ❌ (absent, or `PARTIAL` — incomplete sweep, tre
 | **Marker** | **Forces a re-sweep** even when `classifyMarker(body)` is already `complete`. A stale marker is the main reason a human asks for a sweep |
 | **Cutoff** | **Overrides** `isExemptFromSweep(createdAt)`. That exemption stops *automatic* sweeping stamping markers into pre-feature proposals; an explicit request is not automatic |
 | **Criterion trigger** | **Sweeps regardless of issue type.** `prior-art-checked` exists for `enhancement` and, via this command, `proposal`; `bug`, `story`, `epic` and `generic` have no such criterion and so no ❌ to fire on. The flag does not depend on it |
-**Sweeping:** run the #2514 procedure reading `.claude/metadata/prior-art-sweep.json` (surfaces, excludes, terms, dispositions, formats) — not restated here. **Output:** findings in the review; write `**Prior Art:**` via `insertPriorArtSection` into both `Proposal/[Name].md` and the tracking issue body.
+**Sweeping:** run the #2514 procedure reading `.claude/metadata/prior-art-sweep.json` (surfaces, excludes, terms, dispositions, formats) — not restated here. **Resolve surfaces first** (`resolveSurfaces`): `node -e "console.log(JSON.stringify(require('./.claude/scripts/shared/lib/prior-art-surfaces.js').resolveSurfaces(require('./.claude/metadata/prior-art-sweep.json'), process.cwd())))"`. An absent surface is skipped, not fatal. **`partial: true` is a failed sweep** — zero surfaces resolved, or only decision-record roots did (`reason` says which): still search what `resolved` lists and issue history, then emit `PARTIAL` (`partialFormat`) in place of the found or none-found line, never a clean result, and never `priorArtVerdict: none-found`; an `already-shipped` verdict still stands. **Output:** findings in the review; write `**Prior Art:**` via `insertPriorArtSection` into both `Proposal/[Name].md` and the tracking issue body.
+**After a sweep, report what it left** (#4613), never the pre-sweep `status`: set findings `priorArtVerdict` to the sweep's verdict (`already-shipped`, `found-but-warranted`, `none-found`: `prior-art-sweep.json` `dispositions`) and report the criterion over the swept body (`pass` over a complete section, `fail` over `PARTIAL` or on `already-shipped`); finalize records `prior-art-checked` as passing over a complete section unless the verdict is `already-shipped`.
 **Ordering is load-bearing.** Write **here, before Step 3** updates `**Reviews:** N`; a write during or after Step 3 races it — both read-modify-write the same content, later wins, loser vanishes silently. **Recommendation:** prior art duplicating the proposal's scope is blocking — `Needs revision`+. **Missing config:** `prior-art-sweep.json` unreadable → report criterion, warn, skip sweep; do not fail the review.
 
 **Step 2b: Ask Subjective Criteria** Load subjective criteria from `proposal-review-criteria.json`. **Scope Context Display:** extract scope section and present inline before asking. Handle missing scope gracefully (not an error). Use `AskUserQuestion` with each criterion's `question`/`header`/`options`. Partial reviews valid — record skipped as "⊘ Skipped". **Solo mode:** skip entirely.
@@ -99,10 +100,10 @@ Extension findings can **escalate** but cannot downgrade.
 Append only. **Never edit or delete existing rows.**
 
 ### Step 4: Finalize (Self-Contained)
-Write structured findings to `.tmp-$ISSUE-findings.json`, then run finalize directly (not delegated to calling orchestrator — restores issue-side behavior lost in #1810). **Read** `.claude/scripts/shared/lib/findings-schema.json` for the contract.
+Write structured findings to `.tmp-$N-findings.json`, then run finalize directly (not delegated to calling orchestrator — restores issue-side behavior lost in #1810). **Read** `.claude/scripts/shared/lib/findings-schema.json` for the contract.
 **`type` MUST be `"proposal"`** — `review-finalize.js` derives the header verb from it. Any other value emits `## Issue Review #N`, which `/resolve-review` cannot reconcile with a proposal: it reports `NO_REVIEW` against a review that exists.
 ```bash
-node ./.claude/scripts/shared/review-finalize.js $ISSUE -F .tmp-$ISSUE-findings.json
+node ./.claude/scripts/shared/review-finalize.js $ISSUE -F .tmp-$N-findings.json
 ```
 Finalize handles body `**Reviews:** N` increment, review comment, and `reviewed`/`pending` per `determineLabel()` (anything not starting with `Ready` → `pending`). Clean up the temp file **after**, not before.
 This is also what makes `--force` operative: the preamble early-exits on `reviewed`, so until this step applied one, `hasReviewedLabel` was permanently false and repeat reviews succeeded silently.
@@ -112,6 +113,12 @@ For non-`--with` runs, append the preamble's `criteria.availableTip` **verbatim*
 <!-- USER-EXTENSION-START: post-review -->
 <!-- USER-EXTENSION-END: post-review -->
 
+### Step 4a: Commit the Proposal Document (#4311)
+Commit what this review wrote to the proposal: the Step 3 `**Reviews:** N` and Review Log row, the Step 2a `**Prior Art:**` section when written, plus any `post-review` extension edit. `N` = review number:
+```bash
+node .claude/scripts/shared/commit-artifacts.js --issue $ISSUE --paths "Proposal/[Name].md" --message "proposal review #N logged"
+```
+Helper stages the named path only, commits as `Refs #$ISSUE — …`, never a closing keyword. JSON `status`: `committed` → report `sha` in the closing report; `noop` → continue; `failed` or `refused` → report its `error`, continue — never roll back the document write; the review stands on disk uncommitted.
 ### Step 5: Closing Notification and Cleanup
 Two parts in order; the prune is **part of** this step, not a trailing step a reader can stop before. **(1)** Output `closingNotification` from the Step 4 finalize run — performed by this spec, not read from a caller. **(2) Prune the task list** (unconditional — every path, including redirect and early-exit paths where Phase 1 created a preamble task and Phase 2 never ran): `TaskList` to enumerate, then `TaskUpdate status=deleted` for every task owned by this `/review-proposal` invocation (Phase 1 preamble, Phase 2 step tasks, `USER-EXTENSION` tasks). Do **not** delete tasks created outside this invocation (user TODOs).
 
@@ -120,7 +127,7 @@ Two parts in order; the prune is **part of** this step, not a trailing step a re
 |---|---|
 | Preamble `ok: false` | Report `errors[0].message` → STOP |
 | Proposal file not found | Report path error → STOP |
-| Issue closed | Ask user (from preamble context) |
+| Issue closed | Preamble returns `CLOSED` with no context to review → report its message and the reopen steps (reopen it, move it to Ready, then run `/review-proposal` again) → STOP |
 | File write fails | Report error → STOP |
 
 **End of /review-proposal Command**

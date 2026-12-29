@@ -1,12 +1,13 @@
 package cmd
 
 import (
-	"encoding/json"
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
@@ -134,6 +135,13 @@ func runList(cmd *cobra.Command, opts *listOptions) error {
 
 // runListWithDeps is the testable implementation of runList
 func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, client listClient) error {
+	// Determine repository filter (--repo flag takes precedence over config),
+	// before any API call so that a malformed one is rejected first.
+	repoOwner, repoName, err := resolveRepoFilter(cfg, opts.repo)
+	if err != nil {
+		return err
+	}
+
 	// Resolve --assignee before either consumer sees it. The search path passes
 	// it to GitHub as an "assignee:" qualifier and the fallback compares it
 	// literally against issue logins, so an unresolved @me worked in one and
@@ -160,17 +168,10 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 		return fmt.Errorf("failed to get project: %w", err)
 	}
 
-	// Determine repository filter (--repo flag takes precedence over config).
-	// repoFilter stays as an "owner/repo" string; --repo is validated via the
-	// shared helper (uniform empty-component rejection).
+	// repoFilter stays as an "owner/repo" string.
 	repoFilter := ""
-	if opts.repo != "" {
-		if _, _, err := splitOwnerRepo(opts.repo, "--repo"); err != nil {
-			return err
-		}
-		repoFilter = opts.repo
-	} else if len(cfg.Repositories) > 0 {
-		repoFilter = cfg.Repositories[0]
+	if repoOwner != "" {
+		repoFilter = repoOwner + "/" + repoName
 	}
 
 	// Determine query strategy based on state filter and repo availability
@@ -187,7 +188,8 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 	// status, then filters to done and can yield 0. In that case fetch without a cap
 	// and apply --limit after filtering (below). Server-side filters (assignee/label/
 	// search/state in the search path) are already applied during the fetch and do
-	// not require over-fetching.
+	// not require over-fetching. The search path's project-membership filter is
+	// handled by searchListItems, which widens a capped search as needed.
 	clientSideFilterActive := opts.status != "" || opts.priority != "" ||
 		opts.branch != "" || opts.noBranch || opts.hasSubIssues
 	if !useSearchAPI {
@@ -201,10 +203,9 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 	}
 
 	var items []api.ProjectItem
+	var unknown []int // issues listed without a determined project membership
 
 	if useSearchAPI {
-		repoParts := strings.Split(repoFilter, "/")
-
 		if stateLower == "all" {
 			// Dual-call strategy: fetch open and closed separately, then merge
 			openFilters := api.SearchFilters{
@@ -224,21 +225,22 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 				closedFilters.Labels = []string{opts.label}
 			}
 
-			openIssues, err := client.SearchRepositoryIssues(repoParts[0], repoParts[1], openFilters, fetchLimit)
+			openItems, openUnknown, err := searchListItems(cmd.ErrOrStderr(), client, project.ID, repoOwner, repoName, openFilters, fetchLimit, "open issues")
 			if err != nil {
-				return fmt.Errorf("failed to search open issues: %w", err)
+				return err
 			}
-			closedIssues, err := client.SearchRepositoryIssues(repoParts[0], repoParts[1], closedFilters, fetchLimit)
-			if err != nil {
-				return fmt.Errorf("failed to search closed issues: %w", err)
-			}
+			items, unknown = openItems, openUnknown
 
-			// Merge results
-			allIssues := append(openIssues, closedIssues...)
-
-			items, err = enrichIssuesWithProjectFields(client, project.ID, allIssues)
-			if err != nil {
-				return fmt.Errorf("failed to enrich issues with project fields: %w", err)
+			// Closed issues follow the open ones, so under a cap they only
+			// need to fill what the open ones left.
+			if fetchLimit <= 0 || len(openItems) < fetchLimit {
+				closedWant := max(fetchLimit-len(openItems), 0)
+				closedItems, closedUnknown, err := searchListItems(cmd.ErrOrStderr(), client, project.ID, repoOwner, repoName, closedFilters, closedWant, "closed issues")
+				if err != nil {
+					return err
+				}
+				items = append(items, closedItems...)
+				unknown = append(unknown, closedUnknown...)
 			}
 		} else {
 			// Single-call strategy: Use GitHub Search API for filtered queries
@@ -251,14 +253,9 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 				searchFilters.Labels = []string{opts.label}
 			}
 
-			issues, err := client.SearchRepositoryIssues(repoParts[0], repoParts[1], searchFilters, fetchLimit)
+			items, unknown, err = searchListItems(cmd.ErrOrStderr(), client, project.ID, repoOwner, repoName, searchFilters, fetchLimit, "issues")
 			if err != nil {
-				return fmt.Errorf("failed to search issues: %w", err)
-			}
-
-			items, err = enrichIssuesWithProjectFields(client, project.ID, issues)
-			if err != nil {
-				return fmt.Errorf("failed to enrich issues with project fields: %w", err)
+				return err
 			}
 		}
 	} else {
@@ -278,8 +275,14 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 
 	// The board fields holding status and priority, as the config maps them
 	// (#1027); the filters and the table columns read the same two fields.
+	// The branch name stays empty when the config maps none (see isBranchField).
 	statusFieldName := cfg.GetFieldNameOr("status", "Status")
 	priorityFieldName := cfg.GetFieldNameOr("priority", "Priority")
+	branchFieldName := cfg.GetFieldNameOr("branch", "")
+
+	// The project field filters below cannot test an issue whose membership is
+	// unknown, so withUnknown restores those they drop.
+	unfiltered := items
 
 	// Apply status filter (always client-side since it's a project field)
 	if opts.status != "" {
@@ -321,14 +324,15 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 			}
 			targetBranch = resolved
 		}
-		// Filter by both "Branch" and "Release" field names for backward compatibility
-		items = filterByBranchFieldValue(items, targetBranch)
+		items = filterByBranchFieldValue(items, branchFieldName, targetBranch)
 	}
 
 	// Apply no-branch filter (issues without branch assignment)
 	if opts.noBranch {
-		items = filterByEmptyBranchField(items)
+		items = filterByEmptyBranchField(items, branchFieldName)
 	}
+
+	items = withUnknown(unfiltered, items, unknown, projectItemNumber)
 
 	// Apply state filter (skip if search API was used - already filtered server-side)
 	// For "all" state with GetProjectItems, no filtering needed
@@ -347,6 +351,8 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 		items = items[:opts.limit]
 	}
 
+	warnUnknownMembership(cmd.ErrOrStderr(), unknown, items, projectItemNumber)
+
 	// Handle --json flag
 	if opts.jsonFields != "" {
 		// Output JSON with field filtering and jq
@@ -358,7 +364,7 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 
 	// Print note if sub-issue filter had failures
 	if hasSubIssuesFilterFailed && outputErr == nil {
-		fmt.Fprintln(cmd.OutOrStdout(), "\nNote: some items included without sub-issue verification")
+		_, _ = fmt.Fprintln(cmd.OutOrStdout(), "\nNote: some items included without sub-issue verification")
 	}
 
 	return outputErr
@@ -398,49 +404,47 @@ func filterByEmptyField(items []api.ProjectItem, fieldName string) []api.Project
 
 // resolveCurrentBranchForList resolves --branch current to the active branch
 // tracker's name. It returns an error on every failure path (no repository, a
-// malformed repo, a lookup failure, or no matching tracker) so the caller never
-// silently filters by the literal string "current".
+// malformed repo, a lookup failure, or not exactly one active tracker) so the
+// caller never silently filters by the literal string "current" or by one of
+// several active branches.
 func resolveCurrentBranchForList(client listClient, repoFilter string) (string, error) {
 	if repoFilter == "" {
 		return "", fmt.Errorf("cannot resolve --branch current: no repository configured (use --repo owner/repo)")
 	}
-	parts := strings.Split(repoFilter, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", fmt.Errorf("cannot resolve --branch current: invalid repository %q", repoFilter)
-	}
-
-	releaseIssues, err := client.GetOpenIssuesByLabel(parts[0], parts[1], "branch")
+	owner, repo, err := splitOwnerRepo(repoFilter, "repository")
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve --branch current: %w", err)
 	}
 
-	for _, issue := range releaseIssues {
-		var branch string
-		switch {
-		case strings.HasPrefix(issue.Title, "Branch: "):
-			branch = strings.TrimPrefix(issue.Title, "Branch: ")
-		case strings.HasPrefix(issue.Title, "Release: "):
-			branch = strings.TrimPrefix(issue.Title, "Release: ")
-		default:
-			continue
-		}
-		if idx := strings.Index(branch, " ("); idx > 0 {
-			branch = branch[:idx]
-		}
-		return strings.TrimSpace(branch), nil
+	releaseIssues, err := client.GetOpenIssuesByLabel(owner, repo, "branch")
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve --branch current: %w", err)
 	}
 
-	return "", fmt.Errorf("no active branch found")
+	tracker, err := resolveSingleActiveBranchTracker(releaseIssues)
+	if err != nil {
+		return "", err
+	}
+	return trackerBranchValue(tracker.Title), nil
 }
 
-// filterByBranchFieldValue filters items by the branch field value
-// Checks both "Branch" (new) and "Release" (legacy) field names for backward compatibility
-func filterByBranchFieldValue(items []api.ProjectItem, value string) []api.ProjectItem {
+// isBranchField reports whether the board field named name holds an issue's
+// branch: it is the configured field or, when the config maps none, "Branch" or
+// the legacy "Release". Names match ignoring case.
+func isBranchField(name, configured string) bool {
+	if configured != "" {
+		return strings.EqualFold(name, configured)
+	}
+	return strings.EqualFold(name, BranchFieldName) || strings.EqualFold(name, LegacyReleaseFieldName)
+}
+
+// filterByBranchFieldValue filters items by the branch field value. configured
+// is the branch field the config maps, or empty.
+func filterByBranchFieldValue(items []api.ProjectItem, configured, value string) []api.ProjectItem {
 	var filtered []api.ProjectItem
 	for _, item := range items {
 		for _, fv := range item.FieldValues {
-			if (strings.EqualFold(fv.Field, BranchFieldName) || strings.EqualFold(fv.Field, LegacyReleaseFieldName)) &&
-				strings.EqualFold(fv.Value, value) {
+			if isBranchField(fv.Field, configured) && strings.EqualFold(fv.Value, value) {
 				filtered = append(filtered, item)
 				break
 			}
@@ -449,15 +453,14 @@ func filterByBranchFieldValue(items []api.ProjectItem, value string) []api.Proje
 	return filtered
 }
 
-// filterByEmptyBranchField filters items where the branch field is empty or not set
-// Checks both "Branch" (new) and "Release" (legacy) field names for backward compatibility
-func filterByEmptyBranchField(items []api.ProjectItem) []api.ProjectItem {
+// filterByEmptyBranchField filters items where the branch field is empty or not
+// set. configured is the branch field the config maps, or empty.
+func filterByEmptyBranchField(items []api.ProjectItem, configured string) []api.ProjectItem {
 	var filtered []api.ProjectItem
 	for _, item := range items {
 		hasValue := false
 		for _, fv := range item.FieldValues {
-			if (strings.EqualFold(fv.Field, BranchFieldName) || strings.EqualFold(fv.Field, LegacyReleaseFieldName)) &&
-				fv.Value != "" {
+			if isBranchField(fv.Field, configured) && fv.Value != "" {
 				hasValue = true
 				break
 			}
@@ -471,40 +474,46 @@ func filterByEmptyBranchField(items []api.ProjectItem) []api.ProjectItem {
 
 // filterByHasSubIssues filters items to only those with sub-issues.
 // Uses a batch query to fetch sub-issue counts efficiently.
-// Returns the filtered items and a boolean indicating if any repo queries failed.
+// Returns the filtered items, in the order they were given, and a boolean
+// indicating if any repo queries failed.
 func filterByHasSubIssues(cmd *cobra.Command, client listClient, items []api.ProjectItem) ([]api.ProjectItem, bool) {
 	if len(items) == 0 {
 		return nil, false
 	}
 
-	// Group items by repository for batch queries
+	// Group issue numbers by repository for batch queries
 	type repoKey struct {
 		owner string
 		repo  string
 	}
-	repoItems := make(map[repoKey][]api.ProjectItem)
+	keyOf := func(item api.ProjectItem) repoKey {
+		return repoKey{
+			owner: item.Issue.Repository.Owner,
+			repo:  item.Issue.Repository.Name,
+		}
+	}
+	var repos []repoKey // in the order the items name them
 	repoNumbers := make(map[repoKey][]int)
 
 	for _, item := range items {
 		if item.Issue == nil {
 			continue
 		}
-		key := repoKey{
-			owner: item.Issue.Repository.Owner,
-			repo:  item.Issue.Repository.Name,
+		key := keyOf(item)
+		if _, seen := repoNumbers[key]; !seen {
+			repos = append(repos, key)
 		}
-		repoItems[key] = append(repoItems[key], item)
 		repoNumbers[key] = append(repoNumbers[key], item.Issue.Number)
 	}
 
 	// Fetch sub-issue counts for each repository (one query per repo)
 	subIssueCounts := make(map[repoKey]map[int]int)
 	var failedRepos []repoKey
-	for key, numbers := range repoNumbers {
-		counts, err := client.GetSubIssueCounts(key.owner, key.repo, numbers)
+	for _, key := range repos {
+		counts, err := client.GetSubIssueCounts(key.owner, key.repo, repoNumbers[key])
 		if err != nil {
 			// Warn about the failure but don't exclude items
-			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not fetch sub-issue counts for %s/%s: %v\n", key.owner, key.repo, err)
+			_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Warning: could not fetch sub-issue counts for %s/%s: %v\n", key.owner, key.repo, err)
 			failedRepos = append(failedRepos, key)
 			continue
 		}
@@ -513,17 +522,14 @@ func filterByHasSubIssues(cmd *cobra.Command, client listClient, items []api.Pro
 
 	// Filter items based on sub-issue counts
 	var filtered []api.ProjectItem
-	for key, keyItems := range repoItems {
-		counts, ok := subIssueCounts[key]
-		if !ok {
-			// Include items from failed repos (prefer false positives over silent exclusion)
-			filtered = append(filtered, keyItems...)
+	for _, item := range items {
+		if item.Issue == nil {
 			continue
 		}
-		for _, item := range keyItems {
-			if count, exists := counts[item.Issue.Number]; exists && count > 0 {
-				filtered = append(filtered, item)
-			}
+		counts, ok := subIssueCounts[keyOf(item)]
+		// Include items from failed repos (prefer false positives over silent exclusion)
+		if !ok || counts[item.Issue.Number] > 0 {
+			filtered = append(filtered, item)
 		}
 	}
 
@@ -549,44 +555,43 @@ func outputTable(cmd *cobra.Command, items []api.ProjectItem, statusFieldName, p
 		return nil
 	}
 
-	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NUMBER\tTITLE\tSTATUS\tPRIORITY\tASSIGNEES")
+	rows := [][]string{{"NUMBER", "TITLE", "STATUS", "PRIORITY", "ASSIGNEES"}}
 
 	for _, item := range items {
 		if item.Issue == nil {
 			continue
 		}
 
-		// Get field values
-		status := getFieldValue(item, statusFieldName)
-		priority := getFieldValue(item, priorityFieldName)
+		// Get field values, stripped: they are option names project admins can
+		// write.
+		status := stripControlChars(getFieldValue(item, statusFieldName))
+		priority := stripControlChars(getFieldValue(item, priorityFieldName))
 
 		// Format assignees
 		var assignees []string
 		for _, a := range item.Issue.Assignees {
-			assignees = append(assignees, a.Login)
+			assignees = append(assignees, stripControlChars(a.Login))
 		}
 		assigneeStr := strings.Join(assignees, ", ")
 		if assigneeStr == "" {
 			assigneeStr = "-"
 		}
 
-		// Truncate title if too long
-		title := item.Issue.Title
-		if len(title) > 50 {
-			title = title[:47] + "..."
-		}
+		// The title is text other users can write: strip it before it reaches
+		// the terminal. Truncation then leaves no part of a rune, whose trailing
+		// byte a terminal may read as a C1 control.
+		title := truncateString(stripControlChars(item.Issue.Title), 50)
 
-		fmt.Fprintf(w, "#%d\t%s\t%s\t%s\t%s\n",
-			item.Issue.Number,
+		rows = append(rows, []string{
+			fmt.Sprintf("#%d", item.Issue.Number),
 			title,
 			status,
 			priority,
 			assigneeStr,
-		)
+		})
 	}
 
-	return w.Flush()
+	return writeTable(cmd.OutOrStdout(), rows)
 }
 
 // JSONOutput represents the JSON output structure
@@ -637,9 +642,7 @@ func outputJSON(cmd *cobra.Command, items []api.ProjectItem) error {
 		output.Items = append(output.Items, jsonItem)
 	}
 
-	encoder := json.NewEncoder(cmd.OutOrStdout())
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(output)
+	return writeJSON(cmd.OutOrStdout(), output, "  ")
 }
 
 // filterByAssignee filters items by assignee login
@@ -709,44 +712,162 @@ func filterByState(items []api.ProjectItem, state string) []api.ProjectItem {
 	return filtered
 }
 
+// searchResultCap is the most matches GitHub search returns. A search limited
+// to it returns them; one asking for more of a larger result fails as truncated.
+const searchResultCap = 1000
+
+// searchListItems searches the repository and returns the results that are
+// items on the project, with the numbers of those whose membership is unknown.
+// want is how many items the caller needs (0 or less for all of them). --limit counts
+// project members (#1091), so a capped search holding fewer than want of them is
+// repeated with a larger cap until it has enough or has returned every match.
+// A capped search never asks for more than searchResultCap: when that holds
+// fewer than want of them, those found are returned and w is told.
+// what names the issues searched for in messages.
+func searchListItems(w io.Writer, client listClient, projectID, owner, repo string, filters api.SearchFilters, want int, what string) ([]api.ProjectItem, []int, error) {
+	fetch := min(want, searchResultCap)
+	for {
+		issues, err := client.SearchRepositoryIssues(owner, repo, filters, fetch)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to search %s: %w", what, err)
+		}
+		items, unknown, err := enrichIssuesWithProjectFields(client, projectID, issues)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to enrich issues with project fields: %w", err)
+		}
+		if fetch <= 0 || len(items) >= want || len(issues) < fetch {
+			return items, unknown, nil
+		}
+		if fetch >= searchResultCap {
+			_, _ = fmt.Fprintf(w, "warning: stopped at the first %d matching %s, the most GitHub search returns; there may be more project items\n", searchResultCap, what)
+			return items, unknown, nil
+		}
+		fetch = min(max(2*fetch, 100), searchResultCap)
+	}
+}
+
 // enrichIssuesWithProjectFields converts issues to ProjectItems and enriches them with project field values.
 // This is used when fetching via SearchRepositoryIssues to add project-specific fields (Status, Priority, etc.).
-func enrichIssuesWithProjectFields(client listClient, projectID string, issues []api.Issue) ([]api.ProjectItem, error) {
+// An issue with no item on the project is left out (#1091). It also returns the
+// numbers of the issues whose membership is unknown, which are kept.
+func enrichIssuesWithProjectFields(client listClient, projectID string, issues []api.Issue) ([]api.ProjectItem, []int, error) {
 	if len(issues) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	// Collect issue IDs for batch enrichment
-	issueIDs := make([]string, 0, len(issues))
-	issueByID := make(map[string]*api.Issue)
-	for i := range issues {
-		issueIDs = append(issueIDs, issues[i].ID)
-		issueByID[issues[i].ID] = &issues[i]
-	}
-
-	// Fetch project field values for all issues
-	fieldValuesByID, err := client.GetProjectFieldsForIssues(projectID, issueIDs)
+	fieldValuesByID, unknown, err := lookupProjectFields(client, projectID, issues)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get project fields: %w", err)
+		return nil, nil, err
 	}
 
 	// Convert to ProjectItems
 	items := make([]api.ProjectItem, 0, len(issues))
 	for _, issue := range issues {
-		item := api.ProjectItem{
-			ID:    issue.ID,
-			Issue: &issue,
+		fieldValues, onProject := fieldValuesByID[issue.ID]
+		if !onProject {
+			continue
 		}
 
-		// Add field values if available
-		if fieldValues, ok := fieldValuesByID[issue.ID]; ok {
-			item.FieldValues = fieldValues
-		}
-
-		items = append(items, item)
+		items = append(items, api.ProjectItem{
+			ID:          issue.ID,
+			Issue:       &issue,
+			FieldValues: fieldValues,
+		})
 	}
 
-	return items, nil
+	return items, unknown, nil
+}
+
+// projectFieldLookup is the part of the list and board clients that reads the
+// project fields of searched issues.
+type projectFieldLookup interface {
+	GetProjectFieldsForIssues(projectID string, issueIDs []string) (map[string][]api.FieldValue, error)
+}
+
+// lookupProjectFields returns the field values of the issues that list and
+// board show, keyed by issue ID. An issue whose membership cannot be determined
+// is shown too: it gets an entry with no field values, and its number is
+// returned so the caller can name it (#1091).
+func lookupProjectFields(client projectFieldLookup, projectID string, issues []api.Issue) (map[string][]api.FieldValue, []int, error) {
+	issueIDs := make([]string, 0, len(issues))
+	for _, issue := range issues {
+		issueIDs = append(issueIDs, issue.ID)
+	}
+
+	values, err := client.GetProjectFieldsForIssues(projectID, issueIDs)
+	var unknownErr *api.MembershipUnknownError
+	if err != nil && !errors.As(err, &unknownErr) {
+		return nil, nil, fmt.Errorf("failed to get project fields: %w", err)
+	}
+	if unknownErr == nil {
+		return values, nil, nil
+	}
+
+	unknownIDs := make(map[string]bool, len(unknownErr.IssueIDs))
+	for _, id := range unknownErr.IssueIDs {
+		unknownIDs[id] = true
+	}
+	var unknown []int
+	for _, issue := range issues {
+		if unknownIDs[issue.ID] {
+			values[issue.ID] = nil
+			unknown = append(unknown, issue.Number)
+		}
+	}
+	return values, unknown, nil
+}
+
+// projectItemNumber returns the item's issue number, or 0 without an issue.
+func projectItemNumber(item api.ProjectItem) int {
+	if item.Issue == nil {
+		return 0
+	}
+	return item.Issue.Number
+}
+
+// withUnknown returns the items of all that are in matched or whose membership
+// is unknown, in the order of all. Unknown numbers come only from the search of
+// one repository, so a number names one item whenever there are any.
+func withUnknown[T any](all, matched []T, unknown []int, number func(T) int) []T {
+	if len(unknown) == 0 {
+		return matched
+	}
+	keep := make(map[int]bool, len(matched)+len(unknown))
+	for _, item := range matched {
+		keep[number(item)] = true
+	}
+	for _, n := range unknown {
+		keep[n] = true
+	}
+	var result []T
+	for _, item := range all {
+		if keep[number(item)] {
+			result = append(result, item)
+		}
+	}
+	return result
+}
+
+// warnUnknownMembership names those of the unknown issues that are in shown,
+// the items being output.
+func warnUnknownMembership[T any](w io.Writer, unknown []int, shown []T, number func(T) int) {
+	if len(unknown) == 0 {
+		return
+	}
+	isShown := make(map[int]bool, len(shown))
+	for _, item := range shown {
+		isShown[number(item)] = true
+	}
+	var refs []string
+	for _, n := range unknown {
+		if isShown[n] {
+			refs = append(refs, fmt.Sprintf("#%d", n))
+		}
+	}
+	if len(refs) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "warning: could not determine project membership for %s; shown without project fields and not excluded by field filters\n", strings.Join(refs, ", "))
 }
 
 // listListAvailableFields prints available JSON fields for the list command
@@ -754,13 +875,18 @@ func listListAvailableFields(cmd *cobra.Command) error {
 	return listAvailableFields(cmd, listCommandJSONFields)
 }
 
-// validateListJSONFlag checks --json before any config load or API call, so
-// `list --json status` fails fast and non-zero instead of after a fetch (#926).
+// validateListJSONFlag checks --json and --jq before any config load or API
+// call, so `list --json status` fails fast and non-zero instead of after a fetch
+// (#926).
 func validateListJSONFlag(cmd *cobra.Command, opts *listOptions) error {
 	if err := requireJSONValue(cmd); err != nil {
 		return err
 	}
 	if opts.jsonFields == "" {
+		// --jq filters the JSON output; without --json it would be ignored.
+		if opts.jq != "" {
+			return fmt.Errorf("--jq requires --json")
+		}
 		return nil
 	}
 	_, err := parseListJSONFields(opts.jsonFields)
@@ -898,20 +1024,26 @@ func outputListJSON(cmd *cobra.Command, items []api.ProjectItem, opts *listOptio
 		"items": filteredItems,
 	}
 
-	// Encode to JSON
-	data, err := json.MarshalIndent(output, "", "  ")
+	out := cmd.OutOrStdout()
+	if opts.jq == "" {
+		return writeJSON(out, output, "  ")
+	}
+
+	var encoded bytes.Buffer
+	if err := writeJSON(&encoded, output, "  "); err != nil {
+		return err
+	}
+	data, err := applyListJQFilter(encoded.Bytes(), opts.jq)
 	if err != nil {
-		return fmt.Errorf("failed to encode JSON: %w", err)
+		return err
 	}
-
-	// Apply jq filter if specified
-	if opts.jq != "" {
-		data, err = applyListJQFilter(data, opts.jq)
-		if err != nil {
-			return err
-		}
+	// jq writes the C1 controls in remote text as is, so what a terminal would
+	// read is stripped. Output that goes elsewhere keeps its bytes.
+	if stdoutIsTerminal() {
+		out = controlStripper{out}
 	}
-
-	fmt.Fprintln(cmd.OutOrStdout(), string(data))
+	if _, err := fmt.Fprintln(out, string(data)); err != nil {
+		return fmt.Errorf("failed to write JSON: %w", err)
+	}
 	return nil
 }

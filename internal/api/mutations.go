@@ -122,9 +122,10 @@ type ReopenIssueInput struct {
 //
 // Checked: the vendored schema (testdata/graphql/schema.docs.graphql, input
 // UpdateIssueInput) declares `body: String` and `title: String`, both nullable,
-// so "" is a valid value distinct from an omitted member. Not verified in this
-// change: that the server clears the body on "" was not observed (no live
-// mutation was made); that is left to an e2e check.
+// so "" is a valid value distinct from an omitted member. That the server
+// clears the body on "" (rather than ignoring or rejecting it) is checked live
+// by TestUpdateIssueBody_Integration_EmptyBodyClearsIt in
+// cmd/clear_field_integration_test.go (#1058).
 type UpdateIssueInput struct {
 	ID    graphql.ID      `json:"id"`
 	Body  *graphql.String `json:"body,omitempty"`
@@ -1255,7 +1256,9 @@ func (e *milestoneNotFoundError) Error() string {
 	return fmt.Sprintf("milestone %q not found", e.milestone)
 }
 
-// CreateIssueWithOptions creates an issue with extended options
+// CreateIssueWithOptions creates an issue with extended options. The returned
+// issue's Milestone is the one the new issue has, nil when it has none: a
+// milestone that was not found is only warned about (#1153).
 func (c *Client) CreateIssueWithOptions(owner, repo, title, body string, labels, assignees []string, milestone string) (*Issue, error) {
 
 	// First, get the repository ID
@@ -1296,7 +1299,7 @@ func (c *Client) CreateIssueWithOptions(owner, repo, title, body string, labels,
 			if w == nil {
 				w = os.Stderr
 			}
-			fmt.Fprintf(w, "Warning: milestone %q not found\n", milestone)
+			_, _ = fmt.Fprintf(w, "Warning: milestone %q not found\n", milestone)
 		} else if err != nil {
 			// Any other failure (auth, rate limit, network) is not "not found".
 			// This runs before the createIssue mutation, so returning creates nothing.
@@ -1310,12 +1313,15 @@ func (c *Client) CreateIssueWithOptions(owner, repo, title, body string, labels,
 	var mutation struct {
 		CreateIssue struct {
 			Issue struct {
-				ID     string
-				Number int
-				Title  string
-				Body   string
-				State  string
-				URL    string `graphql:"url"`
+				ID        string
+				Number    int
+				Title     string
+				Body      string
+				State     string
+				URL       string `graphql:"url"`
+				Milestone struct {
+					Title string
+				}
 			}
 		} `graphql:"createIssue(input: $input)"`
 	}
@@ -1346,7 +1352,7 @@ func (c *Client) CreateIssueWithOptions(owner, repo, title, body string, labels,
 		return nil, fmt.Errorf("failed to create issue: %w", err)
 	}
 
-	return &Issue{
+	issue := &Issue{
 		ID:     mutation.CreateIssue.Issue.ID,
 		Number: mutation.CreateIssue.Issue.Number,
 		Title:  mutation.CreateIssue.Issue.Title,
@@ -1357,7 +1363,11 @@ func (c *Client) CreateIssueWithOptions(owner, repo, title, body string, labels,
 			Owner: owner,
 			Name:  repo,
 		},
-	}, nil
+	}
+	if set := mutation.CreateIssue.Issue.Milestone.Title; set != "" {
+		issue.Milestone = &Milestone{Title: set}
+	}
+	return issue, nil
 }
 
 // CloseIssue closes an issue by its ID. An optional stateReason can be
@@ -1543,7 +1553,11 @@ func (c *Client) GetProjectItemID(projectID, issueID string) (string, error) {
 	return "", fmt.Errorf("issue not found in project")
 }
 
-// GetProjectItemFieldValue returns the value of a field on a project item
+// GetProjectItemFieldValue returns the value of a field on a project item.
+//
+// Only project text and single-select fields are read. Number, date and
+// iteration fields, and organization issue fields, report found=false even when
+// they hold a value, so found=false does not prove such a field is empty.
 func (c *Client) GetProjectItemFieldValue(projectID, itemID, fieldName string) (string, bool, error) {
 	var cursor *string
 	for {
@@ -1590,6 +1604,7 @@ func (c *Client) getProjectItemFieldValuePage(itemID, fieldName string, cursor *
 			ProjectV2Item struct {
 				FieldValues struct {
 					Nodes []struct {
+						TypeName                    string `graphql:"__typename"`
 						ProjectV2ItemFieldTextValue struct {
 							Text  string
 							Field projectFieldCommon `graphql:"field"`
@@ -1620,12 +1635,18 @@ func (c *Client) getProjectItemFieldValuePage(itemID, fieldName string, cursor *
 		return "", false, pageInfo{}, fmt.Errorf("failed to get field value: %w", err)
 	}
 
+	// The decoder fills both fragments from a node's one `field` key, so only
+	// __typename tells which fragment's value the node carries (#1085).
 	for _, fv := range query.Node.ProjectV2Item.FieldValues.Nodes {
-		if fv.ProjectV2ItemFieldTextValue.Field.Name() == fieldName {
-			return fv.ProjectV2ItemFieldTextValue.Text, true, pageInfo{}, nil
-		}
-		if fv.ProjectV2ItemFieldSingleSelectValue.Field.Name() == fieldName {
-			return fv.ProjectV2ItemFieldSingleSelectValue.Name, true, pageInfo{}, nil
+		switch fv.TypeName {
+		case typeTextValue:
+			if fv.ProjectV2ItemFieldTextValue.Field.Name() == fieldName {
+				return fv.ProjectV2ItemFieldTextValue.Text, true, pageInfo{}, nil
+			}
+		case typeSingleSelectValue:
+			if fv.ProjectV2ItemFieldSingleSelectValue.Field.Name() == fieldName {
+				return fv.ProjectV2ItemFieldSingleSelectValue.Name, true, pageInfo{}, nil
+			}
 		}
 	}
 
@@ -1922,9 +1943,9 @@ func (c *Client) UpdateLabel(owner, repo, labelName, newName, newColor, newDescr
 //
 // Checked: the vendored schema (testdata/graphql/schema.docs.graphql, input
 // UpdateLabelInput) declares `description: String`, nullable, so "" is a valid
-// value distinct from an omitted member. Not verified in this change: that the
-// server clears the description on "" was not observed (no live mutation was
-// made); that is left to an e2e check.
+// value distinct from an omitted member. That the server clears the
+// description on "" (rather than ignoring or rejecting it) is checked live by
+// TestLabelUpdate_EmptyDescriptionClearsIt in test/e2e/label_test.go (#1058).
 type UpdateLabelInput struct {
 	ID          graphql.ID     `json:"id"`
 	Name        graphql.String `json:"name,omitempty"`

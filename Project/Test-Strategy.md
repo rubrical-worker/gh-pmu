@@ -1,6 +1,6 @@
 # Test Strategy: gh-pmu
 
-**Last Updated:** 2026-10-19
+**Last Updated:** 2026-12-23
 
 ---
 
@@ -24,6 +24,26 @@ Multi-layer testing with emphasis on table-driven unit tests against mocked API 
 | unit | go test -race (`go-test-race`) | `go test -race ./...` | gate — needs cgo |
 | compile-check | go build (`go-build`) | `go build ./...` | gate |
 | compile-check | verify-config.js (`verify-config`) | `node .claude/scripts/open-release/verify-config.js` | gate |
+| unit | node --test (`node-test-open-release-scripts`) | `node --test .claude/scripts/open-release/verify-config.test.js` | gate |
+| unit | node --test (`node-test-e2e-scripts`) | `node --test ".claude/scripts/e2e/**/*.test.js"` | gate — needs Node 21+ |
+| unit | node --test (`node-test-prepare-release-scripts`) | `node --test .claude/scripts/prepare-release/coverage.test.js` | gate |
+| compile-check | gofmt (`gofmt`) | `test -z "$(gofmt -s -l .)"` | gate |
+
+---
+
+## Lint
+
+CI and the local gate run golangci-lint v2.16.0, and `.golangci.yml` is the config shared by CI and the local gate. It lists the enabled linters and every exclusion. CI installs that version through the `version:` input in `.github/workflows/ci.yml`; a local gate uses whatever binary is installed, so install the same version.
+
+### Bumping the pinned version
+
+A bump is one commit that changes the `version:` input of the golangci-lint step in `.github/workflows/ci.yml`, reviewed like any other change.
+
+The action itself is pinned to a commit hash, with its release in a trailing comment (`# v9.3.0`). To bump the action, change the hash and the comment together.
+
+1. Change `version:`, and in the same commit the version stated in this section and in `docs/development.md`; `golangci_lint_test.go` fails while they differ.
+2. Install the new version and run `golangci-lint config verify` and `golangci-lint run --timeout=5m ./...`.
+3. If the new version changes its default linters or checks, decide whether `.golangci.yml` changes too.
 
 ---
 
@@ -69,7 +89,7 @@ Multi-layer testing with emphasis on table-driven unit tests against mocked API 
 | Gate | Criteria | Enforcement |
 |------|----------|-------------|
 | Pre-commit | `go test ./...`, `go vet`, `golangci-lint run` | Developer discipline, `/work` sweep |
-| PR / push | Tests (`-short -race`), vet incl. tag-gated code, build, coverage report, gosec, CodeQL | GitHub Actions |
+| PR / push | Tests (`-short -race`), vet incl. tag-gated code, build, coverage report, gosec, CodeQL (Go per GOOS; GitHub Actions workflows) | GitHub Actions |
 | Release | E2E suite passes locally | Manual verification |
 
 ---
@@ -92,7 +112,7 @@ Benchmarks for hot paths (e.g. `BenchmarkIntake_ClassifyCandidates`). `TestRunIn
 
 ### Security Testing
 
-gosec and CodeQL in CI. Authentication is delegated to `gh`; no credential storage to test.
+gosec and CodeQL in CI. CodeQL analyzes the Go code once per target GOOS (linux, darwin, windows), each under its own `/language:go/goos:<goos>` category, and the GitHub Actions workflows under `/language:actions`. Authentication is delegated to `gh`; no credential storage to test.
 
 ### Accessibility Testing
 
@@ -110,4 +130,4 @@ A feature is considered tested when:
 
 ---
 
-*See also: Charter-Details.md, Constraints.md*
+*See also: ../CHARTER.md, Constraints.md*

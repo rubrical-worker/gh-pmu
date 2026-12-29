@@ -1,12 +1,14 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
+	"math"
 	"os"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
-	"text/tabwriter"
+	"time"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
@@ -123,6 +125,21 @@ func runIntake(cmd *cobra.Command, opts *intakeOptions) error {
 // runIntakeWithDeps is the testable implementation of runIntake. It collects
 // the untracked issues, then runs the selected mode: dry run, apply or list.
 func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Config, client intakeClient) error {
+	// A malformed --apply pair is refused in every mode, before any API call.
+	applyFields, err := parseApplyFields(opts.apply)
+	if err != nil {
+		return err
+	}
+
+	// A malformed configured entry is rejected input, as triage treats it
+	// (#1063): it fails the same way on every attempt, so the command fails
+	// with it, before any repository is searched (#1070).
+	for _, repoFullName := range cfg.Repositories {
+		if err := checkRepoInput(repoFullName, "configured repository"); err != nil {
+			return err
+		}
+	}
+
 	// Get project
 	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
 	if err != nil {
@@ -152,7 +169,9 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 
 	// Handle output
 	if len(untrackedIssues) == 0 {
-		outputIntakeNone(cmd, opts)
+		if err := outputIntakeNone(cmd, opts); err != nil {
+			return err
+		}
 		return failures.result(listed(0), searched)
 	}
 
@@ -167,7 +186,7 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 	// Apply - add issues to project
 	// Check if apply was specified (could be empty string "" for just --apply, or have key:value pairs)
 	if cmd.Flags().Changed("apply") {
-		added, failedCount, err := applyIntake(cmd, opts, cfg, client, project.ID, untrackedIssues, &failures)
+		added, failedCount, err := applyIntake(cmd, cfg, applyFields, client, project.ID, untrackedIssues, &failures)
 		if err != nil {
 			return err
 		}
@@ -191,19 +210,17 @@ func runIntakeWithDeps(cmd *cobra.Command, opts *intakeOptions, cfg *config.Conf
 // that were searched.
 func collectUntracked(cmd *cobra.Command, opts *intakeOptions, cfg *config.Config, client intakeClient, projectID string, failures *partialFailures) ([]api.Issue, int) {
 	var untrackedIssues []api.Issue
+	// The warnings quote configured repositories and API errors.
+	errOut := controlStripper{cmd.ErrOrStderr()}
 	searched := 0
 	for _, repoFullName := range cfg.Repositories {
-		parts := strings.SplitN(repoFullName, "/", 2)
-		if len(parts) != 2 {
-			cmd.PrintErrf("Warning: invalid repository format %q, expected owner/repo\n", repoFullName)
-			continue
-		}
-		owner, repo := parts[0], parts[1]
+		// Every entry parses, checked in runIntakeWithDeps.
+		owner, repo, _ := splitOwnerRepo(repoFullName, "configured repository")
 
 		// Label filtering happens server-side in the search query
 		candidates, err := client.SearchIntakeCandidates(owner, repo, opts.label, projectID)
 		if err != nil {
-			cmd.PrintErrf("Warning: failed to get issues from %s: %v\n", repoFullName, err)
+			_, _ = fmt.Fprintf(errOut, "Warning: failed to get issues from %s: %v\n", repoFullName, err)
 			failures.add("search "+repoFullName, err)
 			continue
 		}
@@ -212,7 +229,7 @@ func collectUntracked(cmd *cobra.Command, opts *intakeOptions, cfg *config.Confi
 		for _, candidate := range candidates {
 			issue := candidate.Issue
 			if candidate.MembershipUnknown {
-				cmd.PrintErrf("Warning: #%d in %s belongs to more than 20 projects; could not confirm whether it is on this project, so it is not listed\n",
+				_, _ = fmt.Fprintf(errOut, "Warning: #%d in %s belongs to more than 20 projects; could not confirm whether it is on this project, so it is not listed\n",
 					issue.Number, repoFullName)
 				continue
 			}
@@ -228,11 +245,9 @@ func collectUntracked(cmd *cobra.Command, opts *intakeOptions, cfg *config.Confi
 // applyIntake adds the untracked issues to the project and sets their fields.
 // It returns the issues that were added with every field set, and how many
 // were not; each of those is warned about and recorded in failures. It
-// returns an error only when a whole request fails.
-func applyIntake(cmd *cobra.Command, opts *intakeOptions, cfg *config.Config, client intakeClient, projectID string, untrackedIssues []api.Issue, failures *partialFailures) ([]api.Issue, int, error) {
-	// Parse key:value pairs from apply string
-	applyFields := parseApplyFields(opts.apply)
-
+// returns an error when a whole request fails, or when the project cannot take
+// one of the field values, in which case nothing is added.
+func applyIntake(cmd *cobra.Command, cfg *config.Config, applyFields map[string]string, client intakeClient, projectID string, untrackedIssues []api.Issue, failures *partialFailures) ([]api.Issue, int, error) {
 	// Fetch project fields ONCE before the issue loop (#833).
 	// Previously each SetProjectItemField call internally fetched fields,
 	// causing 1 + 3N API calls for N issues.
@@ -240,13 +255,21 @@ func applyIntake(cmd *cobra.Command, opts *intakeOptions, cfg *config.Config, cl
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get project fields: %w", err)
 	}
+	// Checked before the add: a value the project cannot take would otherwise
+	// fail only once the issues were on the board (#1158).
+	fieldValues := intakeFieldValues(cfg, applyFields)
+	for _, fv := range fieldValues {
+		if err := checkFieldWrite(projectFields, fv.name, fv.value); err != nil {
+			return nil, 0, fmt.Errorf("nothing was added to the project: %w", err)
+		}
+	}
 
 	failedIDs := make(map[string]bool)
 	itemIssue, err := addIntakeIssues(cmd, client, projectID, untrackedIssues, failedIDs, failures)
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := setIntakeFields(cmd, client, projectID, projectFields, intakeFieldValues(cfg, applyFields), itemIssue, failedIDs, failures); err != nil {
+	if err := setIntakeFields(cmd, client, projectID, projectFields, fieldValues, itemIssue, failedIDs, failures); err != nil {
 		return nil, 0, err
 	}
 
@@ -286,7 +309,7 @@ func addIntakeIssues(cmd *cobra.Command, client intakeClient, projectID string, 
 	for _, result := range addResults {
 		issue := byID[result.IssueID]
 		if !result.Success {
-			cmd.PrintErrf("Failed to add #%d: %s\n", issue.Number, result.Error)
+			_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Failed to add #%d: %s\n", issue.Number, result.Error)
 			failures.add(fmt.Sprintf("add #%d", issue.Number), fmt.Errorf("%s", result.Error))
 			failedIDs[issue.ID] = true
 			continue
@@ -331,7 +354,7 @@ func setIntakeFields(cmd *cobra.Command, client intakeClient, projectID string, 
 		failedIDs[issue.ID] = true
 		if !reportedBatchErrs[result.Error] {
 			reportedBatchErrs[result.Error] = true
-			cmd.PrintErrf("Warning: batch field update failed: %s\n", result.Error)
+			_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Warning: batch field update failed: %s\n", result.Error)
 		}
 	}
 	for _, result := range updateResults {
@@ -339,22 +362,34 @@ func setIntakeFields(cmd *cobra.Command, client intakeClient, projectID string, 
 			continue
 		}
 		issue := itemIssue[result.ItemID]
-		cmd.PrintErrf("Warning: failed to set %s on #%d: %s\n", result.FieldName, issue.Number, result.Error)
+		_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Warning: failed to set %s on #%d: %s\n", result.FieldName, issue.Number, result.Error)
 		failures.add(fmt.Sprintf("set %s on #%d", result.FieldName, issue.Number), fmt.Errorf("%s", result.Error))
 		failedIDs[issue.ID] = true
 	}
 	return nil
 }
 
-// outputIntakeNone reports that there is nothing untracked.
-func outputIntakeNone(cmd *cobra.Command, opts *intakeOptions) {
+// outputIntakeNone reports that there is nothing untracked to show.
+func outputIntakeNone(cmd *cobra.Command, opts *intakeOptions) error {
 	if !opts.json {
-		cmd.Println("All issues are already tracked in the project")
-		return
+		// Under a filter, untracked issues it left out may remain (#1150).
+		if len(opts.label) > 0 || len(opts.assignee) > 0 {
+			cmd.Println("No untracked issue matches the filter")
+		} else {
+			cmd.Println("All issues are already tracked in the project")
+		}
+		return nil
 	}
-	encoder := json.NewEncoder(cmd.OutOrStdout())
-	encoder.SetIndent("", "  ")
-	_ = encoder.Encode(map[string]interface{}{"issues": []interface{}{}, "count": 0})
+	// The same document as with issues in it, status included (#1149), so each
+	// mode, in the order runIntakeWithDeps takes them, reports its own.
+	switch {
+	case opts.dryRun:
+		return outputIntakeDryRun(cmd, opts, nil)
+	case cmd.Flags().Changed("apply"):
+		return outputIntakeApplied(cmd, opts, nil, 0)
+	default:
+		return outputIntakeList(cmd, opts, nil)
+	}
 }
 
 // outputIntakeDryRun shows what --apply would add.
@@ -436,19 +471,17 @@ func intakeFieldValues(cfg *config.Config, applyFields map[string]string) []inta
 }
 
 func outputIntakeTable(cmd *cobra.Command, issues []api.Issue) error {
-	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NUMBER\tTITLE\tREPOSITORY\tSTATE")
+	rows := [][]string{{"NUMBER", "TITLE", "REPOSITORY", "STATE"}}
 
 	for _, issue := range issues {
-		title := issue.Title
-		if len(title) > 50 {
-			title = title[:47] + "..."
-		}
-		repoName := fmt.Sprintf("%s/%s", issue.Repository.Owner, issue.Repository.Name)
-		fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", issue.Number, title, repoName, issue.State)
+		title := truncateString(stripControlChars(issue.Title), 50)
+		// Stripped here, not at the writer, so that the columns are measured
+		// as they are printed.
+		repoName := stripControlChars(fmt.Sprintf("%s/%s", issue.Repository.Owner, issue.Repository.Name))
+		rows = append(rows, []string{fmt.Sprintf("#%d", issue.Number), title, repoName, stripControlChars(issue.State)})
 	}
 
-	return w.Flush()
+	return writeTable(cmd.OutOrStdout(), rows)
 }
 
 type intakeJSONOutput struct {
@@ -482,9 +515,7 @@ func outputIntakeJSON(cmd *cobra.Command, issues []api.Issue, status string) err
 		})
 	}
 
-	encoder := json.NewEncoder(cmd.OutOrStdout())
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(output)
+	return writeJSON(cmd.OutOrStdout(), output, "  ")
 }
 
 // filterIntakeByLabel filters issues to only those with at least one of the specified labels
@@ -523,26 +554,79 @@ func filterIntakeByAssignee(issues []api.Issue, assignees []string) []api.Issue 
 
 // parseApplyFields parses a comma-separated list of key:value pairs
 // Example: "status:backlog,priority:p1" -> {"status": "backlog", "priority": "p1"}
-func parseApplyFields(s string) map[string]string {
+// Blank entries, as a trailing comma leaves, are skipped. Any other entry
+// without both a key and a value is an error.
+func parseApplyFields(s string) (map[string]string, error) {
 	result := make(map[string]string)
-	if s == "" {
-		return result
-	}
-
-	pairs := strings.Split(s, ",")
-	for _, pair := range pairs {
+	for _, pair := range strings.Split(s, ",") {
 		pair = strings.TrimSpace(pair)
 		if pair == "" {
 			continue
 		}
-		parts := strings.SplitN(pair, ":", 2)
-		if len(parts) == 2 {
-			key := strings.TrimSpace(parts[0])
-			value := strings.TrimSpace(parts[1])
-			if key != "" && value != "" {
-				result[key] = value
-			}
+		key, value, found := strings.Cut(pair, ":")
+		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+		if !found || key == "" || value == "" {
+			return nil, fmt.Errorf("invalid --apply pair %q: expected key:value", pair)
+		}
+		result[key] = value
+	}
+	return result, nil
+}
+
+// checkFieldWrite returns why value cannot be written to the project field
+// named name, or nil, by the rules the write itself applies: the field name and
+// a single select option must match exactly.
+func checkFieldWrite(fields []api.ProjectField, name, value string) error {
+	i := slices.IndexFunc(fields, func(f api.ProjectField) bool { return f.Name == name })
+	if i < 0 {
+		return fmt.Errorf("field %q not found in project", name)
+	}
+	field := fields[i]
+
+	// An organization issue field is written by its own type (#932), and only
+	// single select and date ones can be.
+	dataType := field.DataType
+	if field.IssueField != nil {
+		// Cached metadata never drives an issue field write (#917).
+		if field.FromCache {
+			return fmt.Errorf("field %q is an organization issue field known only from cached .gh-pmu.json metadata, which cannot drive a write; retry when GitHub is reachable", name)
+		}
+		dataType = field.IssueField.DataType
+		if dataType != "SINGLE_SELECT" && dataType != "DATE" {
+			return fmt.Errorf("field %q is an organization issue field of kind %s, which cannot be set", name, dataType)
 		}
 	}
-	return result
+	// An empty value, as a triage config can give, clears a date field and an
+	// organization issue field.
+	if value == "" && (dataType == "DATE" || field.IssueField != nil) {
+		return nil
+	}
+
+	switch dataType {
+	case "SINGLE_SELECT":
+		options := make([]string, 0, len(field.Options))
+		for _, option := range field.Options {
+			if option.Name == value {
+				return nil
+			}
+			options = append(options, stripControlChars(option.Name))
+		}
+		return fmt.Errorf("option %q not found for field %q\nAvailable options: %s", value, name, strings.Join(options, ", "))
+	case "NUMBER":
+		// NaN and the infinities parse but have no JSON form, so neither write
+		// can send them.
+		if n, err := strconv.ParseFloat(value, 64); err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+			return fmt.Errorf("invalid number value %q for field %q", value, name)
+		}
+	case "DATE":
+		if _, err := time.Parse("2006-01-02", value); err != nil {
+			return fmt.Errorf("invalid date %q for field %q: expected YYYY-MM-DD", value, name)
+		}
+	case "TEXT":
+	case "":
+		return fmt.Errorf("field %q has no known type, so it cannot be set", name)
+	default:
+		return fmt.Errorf("field %q is of type %s, which cannot be set", name, dataType)
+	}
+	return nil
 }

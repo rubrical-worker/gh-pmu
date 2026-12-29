@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -347,6 +348,57 @@ func TestRunStatusUpdate_AppliesPlanAndReports(t *testing.T) {
 	}
 }
 
+// status --update rewrites .gh-pmu.json; a stored checksum that already
+// differed from the config before that write is left as it was (#1060).
+func TestRunStatusUpdate_PreExistingChecksumMismatch_LeavesStoredChecksum(t *testing.T) {
+	client := &mockStatusClient{fields: []api.ProjectField{{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: project7Status()}}}
+	cfg, dir := statusTestConfig(t)
+	stored := seedStoredChecksum(t, dir, true)
+
+	cmd := newStatusCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := runStatusUpdateWithDeps(cmd, cfg, dir, client); err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out.String())
+	}
+
+	assertStoredChecksum(t, dir, stored, "status --update over a pre-existing mismatch")
+}
+
+// A stored checksum that matched before status --update follows the rewrite.
+func TestRunStatusUpdate_MatchingChecksum_FollowsTheWrite(t *testing.T) {
+	client := &mockStatusClient{fields: []api.ProjectField{{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: project7Status()}}}
+	cfg, dir := statusTestConfig(t)
+	seedStoredChecksum(t, dir, false)
+
+	cmd := newStatusCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := runStatusUpdateWithDeps(cmd, cfg, dir, client); err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out.String())
+	}
+
+	assertStoredChecksum(t, dir, currentConfigChecksum(t, dir), "status --update over a matching checksum")
+}
+
+// With no stored checksum, status --update does not create one (#1060).
+func TestRunStatusUpdate_NoStoredChecksum_CreatesNone(t *testing.T) {
+	client := &mockStatusClient{fields: []api.ProjectField{{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: project7Status()}}}
+	cfg, dir := statusTestConfig(t)
+
+	cmd := newStatusCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := runStatusUpdateWithDeps(cmd, cfg, dir, client); err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out.String())
+	}
+
+	assertNoChecksumFile(t, dir, "status --update with no stored checksum")
+}
+
 func TestRunStatusUpdate_AddsMissingValues(t *testing.T) {
 	client := &mockStatusClient{fields: []api.ProjectField{{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: project11Status()}}}
 	cfg, dir := statusTestConfig(t)
@@ -636,5 +688,75 @@ func TestStatusCommand_Structure(t *testing.T) {
 	root.SetArgs([]string{"status", "--help"})
 	if err := root.Execute(); err != nil {
 		t.Errorf("status command not registered: %v", err)
+	}
+}
+
+// #1111: the project title is text other users can write.
+type hostileTitleStatusClient struct{ *mockStatusClient }
+
+func (hostileTitleStatusClient) GetProject(owner string, number int) (*api.Project, error) {
+	return &api.Project{ID: "PVT_1", Title: "Board " + hostileTitle}, nil
+}
+
+func TestRunStatusUpdate_StripsControlCharsFromProjectTitle(t *testing.T) {
+	var current []api.FieldOption
+	for i, def := range canonicalStatusDefs(t) {
+		current = append(current, api.FieldOption{ID: fmt.Sprintf("s%d", i), Name: def.Name, Color: def.Color, Description: def.Description})
+	}
+	cases := map[string]struct {
+		options []api.FieldOption
+		want    string
+	}{
+		"updated": {project7Status(), "Updated Status field on Board " + hostileTitleStripped + ":\n"},
+		"already current": {current,
+			"Status field on Board " + hostileTitleStripped + " already has the required values"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			client := hostileTitleStatusClient{&mockStatusClient{
+				fields: []api.ProjectField{{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: tc.options}},
+			}}
+			cfg, dir := statusTestConfig(t)
+			cmd := newStatusCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+
+			if err := runStatusUpdateWithDeps(cmd, cfg, dir, client); err != nil {
+				t.Fatalf("unexpected error: %v\n%s", err, out.String())
+			}
+
+			assertStrippedOutput(t, out.String(), tc.want)
+		})
+	}
+}
+
+// #1115: the report names every existing option, and an option name is text
+// project admins can write. Stripped before padding, so the actions still line up.
+func TestRunStatusUpdate_ReportStripsControlCharsFromOptionNames(t *testing.T) {
+	options := append(project7Status(),
+		api.FieldOption{ID: "hostile", Name: strings.Repeat("\x1b", 20) + "Triage", Color: "GRAY"},
+		api.FieldOption{ID: "hostile2", Name: hostileText, Color: "GRAY"},
+	)
+	client := &mockStatusClient{fields: []api.ProjectField{{ID: "F", Name: "Status", DataType: "SINGLE_SELECT", Options: options}}}
+	cfg, dir := statusTestConfig(t)
+
+	cmd := newStatusCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := runStatusUpdateWithDeps(cmd, cfg, dir, client); err != nil {
+		t.Fatalf("unexpected error: %v\n%s", err, out.String())
+	}
+
+	output := out.String()
+	assertNoControlChars(t, output)
+	for _, want := range []string{
+		fmt.Sprintf("  %-18s preserved\n", "Triage"),
+		fmt.Sprintf("  %-18s preserved\n", strippedHostileText),
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("expected %q in output: %q", want, output)
+		}
 	}
 }

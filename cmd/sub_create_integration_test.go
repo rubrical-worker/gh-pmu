@@ -4,7 +4,6 @@ package cmd
 
 import (
 	"fmt"
-	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -412,7 +411,7 @@ func TestRunSubCreate_Integration_RequiredFlags(t *testing.T) {
 // assignee that can be applied to a parent and then checked on the sub-issue.
 func ghCurrentLogin(t *testing.T) string {
 	t.Helper()
-	out, err := exec.Command("gh", "api", "user", "--jq", ".login").Output()
+	out, err := testutil.GHCommand("api", "user", "--jq", ".login").Output()
 	if err != nil {
 		t.Fatalf("failed to resolve authenticated gh user: %v", err)
 	}
@@ -426,7 +425,7 @@ func ghCurrentLogin(t *testing.T) string {
 // assignUserToIssue assigns a user to an issue via gh issue edit.
 func assignUserToIssue(t *testing.T, env *testutil.TestEnv, issueNum int, login string) {
 	t.Helper()
-	out, err := exec.Command("gh", "issue", "edit", strconv.Itoa(issueNum),
+	out, err := testutil.GHCommand("issue", "edit", strconv.Itoa(issueNum),
 		"--repo", env.GetTestRepo(), "--add-assignee", login).CombinedOutput()
 	if err != nil {
 		t.Fatalf("failed to assign %q to #%d: %v\nOutput: %s", login, issueNum, err, out)
@@ -437,7 +436,7 @@ func assignUserToIssue(t *testing.T, env *testutil.TestEnv, issueNum int, login 
 // created issue — i.e. its real GitHub state, not any command's echoed output.
 func issueJSONField(t *testing.T, env *testutil.TestEnv, issueNum int, jsonField, jq string) string {
 	t.Helper()
-	out, err := exec.Command("gh", "issue", "view", strconv.Itoa(issueNum),
+	out, err := testutil.GHCommand("issue", "view", strconv.Itoa(issueNum),
 		"--repo", env.GetTestRepo(), "--json", jsonField, "--jq", jq).CombinedOutput()
 	if err != nil {
 		t.Fatalf("gh issue view #%d --json %s failed: %v\nOutput: %s", issueNum, jsonField, err, out)
@@ -480,7 +479,7 @@ func containsExact(list []string, want string) bool {
 func createMilestone(t *testing.T, env *testutil.TestEnv, title string) int {
 	t.Helper()
 	path := fmt.Sprintf("repos/%s/milestones", env.GetTestRepo())
-	out, err := exec.Command("gh", "api", path, "-f", "title="+title, "--jq", ".number").CombinedOutput()
+	out, err := testutil.GHCommand("api", path, "-f", "title="+title, "--jq", ".number").CombinedOutput()
 	if err != nil {
 		t.Fatalf("failed to create milestone %q: %v\nOutput: %s", title, err, out)
 	}
@@ -495,7 +494,7 @@ func createMilestone(t *testing.T, env *testutil.TestEnv, title string) int {
 func deleteMilestone(t *testing.T, env *testutil.TestEnv, number int) {
 	t.Helper()
 	path := fmt.Sprintf("repos/%s/milestones/%d", env.GetTestRepo(), number)
-	if out, err := exec.Command("gh", "api", "--method", "DELETE", path).CombinedOutput(); err != nil {
+	if out, err := testutil.GHCommand("api", "--method", "DELETE", path).CombinedOutput(); err != nil {
 		t.Logf("warning: failed to delete milestone %d: %v\nOutput: %s", number, err, out)
 	}
 }
@@ -503,7 +502,7 @@ func deleteMilestone(t *testing.T, env *testutil.TestEnv, number int) {
 // setIssueMilestone sets an issue's milestone by title via gh issue edit.
 func setIssueMilestone(t *testing.T, env *testutil.TestEnv, issueNum int, title string) {
 	t.Helper()
-	out, err := exec.Command("gh", "issue", "edit", strconv.Itoa(issueNum),
+	out, err := testutil.GHCommand("issue", "edit", strconv.Itoa(issueNum),
 		"--repo", env.GetTestRepo(), "--milestone", title).CombinedOutput()
 	if err != nil {
 		t.Fatalf("failed to set milestone %q on #%d: %v\nOutput: %s", title, issueNum, err, out)

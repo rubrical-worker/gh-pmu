@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,11 +17,22 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// Repositories the mock project items live in; the API reports one on every item.
+var (
+	testOrgRepo = api.Repository{Owner: "test-org", Name: "repo"}
+	ownerRepo   = api.Repository{Owner: "owner", Name: "repo"}
+)
+
 // mockFilterClient implements filterClient for testing
 type mockFilterClient struct {
 	fakeAssigneeResolver
 	project      *api.Project
 	projectItems []api.ProjectItem
+
+	// GetProjectFields answer
+	projectFields         []api.ProjectField
+	getProjectFieldsErr   error
+	getProjectFieldsCalls int
 
 	// Call tracking
 	getProjectItemsCalls         int
@@ -28,6 +43,29 @@ type mockFilterClient struct {
 	getProjectErr              error
 	getProjectItemsErr         error
 	getProjectItemsByIssuesErr error
+
+	// GetRepositoryID answers: renamedTo maps an old "owner/repo" to the name
+	// the repository has now, so both get one ID. missingRepo marks names no
+	// repository answers to, repoIDErr names whose lookup fails.
+	getRepoIDCalls int
+	renamedTo      map[string]string
+	missingRepo    map[string]bool
+	repoIDErr      map[string]error
+}
+
+func (m *mockFilterClient) GetRepositoryID(owner, repo string) (string, error) {
+	m.getRepoIDCalls++
+	name := strings.ToLower(owner + "/" + repo)
+	if err := m.repoIDErr[name]; err != nil {
+		return "", err
+	}
+	if m.missingRepo[name] {
+		return "", fmt.Errorf("failed to get repository ID: Could not resolve to a Repository with the name '%s'.", name)
+	}
+	if current, ok := m.renamedTo[name]; ok {
+		name = current
+	}
+	return "R_" + name, nil
 }
 
 func newMockFilterClient() *mockFilterClient {
@@ -45,6 +83,11 @@ func (m *mockFilterClient) GetProject(owner string, number int) (*api.Project, e
 		return nil, m.getProjectErr
 	}
 	return m.project, nil
+}
+
+func (m *mockFilterClient) GetProjectFields(projectID string) ([]api.ProjectField, error) {
+	m.getProjectFieldsCalls++
+	return m.projectFields, m.getProjectFieldsErr
 }
 
 func (m *mockFilterClient) GetProjectItems(projectID string, filter *api.ProjectItemsFilter) ([]api.ProjectItem, error) {
@@ -197,6 +240,37 @@ func TestFilterCommand_HelpText(t *testing.T) {
 	// Should have example usage
 	if !strings.Contains(output, "Example") {
 		t.Error("Expected help to have Example section")
+	}
+}
+
+// An input issue is matched in the repository its url names, so an example that
+// pipes another repository's issues has to request url (#1143).
+func TestFilterExamples_OtherRepositoryRequestsURL(t *testing.T) {
+	docs, err := os.ReadFile("../docs/commands.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRepo := regexp.MustCompile(`gh issue list .*(-R|--repo)[ =].*\| *gh pmu filter`)
+	jsonFields := regexp.MustCompile(`gh issue list [^|]*--json[ =](\S+)`)
+
+	for source, text := range map[string]string{
+		"filter help":      newFilterCommand().Long,
+		"docs/commands.md": string(docs),
+	} {
+		examples := 0
+		for _, line := range strings.Split(text, "\n") {
+			if !otherRepo.MatchString(line) {
+				continue
+			}
+			examples++
+			fields := jsonFields.FindStringSubmatch(line)
+			if fields == nil || !slices.Contains(strings.Split(fields[1], ","), "url") {
+				t.Errorf("%s: example does not request url: %s", source, strings.TrimSpace(line))
+			}
+		}
+		if examples == 0 {
+			t.Errorf("%s: no example pipes another repository's issues", source)
+		}
 	}
 }
 
@@ -541,8 +615,8 @@ func TestRunFilterWithDeps_GetProjectError(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Test"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -566,8 +640,8 @@ func TestRunFilterWithDeps_GetProjectItemsError_OnFallback(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Test"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -581,6 +655,198 @@ func TestRunFilterWithDeps_GetProjectItemsError_OnFallback(t *testing.T) {
 	}
 }
 
+// #1158: a status or priority the configuration does not list is refused, as
+// move refuses it, rather than matching no issue.
+func TestRunFilterWithDeps_UnknownFieldValue(t *testing.T) {
+	cases := map[string]struct {
+		opts filterOptions
+		want string
+	}{
+		"status":   {filterOptions{status: "redy"}, `invalid status value "redy"`},
+		"priority": {filterOptions{priority: "p9"}, `invalid priority value "p9"`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"test-org/repo"},
+				Fields: map[string]config.Field{
+					"status":   {Field: "Status", Values: map[string]string{"ready": "Ready"}},
+					"priority": {Field: "Priority", Values: map[string]string{"p1": "P1"}},
+				},
+			}
+			stdin := createTempStdin(t, `[{"number": 1, "title": "Test"}]`)
+			defer func() { _ = os.Remove(stdin.Name()) }()
+			defer func() { _ = stdin.Close() }()
+
+			cmd := newFilterCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			opts := tc.opts
+
+			err := runFilterWithDeps(cmd, &opts, cfg, newMockFilterClient(), stdin)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if out.Len() != 0 {
+				t.Errorf("a refused call printed output: %q", out.String())
+			}
+		})
+	}
+}
+
+// #1158: the board's own name for a configured value is matched as the alias
+// is, so it is accepted, in any letter case.
+func TestRunFilterWithDeps_BoardNameAccepted(t *testing.T) {
+	cases := map[string]filterOptions{
+		"alias":                 {status: "in_progress", priority: "high", json: true},
+		"board names":           {status: "In progress", priority: "P1", json: true},
+		"board names, any case": {status: "in PROGRESS", priority: "p1", json: true},
+		"alias in another case": {status: "In_Progress", priority: "HIGH", json: true},
+	}
+	for name, opts := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+				Fields: map[string]config.Field{
+					"status":   {Field: "Status", Values: map[string]string{"in_progress": "In progress"}},
+					"priority": {Field: "Priority", Values: map[string]string{"high": "P1"}},
+				},
+			}
+			mock := newMockFilterClient()
+			mock.projectItems = []api.ProjectItem{{
+				ID:    "item-1",
+				Issue: &api.Issue{Number: 1, Repository: ownerRepo},
+				FieldValues: []api.FieldValue{
+					{Field: "Status", Value: "In progress"},
+					{Field: "Priority", Value: "P1"},
+				},
+			}}
+			stdin := createTempStdin(t, `[{"number": 1, "title": "Test"}]`)
+			defer func() { _ = os.Remove(stdin.Name()) }()
+			defer func() { _ = stdin.Close() }()
+
+			cmd := newFilterCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			if err := runFilterWithDeps(cmd, &opts, cfg, mock, stdin); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var got []FilterInput
+			if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+				t.Fatalf("invalid JSON: %v: %q", err, out.String())
+			}
+			if len(got) != 1 || got[0].Number != 1 {
+				t.Errorf("filtered = %+v, want issue 1", got)
+			}
+		})
+	}
+}
+
+// #1158: an option the board has but the config does not list, as one added
+// after init, still filters; only a value known nowhere is refused.
+func TestRunFilterWithDeps_UnlistedValue(t *testing.T) {
+	boardFields := []api.ProjectField{
+		{Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{Name: "Ready"}, {Name: "Blocked"}}},
+		{Name: "Priority", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{Name: "P1"}, {Name: "P9"}}},
+	}
+	cases := map[string]struct {
+		opts      filterOptions
+		fields    []api.ProjectField
+		fieldsErr error
+		want      int // issues filtered in, when wantErr is empty
+		wantErr   string
+	}{
+		"board option an issue has":   {opts: filterOptions{status: "blocked"}, fields: boardFields, want: 1},
+		"board option no issue has":   {opts: filterOptions{priority: "p9"}, fields: boardFields, want: 0},
+		"value only the items show":   {opts: filterOptions{status: "Blocked"}, want: 1},
+		"status known nowhere":        {opts: filterOptions{status: "blokced"}, fields: boardFields, wantErr: `invalid status value "blokced"`},
+		"priority known nowhere":      {opts: filterOptions{priority: "p7"}, fields: boardFields, wantErr: `invalid priority value "p7"`},
+		"project fields not readable": {opts: filterOptions{priority: "p9"}, fieldsErr: errors.New("502"), wantErr: "failed to get project fields: 502"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+				Fields: map[string]config.Field{
+					"status":   {Field: "Status", Values: map[string]string{"ready": "Ready"}},
+					"priority": {Field: "Priority", Values: map[string]string{"p1": "P1"}},
+				},
+			}
+			mock := newMockFilterClient()
+			mock.projectFields, mock.getProjectFieldsErr = tc.fields, tc.fieldsErr
+			mock.projectItems = []api.ProjectItem{{
+				ID:    "item-1",
+				Issue: &api.Issue{Number: 1, Repository: ownerRepo},
+				FieldValues: []api.FieldValue{
+					{Field: "Status", Value: "Blocked"},
+					{Field: "Priority", Value: "P1"},
+				},
+			}}
+			stdin := createTempStdin(t, `[{"number": 1, "title": "Test"}]`)
+			defer func() { _ = os.Remove(stdin.Name()) }()
+			defer func() { _ = stdin.Close() }()
+
+			cmd := newFilterCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			opts := tc.opts
+			opts.json = true
+
+			err := runFilterWithDeps(cmd, &opts, cfg, mock, stdin)
+
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("error = %v, want %q", err, tc.wantErr)
+				}
+				if out.Len() != 0 {
+					t.Errorf("a refused call printed output: %q", out.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var got []FilterInput
+			if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+				t.Fatalf("invalid JSON: %v: %q", err, out.String())
+			}
+			if len(got) != tc.want {
+				t.Errorf("filtered %d issue(s), want %d", len(got), tc.want)
+			}
+		})
+	}
+}
+
+// A value the config lists needs no look at the project's fields.
+func TestRunFilterWithDeps_ListedValueFetchesNoFields(t *testing.T) {
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"owner/repo"},
+		Fields: map[string]config.Field{
+			"status": {Field: "Status", Values: map[string]string{"ready": "Ready"}},
+		},
+	}
+	mock := newMockFilterClient()
+	stdin := createTempStdin(t, `[{"number": 1, "title": "Test"}]`)
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
+
+	cmd := newFilterCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	if err := runFilterWithDeps(cmd, &filterOptions{status: "ready"}, cfg, mock, stdin); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if mock.getProjectFieldsCalls != 0 {
+		t.Errorf("GetProjectFields called %d time(s) for a configured value", mock.getProjectFieldsCalls)
+	}
+}
+
 func TestRunFilterWithDeps_EmptyInput(t *testing.T) {
 	mock := newMockFilterClient()
 	cfg := &config.Config{
@@ -589,8 +855,8 @@ func TestRunFilterWithDeps_EmptyInput(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, "")
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -612,8 +878,8 @@ func TestRunFilterWithDeps_InvalidJSON(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, "not valid json")
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -631,7 +897,7 @@ func TestRunFilterWithDeps_NoMatchingIssues(t *testing.T) {
 	mock := newMockFilterClient()
 	mock.projectItems = []api.ProjectItem{
 		{
-			Issue: &api.Issue{Number: 99}, // Different issue number
+			Issue: &api.Issue{Number: 99, Repository: testOrgRepo}, // Different issue number
 			FieldValues: []api.FieldValue{
 				{Field: "Status", Value: "Ready"},
 			},
@@ -643,8 +909,8 @@ func TestRunFilterWithDeps_NoMatchingIssues(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Test Issue", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -666,13 +932,13 @@ func TestRunFilterWithDeps_FilterByStatus(t *testing.T) {
 	mock := newMockFilterClient()
 	mock.projectItems = []api.ProjectItem{
 		{
-			Issue: &api.Issue{Number: 1},
+			Issue: &api.Issue{Number: 1, Repository: testOrgRepo},
 			FieldValues: []api.FieldValue{
 				{Field: "Status", Value: "Ready"},
 			},
 		},
 		{
-			Issue: &api.Issue{Number: 2},
+			Issue: &api.Issue{Number: 2, Repository: testOrgRepo},
 			FieldValues: []api.FieldValue{
 				{Field: "Status", Value: "In Progress"},
 			},
@@ -690,8 +956,8 @@ func TestRunFilterWithDeps_FilterByStatus(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}, {"number": 2, "title": "Issue 2", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -715,13 +981,13 @@ func TestRunFilterWithDeps_FilterByPriority(t *testing.T) {
 	mock := newMockFilterClient()
 	mock.projectItems = []api.ProjectItem{
 		{
-			Issue: &api.Issue{Number: 1},
+			Issue: &api.Issue{Number: 1, Repository: testOrgRepo},
 			FieldValues: []api.FieldValue{
 				{Field: "Priority", Value: "P1"},
 			},
 		},
 		{
-			Issue: &api.Issue{Number: 2},
+			Issue: &api.Issue{Number: 2, Repository: testOrgRepo},
 			FieldValues: []api.FieldValue{
 				{Field: "Priority", Value: "P2"},
 			},
@@ -739,8 +1005,8 @@ func TestRunFilterWithDeps_FilterByPriority(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}, {"number": 2, "title": "Issue 2", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -760,11 +1026,109 @@ func TestRunFilterWithDeps_FilterByPriority(t *testing.T) {
 	}
 }
 
+// On a board whose status/priority fields carry other names, filter reads the
+// field the config maps, as list does (#1056), not the literal "Status"/"Priority".
+func TestRunFilterWithDeps_FilterByStatus_UsesMappedFieldName(t *testing.T) {
+	mock := newMockFilterClient()
+	mock.projectItems = []api.ProjectItem{
+		{
+			Issue: &api.Issue{Number: 1, Repository: testOrgRepo},
+			FieldValues: []api.FieldValue{
+				{Field: "Workflow Stage", Value: "Ready"},
+			},
+		},
+		{
+			Issue: &api.Issue{Number: 2, Repository: testOrgRepo},
+			FieldValues: []api.FieldValue{
+				{Field: "Workflow Stage", Value: "In Progress"},
+			},
+		},
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"test-org/repo"},
+		Fields: map[string]config.Field{
+			"status": {
+				Field:  "Workflow Stage",
+				Values: map[string]string{"ready": "Ready"},
+			},
+		},
+	}
+
+	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}, {"number": 2, "title": "Issue 2", "state": "open"}]`)
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
+
+	cmd := newFilterCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	opts := &filterOptions{status: "ready"}
+	if err := runFilterWithDeps(cmd, opts, cfg, mock, stdin); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	output := buf.String()
+	if !strings.Contains(output, "#1") {
+		t.Errorf("expected issue #1 (Workflow Stage=Ready) selected via the mapped status field, got: %s", output)
+	}
+	if strings.Contains(output, "#2") {
+		t.Errorf("expected issue #2 (Workflow Stage=In Progress) to be filtered out, got: %s", output)
+	}
+}
+
+func TestRunFilterWithDeps_FilterByPriority_UsesMappedFieldName(t *testing.T) {
+	mock := newMockFilterClient()
+	mock.projectItems = []api.ProjectItem{
+		{
+			Issue: &api.Issue{Number: 1, Repository: testOrgRepo},
+			FieldValues: []api.FieldValue{
+				{Field: "Urgency", Value: "P1"},
+			},
+		},
+		{
+			Issue: &api.Issue{Number: 2, Repository: testOrgRepo},
+			FieldValues: []api.FieldValue{
+				{Field: "Urgency", Value: "P2"},
+			},
+		},
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"test-org/repo"},
+		Fields: map[string]config.Field{
+			"priority": {
+				Field:  "Urgency",
+				Values: map[string]string{"p1": "P1", "p2": "P2"},
+			},
+		},
+	}
+
+	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}, {"number": 2, "title": "Issue 2", "state": "open"}]`)
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
+
+	cmd := newFilterCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	opts := &filterOptions{priority: "p1"}
+	if err := runFilterWithDeps(cmd, opts, cfg, mock, stdin); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	output := buf.String()
+	if !strings.Contains(output, "#1") {
+		t.Errorf("expected issue #1 (Urgency=P1) selected via the mapped priority field, got: %s", output)
+	}
+	if strings.Contains(output, "#2") {
+		t.Errorf("expected issue #2 (Urgency=P2) to be filtered out, got: %s", output)
+	}
+}
+
 func TestRunFilterWithDeps_FilterByAssignee(t *testing.T) {
 	mock := newMockFilterClient()
 	mock.projectItems = []api.ProjectItem{
-		{Issue: &api.Issue{Number: 1}},
-		{Issue: &api.Issue{Number: 2}},
+		{Issue: &api.Issue{Number: 1, Repository: testOrgRepo}},
+		{Issue: &api.Issue{Number: 2, Repository: testOrgRepo}},
 	}
 	cfg := &config.Config{
 		Project:      config.Project{Owner: "test-org", Number: 1},
@@ -772,8 +1136,8 @@ func TestRunFilterWithDeps_FilterByAssignee(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open", "assignees": [{"login": "user1"}]}, {"number": 2, "title": "Issue 2", "state": "open", "assignees": [{"login": "user2"}]}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -796,8 +1160,8 @@ func TestRunFilterWithDeps_FilterByAssignee(t *testing.T) {
 func TestRunFilterWithDeps_FilterByLabel(t *testing.T) {
 	mock := newMockFilterClient()
 	mock.projectItems = []api.ProjectItem{
-		{Issue: &api.Issue{Number: 1}},
-		{Issue: &api.Issue{Number: 2}},
+		{Issue: &api.Issue{Number: 1, Repository: testOrgRepo}},
+		{Issue: &api.Issue{Number: 2, Repository: testOrgRepo}},
 	}
 	cfg := &config.Config{
 		Project:      config.Project{Owner: "test-org", Number: 1},
@@ -805,8 +1169,8 @@ func TestRunFilterWithDeps_FilterByLabel(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open", "labels": [{"name": "bug"}]}, {"number": 2, "title": "Issue 2", "state": "open", "labels": [{"name": "enhancement"}]}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -830,7 +1194,7 @@ func TestRunFilterWithDeps_JSONOutput(t *testing.T) {
 	mock := newMockFilterClient()
 	mock.projectItems = []api.ProjectItem{
 		{
-			Issue: &api.Issue{Number: 1},
+			Issue: &api.Issue{Number: 1, Repository: testOrgRepo},
 		},
 	}
 	cfg := &config.Config{
@@ -839,8 +1203,8 @@ func TestRunFilterWithDeps_JSONOutput(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	var buf bytes.Buffer
@@ -871,8 +1235,8 @@ func TestRunFilterWithDeps_UsesTargetedQuery_WithURL(t *testing.T) {
 	// ARRANGE - Input with URL should use targeted query
 	mock := newMockFilterClient()
 	mock.projectItems = []api.ProjectItem{
-		{Issue: &api.Issue{Number: 1}},
-		{Issue: &api.Issue{Number: 2}},
+		{Issue: &api.Issue{Number: 1, Repository: ownerRepo}},
+		{Issue: &api.Issue{Number: 2, Repository: ownerRepo}},
 	}
 	cfg := &config.Config{
 		Project:      config.Project{Owner: "test-org", Number: 1},
@@ -884,8 +1248,8 @@ func TestRunFilterWithDeps_UsesTargetedQuery_WithURL(t *testing.T) {
 		{"number": 1, "title": "Issue 1", "state": "open", "url": "https://github.com/owner/repo/issues/1"},
 		{"number": 2, "title": "Issue 2", "state": "open", "url": "https://github.com/owner/repo/issues/2"}
 	]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -914,7 +1278,7 @@ func TestRunFilterWithDeps_UsesTargetedQuery_WithConfigRepo(t *testing.T) {
 	// ARRANGE - Input without URL falls back to config repo
 	mock := newMockFilterClient()
 	mock.projectItems = []api.ProjectItem{
-		{Issue: &api.Issue{Number: 1}},
+		{Issue: &api.Issue{Number: 1, Repository: api.Repository{Owner: "fallback-owner", Name: "fallback-repo"}}},
 	}
 	cfg := &config.Config{
 		Project:      config.Project{Owner: "test-org", Number: 1},
@@ -923,8 +1287,8 @@ func TestRunFilterWithDeps_UsesTargetedQuery_WithConfigRepo(t *testing.T) {
 
 	// Input without URLs - should fall back to config repo
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -952,7 +1316,7 @@ func TestRunFilterWithDeps_FallsBackToFullFetch_OnTargetedError(t *testing.T) {
 	// ARRANGE - Targeted query fails, should fall back to full fetch
 	mock := newMockFilterClient()
 	mock.projectItems = []api.ProjectItem{
-		{Issue: &api.Issue{Number: 1}},
+		{Issue: &api.Issue{Number: 1, Repository: ownerRepo}},
 	}
 	mock.getProjectItemsByIssuesErr = errors.New("targeted query failed")
 	cfg := &config.Config{
@@ -961,8 +1325,8 @@ func TestRunFilterWithDeps_FallsBackToFullFetch_OnTargetedError(t *testing.T) {
 	}
 
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -993,8 +1357,8 @@ func TestRunFilterWithDeps_ErrorsWhenNoRefsBuilt(t *testing.T) {
 
 	// No URL in input
 	stdin := createTempStdin(t, `[{"number": 1, "title": "Issue 1", "state": "open"}]`)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	cmd := newFilterCommand()
 	opts := &filterOptions{}
@@ -1047,10 +1411,52 @@ func TestParseRepoFromURL(t *testing.T) {
 			wantRepo:  "",
 		},
 		{
-			name:      "non-github URL",
-			url:       "https://gitlab.com/owner/repo/issues/123",
+			name:      "Enterprise host URL",
+			url:       "https://github.example.com/owner/repo/issues/123",
+			wantOwner: "owner",
+			wantRepo:  "repo",
+		},
+		{
+			name:      "pull request URL",
+			url:       "https://github.example.com/owner/repo/pull/123",
+			wantOwner: "owner",
+			wantRepo:  "repo",
+		},
+		{
+			name:      "REST API URL is not read as a web path",
+			url:       "https://api.github.com/repos/owner/repo/issues/123",
 			wantOwner: "",
 			wantRepo:  "",
+		},
+		{
+			name:      "Enterprise REST API URL is not read as a web path",
+			url:       "https://github.example.com/api/v3/repos/owner/repo/issues/123",
+			wantOwner: "",
+			wantRepo:  "",
+		},
+		{
+			name:      "REST API URL of a repository named issues",
+			url:       "https://api.github.com/repos/owner/issues/issues/5",
+			wantOwner: "",
+			wantRepo:  "",
+		},
+		{
+			name:      "REST API URL of a repository named pull",
+			url:       "https://api.github.com/repos/owner/pull/issues/5",
+			wantOwner: "",
+			wantRepo:  "",
+		},
+		{
+			name:      "web URL of a repository named issues",
+			url:       "https://github.com/owner/issues/issues/5",
+			wantOwner: "owner",
+			wantRepo:  "issues",
+		},
+		{
+			name:      "URL with a comment anchor",
+			url:       "https://github.com/owner/repo/issues/5#issuecomment-1",
+			wantOwner: "owner",
+			wantRepo:  "repo",
 		},
 	}
 
@@ -1144,8 +1550,8 @@ func TestHasPipedInput_RegularFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.Remove(tmpfile.Name())
-	defer tmpfile.Close()
+	defer func() { _ = os.Remove(tmpfile.Name()) }()
+	defer func() { _ = tmpfile.Close() }()
 
 	if _, err := tmpfile.WriteString("test data"); err != nil {
 		t.Fatal(err)
@@ -1168,8 +1574,8 @@ func TestStreamingJSONParse_ValidArray(t *testing.T) {
 	jsonData := `[{"number":1,"title":"Test","url":"https://github.com/o/r/issues/1"},{"number":2,"title":"Test2","url":"https://github.com/o/r/issues/2"}]`
 
 	stdin := createTempStdin(t, jsonData)
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	mock := newMockFilterClient()
 	mock.project = &api.Project{ID: "proj-1", Title: "Test"}
@@ -1189,8 +1595,8 @@ func TestStreamingJSONParse_ValidArray(t *testing.T) {
 
 func TestStreamingJSONParse_EmptyStdin(t *testing.T) {
 	stdin := createTempStdin(t, "")
-	defer os.Remove(stdin.Name())
-	defer stdin.Close()
+	defer func() { _ = os.Remove(stdin.Name()) }()
+	defer func() { _ = stdin.Close() }()
 
 	mock := newMockFilterClient()
 	cfg := &config.Config{
@@ -1205,5 +1611,436 @@ func TestStreamingJSONParse_EmptyStdin(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "empty input") {
 		t.Errorf("Expected 'empty input' error, got: %v", err)
+	}
+}
+
+// #1111: issue titles are text other users can write.
+func runFilterTableFor(t *testing.T, title string) string {
+	t.Helper()
+	cmd := newFilterCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputFilterTable(cmd, []FilterInput{{Number: 1, Title: title, State: "OPEN"}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return buf.String()
+}
+
+func TestOutputFilterTable_StripsControlCharsFromTitle(t *testing.T) {
+	out := runFilterTableFor(t, hostileTitle)
+
+	assertStrippedOutput(t, out, "#1\t"+hostileTitleStripped+"\tOPEN\n")
+}
+
+// Stripped before truncating, and truncation leaves no part of a rune behind.
+func TestOutputFilterTable_TruncatesTheStrippedTitle(t *testing.T) {
+	out := runFilterTableFor(t, "\x1b\u009b\x7f"+strings.Repeat("x", 48))
+	assertStrippedOutput(t, out, "\t"+strings.Repeat("x", 48)+"\t")
+
+	out = runFilterTableFor(t, strings.Repeat("x", 45)+"\u26db"+strings.Repeat("y", 10))
+	assertStrippedOutput(t, out, "\t"+strings.Repeat("x", 45)+"...\t")
+}
+
+func TestOutputFilterJSON_KeepsTitleAsReceived(t *testing.T) {
+	cmd := newFilterCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputFilterJSON(cmd, []FilterInput{{Number: 1, Title: hostileTitle}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got []FilterInput
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON: %v: %q", err, buf.String())
+	}
+	if len(got) != 1 || got[0].Title != hostileTitle {
+		t.Errorf("JSON title changed: %q", buf.String())
+	}
+}
+
+// An issue with no URL takes the configured repository. A malformed one yields
+// no reference, not one with a slash inside the repository name (#1132).
+func TestBuildIssueRefsFromInput_MalformedConfiguredRepository(t *testing.T) {
+	cfg := &config.Config{Repositories: []string{"owner/repo/extra"}}
+
+	refs := buildIssueRefsFromInput([]FilterInput{{Number: 1}}, cfg)
+
+	if len(refs) != 0 {
+		t.Errorf("expected no references, got %+v", refs)
+	}
+}
+
+// ============================================================================
+// Same-numbered issues from different repositories (#1137)
+// ============================================================================
+
+// boardItem is a project item for one issue with the given status.
+func boardItem(owner, repo string, number int, status string) api.ProjectItem {
+	return api.ProjectItem{
+		Issue:       &api.Issue{Number: number, Repository: api.Repository{Owner: owner, Name: repo}},
+		FieldValues: []api.FieldValue{{Field: "Status", Value: status}},
+	}
+}
+
+func TestRunFilterWithDeps_MatchesIssuesByRepositoryAndNumber(t *testing.T) {
+	tests := []struct {
+		name       string
+		input      string
+		configRepo string
+		items      []api.ProjectItem
+		fullFetch  bool
+		want       []string // titles of the issues kept
+	}{
+		{
+			name: "input naming two repositories",
+			input: `[{"number": 1, "title": "a1", "url": "https://github.com/owner/a/issues/1"},
+				{"number": 1, "title": "b1", "url": "https://github.com/owner/b/issues/1"}]`,
+			configRepo: "owner/a",
+			items:      []api.ProjectItem{boardItem("owner", "a", 1, "Ready"), boardItem("owner", "b", 1, "Done")},
+			want:       []string{"a1"},
+		},
+		{
+			name:       "full fetch returns another repository's same number",
+			input:      `[{"number": 1, "title": "a1", "url": "https://github.com/owner/a/issues/1"}]`,
+			configRepo: "owner/a",
+			items:      []api.ProjectItem{boardItem("owner", "a", 1, "Ready"), boardItem("owner", "b", 1, "Done")},
+			fullFetch:  true,
+			want:       []string{"a1"},
+		},
+		{
+			name:       "no url, only another repository has the number",
+			input:      `[{"number": 1, "title": "a1"}]`,
+			configRepo: "owner/a",
+			items:      []api.ProjectItem{boardItem("owner", "b", 1, "Ready")},
+			fullFetch:  true,
+			want:       nil,
+		},
+		{
+			name:       "no url takes the configured repository",
+			input:      `[{"number": 1, "title": "a1"}]`,
+			configRepo: "owner/a",
+			items:      []api.ProjectItem{boardItem("owner", "a", 1, "Ready"), boardItem("owner", "b", 1, "Done")},
+			fullFetch:  true,
+			want:       []string{"a1"},
+		},
+		{
+			name:       "owner and repository compared ignoring case",
+			input:      `[{"number": 1, "title": "a1", "url": "https://github.com/OWNER/A/issues/1"}]`,
+			configRepo: "owner/a",
+			items:      []api.ProjectItem{boardItem("Owner", "a", 1, "Ready"), boardItem("owner", "b", 1, "Done")},
+			fullFetch:  true,
+			want:       []string{"a1"},
+		},
+		{
+			name:       "url on another host names the repository",
+			input:      `[{"number": 1, "title": "b1", "url": "https://github.example.com/owner/b/issues/1"}]`,
+			configRepo: "owner/a",
+			items:      []api.ProjectItem{boardItem("owner", "a", 1, "Done"), boardItem("owner", "b", 1, "Ready")},
+			fullFetch:  true,
+			want:       []string{"b1"},
+		},
+		{
+			name: "input resolving to no repository matches nothing",
+			input: `[{"number": 1, "title": "a1", "url": "https://github.com/owner/a/issues/1"},
+				{"number": 2, "title": "nowhere"}]`,
+			items:     []api.ProjectItem{boardItem("owner", "a", 1, "Ready"), boardItem("owner", "b", 2, "Ready")},
+			fullFetch: true,
+			want:      []string{"a1"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockFilterClient()
+			mock.projectItems = tt.items
+			if tt.fullFetch {
+				mock.getProjectItemsByIssuesErr = errors.New("targeted query failed")
+			}
+			cfg := &config.Config{Project: config.Project{Owner: "owner", Number: 1}}
+			if tt.configRepo != "" {
+				cfg.Repositories = []string{tt.configRepo}
+			}
+
+			stdin := createTempStdin(t, tt.input)
+			defer func() { _ = os.Remove(stdin.Name()) }()
+			defer func() { _ = stdin.Close() }()
+
+			cmd := newFilterCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			opts := &filterOptions{status: "Ready", json: true}
+			if err := runFilterWithDeps(cmd, opts, cfg, mock, stdin); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var got []FilterInput
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatalf("invalid JSON: %v: %q", err, buf.String())
+			}
+			var titles []string
+			for _, issue := range got {
+				titles = append(titles, issue.Title)
+			}
+			if strings.Join(titles, ",") != strings.Join(tt.want, ",") {
+				t.Errorf("kept %v, want %v", titles, tt.want)
+			}
+		})
+	}
+}
+
+// A renamed or transferred repository answers to its old name, while its items
+// carry the current one (#1137). Two names are one repository when they have
+// one ID; lookups are per repository, never per input issue.
+func TestRunFilterWithDeps_RepositoryKnownByAnOldName(t *testing.T) {
+	const oldNameInput = `[{"number": 1, "title": "a1"}]`
+	const threeIssues = `[{"number": 1, "title": "a1"}, {"number": 2, "title": "a2"}, {"number": 3, "title": "a3"}]`
+	board := []api.ProjectItem{boardItem("owner", "new", 1, "Ready"), boardItem("owner", "new", 2, "Ready")}
+	renamed := map[string]string{"owner/old": "owner/new"}
+
+	tests := []struct {
+		name        string
+		input       string
+		items       []api.ProjectItem
+		renamedTo   map[string]string
+		missingRepo map[string]bool
+		repoIDErr   map[string]error
+		fullFetch   bool
+		want        []string // titles of the issues kept
+		wantLookups int
+		wantErr     string
+	}{
+		{
+			name:        "configured under its old name",
+			input:       oldNameInput,
+			items:       board,
+			renamedTo:   renamed,
+			want:        []string{"a1"},
+			wantLookups: 2,
+		},
+		{
+			name:        "full fetch",
+			input:       oldNameInput,
+			items:       board,
+			renamedTo:   renamed,
+			fullFetch:   true,
+			want:        []string{"a1"},
+			wantLookups: 2,
+		},
+		{
+			name:        "input URL under the old name",
+			input:       `[{"number": 1, "title": "a1", "url": "https://github.com/Owner/Old/issues/1"}]`,
+			items:       board,
+			renamedTo:   renamed,
+			want:        []string{"a1"},
+			wantLookups: 2,
+		},
+		{
+			name:        "lookups do not grow with the input",
+			input:       threeIssues,
+			items:       board,
+			renamedTo:   renamed,
+			want:        []string{"a1", "a2"},
+			wantLookups: 2,
+		},
+		{
+			name:        "same number in a different repository",
+			input:       oldNameInput,
+			items:       board,
+			fullFetch:   true,
+			want:        nil,
+			wantLookups: 2,
+		},
+		{
+			// As when one issue was moved out of a repository that remains.
+			name:        "one lookup pair for every number in a different repository",
+			input:       threeIssues,
+			items:       board,
+			fullFetch:   true,
+			want:        nil,
+			wantLookups: 2,
+		},
+		{
+			name:        "mistyped configured repository",
+			input:       threeIssues,
+			items:       board,
+			missingRepo: map[string]bool{"owner/old": true},
+			fullFetch:   true,
+			want:        nil,
+			wantLookups: 1,
+		},
+		{
+			name:  "no lookup when the items carry the name",
+			input: `[{"number": 1, "title": "a1"}, {"number": 3, "title": "off board"}]`,
+			items: []api.ProjectItem{boardItem("owner", "old", 1, "Ready")},
+			want:  []string{"a1"},
+		},
+		{
+			name:  "no lookup when no other repository has the number",
+			input: `[{"number": 7, "title": "off board"}]`,
+			items: board,
+		},
+		{
+			name:        "failed lookup of the input repository is reported",
+			input:       oldNameInput,
+			items:       board,
+			repoIDErr:   map[string]error{"owner/old": errors.New("connection reset")},
+			fullFetch:   true,
+			wantLookups: 1,
+			wantErr:     "failed to check whether owner/old was renamed: connection reset",
+		},
+		{
+			name:        "failed lookup of the items' repository is reported",
+			input:       oldNameInput,
+			items:       board,
+			repoIDErr:   map[string]error{"owner/new": errors.New("connection reset")},
+			fullFetch:   true,
+			wantLookups: 2,
+			wantErr:     "failed to check whether owner/old was renamed: connection reset",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockFilterClient()
+			mock.projectItems = tt.items
+			mock.renamedTo = tt.renamedTo
+			mock.missingRepo = tt.missingRepo
+			mock.repoIDErr = tt.repoIDErr
+			if tt.fullFetch {
+				mock.getProjectItemsByIssuesErr = errors.New("targeted query failed")
+			}
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "owner", Number: 1},
+				Repositories: []string{"owner/old"},
+			}
+
+			stdin := createTempStdin(t, tt.input)
+			defer func() { _ = os.Remove(stdin.Name()) }()
+			defer func() { _ = stdin.Close() }()
+
+			cmd := newFilterCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			err := runFilterWithDeps(cmd, &filterOptions{status: "Ready", json: true}, cfg, mock, stdin)
+
+			if calls := mock.getRepoIDCalls; calls != tt.wantLookups {
+				t.Errorf("lookups = %d, want %d", calls, tt.wantLookups)
+			}
+			if tt.wantErr != "" {
+				if err == nil || err.Error() != tt.wantErr {
+					t.Fatalf("error = %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var got []FilterInput
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatalf("invalid JSON: %v: %q", err, buf.String())
+			}
+			var titles []string
+			for _, issue := range got {
+				titles = append(titles, issue.Title)
+			}
+			if strings.Join(titles, ",") != strings.Join(tt.want, ",") {
+				t.Errorf("kept %v, want %v", titles, tt.want)
+			}
+		})
+	}
+}
+
+// Several repositories can hold the number; only the one the old name leads to
+// decides.
+func TestRunFilterWithDeps_RenamedRepositoryTakesItsOwnItem(t *testing.T) {
+	for _, tt := range []struct{ own, other, want string }{
+		{own: "Ready", other: "Done", want: "#1"},
+		{own: "Done", other: "Ready", want: "No matching issues found"},
+	} {
+		mock := newMockFilterClient()
+		mock.renamedTo = map[string]string{"owner/old": "owner/new"}
+		mock.projectItems = []api.ProjectItem{
+			boardItem("owner", "first", 1, tt.other),
+			boardItem("owner", "new", 1, tt.own),
+			boardItem("owner", "last", 1, tt.other),
+		}
+		mock.getProjectItemsByIssuesErr = errors.New("targeted query failed")
+		cfg := &config.Config{
+			Project:      config.Project{Owner: "owner", Number: 1},
+			Repositories: []string{"owner/old"},
+		}
+
+		stdin := createTempStdin(t, `[{"number": 1, "title": "a1"}]`)
+		defer func() { _ = os.Remove(stdin.Name()) }()
+		defer func() { _ = stdin.Close() }()
+
+		cmd := newFilterCommand()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		if err := runFilterWithDeps(cmd, &filterOptions{status: "Ready"}, cfg, mock, stdin); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(buf.String(), tt.want) {
+			t.Errorf("own status %s: got %q, want %q", tt.own, buf.String(), tt.want)
+		}
+	}
+}
+
+// runFilterJSON runs filter --json on input with a board holding no issue but
+// those in items, and returns what it printed.
+func runFilterJSON(t *testing.T, input string, items ...api.ProjectItem) string {
+	t.Helper()
+	mock := newMockFilterClient()
+	mock.projectItems = items
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "test-org", Number: 1},
+		Repositories: []string{"test-org/repo"},
+	}
+	stdin := createTempStdin(t, input)
+	t.Cleanup(func() { _ = os.Remove(stdin.Name()) })
+	t.Cleanup(func() { _ = stdin.Close() })
+
+	cmd := newFilterCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	if err := runFilterWithDeps(cmd, &filterOptions{json: true}, cfg, mock, stdin); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return out.String()
+}
+
+// #1149: a script reading the result with jq '.[]' needs an array.
+func TestRunFilterWithDeps_JSONNothingMatchesIsAnEmptyArray(t *testing.T) {
+	got := runFilterJSON(t, `[{"number": 1, "title": "Not on the board"}]`)
+
+	if got != "[]\n" {
+		t.Errorf("got %q, want %q", got, "[]\n")
+	}
+}
+
+// #1149: any field gh issue list was asked for reaches the output, and a field
+// it was not asked for is not made up.
+func TestRunFilterWithDeps_JSONKeepsTheFieldsOfMatchedObjects(t *testing.T) {
+	input := `[
+		{"number": 1, "title": "Kept", "milestone": {"title": "v1", "number": 3}, "createdAt": "2026-01-02T03:04:05Z"},
+		{"number": 2, "title": "Not on the board", "milestone": null}
+	]`
+	item := api.ProjectItem{ID: "item-1", Issue: &api.Issue{Number: 1, Repository: testOrgRepo}}
+
+	got := runFilterJSON(t, input, item)
+
+	var objects []map[string]any
+	if err := json.Unmarshal([]byte(got), &objects); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, got)
+	}
+	want := []map[string]any{{
+		"number":    float64(1),
+		"title":     "Kept",
+		"milestone": map[string]any{"title": "v1", "number": float64(3)},
+		"createdAt": "2026-01-02T03:04:05Z",
+	}}
+	if !reflect.DeepEqual(objects, want) {
+		t.Errorf("got %v, want %v", objects, want)
 	}
 }

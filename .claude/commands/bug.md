@@ -1,5 +1,5 @@
 ---
-version: "v0.126.0"
+version: "v0.133.0"
 description: Create a bug issue from the IDPF framework's standard template.
 argument-hint: "<title> [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -55,9 +55,9 @@ Priority: `package.json` → `version` | git tag (`git describe --tags --abbrev=
 **If detected**, confirm via `AskUserQuestion` with "Yes, use {version}" (default) / "No, let me specify".
 **Override provided:** use it.
 ### Step 2c: Derive Priority (#2992)
-Re-read `.claude/metadata/bug-priority-rubric.json` from disk. Compare the bug's stated impact (Description, Actual Behavior, Scope) against each `classes` entry's `description` and `signals`; apply `precedence` — highest priority among matching classes wins. The matched class `id` is the **reason**.
-**No class matches → fall back to P2** (`fallback.priority`) and state `fallback.reason` to the user — never choose silently, never fall back to P1 (the fixed default this step replaces, #1520 → #2992).
-**Confirm in the same `AskUserQuestion` call** as Step 2b's version (a second question, so filing still costs one prompt): "Priority: {P?} — {reason}. Is this correct?" → "Yes, use {P?}" (default) / "No, let me override". On override ask `p0`/`p1`/`p2`. The confirmed value is `{priority}` in Step 3.
+Re-read `.claude/metadata/priority-rubric.json` from disk. Compare the bug's stated impact (Description, Actual Behavior, Scope) against each `classes` entry's `description` and `signals`; apply `precedence` — of the matching classes, the priority earliest on the board's priority scale wins (`resolvePriority`, `.claude/scripts/shared/lib/priority-scale.js`). The matched class `id` is the **reason**.
+**No class matches → fall back to the rubric's `fallback.priority`** and state `fallback.reason` to the user — never choose silently, never fall back to P1 (the fixed default this step replaces, #1520 → #2992).
+**Confirm in the same `AskUserQuestion` call** as Step 2b's version (a second question, so filing still costs one prompt): "Priority: {P?} — {reason}. Is this correct?" → "Yes, use {P?}" (default) / "No, let me override". On override ask which level of the board's priority scale (`node .claude/scripts/shared/lib/priority-scale.js` prints `scale`, from `.gh-pmu.json` `fields.priority.values`). The confirmed value is `{priority}` in Step 3.
 **Why derived:** #1520's "bugs are more urgent than enhancements" holds for broken behavior on a supported path — the rubric keeps it at P1/P0 — but a fixed P1 overstated advisory and dev-only bugs, which `severity-proportionate` flagged repeatedly.
 
 <!-- USER-EXTENSION-START: pre-create -->
@@ -88,7 +88,7 @@ Write one entry to `$BUG_ENTRY_FILE`:
 ```
 The script renders the standard bug template — Description, Version, Steps to Reproduce, Expected Behavior, Actual Behavior, Scope, Acceptance Criteria, Proposed Fix — filling omitted fields with "To be documented". Populate from the user's description; omit a field only without enough input. Good default AC: "Bug no longer reproduces following the Steps to Reproduce".
 `{priority}` is the Step 2c value — never a literal. The script refuses an entry without one rather than defaulting: priority is judged here, never in the script.
-`gatesApplied` names only gates Step 2a actually applied — leave out any it did not reach, so `gatesNotApplied` reports it instead of hiding it.
+`gatesApplied` names the gates Step 2a applied; the script requires both `verificationGate` and `phaseFeasibility`, else it refuses the entry (`ok: false`) and files nothing. A gate that ran and changed nothing was applied. Apply an unreached gate now, then declare it — never declare one not applied. To file without, add `--gates-skipped "<reason>"` to the script command below (`--render-to` too); the result records the reason. Results also carry `gateHints`, a heuristic trigger-phrase scan of each acceptance criterion that judges nothing: re-read a criterion it names.
 Create:
 ```bash
 node .claude/scripts/shared/file-issue.js --input $BUG_ENTRY_FILE

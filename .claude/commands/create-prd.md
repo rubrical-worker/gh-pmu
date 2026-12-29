@@ -1,5 +1,5 @@
 ---
-version: "v0.126.0"
+version: "v0.133.0"
 description: Transform a proposal into an Agile PRD using the IDPF framework.
 argument-hint: "<issue-number> | --extract [<directory>] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -75,9 +75,11 @@ Write proposal title, problem statement and proposed solution to `.tmp-charter-s
 |---------|-------------------|------------|
 | Problem statement | "Problem:", "Issue:", first paragraph | Ask if missing |
 | Proposed solution | "Solution:", "Approach:" | Ask if missing |
-| User stories | "As a...", "User can..." | Generate questions |
+| User stories | "As a...", "User can...", a populated `## Actors and Goals` section | Generate questions |
 | Acceptance criteria | "- [ ]", "Done when" | Generate questions |
-| Priority | "P0-P3", "High/Medium/Low" | Ask if missing |
+| Priority | A `p<N>` level on the board's priority scale (`node .claude/scripts/shared/lib/priority-scale.js` prints it), "High/Medium/Low" | Ask if missing |
+
+A populated `## Actors and Goals` section (Phase 3.7) counts as user stories present.
 
 <!-- USER-EXTENSION-START: post-analysis -->
 <!-- USER-EXTENSION-END: post-analysis -->
@@ -98,14 +100,19 @@ Check proposal for `## Path Analysis`. **If exists**, extract paths per category
 **If `## Mockups`:** parse refs (e.g. `Mockups/{Screen-Name}-mockup.md`); note availability for cross-reference.
 **Consumption only** — `/create-prd` reads refs, does not discover/create. Missing files: warn, continue. Neither section present: proceed — non-blocking.
 
+### Phase 3.7: Extract Actors and Goals (if present)
+**If the proposal has `## Actors and Goals`:** read each actor's entry (Actor, Goal, Trigger, Preconditions, Success outcome); store for Phases 3, 4, 4.5.
+**Absent, or only the `To be documented` placeholder:** proceed — non-blocking; the Phase 3 gap questions stay.
+
 ### Phase 4: Dynamic Question Generation
-Context-aware questions for missing elements. Reference specific proposal details; only ask truly missing items; allow "skip"/"not sure"; 3-5 questions at a time.
+Context-aware questions for missing elements. Reference specific proposal details; only ask truly missing items; allow "skip"/"not sure"; 3-5 questions at a time. Ask no user-story question that a populated `## Actors and Goals` section (Phase 3.7) answers.
 
 <!-- USER-EXTENSION-START: pre-transform -->
 <!-- USER-EXTENSION-END: pre-transform -->
 
 ### Phase 4.5: Story Transformation
 Transform proposal requirements into Agile stories: identify USER, CAPABILITY, BENEFIT, then transform.
+**With a populated `## Actors and Goals` section (Phase 3.7):** per entry, the story role (`As a …`) is the entry's Actor and the story's want (`I want …`) is that actor's Goal; its Trigger and Preconditions inform its stories' ACs. Requirements no entry covers follow the steps above.
 **Anti-Pattern:** flag implementation details (file operations, internal changes, code-level) and move to Technical Notes.
 
 **E2E Detection (#3490).** Before transforming stories, resolve the gate e2e suites through `framework-config.js` — never a raw read of `framework-config.json`:
@@ -158,7 +165,7 @@ Re-read `.claude/metadata/ac-feasibility-prompts.json`. For each AC produced in 
 
 **"Document updated" AC (#3646).** When each story's scope changes the project's architecture, constraints, test strategy or a key decision, **ASK USER** whether to add an AC naming the living document it updates — `Project/Architecture.md`, `Project/Constraints.md`, `Project/Test-Strategy.md` or a `Construction/Design-Decisions/` entry (e.g. `- [ ] Project/Architecture.md updated to describe <the change>`). An AC may name `CHARTER.md` only when the work introduces a new kind of entity or adopts a new technology: a new Key Entities or Tech Stack row, with no count and no version. Never an AC updating a count or a version in `CHARTER.md` — counts are derived, versions live in manifests; `/review-issue` flags one (`charter-ac-stored-value`). Declined → nothing added.
 ### Phase 4.7: Story Dependencies (#3785)
-Every story gets a `**Depends on:**` line (prd-template field) — `Story X.Y, Story X.Z` or `none`. `/create-backlog` copies it into each story issue and `/work --nonstop`/`--concurrent` order members from it, so an omitted edge starts a story before what it uses exists.
+Every story gets a `**Depends on:**` line (prd-template field) — `Story X.Y, Story X.Z` or `none`. `/create-backlog` copies it into each story issue and `/work` orders members from it, so an omitted edge starts a story before what it uses exists.
 **The inference rule lives in one place — `.claude/scripts/shared/lib/story-dependency-inference.js` (`RULE`) — never restated here.** Run it on the final stories (after Phase 4.6): write the draft `### Story X.Y` blocks to `.tmp-prd-stories-{random}.md` (suffix shelled out once, `05-windows-shell.md` § Naming the temp file), then:
 ```bash
 node .claude/scripts/shared/lib/story-dependency-inference.js --prd $STORIES_FILE
@@ -169,9 +176,9 @@ node .claude/scripts/shared/lib/story-dependency-inference.js --prd $STORIES_FIL
 ### Phase 5: Priority Validation
 | Priority | Distribution |
 |----------|--------------|
-| P0 (Must) | <=40% |
-| P1 (Should) | 30-40% |
-| P2 (Could) | >=20% |
+| First level (Must) | <=40% |
+| Second level (Should) | 30-40% |
+| Every later level (Could) | >=20% |
 **Small PRD Exemption:** skip for <6 stories.
 
 <!-- USER-EXTENSION-START: pre-diagram -->
@@ -204,6 +211,31 @@ Skill present → both. Missing → ASCII only: print `mermaid-uml skill is not 
 | Component | OFF | System architecture |
 | State | OFF | State machines |
 **Mermaid style:** read `.claude/skills/mermaid-uml/SKILL.md` (verified in 5.5a) and follow its `resources/*.md` relative to the skill directory. **Do NOT invoke it with the Skill tool** — read the file, so Phase 6 still runs. If missing since 5.5a, report `mermaid-uml skill not installed. Install via Praxis Hub Manager.` and fall back to ASCII. **MUST** write each diagram as the skill's `.md` (holds the ```mermaid block; renders on GitHub) + `.html` (browser viewer) pair at `PRD/{PRD-Name}/Diagrams/{Epic-Name}/{type}-{description}.md` / `.html`; link the `.md` from the PRD's Diagrams table; commit both.
+**Pair check (MUST):** verify the pair, never assume it — run from the project root. Each `Diagrams/` `.md` lacking its `.html` gets the viewer from the skill's `resources/viewer-template.html` (source escaped per the skill) and a `viewer written: <path>` line; a `.md` with no ```mermaid block prints `no mermaid block: <path>` and exits non-zero — fix it, re-run. Relay every line.
+```bash
+node - "PRD/{PRD-Name}/Diagrams" <<'EOF'
+const fs = require('fs');
+const path = require('path');
+const root = process.argv[2];
+const template = fs.readFileSync('.claude/skills/mermaid-uml/resources/viewer-template.html', 'utf8');
+const fence = /\x60{3}mermaid\r?\n([\s\S]*?)\r?\n\x60{3}/;
+const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => {
+  const f = path.join(d, e.name);
+  return e.isDirectory() ? walk(f) : e.name.endsWith('.md') ? [f] : [];
+});
+let failed = 0;
+for (const md of fs.existsSync(root) ? walk(root) : []) {
+  const html = md.slice(0, -3) + '.html';
+  if (fs.existsSync(html)) continue;
+  const m = fs.readFileSync(md, 'utf8').match(fence);
+  if (!m) { console.error('no mermaid block: ' + md); failed = 1; continue; }
+  const source = m[1].replace(/<(?=[\/\\]|!--)/g, '<\\');
+  fs.writeFileSync(html, template.replace('{{MERMAID_SOURCE}}', () => source));
+  console.log('viewer written: ' + html);
+}
+process.exit(failed);
+EOF
+```
 **ASCII style:** generate UML **inline** in PRD markdown with box-drawing characters. Rules: wrap in ` ```text ... ``` ` for monospace; no plain-ASCII substitutes (`+`, `-`, `|`); proper monospace alignment (one col per char); place under `### Diagrams` per epic. No `Diagrams/` directory — all inline.
 **ASCII templates:**
 | Type | Key Elements |
@@ -225,7 +257,7 @@ Skill present → both. Missing → ASCII only: print `mermaid-uml skill is not 
 <!-- USER-EXTENSION-END: pre-generation -->
 
 ### Phase 6: Generate PRD
-Structure: `PRD/{PRD-Name}/PRD-{PRD-Name}.md` with a `Diagrams/{Epic-Name}/{type}-{description}.md` + `.html` pair under it (Mermaid; the PRD links the `.md`). ASCII style: diagrams inline, no `Diagrams/`. Flat legacy PRDs (`PRD/PRD-{name}.md`) grandfathered.
+Structure: `PRD/{PRD-Name}/PRD-{PRD-Name}.md` with a `Diagrams/{Epic-Name}/{type}-{description}.md` + `.html` pair under it (Mermaid; the PRD links the `.md`; the `PRD/{name}/` commit includes each `.html` the pair check wrote). ASCII style: diagrams inline, no `Diagrams/`. Flat legacy PRDs (`PRD/PRD-{name}.md`) grandfathered.
 Create PRD at `PRD/{name}/PRD-{name}.md`. Load template `{frameworkPath}/Templates/artifacts/prd-template.md` and populate. **Graceful degradation:** template missing — warn `"PRD template file missing, using inline fallback."`, use sections: Overview, Epics, User Stories, Diagrams, Technical Notes, Non-Functional Requirements, Out of Scope, Dependencies, Open Questions.
 
 <!-- USER-EXTENSION-START: post-generation -->
@@ -248,11 +280,11 @@ Create PRD at `PRD/{name}/PRD-{name}.md`. Load template `{frameworkPath}/Templat
 ### Phase 6.6: Create Test Plan Approval Issue
 **Assignee:** substitute `{assignee}` from the helper: `node .claude/scripts/shared/lib/gh-pmu-config.js --assignee <login>` when the user supplied a login, else `node .claude/scripts/shared/lib/gh-pmu-config.js --assignee` (bare flag, no value). NEVER run the helper with no arguments — it exits 1 with a usage message. Returns the login, or `@me` for the bare flag; reads no config file. NEVER hardcode a login or drop the flag (omitted `--assignee` silently creates an unassigned issue). Unresolvable login → `gh pmu` exits 1 and creates nothing; report the error, do NOT retry without the flag. Applies to both `gh pmu create` calls below.
 **Body via temp file, never inline `--body`.** Gate `no-aspirational-mechanism`'s text contains backticks; inside a double-quoted `--body` bash runs them as command substitution. `05-windows-shell.md` requires `-F` regardless.
-**Generate the approval body path first — once per invocation, before the body is composed.** A fixed path is shared by every session running this command here: a write landing between another's write and its `gh pmu create` files the second issue with the first one's body, unreported. The issue number cannot supply it — it does not exist until the body is written, which is why #1034's per-issue fix covers editing, not creation. Suffix from a shelled-out command, never invented — **`/bug`'s scheme (#2980)**:
+**Generate the approval body path first — once per invocation, before the body is composed.** A fixed path is shared by every session running this command in this working directory: one write landing between another's write and its `gh pmu create` files the second issue with the first one's body, and nothing reports it. The issue number cannot supply the uniqueness — it does not exist until after the body is written, which is why #1034's per-issue fix covers editing and not creation. Take the suffix from a shelled-out command, never invented — **the same scheme `/bug` uses (#2980)**:
 ```bash
 APPROVAL_FILE=".tmp-test-plan-approval-$(node -e "console.log(require('crypto').randomBytes(4).toString('hex'))").md"
 ```
-Use `$APPROVAL_FILE` at the Write tool target, `gh pmu create -F` and the `rm`. **Keep the `.tmp-` prefix** so the startup stale-scratch sweep still collects a file an interrupted run left.
+Use `$APPROVAL_FILE` at every site below — the Write tool target, `gh pmu create -F`, the `rm`. **Keep the `.tmp-` prefix**: it is what lets the startup stale-scratch sweep collect a file an interrupted run left behind.
 Write `$APPROVAL_FILE`:
 ```markdown
 ## Test Plan Review
@@ -340,29 +372,20 @@ node .claude/scripts/shared/assign-branch.js "{test_plan_issue} {prd_issue}"
 ```
 **No assignable branch → report and continue.** Detached HEAD, `main`, or no open branch tracker for the current branch: emit **no offer**, report why, proceed to Step 4. **Do NOT escalate into branch creation** — `assign-branch.js` answers `NO_BRANCH_FOUND` with suggestions and `/assign-branch` then offers `gh pmu branch start`, but `/create-prd` must not grow a branch-creation prompt as a side effect of creating a PRD. Delegation is conditional on a branch already existing.
 **Already assigned → suppress and report** the existing assignment in Step 5 output, making the step **idempotent**. Re-assignment to a different branch is `/assign-branch`'s.
-**Step 4: Commit generated artifacts** — atomic commit of PRD + proposal move after Steps 1-3 so a single commit captures durable state.
+**Step 4: Commit generated artifacts** — one atomic helper commit (#4311) after Steps 1-3. Name both sides of the Step 1 `git mv`: the old path carries the deletion.
 ```bash
-git add PRD/{name}/
-# Step 1 `git mv` staged the deletion; stage dest too in case source was untracked.
-[ -f Proposal/Implemented/{Name}.md ] && git add Proposal/Implemented/{Name}.md
-
-if git diff --cached --quiet; then
-  echo "Nothing to commit — PRD artifacts already tracked identically."
-  commit_sha=""
-else
-  git commit -m "Refs #$issue_num — generate PRD + Test Plan, move proposal to Implemented"
-  commit_sha="$(git rev-parse HEAD)"
-fi
+node .claude/scripts/shared/commit-artifacts.js --issue $issue_num --paths "PRD/{name}/" "Proposal/{Name}.md" "Proposal/Implemented/{Name}.md" --message "generate PRD + Test Plan, move proposal to Implemented"
 ```
+`commit_sha` = JSON `sha` (`null` when nothing committed).
 **Edge cases:**
 | Situation | Response |
 |-----------|----------|
-| No changes to commit | `git diff --cached --quiet` short-circuits; skip, continue — non-blocking |
-| Unrelated staged changes | Use explicit paths — never `git add .` |
-| Proposal already in `Implemented/` | Step 1 skipped `git mv`; commit covers only `PRD/{name}/` |
-| Diagrams (Mermaid) | Already under `PRD/{name}/Diagrams/` — the `.md` + `.html` pair — picked up by `git add PRD/{name}/` |
-| `git commit` fails | Surface error; on disk complete but uncommitted — do NOT roll back |
-**Message discipline:** `Refs #$issue_num` (not `Fixes`/`Closes`/`Resolves`) per `.claude/rules/02-github-workflow.md` — Step 2 already closed the proposal via `gh issue close`.
+| No changes to commit | Status `noop`; skip, continue — non-blocking |
+| Unrelated staged changes | Helper commits named paths only — they stay out, still staged |
+| Proposal already in `Implemented/` | `Proposal/{Name}.md` reported in `missing`; commit covers `PRD/{name}/` |
+| Diagrams (Mermaid) | `PRD/{name}/Diagrams/` (`.md` + `.html` pair, including each `.html` the 5.5b pair check wrote) — covered by `PRD/{name}/` |
+| Status `failed` (hook rejection) or `refused` (closing keyword in the message) | Report its `error`; on disk, uncommitted — never roll back |
+**Message discipline:** helper writes `Refs #$issue_num — …`, refuses `Fixes`/`Closes`/`Resolves` (`.claude/rules/02-github-workflow.md`) — Step 2 already closed the proposal.
 
 **Step 5: Report completion**
 ```
@@ -399,19 +422,11 @@ Use skill output to generate PRD via Phase 6. Same diagram selection (5.5a) and 
 Augment Phase 6 output: confidence levels per story, extraction metadata section, evidence citations per feature.
 
 ### Step 6: Commit generated PRD
-Extract Mode has no proposal to move and no PRD tracker at commit time — commit scope is PRD directory only.
+No proposal to move, no PRD tracker yet — PRD directory only, `--no-issue`, message names the extraction source instead of `Refs #`:
 ```bash
-git add PRD/{name}/
-
-if git diff --cached --quiet; then
-  echo "Nothing to commit — PRD artifacts already tracked identically."
-  commit_sha=""
-else
-  # No tracker issue yet — reference extraction source path instead of `Refs #`.
-  git commit -m "Add extracted PRD: {name} (source: {extract_path})"
-  commit_sha="$(git rev-parse HEAD)"
-fi
+node .claude/scripts/shared/commit-artifacts.js --no-issue --paths "PRD/{name}/" --message "Add extracted PRD: {name} (source: {extract_path})"
 ```
+`commit_sha` = JSON `sha` (`null` on `noop`). `failed` or `refused` → report its `error`, continue — never roll back; PRD stays on disk uncommitted.
 **Why no `Refs #`:** Extract Mode runs without upstream proposal issue. PRD tracker (if manually created later) can be linked via follow-up commit. Commit unconditional (no flag to suppress) — `git reset HEAD~1` if user wants to regroup.
 
 ## Error Handling
@@ -427,7 +442,7 @@ fi
 
 ## Quality Checklist
 - [ ] All user stories have acceptance criteria
-- [ ] Requirements prioritized (P0-P2)
+- [ ] Requirements prioritized on the board's priority scale
 - [ ] Priority distribution valid (or <6 stories)
 - [ ] Every story has a confirmed `**Depends on:**` line; no cycle (Phase 4.7)
 - [ ] Technical Notes separated from stories

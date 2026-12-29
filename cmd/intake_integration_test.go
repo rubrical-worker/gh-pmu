@@ -5,7 +5,6 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"testing"
 
 	"github.com/rubrical-works/gh-pmu/internal/testutil"
@@ -29,7 +28,7 @@ func TestRunIntake_Integration_DryRun(t *testing.T) {
 
 	// Create an issue NOT in the project (using gh directly, not gh pmu create)
 	title := fmt.Sprintf("Test Issue - IntakeDryRun - %d", testUniqueID())
-	cmd := exec.Command("gh", "issue", "create",
+	cmd := testutil.GHCommand("issue", "create",
 		"--repo", env.GetTestRepo(),
 		"--title", title,
 		"--body", "Test issue for intake dry-run",
@@ -55,7 +54,7 @@ func TestRunIntake_Integration_Apply(t *testing.T) {
 
 	// Create an issue NOT in the project
 	title := fmt.Sprintf("Test Issue - IntakeApply - %d", testUniqueID())
-	cmd := exec.Command("gh", "issue", "create",
+	cmd := testutil.GHCommand("issue", "create",
 		"--repo", env.GetTestRepo(),
 		"--title", title,
 		"--body", "Test issue for intake apply",
@@ -85,7 +84,7 @@ func TestRunIntake_Integration_ApplyWithFields(t *testing.T) {
 
 	// Create an issue NOT in the project
 	title := fmt.Sprintf("Test Issue - IntakeApplyFields - %d", testUniqueID())
-	cmd := exec.Command("gh", "issue", "create",
+	cmd := testutil.GHCommand("issue", "create",
 		"--repo", env.GetTestRepo(),
 		"--title", title,
 		"--body", "Test issue for intake apply with fields",
@@ -116,7 +115,7 @@ func TestRunIntake_Integration_JSONOutput(t *testing.T) {
 
 	// Create an issue NOT in the project
 	title := fmt.Sprintf("Test Issue - IntakeJSON - %d", testUniqueID())
-	cmd := exec.Command("gh", "issue", "create",
+	cmd := testutil.GHCommand("issue", "create",
 		"--repo", env.GetTestRepo(),
 		"--title", title,
 		"--body", "Test issue for intake JSON",
@@ -192,7 +191,7 @@ func TestRunIntake_Integration_ListUntracked(t *testing.T) {
 
 	// Create an issue NOT in the project
 	title := fmt.Sprintf("Test Issue - IntakeList - %d", testUniqueID())
-	cmd := exec.Command("gh", "issue", "create",
+	cmd := testutil.GHCommand("issue", "create",
 		"--repo", env.GetTestRepo(),
 		"--title", title,
 		"--body", "Test issue for intake list",

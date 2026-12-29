@@ -168,6 +168,8 @@ gofmt -w .
 golangci-lint run
 ```
 
+CI runs golangci-lint v2.16.0 with the config in `.golangci.yml`. Install that version, so a local run matches CI; `golangci-lint --version` shows the one you have.
+
 ## Debugging
 
 ### Verbose Output
@@ -223,7 +225,7 @@ GitHub Actions workflows:
 |----------|---------|---------|
 | `ci.yml` | Push/PR/Tag | Test (`-short`) on Linux, macOS and Windows (`-race` on Linux/macOS; coverage and its floor on Linux only), lint (incl. compile-check of `integration`/`e2e`-tagged tests), build and run `--version` on Linux, macOS and Windows, release |
 | `gosec.yml` | Push/PR to main, weekly | gosec security scan once per `GOOS` (linux, darwin, windows); SARIF uploaded per GOOS |
-| `codeql.yml` | Push/PR to main, weekly | CodeQL `security-extended` analysis once per `GOOS` (linux, darwin, windows); results categorized per GOOS |
+| `codeql.yml` | Push/PR to main, weekly | CodeQL `security-extended` analysis of the Go code once per `GOOS` (linux, darwin, windows), results categorized per GOOS; and of the GitHub Actions workflows, results under `/language:actions` |
 
 > **Live-API tests never run in CI.** The integration (`-tags integration`)
 > and e2e (`-tags e2e`) suites make real GitHub API calls and are run

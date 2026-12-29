@@ -349,6 +349,36 @@ func TestRunLabelList_Empty(t *testing.T) {
 	}
 }
 
+// TestRunLabelList_StripsControlCharacters (#1114): label text is remote text,
+// so none of it may carry a control sequence to the terminal, and the columns
+// line up on the names as printed rather than as received.
+func TestRunLabelList_StripsControlCharacters(t *testing.T) {
+	cleanup := setupLabelTestDir(t)
+	defer cleanup()
+
+	mock := newMockLabelClient()
+	mock.allLabels = []api.RepoLabel{
+		{Name: "\x1b\x1b\x1b\x1b\x1b\x1b\x1b[31m\u009b\x7fred", Color: "ff\x1b0000", Description: "fix\x1b]0;t\x07 now\u009b2J"},
+		{Name: "custom-label", Color: "00ff00", Description: "plain"},
+	}
+
+	cmd := newTestCmd()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	if err := runLabelListWithDeps(cmd, &labelListOptions{}, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	output := buf.String()
+	assertNoControlChars(t, output)
+	want := "  [31mred       #ff0000  custom    fix]0;t now2J\n" +
+		"  custom-label  #00ff00  custom    plain\n"
+	if !strings.HasPrefix(output, want) {
+		t.Errorf("rows = %q, want prefix %q", output, want)
+	}
+}
+
 // --- Add Tests ---
 
 func TestRunLabelAdd_CreatesLabel(t *testing.T) {

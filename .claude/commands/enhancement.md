@@ -1,5 +1,5 @@
 ---
-version: "v0.126.0"
+version: "v0.133.0"
 description: Create an enhancement issue from the IDPF framework's standard template.
 argument-hint: "<title> [--prior-art] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -61,7 +61,7 @@ Prefer annotation over deletion when the requirement is real: the goal is to sto
 **Trigger:** sweep flag from Step 1. Absent the flag, skip this step entirely.
 Runs **before** the body is composed, so findings change what gets written rather than annotating a body already wrong.
 **Re-read `.claude/metadata/prior-art-sweep.json` from disk at use** (rule `01-anti-hallucination.md`). Surfaces, excludes, stopwords, disposition signals and body formats live only there — not restated here.
-1. **Resolve surfaces:** `node -e "console.log(JSON.stringify(require('./.claude/scripts/shared/lib/prior-art-surfaces.js').resolveSurfaces(require('./.claude/metadata/prior-art-sweep.json'), process.cwd())))"`. Missing surface → skipped, not fatal. **Zero resolved is a failed sweep** — go to Error Handling, emit `PARTIAL`, do **not** report a clean result.
+1. **Resolve surfaces:** `node -e "console.log(JSON.stringify(require('./.claude/scripts/shared/lib/prior-art-surfaces.js').resolveSurfaces(require('./.claude/metadata/prior-art-sweep.json'), process.cwd())))"`. Missing surface → skipped, not fatal. **`partial: true` is a failed sweep** — zero surfaces resolved, or only decision-record roots did (`reason` says which). Per Error Handling, still search what `resolved` lists and issue history, then emit `PARTIAL` in place of the found or none-found line, never a clean result. A STOP disposition still stops.
 2. **Derive terms** per `termDerivation`: feature nouns, **and** terms from the files this change would touch. The second axis is not optional — prior work often shares no vocabulary with the request.
 3. **Search** resolved surfaces honoring `excludes`; search issue history per `searchSurfaces.issueHistory`, including closed.
 4. **Apply `questions`** to what the search returned.
@@ -109,7 +109,7 @@ Write one entry to `$ENHANCEMENT_ENTRY_FILE`:
 {
   "type": "enhancement",
   "title": "{title}",
-  "priority": "p2",
+  "priority": "{priority}",
   "assignee": "{login — only when --assignee was given}",
   "gatesApplied": ["verificationGate", "phaseFeasibility"],
   "fields": {
@@ -122,8 +122,9 @@ Write one entry to `$ENHANCEMENT_ENTRY_FILE`:
 ```
 The script renders the standard enhancement template — Description, Motivation, Proposed Solution, Scope, Acceptance Criteria — filling omitted fields with "To be documented". Populate from the user's description; omit a field only without enough input.
 **Sweep ran (Step 2b):** set `fields.priorArt` to the `**Prior Art:**` line built from `bodyFormat` strings; the script places it after `**Description:**`. No sweep → omit it, so absence still reads as "no sweep ran".
-`priority` is `p2`, the enhancement default set by this command. The script refuses an entry without one rather than defaulting: priority is decided by the caller, never in the script.
-`gatesApplied` names only gates Step 2a actually applied — leave out any it did not reach, so `gatesNotApplied` reports it instead of hiding it.
+
+`{priority}` is the enhancement default: the rubric's `settings.enhancementDefault` (`.claude/metadata/priority-rubric.json`), printed as `enhancementDefault` by `node .claude/scripts/shared/lib/priority-scale.js` after checking it is on the board's priority scale. The script refuses an entry without one rather than defaulting: priority is decided by the caller, never in the script.
+`gatesApplied` names the gates Step 2a applied; the script requires both `verificationGate` and `phaseFeasibility`, else it refuses the entry (`ok: false`) and files nothing. A gate that ran and changed nothing was applied. Apply an unreached gate now, then declare it — never declare one not applied. To file without, add `--gates-skipped "<reason>"` to the script command below (`--render-to` too); the result records the reason. Results also carry `gateHints`, a heuristic trigger-phrase scan of each acceptance criterion that judges nothing: re-read a criterion it names.
 Create:
 ```bash
 node .claude/scripts/shared/file-issue.js --input $ENHANCEMENT_ENTRY_FILE
@@ -156,7 +157,7 @@ rm $ENHANCEMENT_BODY_FILE $ENHANCEMENT_ENTRY_FILE
 ```
 **Why not `gh pmu create -R` (#2775).** gh-pmu takes the *repository* from `-R` but the *project* from the **local** `.gh-pmu.json`, with no override — so the issue lands on **this** repo's board (px-manager#1155, 2026-09-04).
 The helper uses the **bare `gh issue create`** form, then adds the issue to the *companion's* board — the one case the bare form is correct, since the **local** board must not be reached. Membership is redirected, not abandoned.
-`PRIORITY` is `p2`, resolved against the **companion board's own** options, not this repo's `.gh-pmu.json`: no matching option → reported under `fields.unset`, filed without a priority rather than on a guess. `assignee` from `node .claude/scripts/shared/lib/gh-pmu-config.js --assignee <login>` when given, else `node .claude/scripts/shared/lib/gh-pmu-config.js --assignee` (bare flag → `@me`); NEVER run the helper with no arguments.
+`PRIORITY` is the same enhancement default, resolved against the **companion board's own** options, not this repo's `.gh-pmu.json`: no matching option → reported under `fields.unset`, filed without a priority rather than on a guess. `assignee` from `node .claude/scripts/shared/lib/gh-pmu-config.js --assignee <login>` when given, else `node .claude/scripts/shared/lib/gh-pmu-config.js --assignee` (bare flag → `@me`); NEVER run the helper with no arguments.
 **Report the envelope; re-derive none of it.** `{ok, issue:{number,url}, board:{added, owner, number, fields:{set,unset}}, errors}`.
 | Envelope | Report |
 |---|---|
@@ -188,7 +189,7 @@ Report the created issue number and title, Status `Backlog`, Label `enhancement`
 | `gh pmu create` fails | "Failed to create issue: {error}" → STOP |
 | Special chars | Escape for shell safety |
 | Sweep: issue history unavailable (`gh` error) | Warn, emit `partialFormat` naming what ran and what failed, continue. Never claim a clean sweep. |
-| Sweep: **zero `searchSurfaces` resolved** | Warn, emit `partialFormat`, continue. A sweep that searched nothing is failed, not empty — never emit `noneFoundFormat` here. |
+| Sweep: **`partial: true`** — zero `searchSurfaces` resolved, or only decision-record roots | Warn, emit `partialFormat` naming `reason`, continue. A sweep that searched no code is failed, not empty — never emit `noneFoundFormat` here. |
 | Sweep: `prior-art-sweep.json` missing/unreadable | Warn, skip sweep, emit no `**Prior Art:**` section. Absence correctly reads as "no sweep ran". |
 ---
 **End of /enhancement Command**

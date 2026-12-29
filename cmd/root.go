@@ -106,7 +106,52 @@ Use 'gh pmu <command> --help' for more information about a command.`,
 	cmd.AddCommand(newConfigCommand())
 	cmd.AddCommand(newStatusCommand())
 
+	stripErrorText(cmd)
+
 	return cmd
+}
+
+// strippedError prints as its cause does, without the control characters, and
+// still unwraps to it, so errors.Is, errors.As and the exit code read it as
+// before.
+type strippedError struct{ err error }
+
+func (e strippedError) Error() string { return stripControlChars(e.err.Error()) }
+
+func (e strippedError) Unwrap() error { return e.err }
+
+// stripError returns err as it is when its text holds no control characters.
+func stripError(err error) error {
+	if err == nil || stripControlChars(err.Error()) == err.Error() {
+		return err
+	}
+	return strippedError{err}
+}
+
+// stripErrorText strips the control characters from every error that cobra
+// prints for root or a command beneath it. Cobra prints an error after the
+// command's function has returned, so no print site of the command can strip
+// it, and it may quote text from an API, git or .gh-pmu.json (#1118).
+func stripErrorText(root *cobra.Command) {
+	// Inherited by the subcommands: a flag error is raised before any of a
+	// command's functions run.
+	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return stripError(err)
+	})
+	var wrap func(c *cobra.Command)
+	wrap = func(c *cobra.Command) {
+		for _, run := range []*func(*cobra.Command, []string) error{&c.PersistentPreRunE, &c.PreRunE, &c.RunE} {
+			if fn := *run; fn != nil {
+				*run = func(c *cobra.Command, args []string) error {
+					return stripError(fn(c, args))
+				}
+			}
+		}
+		for _, sub := range c.Commands() {
+			wrap(sub)
+		}
+	}
+	wrap(root)
 }
 
 func Execute() error {
@@ -176,7 +221,7 @@ func refreshConfigVersion(cmd *cobra.Command) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		if os.Getenv("GH_PMU_DEBUG") != "" {
-			fmt.Fprintf(cmd.ErrOrStderr(), "Debug: version refresh skipped (getwd failed): %v\n", err)
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Debug: version refresh skipped (getwd failed): %v\n", err)
 		}
 		return
 	}
@@ -192,7 +237,8 @@ func refreshConfigVersion(cmd *cobra.Command) {
 		return
 	}
 
-	refreshConfigVersionInDir(filepath.Dir(jsonPath), getVersion(), cmd.ErrOrStderr())
+	// The hint and the warnings quote field names from .gh-pmu.json.
+	refreshConfigVersionInDir(filepath.Dir(jsonPath), getVersion(), controlStripper{cmd.ErrOrStderr()})
 }
 
 // readConfigForHint reads the just-stamped config for the missing default
@@ -224,7 +270,7 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 
 	wrote, err := config.RefreshVersion(dir, currentVersion)
 	if err != nil {
-		fmt.Fprintf(w, "Warning: config version refresh failed: %v\n", err)
+		_, _ = fmt.Fprintf(w, "Warning: config version refresh failed: %v\n", err)
 		return
 	}
 	if !wrote {
@@ -238,11 +284,11 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 	// issue field, or an option whose derived alias is already taken) is left
 	// to that advisory: --fix cannot help with it.
 	if content, err := readConfigForHint(filepath.Join(dir, config.ConfigFileName)); err != nil {
-		fmt.Fprintf(w, "Warning: could not check the config for missing default field options: %v\n", err)
+		_, _ = fmt.Fprintf(w, "Warning: could not check the config for missing default field options: %v\n", err)
 	} else {
 		for _, a := range missingDefaultOptions(content) {
 			if a.Repairable {
-				fmt.Fprintf(w, "Note: %s lacks default option(s) %s; run '%s' to add them.\n",
+				_, _ = fmt.Fprintf(w, "Note: %s lacks default option(s) %s; run '%s' to add them.\n",
 					a.Field, strings.Join(a.Missing, ", "), remedyConfigVerifyFix)
 			}
 		}
@@ -254,20 +300,40 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 	// checksum that did not match the config before the stamp is left as it
 	// was: recomputing it would vouch for content nobody verified and hide the
 	// mismatch from config verify (#1037).
-	switch checksumState {
-	case checksumMatched:
-		if err := integrity.UpdateChecksumForConfig(filepath.Join(dir, config.ConfigFileName)); err != nil {
-			fmt.Fprintf(w, "Warning: could not update checksum: %v\n", err)
-		}
-	case checksumMismatched:
-		fmt.Fprintln(w, "Warning: stored checksum did not match the config before the version refresh; left unchanged — run 'gh pmu config verify' to review.")
-	case checksumUnknown:
-		fmt.Fprintln(w, "Warning: could not compare the config with its stored checksum before the version refresh; checksum left unchanged — run 'gh pmu config verify' to review.")
+	if err := syncChecksumAfterWrite(dir, checksumState, "the version refresh", w); err != nil {
+		_, _ = fmt.Fprintf(w, "Warning: could not update checksum: %v\n", err)
 	}
 }
 
+// syncChecksumAfterWrite keeps the stored checksum in step with a config the
+// tool has just rewritten in dir, given how that checksum stood before the
+// write (preStampChecksumState, read before it). Every tool write goes through
+// it, so none erases a mismatch another one preserves (#1060):
+//
+//   - matched: recomputed over the new content;
+//   - mismatched or unknown: left as it was, with a warning naming action (the
+//     write, e.g. "field create"), because recomputing it would vouch for
+//     content nobody verified and hide the mismatch from config verify (#1037);
+//   - absent: no checksum file is created. Recording one would vouch for
+//     content nobody verified, for the same reason as a mismatch; only
+//     gh pmu init records a project's first checksum.
+//
+// The error is the checksum update failing; the caller reports it.
+func syncChecksumAfterWrite(dir string, before preStampChecksum, action string, w io.Writer) error {
+	switch before {
+	case checksumMatched:
+		return integrity.UpdateChecksumForConfig(filepath.Join(dir, config.ConfigFileName))
+	case checksumMismatched:
+		_, _ = fmt.Fprintf(w, "Warning: stored checksum did not match the config before %s; left unchanged — run 'gh pmu config verify' to review.\n", action)
+	case checksumUnknown:
+		_, _ = fmt.Fprintf(w, "Warning: could not compare the config with its stored checksum before %s; checksum left unchanged — run 'gh pmu config verify' to review.\n", action)
+	}
+	return nil
+}
+
 // preStampChecksum is how the stored checksum stood against the config before
-// the version stamp rewrote it.
+// a tool write rewrote it: the version stamp, or any write that goes through
+// syncChecksumAfterWrite (#1060).
 type preStampChecksum int
 
 const (
@@ -326,7 +392,7 @@ func checkAcceptance(cmd *cobra.Command) error {
 	cwd, err := os.Getwd()
 	if err != nil {
 		if os.Getenv("GH_PMU_DEBUG") != "" {
-			fmt.Fprintf(cmd.ErrOrStderr(), "Debug: acceptance check skipped (getwd failed): %v\n", err)
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Debug: acceptance check skipped (getwd failed): %v\n", err)
 		}
 		return nil
 	}
@@ -371,15 +437,16 @@ func runDailyIntegrityCheck(cmd *cobra.Command) error {
 		return nil // No config — skip
 	}
 
-	return runIntegrityCheck(configPath, cmd.ErrOrStderr())
+	// A drift warning names keys from .gh-pmu.json and quotes git.
+	return runIntegrityCheck(configPath, controlStripper{cmd.ErrOrStderr()})
 }
 
 // printTermsAndHint writes the full terms text and acceptance hints to stderr.
 func printTermsAndHint(cmd *cobra.Command) {
 	w := cmd.ErrOrStderr()
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, defaults.Terms())
-	fmt.Fprintln(w, "Run 'gh pmu accept --yes' for non-interactive acceptance.")
-	fmt.Fprintln(w, "Acceptance persists in .gh-pmu.json (one-time per repo).")
-	fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, defaults.Terms())
+	_, _ = fmt.Fprintln(w, "Run 'gh pmu accept --yes' for non-interactive acceptance.")
+	_, _ = fmt.Fprintln(w, "Acceptance persists in .gh-pmu.json (one-time per repo).")
+	_, _ = fmt.Fprintln(w)
 }

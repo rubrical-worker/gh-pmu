@@ -113,9 +113,20 @@ func IsNotFound(err error) bool {
 		return false
 	}
 	// Check for GraphQL "not found" patterns
-	msg := err.Error()
-	return strings.Contains(msg, "Could not resolve") ||
-		strings.Contains(msg, "NOT_FOUND")
+	if mentionsNotFound(err.Error()) {
+		return true
+	}
+	// A raw GraphQL error's message carries only the leading bytes of its
+	// body (#1038), so wording past the cut is matched against the whole
+	// body (#1061).
+	var raw *rawHTTPError
+	return errors.As(err, &raw) && mentionsNotFound(raw.body)
+}
+
+// mentionsNotFound reports whether s carries GraphQL "not found" wording.
+func mentionsNotFound(s string) bool {
+	return strings.Contains(s, "Could not resolve") ||
+		strings.Contains(s, "NOT_FOUND")
 }
 
 // httpStatusCoder is implemented by errors that carry an HTTP status code.

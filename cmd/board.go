@@ -1,15 +1,17 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
-	"unicode/utf8"
+	"unicode"
 
+	"github.com/mattn/go-runewidth"
+	"github.com/rivo/uniseg"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -136,12 +138,21 @@ func runBoard(cmd *cobra.Command, opts *boardOptions) error {
 // runBoardWithDeps is the testable implementation of runBoard
 func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config, client boardClient) error {
 	// Validate --state up front so an invalid value fails loudly instead of
-	// silently filtering out every item and rendering an empty board.
-	switch strings.ToLower(opts.state) {
+	// silently filtering out every item and rendering an empty board. The value
+	// is read in any letter case; only the lowercased one is used from here on.
+	state := strings.ToLower(opts.state)
+	switch state {
 	case "", "open", "closed", "all":
 		// valid
 	default:
 		return fmt.Errorf("invalid --state %q: must be one of open, closed, all", opts.state)
+	}
+
+	// Determine repository filter (--repo flag takes precedence over config),
+	// before any API call so that a malformed one is rejected first.
+	repoOwner, repoName, err := resolveRepoFilter(cfg, opts.repo)
+	if err != nil {
+		return err
 	}
 
 	// Get project
@@ -150,20 +161,13 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 		return fmt.Errorf("failed to get project: %w", err)
 	}
 
-	// Determine repository filter (--repo flag takes precedence over config)
 	repoFilter := ""
-	if opts.repo != "" {
-		// Validate repo format
-		parts := strings.Split(opts.repo, "/")
-		if len(parts) != 2 {
-			return fmt.Errorf("invalid --repo format: expected owner/repo, got %s", opts.repo)
-		}
-		repoFilter = opts.repo
-	} else if len(cfg.Repositories) > 0 {
-		repoFilter = cfg.Repositories[0]
+	if repoOwner != "" {
+		repoFilter = repoOwner + "/" + repoName
 	}
 
 	var items []api.BoardItem
+	var unknown []int // issues shown without a determined project membership
 
 	// The board fields holding status and priority, as the config maps them
 	// (#1027); both query strategies below read the same two fields.
@@ -178,39 +182,34 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 	useSearchAPI := repoFilter != ""
 
 	if useSearchAPI {
-		repoParts := strings.SplitN(repoFilter, "/", 2)
-		if len(repoParts) != 2 {
-			return fmt.Errorf("invalid repository format: %s (expected owner/repo)", repoFilter)
-		}
-
-		if opts.state == "all" {
+		if state == "all" {
 			// Dual-call strategy: fetch open and closed separately, then merge
-			openIssues, err := client.SearchRepositoryIssues(repoParts[0], repoParts[1], api.SearchFilters{State: "open"}, 0)
+			openIssues, err := client.SearchRepositoryIssues(repoOwner, repoName, api.SearchFilters{State: "open"}, 0)
 			if err != nil {
 				return fmt.Errorf("failed to search open issues: %w", err)
 			}
-			closedIssues, err := client.SearchRepositoryIssues(repoParts[0], repoParts[1], api.SearchFilters{State: "closed"}, 0)
+			closedIssues, err := client.SearchRepositoryIssues(repoOwner, repoName, api.SearchFilters{State: "closed"}, 0)
 			if err != nil {
 				return fmt.Errorf("failed to search closed issues: %w", err)
 			}
 
 			allIssues := append(openIssues, closedIssues...)
-			items, err = enrichIssuesToBoardItems(client, project.ID, allIssues, repoFilter, statusFieldName, priorityFieldName)
+			items, unknown, err = enrichIssuesToBoardItems(client, project.ID, allIssues, repoFilter, statusFieldName, priorityFieldName)
 			if err != nil {
 				return fmt.Errorf("failed to enrich issues: %w", err)
 			}
 		} else {
 			// Single-call strategy
 			searchFilters := api.SearchFilters{
-				State: opts.state,
+				State: state,
 			}
 
-			issues, err := client.SearchRepositoryIssues(repoParts[0], repoParts[1], searchFilters, 0)
+			issues, err := client.SearchRepositoryIssues(repoOwner, repoName, searchFilters, 0)
 			if err != nil {
 				return fmt.Errorf("failed to search issues: %w", err)
 			}
 
-			items, err = enrichIssuesToBoardItems(client, project.ID, issues, repoFilter, statusFieldName, priorityFieldName)
+			items, unknown, err = enrichIssuesToBoardItems(client, project.ID, issues, repoFilter, statusFieldName, priorityFieldName)
 			if err != nil {
 				return fmt.Errorf("failed to enrich issues: %w", err)
 			}
@@ -227,15 +226,16 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 		warnTruncatedBoardItems(cmd.ErrOrStderr(), items)
 
 		// Apply state filter client-side (only needed for fallback path)
-		if opts.state != "" && opts.state != "all" {
-			items = filterBoardItemsByState(items, opts.state)
+		if state != "" && state != "all" {
+			items = filterBoardItemsByState(items, state)
 		}
 	}
 
-	// Apply priority filter if specified
+	// Apply priority filter if specified. An issue whose membership is unknown
+	// has no priority to test, so it is kept.
 	if opts.priority != "" {
 		targetPriority := cfg.ResolveFieldValue("priority", opts.priority)
-		items = filterBoardItemsByPriority(items, targetPriority)
+		items = withUnknown(items, filterBoardItemsByPriority(items, targetPriority), unknown, boardItemNumber)
 	}
 
 	// Get status columns from config
@@ -267,22 +267,26 @@ func runBoardWithDeps(cmd *cobra.Command, opts *boardOptions, cfg *config.Config
 	// where excluding other statuses is the requested behavior.
 	if opts.status == "" {
 		columns = appendUnrecognizedColumns(columns, grouped)
+	} else {
+		// An issue of unknown membership has no status to test either.
+		columns = appendUnknownColumn(columns, grouped, unknown)
 	}
 
-	// Apply limit per column
-	for status, columnItems := range grouped {
-		if opts.limit > 0 && len(columnItems) > opts.limit {
-			grouped[status] = columnItems[:opts.limit]
-		}
+	// --limit cuts what each output shows. The groups stay whole, so that the
+	// column counts are of every issue (#1150).
+	var shown []api.BoardItem
+	for _, col := range columns {
+		shown = append(shown, limitBoardItems(grouped[col.value], opts.limit)...)
 	}
+	warnUnknownMembership(cmd.ErrOrStderr(), unknown, shown, boardItemNumber)
 
 	// Output
 	if opts.json {
-		return outputBoardJSON(cmd, grouped, columns)
+		return outputBoardJSON(cmd, grouped, columns, opts.limit)
 	}
 
 	if opts.noBorder {
-		return outputBoardSimple(cmd, grouped, columns)
+		return outputBoardSimple(cmd, grouped, columns, opts.limit)
 	}
 
 	return outputBoardBox(cmd, grouped, columns, opts.limit)
@@ -310,7 +314,9 @@ func getStatusColumns(cfg *config.Config) []statusColumn {
 			}
 		}
 
-		// Add any remaining statuses not in preferred order
+		// Add any remaining statuses not in preferred order, sorted by alias
+		// so that column order does not change between runs
+		preferred := len(columns)
 		for alias, value := range statusField.Values {
 			found := false
 			for _, col := range columns {
@@ -323,6 +329,8 @@ func getStatusColumns(cfg *config.Config) []statusColumn {
 				columns = append(columns, statusColumn{alias: alias, value: value})
 			}
 		}
+		remaining := columns[preferred:]
+		sort.Slice(remaining, func(i, j int) bool { return remaining[i].alias < remaining[j].alias })
 	}
 
 	// Fallback to defaults if no config
@@ -374,35 +382,34 @@ func warnTruncatedBoardItems(w io.Writer, items []api.BoardItem) {
 	if len(refs) == 0 {
 		return
 	}
-	fmt.Fprintf(w, "warning: field values truncated for %s; Status or Priority may be missing\n", strings.Join(refs, ", "))
+	_, _ = fmt.Fprintf(w, "warning: field values truncated for %s; Status or Priority may be missing\n", strings.Join(refs, ", "))
 }
 
 // enrichIssuesToBoardItems converts issues to BoardItems and enriches them with project field values.
 // This is used when fetching via SearchRepositoryIssues to add project-specific fields (Status, Priority, etc.).
 // Status and Priority come from the board fields named statusFieldName and
 // priorityFieldName, matched ignoring case as before (#1027).
-func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api.Issue, repository, statusFieldName, priorityFieldName string) ([]api.BoardItem, error) {
+// An issue with no item on the project is not on the board and is left out
+// (#1091). It also returns the numbers of the issues whose membership is
+// unknown, which are kept.
+func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api.Issue, repository, statusFieldName, priorityFieldName string) ([]api.BoardItem, []int, error) {
 	if len(issues) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	// Collect issue IDs for batch enrichment
-	issueIDs := make([]string, 0, len(issues))
-	issueByID := make(map[string]*api.Issue)
-	for i := range issues {
-		issueIDs = append(issueIDs, issues[i].ID)
-		issueByID[issues[i].ID] = &issues[i]
-	}
-
-	// Fetch project field values for all issues
-	fieldValuesByID, err := client.GetProjectFieldsForIssues(projectID, issueIDs)
+	fieldValuesByID, unknown, err := lookupProjectFields(client, projectID, issues)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get project fields: %w", err)
+		return nil, nil, err
 	}
 
 	// Convert to BoardItems
 	items := make([]api.BoardItem, 0, len(issues))
 	for _, issue := range issues {
+		fieldValues, onBoard := fieldValuesByID[issue.ID]
+		if !onBoard {
+			continue
+		}
+
 		item := api.BoardItem{
 			Number:     issue.Number,
 			Title:      issue.Title,
@@ -410,25 +417,24 @@ func enrichIssuesToBoardItems(client boardClient, projectID string, issues []api
 			Repository: repository,
 		}
 
-		// Add field values if available
-		if fieldValues, ok := fieldValuesByID[issue.ID]; ok {
-			for _, fv := range fieldValues {
-				switch {
-				case strings.EqualFold(fv.Field, statusFieldName):
-					item.Status = fv.Value
-				case strings.EqualFold(fv.Field, priorityFieldName):
-					item.Priority = fv.Value
-				}
+		for _, fv := range fieldValues {
+			switch {
+			case strings.EqualFold(fv.Field, statusFieldName):
+				item.Status = fv.Value
+			case strings.EqualFold(fv.Field, priorityFieldName):
+				item.Priority = fv.Value
 			}
 		}
 
 		items = append(items, item)
 	}
 
-	return items, nil
+	return items, unknown, nil
 }
 
-// groupBoardItemsByStatus groups board items by their status field value
+// groupBoardItemsByStatus groups board items by their status field value. An
+// item goes to the column naming its status in any letter case, as --status
+// reads it (#1150); any other is grouped under its status as written.
 func groupBoardItemsByStatus(items []api.BoardItem, columns []statusColumn) map[string][]api.BoardItem {
 	grouped := make(map[string][]api.BoardItem)
 
@@ -442,6 +448,10 @@ func groupBoardItemsByStatus(items []api.BoardItem, columns []statusColumn) map[
 		status := item.Status
 		if status == "" {
 			status = "(none)"
+		}
+		i := slices.IndexFunc(columns, func(col statusColumn) bool { return strings.EqualFold(col.value, status) })
+		if i >= 0 {
+			status = columns[i].value
 		}
 		grouped[status] = append(grouped[status], item)
 	}
@@ -474,6 +484,37 @@ func appendUnrecognizedColumns(columns []statusColumn, grouped map[string][]api.
 	return columns
 }
 
+// limitBoardItems returns the items a column shows under --limit; a limit of 0
+// or less shows them all.
+func limitBoardItems(items []api.BoardItem, limit int) []api.BoardItem {
+	if limit > 0 && len(items) > limit {
+		return items[:limit]
+	}
+	return items
+}
+
+// boardItemNumber returns the item's issue number.
+func boardItemNumber(item api.BoardItem) int {
+	return item.Number
+}
+
+// appendUnknownColumn appends a "(none)" column holding only the issues of
+// unknown membership, which a --status board would otherwise drop. A board
+// already showing "(none)" is left as it is.
+func appendUnknownColumn(columns []statusColumn, grouped map[string][]api.BoardItem, unknown []int) []statusColumn {
+	for _, col := range columns {
+		if col.value == "(none)" {
+			return columns
+		}
+	}
+	kept := withUnknown(grouped["(none)"], nil, unknown, boardItemNumber)
+	if len(kept) == 0 {
+		return columns
+	}
+	grouped["(none)"] = kept
+	return append(columns, statusColumn{alias: "(none)", value: "(none)"})
+}
+
 // safeFdToInt converts a uintptr file descriptor to int safely.
 // Returns (0, false) if the value would overflow int.
 func safeFdToInt(fd uintptr) (int, bool) {
@@ -496,17 +537,126 @@ func getTerminalWidth() int {
 	return width
 }
 
-// truncateString truncates a string to maxLen runes (not bytes) with ellipsis,
-// so multi-byte UTF-8 titles are never sliced mid-rune.
-func truncateString(s string, maxLen int) string {
-	if utf8.RuneCountInString(s) <= maxLen {
+// cellWidth measures the terminal columns text takes: two for a CJK character or
+// an emoji, none for a combining mark. An ambiguous-width character counts as one
+// whatever the locale, as the box-drawing borders are counted.
+var cellWidth = &runewidth.Condition{StrictEmojiNeutral: true}
+
+// displayWidth returns the number of terminal columns s takes.
+func displayWidth(s string) int {
+	width := 0
+	for g := uniseg.NewGraphemes(s); g.Next(); {
+		width += clusterWidth(g.Str())
+	}
+	return width
+}
+
+// clusterWidth returns the columns one character, as a reader sees it, takes.
+// go-runewidth gives it the width of its first visible rune, which is short when
+// a later rune has a column of its own, and for a flag, a keycap, and a
+// one-column symbol that U+FE0F or a skin tone turns into an emoji. Terminals
+// vary on these: counting more keeps text within its limit.
+func clusterWidth(cluster string) int {
+	width := cellWidth.StringWidth(cluster)
+	if later := laterRunesWidth(cluster); later > 0 {
+		return width + later
+	}
+	if width == 1 && (uniseg.StringWidth(cluster) == 2 || // flag, U+FE0F
+		strings.HasSuffix(cluster, "\ufe0f\u20e3") || // keycap
+		strings.ContainsFunc(cluster, isSkinTone)) {
+		return 2
+	}
+	return width
+}
+
+// laterRunesWidth returns the columns of the runes after a character's first
+// visible one that a terminal draws on their own, such as a spacing vowel sign
+// or a half-width katakana voiced mark. Non-spacing and enclosing marks and
+// format characters take none, nor do the vowel and final jamo of a Hangul
+// syllable, and the symbols of a joined emoji are part of its one picture.
+func laterRunesWidth(cluster string) int {
+	width, seen := 0, false
+	for _, r := range cluster {
+		switch {
+		case !seen:
+			seen = cellWidth.RuneWidth(r) > 0
+		case !unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf, unicode.S) && !isHangulVowelOrFinal(r):
+			width += cellWidth.RuneWidth(r)
+		}
+	}
+	return width
+}
+
+// isHangulVowelOrFinal reports whether r is a Hangul vowel or final consonant
+// jamo, which is drawn within the syllable it completes.
+func isHangulVowelOrFinal(r rune) bool {
+	return (r >= 0x1160 && r <= 0x11FF) || (r >= 0xD7B0 && r <= 0xD7FF)
+}
+
+// isSkinTone reports whether r is an emoji skin tone modifier.
+func isSkinTone(r rune) bool {
+	return r >= 0x1F3FB && r <= 0x1F3FF
+}
+
+// oneLine writes each tab and line break as a space: how far either moves the
+// cursor cannot be measured, so it would break the column it stands in.
+func oneLine(s string) string {
+	return strings.NewReplacer("\t", " ", "\n", " ").Replace(s)
+}
+
+// padRight adds spaces after s until it takes width terminal columns.
+func padRight(s string, width int) string {
+	return s + strings.Repeat(" ", max(0, width-displayWidth(s)))
+}
+
+// writeTable writes rows of equal length as columns two spaces apart, padding
+// each column but the last to its widest cell. text/tabwriter counts each rune
+// as one column, so it cannot line up wide text.
+func writeTable(w io.Writer, rows [][]string) error {
+	var widths []int
+	for _, row := range rows {
+		if widths == nil {
+			widths = make([]int, len(row))
+		}
+		for i, cell := range row {
+			row[i] = oneLine(cell)
+			widths[i] = max(widths[i], displayWidth(row[i]))
+		}
+	}
+
+	var table strings.Builder
+	for _, row := range rows {
+		last := len(row) - 1
+		for i, cell := range row[:last] {
+			table.WriteString(padRight(cell, widths[i]+2))
+		}
+		table.WriteString(row[last] + "\n")
+	}
+	_, err := io.WriteString(w, table.String())
+	return err
+}
+
+// truncateString truncates a string to maxWidth terminal columns with an
+// ellipsis, on one line. The cut never falls inside a character, so the result
+// can be a column short of maxWidth.
+func truncateString(s string, maxWidth int) string {
+	s = oneLine(s)
+	if displayWidth(s) <= maxWidth {
 		return s
 	}
-	runes := []rune(s)
-	if maxLen <= 3 {
-		return string(runes[:maxLen])
+	tail := "..."
+	if maxWidth <= len(tail) {
+		tail = ""
 	}
-	return string(runes[:maxLen-3]) + "..."
+	width, end := 0, 0
+	for g := uniseg.NewGraphemes(s); g.Next(); {
+		width += clusterWidth(g.Str())
+		if width > maxWidth-len(tail) {
+			break
+		}
+		_, end = g.Positions()
+	}
+	return s[:end] + tail
 }
 
 // outputBoardBox outputs the board with box drawing characters
@@ -514,7 +664,7 @@ func outputBoardBox(cmd *cobra.Command, grouped map[string][]api.BoardItem, colu
 	termWidth := getTerminalWidth()
 	numCols := len(columns)
 	if numCols == 0 {
-		fmt.Fprintln(cmd.OutOrStdout(), "No status columns configured")
+		_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No status columns configured")
 		return nil
 	}
 
@@ -542,96 +692,91 @@ func outputBoardBox(cmd *cobra.Command, grouped map[string][]api.BoardItem, colu
 	out := cmd.OutOrStdout()
 
 	// Top border
-	fmt.Fprint(out, boardTopLeft)
+	_, _ = fmt.Fprint(out, boardTopLeft)
 	for i := range columns {
-		fmt.Fprint(out, strings.Repeat(boardHorizontal, colWidth))
+		_, _ = fmt.Fprint(out, strings.Repeat(boardHorizontal, colWidth))
 		if i < numCols-1 {
-			fmt.Fprint(out, boardTopTee)
+			_, _ = fmt.Fprint(out, boardTopTee)
 		}
 	}
-	fmt.Fprintln(out, boardTopRight)
+	_, _ = fmt.Fprintln(out, boardTopRight)
 
 	// Header row
-	fmt.Fprint(out, boardVertical)
+	_, _ = fmt.Fprint(out, boardVertical)
 	for _, col := range columns {
 		items := grouped[col.value]
-		header := fmt.Sprintf("%s (%d)", col.value, len(items))
+		// The value can be an option name from the board: stripped like the
+		// titles below, before truncating and padding.
+		header := fmt.Sprintf("%s (%d)", stripControlChars(col.value), len(items))
 		header = truncateString(header, colWidth-2)
-		padding := colWidth - utf8.RuneCountInString(header) - 1
-		if padding < 0 {
-			padding = 0
-		}
-		fmt.Fprintf(out, " %s%s", header, strings.Repeat(" ", padding))
-		fmt.Fprint(out, boardVertical)
+		_, _ = fmt.Fprintf(out, " %s", padRight(header, colWidth-1))
+		_, _ = fmt.Fprint(out, boardVertical)
 	}
-	fmt.Fprintln(out)
+	_, _ = fmt.Fprintln(out)
 
 	// Header separator
-	fmt.Fprint(out, boardLeftTee)
+	_, _ = fmt.Fprint(out, boardLeftTee)
 	for i := range columns {
-		fmt.Fprint(out, strings.Repeat(boardHorizontal, colWidth))
+		_, _ = fmt.Fprint(out, strings.Repeat(boardHorizontal, colWidth))
 		if i < numCols-1 {
-			fmt.Fprint(out, boardCross)
+			_, _ = fmt.Fprint(out, boardCross)
 		}
 	}
-	fmt.Fprintln(out, boardRightTee)
+	_, _ = fmt.Fprintln(out, boardRightTee)
 
 	// Data rows
 	for row := 0; row < maxRows; row++ {
-		fmt.Fprint(out, boardVertical)
+		_, _ = fmt.Fprint(out, boardVertical)
 		for _, col := range columns {
 			items := grouped[col.value]
 			var cell string
 			if row < len(items) {
 				item := items[row]
-				cell = fmt.Sprintf("#%d %s", item.Number, item.Title)
+				// Stripped before truncating and padding, which measure it.
+				cell = fmt.Sprintf("#%d %s", item.Number, stripControlChars(item.Title))
 			}
 			cell = truncateString(cell, colWidth-2)
-			padding := colWidth - utf8.RuneCountInString(cell) - 1
-			if padding < 0 {
-				padding = 0
-			}
-			fmt.Fprintf(out, " %s%s", cell, strings.Repeat(" ", padding))
-			fmt.Fprint(out, boardVertical)
+			_, _ = fmt.Fprintf(out, " %s", padRight(cell, colWidth-1))
+			_, _ = fmt.Fprint(out, boardVertical)
 		}
-		fmt.Fprintln(out)
+		_, _ = fmt.Fprintln(out)
 	}
 
 	// Bottom border
-	fmt.Fprint(out, boardBottomLeft)
+	_, _ = fmt.Fprint(out, boardBottomLeft)
 	for i := range columns {
-		fmt.Fprint(out, strings.Repeat(boardHorizontal, colWidth))
+		_, _ = fmt.Fprint(out, strings.Repeat(boardHorizontal, colWidth))
 		if i < numCols-1 {
-			fmt.Fprint(out, boardBottomTee)
+			_, _ = fmt.Fprint(out, boardBottomTee)
 		}
 	}
-	fmt.Fprintln(out, boardBottomRight)
+	_, _ = fmt.Fprintln(out, boardBottomRight)
 
 	return nil
 }
 
 // outputBoardSimple outputs the board without borders
-func outputBoardSimple(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn) error {
+func outputBoardSimple(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn, limit int) error {
 	out := cmd.OutOrStdout()
 
 	for _, col := range columns {
 		items := grouped[col.value]
-		fmt.Fprintf(out, "\n## %s (%d)\n", col.value, len(items))
+		_, _ = fmt.Fprintf(out, "\n## %s (%d)\n", stripControlChars(col.value), len(items))
 		if len(items) == 0 {
-			fmt.Fprintln(out, "  (empty)")
+			_, _ = fmt.Fprintln(out, "  (empty)")
 			continue
 		}
-		for _, item := range items {
-			fmt.Fprintf(out, "  #%d %s\n", item.Number, item.Title)
+		for _, item := range limitBoardItems(items, limit) {
+			_, _ = fmt.Fprintf(out, "  #%d %s\n", item.Number, stripControlChars(item.Title))
 		}
 	}
-	fmt.Fprintln(out)
+	_, _ = fmt.Fprintln(out)
 
 	return nil
 }
 
 // outputBoardJSON outputs the board as JSON
-func outputBoardJSON(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn) error {
+func outputBoardJSON(cmd *cobra.Command, grouped map[string][]api.BoardItem, columns []statusColumn, limit int) error {
 	type jsonIssue struct {
 		Number   int    `json:"number"`
 		Title    string `json:"title"`
@@ -651,7 +796,7 @@ func outputBoardJSON(cmd *cobra.Command, grouped map[string][]api.BoardItem, col
 			Count:  len(items),
 			Issues: []jsonIssue{},
 		}
-		for _, item := range items {
+		for _, item := range limitBoardItems(items, limit) {
 			jc.Issues = append(jc.Issues, jsonIssue{
 				Number:   item.Number,
 				Title:    item.Title,
@@ -661,7 +806,5 @@ func outputBoardJSON(cmd *cobra.Command, grouped map[string][]api.BoardItem, col
 		output = append(output, jc)
 	}
 
-	enc := json.NewEncoder(cmd.OutOrStdout())
-	enc.SetIndent("", "  ")
-	return enc.Encode(output)
+	return writeJSON(cmd.OutOrStdout(), output, "  ")
 }

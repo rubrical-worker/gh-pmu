@@ -136,6 +136,10 @@ func (m *mockIntakeClient) GetProjectFields(projectID string) ([]api.ProjectFiel
 	if m.getProjectFieldsErr != nil {
 		return nil, m.getProjectFieldsErr
 	}
+	if m.projectFields == nil {
+		// Unless a test sets them, Status and Priority take any value.
+		return anyValueFields("Status", "Priority"), nil
+	}
 	return m.projectFields, nil
 }
 
@@ -679,7 +683,10 @@ func TestFilterIntakeByAssignee(t *testing.T) {
 
 func TestParseApplyFields(t *testing.T) {
 	t.Run("parses single field", func(t *testing.T) {
-		result := parseApplyFields("status:backlog")
+		result, err := parseApplyFields("status:backlog")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 1 {
 			t.Errorf("Expected 1 field, got %d", len(result))
 		}
@@ -689,7 +696,10 @@ func TestParseApplyFields(t *testing.T) {
 	})
 
 	t.Run("parses multiple fields", func(t *testing.T) {
-		result := parseApplyFields("status:backlog,priority:p1")
+		result, err := parseApplyFields("status:backlog,priority:p1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 2 {
 			t.Errorf("Expected 2 fields, got %d", len(result))
 		}
@@ -702,14 +712,20 @@ func TestParseApplyFields(t *testing.T) {
 	})
 
 	t.Run("handles empty string", func(t *testing.T) {
-		result := parseApplyFields("")
+		result, err := parseApplyFields("")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 0 {
 			t.Errorf("Expected 0 fields, got %d", len(result))
 		}
 	})
 
 	t.Run("handles whitespace", func(t *testing.T) {
-		result := parseApplyFields(" status : backlog , priority : p1 ")
+		result, err := parseApplyFields(" status : backlog , priority : p1 ")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if result["status"] != "backlog" {
 			t.Errorf("Expected status=backlog, got %s", result["status"])
 		}
@@ -718,24 +734,137 @@ func TestParseApplyFields(t *testing.T) {
 		}
 	})
 
-	t.Run("ignores invalid pairs", func(t *testing.T) {
-		result := parseApplyFields("status:backlog,invalid,priority:p1")
-		if len(result) != 2 {
-			t.Errorf("Expected 2 fields (ignoring invalid), got %d", len(result))
+	t.Run("refuses invalid pairs", func(t *testing.T) {
+		result, err := parseApplyFields("status:backlog,invalid,priority:p1")
+		if err == nil || !strings.Contains(err.Error(), `"invalid"`) {
+			t.Errorf("error = %v, want one naming the pair", err)
+		}
+		if result != nil {
+			t.Errorf("Expected no fields, got %v", result)
 		}
 	})
 
 	t.Run("handles trailing comma", func(t *testing.T) {
-		result := parseApplyFields("status:backlog,")
+		result, err := parseApplyFields("status:backlog,")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 1 {
 			t.Errorf("Expected 1 field, got %d", len(result))
 		}
 	})
 }
 
+// #1158: the check made before writing refuses only what the write would, so
+// every value the project can take passes it, an empty one that clears a date
+// or an organization issue field included.
+func TestCheckFieldWrite_AcceptsWritableValues(t *testing.T) {
+	fields := []api.ProjectField{
+		{Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{Name: "Todo"}, {Name: "Done"}}},
+		{Name: "Points", DataType: "NUMBER"},
+		{Name: "Due", DataType: "DATE"},
+		{Name: "Notes", DataType: "TEXT"},
+		// The write takes a cached project field, only not an issue field.
+		{Name: "Cached", DataType: "TEXT", FromCache: true},
+		{Name: "Team", DataType: "TEXT", Options: []api.FieldOption{{Name: "a"}},
+			IssueField: &api.IssueFieldInfo{ID: "IF_1", DataType: "SINGLE_SELECT"}},
+		{Name: "Target", DataType: "TEXT", IssueField: &api.IssueFieldInfo{ID: "IF_2", DataType: "DATE"}},
+	}
+	cases := []struct{ name, value string }{
+		{"Status", "Done"}, {"Points", "2.5"}, {"Due", "2026-01-31"}, {"Notes", "anything"},
+		{"Team", "a"}, {"Target", "2026-01-31"},
+		{"Due", ""}, {"Notes", ""}, {"Team", ""}, {"Target", ""},
+		{"Cached", "anything"}, {"Points", "-1e308"}, {"Points", "0x1p4"},
+	}
+	for _, tc := range cases {
+		if err := checkFieldWrite(fields, tc.name, tc.value); err != nil {
+			t.Errorf("checkFieldWrite(%q, %q) = %v, want nil", tc.name, tc.value, err)
+		}
+	}
+}
+
+// An empty value clears nothing on a project single select or number field: the
+// write rejects it.
+func TestCheckFieldWrite_RefusesEmptyValueTheWriteRejects(t *testing.T) {
+	fields := []api.ProjectField{
+		{Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{Name: "Todo"}}},
+		{Name: "Points", DataType: "NUMBER"},
+	}
+	for _, name := range []string{"Status", "Points"} {
+		if err := checkFieldWrite(fields, name, ""); err == nil {
+			t.Errorf("checkFieldWrite(%q, \"\") = nil, want an error", name)
+		}
+	}
+}
+
 // ============================================================================
 // runIntakeWithDeps Tests
 // ============================================================================
+
+// #1158: an --apply pair that is not key:value, or one naming a field or option
+// the project lacks, is refused before any issue is added to the project.
+func TestRunIntakeWithDeps_RefusedApplyWritesNothing(t *testing.T) {
+	cases := map[string]struct {
+		apply    string
+		defaults config.Defaults
+		want     string
+	}{
+		"equals instead of colon": {apply: "status=done", want: `invalid --apply pair "status=done"`},
+		"no value":                {apply: "priority", want: `invalid --apply pair "priority"`},
+		"empty value":             {apply: "status:", want: `invalid --apply pair "status:"`},
+		"empty key":               {apply: "status:done,:p1", want: `invalid --apply pair ":p1"`},
+		"unknown field":           {apply: "Nope:1", want: `field "Nope" not found in project`},
+		"unknown option":          {apply: "status:nosuch", want: `option "nosuch" not found for field "Status"`},
+		"not a number":            {apply: "Points:many", want: `invalid number value "many" for field "Points"`},
+		"not a date":              {apply: "Due:soon", want: `invalid date "soon" for field "Due"`},
+		"unknown default":         {apply: " ", defaults: config.Defaults{Status: "gone"}, want: `option "gone" not found for field "Status"`},
+		"unknown issue option":    {apply: "Team:c", want: `option "c" not found for field "Team"`},
+		"issue field kind":        {apply: "Effort:3", want: `field "Effort" is an organization issue field of kind NUMBER`},
+		"field type":              {apply: "Sprint:one", want: `field "Sprint" is of type ITERATION`},
+		// The field resolver is unavailable and the cache is all there is.
+		// Numbers that parse but that no write can send.
+		"not a finite number":       {apply: "Points:NaN", want: `invalid number value "NaN" for field "Points"`},
+		"infinite number":           {apply: "Points:-inf", want: `invalid number value "-inf" for field "Points"`},
+		"cached issue field":        {apply: "Squad:a", want: `field "Squad" is an organization issue field known only from cached`},
+		"cached field with no type": {apply: "Old:anything", want: `field "Old" has no known type`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockIntakeClient()
+			mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
+			mock.projectFields = []api.ProjectField{
+				{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{ID: "o1", Name: "done"}}},
+				{ID: "f2", Name: "Points", DataType: "NUMBER"},
+				{ID: "f3", Name: "Due", DataType: "DATE"},
+				{ID: "f4", Name: "Team", DataType: "TEXT", Options: []api.FieldOption{{ID: "o2", Name: "a"}},
+					IssueField: &api.IssueFieldInfo{ID: "IF_1", DataType: "SINGLE_SELECT"}},
+				{ID: "f5", Name: "Effort", DataType: "TEXT", IssueField: &api.IssueFieldInfo{ID: "IF_2", DataType: "NUMBER"}},
+				{ID: "f6", Name: "Sprint", DataType: "ITERATION"},
+				{ID: "f7", Name: "Squad", DataType: "TEXT", FromCache: true, Options: []api.FieldOption{{ID: "o3", Name: "a"}},
+					IssueField: &api.IssueFieldInfo{ID: "IF_3", DataType: "SINGLE_SELECT"}},
+				{ID: "f8", Name: "Old", FromCache: true},
+			}
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+				Defaults:     tc.defaults,
+			}
+			cmd := newIntakeCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+			_ = cmd.Flags().Set("apply", tc.apply)
+
+			err := runIntakeWithDeps(cmd, &intakeOptions{apply: tc.apply}, cfg, mock)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if len(mock.batchAddCalls) != 0 || len(mock.batchUpdateCalls) != 0 {
+				t.Errorf("writes were made: %d add(s), %d update(s)", len(mock.batchAddCalls), len(mock.batchUpdateCalls))
+			}
+		})
+	}
+}
 
 func TestRunIntakeWithDeps_GetProjectError(t *testing.T) {
 	mock := newMockIntakeClient()
@@ -1093,6 +1222,42 @@ func TestRunIntakeWithDeps_AllIssuesTracked(t *testing.T) {
 	}
 }
 
+// #1150: a filter that leaves nothing says nothing about the issues it left out,
+// so intake must not report that all are tracked.
+func TestRunIntakeWithDeps_FilterMatchingNothingDoesNotClaimAllTracked(t *testing.T) {
+	tests := []struct {
+		name  string
+		opts  intakeOptions
+		found []api.Issue // what the search, filtered by label, returns
+	}{
+		{"assignee", intakeOptions{list: true, assignee: []string{"alice"}},
+			[]api.Issue{{ID: "issue-1", Number: 1, Title: "Untracked", Assignees: []api.Actor{{Login: "bob"}}}}},
+		{"label", intakeOptions{list: true, label: []string{"no-such-label"}}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockIntakeClient()
+			mock.repositoryIssues = tt.found
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+			}
+			cmd := newIntakeCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			opts := tt.opts
+			if err := runIntakeWithDeps(cmd, &opts, cfg, mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if want := "No untracked issue matches the filter\n"; out.String() != want {
+				t.Errorf("got %q, want %q", out.String(), want)
+			}
+		})
+	}
+}
+
 func TestRunIntakeWithDeps_FindsUntrackedIssues(t *testing.T) {
 	mock := newMockIntakeClient()
 	mock.projectItems = []api.ProjectItem{} // No tracked issues
@@ -1227,28 +1392,38 @@ func TestRunIntakeWithDeps_FilterByAssignee(t *testing.T) {
 	}
 }
 
-func TestRunIntakeWithDeps_InvalidRepoFormat(t *testing.T) {
-	mock := newMockIntakeClient()
-	cfg := &config.Config{
-		Project:      config.Project{Owner: "test-org", Number: 1},
-		Repositories: []string{"invalid-no-slash"},
+// A configured entry with no slash is rejected input, as triage treats it
+// (#1063): intake fails on it, naming the entry, before any repository is
+// searched, not even a valid one listed first (#1070).
+func TestRunIntakeWithDeps_MalformedRepoFailsBeforeAnySearch(t *testing.T) {
+	for _, repos := range [][]string{
+		{"invalid-no-slash"},
+		{"invalid-no-slash", "owner/repo"},
+		{"owner/repo", "invalid-no-slash"},
+	} {
+		mock := newMockIntakeClient()
+		mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
+		cfg := &config.Config{
+			Project:      config.Project{Owner: "test-org", Number: 1},
+			Repositories: repos,
+		}
+
+		cmd := newIntakeCommand()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+
+		err := runIntakeWithDeps(cmd, &intakeOptions{list: true}, cfg, mock)
+		if !errors.Is(err, api.ErrInvalidInput) {
+			t.Fatalf("repos %v: expected an error matching api.ErrInvalidInput, got %v", repos, err)
+		}
+		if !strings.Contains(err.Error(), `"invalid-no-slash"`) {
+			t.Errorf("repos %v: expected the error to name the entry, got %q", repos, err.Error())
+		}
+		if len(mock.intakeSearchCalls) != 0 {
+			t.Errorf("repos %v: expected no search call, got %d", repos, len(mock.intakeSearchCalls))
+		}
 	}
-
-	cmd := newIntakeCommand()
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	opts := &intakeOptions{}
-	err := runIntakeWithDeps(cmd, opts, cfg, mock)
-	// Should not error, just warn
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	output := buf.String()
-	// Either warning about invalid repo format or "all tracked" message is acceptable
-	_ = output
 }
 
 func TestRunIntakeWithDeps_AllTrackedJSON(t *testing.T) {
@@ -1391,8 +1566,8 @@ func TestRunIntakeWithDeps_ApplyWithExplicitFields(t *testing.T) {
 func TestRunIntakeWithDeps_ApplyFetchesProjectFieldsOnce(t *testing.T) {
 	mock := newMockIntakeClient()
 	mock.projectFields = []api.ProjectField{
-		{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT"},
-		{ID: "f2", Name: "Priority", DataType: "SINGLE_SELECT"},
+		{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{ID: "o1", Name: "backlog"}}},
+		{ID: "f2", Name: "Priority", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{ID: "o2", Name: "p2"}}},
 	}
 	// 20 untracked issues
 	for i := 1; i <= 20; i++ {
@@ -1443,6 +1618,7 @@ func TestRunIntakeWithDeps_ApplyFetchesProjectFieldsOnce(t *testing.T) {
 
 func TestRunIntakeWithDeps_ApplyBuildsFieldUpdates(t *testing.T) {
 	mock := newMockIntakeClient()
+	mock.projectFields = anyValueFields("Status", "Priority", "Area")
 	mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
 	cfg := &config.Config{
 		Project:      config.Project{Owner: "test-org", Number: 1},
@@ -1484,6 +1660,7 @@ func TestRunIntakeWithDeps_ApplyBuildsFieldUpdates(t *testing.T) {
 // both written under the mapped names, from --apply and from the defaults (#1027).
 func TestRunIntakeWithDeps_ApplyWritesConfiguredStatusAndPriorityFields(t *testing.T) {
 	mock := newMockIntakeClient()
+	mock.projectFields = anyValueFields("Workflow", "Urgency")
 	mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
 	cfg := &config.Config{
 		Project:      config.Project{Owner: "test-org", Number: 1},
@@ -1520,6 +1697,7 @@ func TestRunIntakeWithDeps_ApplyWritesConfiguredStatusAndPriorityFields(t *testi
 // default are written under the mapped names as well (#1027).
 func TestRunIntakeWithDeps_ApplyPriorityAndDefaultStatusWriteConfiguredFields(t *testing.T) {
 	mock := newMockIntakeClient()
+	mock.projectFields = anyValueFields("Workflow", "Urgency")
 	mock.repositoryIssues = []api.Issue{{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"}}
 	cfg := &config.Config{
 		Project:      config.Project{Owner: "test-org", Number: 1},
@@ -1633,7 +1811,7 @@ func TestRunIntakeWithDeps_ApplyWholeBatchFailureReportedOnce(t *testing.T) {
 func TestRunIntakeWithDeps_ApplyPassesPrefetchedFields(t *testing.T) {
 	mock := newMockIntakeClient()
 	mock.projectFields = []api.ProjectField{
-		{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT"},
+		{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{ID: "o1", Name: "backlog"}}},
 	}
 	mock.repositoryIssues = []api.Issue{
 		{ID: "issue-1", Number: 1, Title: "One", State: "OPEN"},
@@ -1694,4 +1872,131 @@ func BenchmarkIntake_ClassifyCandidates(b *testing.B) {
 	}
 
 	b.ReportMetric(float64(issueCount), "issues_classified")
+}
+
+// #1111: issue titles are text other users can write.
+func runIntakeTableFor(t *testing.T, title string) string {
+	t.Helper()
+	cmd := newIntakeCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputIntakeTable(cmd, []api.Issue{{Number: 1, Title: title, State: "OPEN"}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return buf.String()
+}
+
+func TestOutputIntakeTable_StripsControlCharsFromTitle(t *testing.T) {
+	out := runIntakeTableFor(t, hostileTitle)
+
+	assertStrippedOutput(t, out, hostileTitleStripped+"  ")
+}
+
+// Stripped before truncating, and truncation leaves no part of a rune behind.
+func TestOutputIntakeTable_TruncatesTheStrippedTitle(t *testing.T) {
+	out := runIntakeTableFor(t, "\x1b\u009b\x7f"+strings.Repeat("x", 48))
+	assertStrippedOutput(t, out, strings.Repeat("x", 48)+"  ")
+
+	out = runIntakeTableFor(t, strings.Repeat("x", 46)+"日"+strings.Repeat("y", 10))
+	assertStrippedOutput(t, out, strings.Repeat("x", 46)+"...")
+}
+
+func TestOutputIntakeJSON_KeepsTitleAsReceived(t *testing.T) {
+	cmd := newIntakeCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputIntakeJSON(cmd, []api.Issue{{Number: 1, Title: hostileTitle}}, "untracked"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got intakeJSONOutput
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON: %v: %q", err, buf.String())
+	}
+	if len(got.Issues) != 1 || got.Issues[0].Title != hostileTitle {
+		t.Errorf("JSON title changed: %q", buf.String())
+	}
+}
+
+// #1160: the title limit is in terminal columns, two for a CJK character or an
+// emoji, not in bytes.
+func TestOutputIntakeTable_TruncatesTitlesByDisplayWidth(t *testing.T) {
+	tests := []struct{ name, title, want string }{
+		{"CJK within the limit", strings.Repeat("漢", 25), strings.Repeat("漢", 25)},
+		{"CJK over the limit", strings.Repeat("漢", 26), strings.Repeat("漢", 23) + "..."},
+		{"emoji over the limit", "a" + strings.Repeat("🚀", 40), "a" + strings.Repeat("🚀", 23) + "..."},
+		{"combining mark stays with its letter", strings.Repeat("e\u0301", 60), strings.Repeat("e\u0301", 47) + "..."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := runIntakeTableFor(t, tt.title)
+
+			assertStrippedOutput(t, out, "  "+tt.want+"  ")
+		})
+	}
+}
+
+// #1160: a wide title takes two columns a character, so the columns after it are
+// padded by display width. A tab in a title would move them too, and is shown as
+// a space.
+func TestOutputIntakeTable_AlignsColumnsAfterWideTitles(t *testing.T) {
+	cmd := newIntakeCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	repo := api.Repository{Owner: "o", Name: "r"}
+
+	err := outputIntakeTable(cmd, []api.Issue{
+		{Number: 1, Title: "漢字🚀", State: "OPEN", Repository: repo},
+		{Number: 2, Title: "a\tb", State: "OPEN", Repository: repo},
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "NUMBER  TITLE   REPOSITORY  STATE\n" +
+		"#1      漢字🚀  o/r         OPEN\n" +
+		"#2      a b     o/r         OPEN\n"
+	if got := buf.String(); got != want {
+		t.Errorf("got:\n%q\nwant:\n%q", got, want)
+	}
+}
+
+// #1149: the document intake --json prints when nothing is untracked has the
+// status every other one of its mode has.
+func TestRunIntakeWithDeps_JSONNothingUntrackedHasStatus(t *testing.T) {
+	cases := map[string]struct {
+		args   []string
+		status string
+	}{
+		"list":    {[]string{"--list", "--json"}, "untracked"},
+		"dry run": {[]string{"--dry-run", "--json"}, "dry-run"},
+		"apply":   {[]string{"--apply", "--json"}, "applied"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "test-org", Number: 1},
+				Repositories: []string{"owner/repo"},
+			}
+			cmd := newIntakeCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			if err := cmd.ParseFlags(tc.args); err != nil {
+				t.Fatalf("failed to parse %v: %v", tc.args, err)
+			}
+			opts := &intakeOptions{json: true}
+			opts.list, _ = cmd.Flags().GetBool("list")
+			opts.dryRun, _ = cmd.Flags().GetBool("dry-run")
+			opts.apply, _ = cmd.Flags().GetString("apply")
+
+			if err := runIntakeWithDeps(cmd, opts, cfg, newMockIntakeClient()); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			want := "{\n  \"status\": \"" + tc.status + "\",\n  \"count\": 0,\n  \"issues\": []\n}\n"
+			if out.String() != want {
+				t.Errorf("got %q, want %q", out.String(), want)
+			}
+		})
+	}
 }

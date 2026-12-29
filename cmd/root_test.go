@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -88,6 +89,62 @@ func seedMismatchedChecksum(t *testing.T, dir string) (string, string) {
 		t.Fatal("Test setup: the edit did not change the config's checksum")
 	}
 	return path, stored
+}
+
+// seedStoredChecksum stores the checksum of the .gh-pmu.json already in dir
+// and returns it. With stale set it then appends a newline to the config, so
+// the stored checksum no longer matches the file a tool write starts from.
+func seedStoredChecksum(t *testing.T, dir string, stale bool) string {
+	t.Helper()
+	path := filepath.Join(dir, config.ConfigFileName)
+	if err := integrity.UpdateChecksumForConfig(path); err != nil {
+		t.Fatalf("Failed to seed checksum: %v", err)
+	}
+	stored, err := integrity.LoadChecksum(dir)
+	if err != nil {
+		t.Fatalf("Failed to load seeded checksum: %v", err)
+	}
+	if stale {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("Failed to read config: %v", err)
+		}
+		if err := os.WriteFile(path, append(data, '\n'), 0600); err != nil {
+			t.Fatalf("Failed to edit config: %v", err)
+		}
+	}
+	return stored
+}
+
+// currentConfigChecksum is the checksum of the .gh-pmu.json in dir as it is now.
+func currentConfigChecksum(t *testing.T, dir string) string {
+	t.Helper()
+	sum, err := integrity.ComputeChecksum(filepath.Join(dir, config.ConfigFileName))
+	if err != nil {
+		t.Fatalf("Failed to compute config checksum: %v", err)
+	}
+	return sum
+}
+
+// assertStoredChecksum fails t unless the checksum stored in dir is want.
+func assertStoredChecksum(t *testing.T, dir, want, context string) {
+	t.Helper()
+	got, err := integrity.LoadChecksum(dir)
+	if err != nil {
+		t.Fatalf("Failed to load stored checksum: %v", err)
+	}
+	if got != want {
+		t.Errorf("%s: stored checksum is %q, want %q", context, got, want)
+	}
+}
+
+// assertNoChecksumFile fails t if a checksum file exists in dir: a tool write
+// over a config with no stored checksum must not create one (#1060).
+func assertNoChecksumFile(t *testing.T, dir, context string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(dir, integrity.ChecksumFileName)); !os.IsNotExist(err) {
+		t.Errorf("%s: expected no %s to be created, stat err: %v", context, integrity.ChecksumFileName, err)
+	}
 }
 
 // The stored checksum follows the version stamp only when it matched the config
@@ -789,4 +846,106 @@ func TestRefreshConfigVersionInDir_TakenAlias_NoFixHint(t *testing.T) {
 	if strings.Contains(buf.String(), "config verify --fix") {
 		t.Errorf("--fix cannot alias P3 while p3 is taken; no hint expected, got: %q", buf.String())
 	}
+}
+
+// Cobra prints a command's error after the command's function has returned, so
+// no print site of the command can strip it: the root command does (#1118).
+func TestRootCommand_PrintedErrorHoldsNoControlCharacters(t *testing.T) {
+	dir := t.TempDir()
+	writeTestConfig(t, dir, baseConfig())
+	cause := errors.New("boom " + hostileText)
+	previous := newConfigFixClient
+	t.Cleanup(func() { newConfigFixClient = previous })
+	newConfigFixClient = func() (configFixClient, error) {
+		return &fakeConfigFixClient{projectErr: cause}, nil
+	}
+
+	root := NewRootCommand()
+	var stderr bytes.Buffer
+	root.SetOut(io.Discard)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"config", "verify", "--fix", "--dir", dir})
+	err := root.Execute()
+
+	if !errors.Is(err, cause) {
+		t.Fatalf("the returned error must still wrap its cause, got: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "boom ") {
+		t.Fatalf("expected the error text on stderr, got: %q", stderr.String())
+	}
+	assertNoControlChars(t, stderr.String())
+}
+
+// A flag error is raised before any of the command's functions run.
+func TestRootCommand_PrintedFlagErrorHoldsNoControlCharacters(t *testing.T) {
+	root := NewRootCommand()
+	var stderr bytes.Buffer
+	root.SetOut(io.Discard)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"list", "--bad" + hostileText})
+
+	if err := root.Execute(); err == nil {
+		t.Fatal("expected an unknown-flag error")
+	}
+	if !strings.Contains(stderr.String(), "unknown flag") {
+		t.Fatalf("expected the flag error on stderr, got: %q", stderr.String())
+	}
+	assertNoControlChars(t, stderr.String())
+}
+
+// The pre-run hooks print values from .gh-pmu.json before any command runs, so
+// they strip them too (#1118).
+func TestRefreshConfigVersion_HintHoldsNoControlCharacters(t *testing.T) {
+	dir := t.TempDir()
+	cfg := priorityWithoutP3("1.7.0")
+	priority := cfg.Fields["priority"]
+	priority.Field = hostileInFile("field")
+	cfg.Fields["priority"] = priority
+	writeTestConfig(t, dir, cfg)
+	chdirTemp(t, dir)
+	setTestVersion(t, "1.8.0")
+
+	cmd := &cobra.Command{Use: "list"}
+	var stderr bytes.Buffer
+	cmd.SetErr(&stderr)
+	refreshConfigVersion(cmd)
+
+	if !strings.Contains(stderr.String(), "field-") {
+		t.Fatalf("expected the hint naming the field, got: %q", stderr.String())
+	}
+	assertNoControlChars(t, stderr.String())
+}
+
+func TestRunDailyIntegrityCheck_WarningHoldsNoControlCharacters(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	cfg := baseConfig()
+	cfg.Fields = map[string]config.Field{"status": {Field: "Status"}}
+	writeTestConfig(t, dir, cfg)
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "."},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "config"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", args, err, out)
+		}
+	}
+	// A drift warning names the keys that changed.
+	cfg.Fields[hostileInFile("key")] = config.Field{Field: "Added"}
+	writeTestConfig(t, dir, cfg)
+	chdirTemp(t, dir)
+
+	cmd := &cobra.Command{Use: "list"}
+	var stderr bytes.Buffer
+	cmd.SetErr(&stderr)
+	if err := runDailyIntegrityCheck(cmd); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !strings.Contains(stderr.String(), "key-") {
+		t.Fatalf("expected the drift warning naming the key, got: %q", stderr.String())
+	}
+	assertNoControlChars(t, stderr.String())
 }

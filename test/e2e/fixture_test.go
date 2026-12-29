@@ -5,6 +5,7 @@ package e2e
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -30,6 +31,18 @@ type Fixture struct {
 	TemplateProject int
 	// ProjectName is the template project's title.
 	ProjectName string
+	// Template is what the tests assume about the template project's fields,
+	// checked once, before the first fixture test runs (#1122). Nil means the
+	// template is not checked.
+	Template *templateAssumptions
+}
+
+// templateAssumptions are the template project's fields the tests rely on.
+type templateAssumptions struct {
+	// Fields names the fields the template must have.
+	Fields []string
+	// PriorityOptions are the Priority field's options: these and no others.
+	PriorityOptions []string
 }
 
 // RepoName returns the repository name without its owner. init titles the
@@ -47,6 +60,10 @@ var (
 		Repo:            "rubrical-worker/gh-pmu-e2e-test",
 		TemplateProject: 41,
 		ProjectName:     "IDPF-gh-pmu-testing",
+		Template: &templateAssumptions{
+			Fields:          []string{"Status", "Priority"},
+			PriorityOptions: []string{"P0", "P1", "P2"},
+		},
 	}
 
 	// orgFixture's repository and template project are created by hand (see
@@ -87,15 +104,32 @@ func parseFixtureSelection(value string) (map[string]bool, error) {
 	}
 }
 
+// fixturePreflight is the precondition check every requireFixture call reads.
+var fixturePreflight = newFixturePreflight(runPreflightGH)
+
+// newFixturePreflight returns checkPreconditions, read through gh, behind a
+// sync.Once: the first call runs it and every later call gets the same result
+// without sending anything. It is not run from TestMain, which also runs for
+// -run selections of tests that need no network (#1122).
+func newFixturePreflight(gh ghRunner) func() error {
+	return sync.OnceValue(func() error {
+		return checkPreconditions(selectedFixtures, minRemainingQuota, gh)
+	})
+}
+
 // requireFixture skips the test unless f is selected and its template
-// project exists, and returns f for convenience.
-func requireFixture(t *testing.T, f Fixture) Fixture {
+// project exists, fails it when the run's preconditions are not met
+// (checkPreconditions), and returns f for convenience.
+func requireFixture(t testing.TB, f Fixture) Fixture {
 	t.Helper()
 	if !selectedFixtures[f.Name] {
 		t.Skipf("%s fixture not selected (set %s=%s or %s=all)", f.Name, envFixture, f.Name, envFixture)
 	}
 	if f.TemplateProject == 0 {
 		t.Skipf("%s fixture's template project is not recorded in test/e2e/fixture_test.go yet (see test/e2e/README.md, \"Fixtures\")", f.Name)
+	}
+	if err := fixturePreflight(); err != nil {
+		t.Fatalf("E2E preconditions not met, no fixture test can run: %v", err)
 	}
 	return f
 }

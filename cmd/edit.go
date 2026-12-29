@@ -32,6 +32,41 @@ type editOptions struct {
 	repo         string
 }
 
+// issueLabelsRead is how many of an issue's labels GetIssueByNumber reads.
+const issueLabelsRead = 20
+
+// labelTally counts the label writes of one kind that changed the issue, and
+// those that may have: adding a label an issue has, and removing one it lacks,
+// succeed all the same.
+type labelTally struct{ changed, unknown int }
+
+// record notes a write that succeeded and left label on or off the issue. state
+// holds what is known of each label, by lower-cased name; complete says that a
+// label it does not hold is not on the issue.
+func (t *labelTally) record(state map[string]bool, complete bool, label string, on bool) {
+	key := strings.ToLower(label)
+	was, known := state[key]
+	state[key] = on
+	switch {
+	case !known && !complete:
+		t.unknown++
+	case was != on:
+		t.changed++
+	}
+}
+
+// names lists the tally for an error, with verb "added" or "removed".
+func (t labelTally) names(verb string) []string {
+	var names []string
+	if t.changed > 0 {
+		names = append(names, fmt.Sprintf("%d label(s) %s", t.changed, verb))
+	}
+	if t.unknown > 0 {
+		names = append(names, fmt.Sprintf("may have %s %d label(s)", verb, t.unknown))
+	}
+	return names
+}
+
 func newEditCommand() *cobra.Command {
 	opts := &editOptions{}
 
@@ -91,25 +126,10 @@ func runEdit(cmd *cobra.Command, opts *editOptions) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
-	// Determine repository
-	var owner, repo string
-	if opts.repo != "" {
-		// Use --repo flag
-		repoParts := strings.Split(opts.repo, "/")
-		if len(repoParts) != 2 {
-			return fmt.Errorf("invalid --repo format: expected owner/repo, got %s", opts.repo)
-		}
-		owner, repo = repoParts[0], repoParts[1]
-	} else {
-		// Use config
-		if len(cfg.Repositories) == 0 {
-			return fmt.Errorf("no repository configured")
-		}
-		repoParts := strings.Split(cfg.Repositories[0], "/")
-		if len(repoParts) != 2 {
-			return fmt.Errorf("invalid repository format in config: %s", cfg.Repositories[0])
-		}
-		owner, repo = repoParts[0], repoParts[1]
+	// Determine repository (--repo flag takes precedence over config)
+	owner, repo, err := resolveRepoDefaults(cfg, opts.repo)
+	if err != nil {
+		return err
 	}
 
 	// Create API client
@@ -149,54 +169,86 @@ func runEditWithDeps(cmd *cobra.Command, opts *editOptions, cfg *config.Config, 
 		return fmt.Errorf("failed to get issue #%d: %w", opts.issueNumber, err)
 	}
 
-	var updates []string
+	// updates is what the success line reports. changed is what the run has
+	// altered on the issue: a step that fails once something has been is a
+	// partial success naming it (#1133); before that the failure is the plain
+	// error.
+	var updates, changed []string
+	stopped := func(plain error, failed partialFailures) error {
+		if len(changed) == 0 {
+			return plain
+		}
+		return failed.err(fmt.Sprintf("updated issue #%d: %s", opts.issueNumber, strings.Join(changed, ", ")))
+	}
+	stoppedAt := func(step string, plain, cause error) error {
+		return stopped(plain, partialFailures{steps: []string{step}, first: cause})
+	}
 
 	// Update title if provided
 	if opts.title != "" {
 		if err := client.UpdateIssueTitle(issue.ID, opts.title); err != nil {
 			return fmt.Errorf("failed to update title: %w", err)
 		}
-		updates = append(updates, "title")
+		updates, changed = append(updates, "title"), append(changed, "title")
 	}
 
 	// Update body if provided.
 	// A body source (--body-file / --body-stdin, both represented by opts.bodyFile
-	// here) is an explicit request to change the body. If it resolves to empty
-	// content, fail loudly rather than silently skipping and still reporting
-	// success — an accidentally-empty file in the view→edit round-trip must not
-	// look like it worked.
+	// here) is an explicit request to change the body. UpdateIssueBody sends an
+	// empty body as "" and clears the issue body (#1030), so empty content from a
+	// source is refused rather than passed on: an accidentally-empty file in the
+	// view→edit round-trip must not wipe the issue body. The CLI does not expose
+	// clearing the body.
 	body := opts.body
 	if opts.bodyFile != "" {
 		content, err := readBodyFile(opts.bodyFile)
 		if err != nil {
-			return fmt.Errorf("failed to read body file: %w", err)
+			plain := fmt.Errorf("failed to read body file: %w", err)
+			return stoppedAt("update body", plain, plain)
 		}
 		if content == "" {
 			source := "--body-file"
 			if opts.bodyStdin || opts.bodyFile == "-" {
 				source = "--body-stdin"
 			}
-			return fmt.Errorf("%s produced empty content; refusing to report success for a no-op body update", source)
+			plain := fmt.Errorf("%s produced empty content; refusing to clear the issue body", source)
+			return stoppedAt("update body", plain, plain)
 		}
 		body = content
 	}
+	// An empty body here means no body was requested (--body unset, and a body
+	// source's empty content was refused above), never a request to clear it.
 	if body != "" {
 		if err := client.UpdateIssueBody(issue.ID, body); err != nil {
-			return fmt.Errorf("failed to update body: %w", err)
+			return stoppedAt("update body", fmt.Errorf("failed to update body: %w", err), err)
 		}
-		updates = append(updates, "body")
+		updates, changed = append(updates, "body"), append(changed, "body")
 	}
+
+	// Which labels the issue carries, to tell a label write that changes it
+	// from one that does not.
+	onIssue := make(map[string]bool, len(issue.Labels))
+	for _, label := range issue.Labels {
+		onIssue[strings.ToLower(label.Name)] = true
+	}
+	allRead := len(issue.Labels) < issueLabelsRead
 
 	// Add labels if provided
 	if len(opts.addLabels) > 0 {
 		var labelErrors []string
+		var failed partialFailures
+		var added labelTally
 		for _, label := range opts.addLabels {
 			if err := client.AddLabelToIssue(owner, repo, issue.ID, label); err != nil {
 				labelErrors = append(labelErrors, fmt.Sprintf("add '%s': %v", label, err))
+				failed.add(fmt.Sprintf("add label %q", label), err)
+			} else {
+				added.record(onIssue, allRead, label, true)
 			}
 		}
+		changed = append(changed, added.names("added")...)
 		if len(labelErrors) > 0 {
-			return fmt.Errorf("failed to apply labels: %s", strings.Join(labelErrors, "; "))
+			return stopped(fmt.Errorf("failed to apply labels: %s", strings.Join(labelErrors, "; ")), failed)
 		}
 		updates = append(updates, fmt.Sprintf("%d label(s) added", len(opts.addLabels)))
 	}
@@ -204,20 +256,26 @@ func runEditWithDeps(cmd *cobra.Command, opts *editOptions, cfg *config.Config, 
 	// Remove labels if provided
 	if len(opts.removeLabels) > 0 {
 		var labelErrors []string
+		var failed partialFailures
+		var removed labelTally
 		for _, label := range opts.removeLabels {
 			if err := client.RemoveLabelFromIssue(owner, repo, issue.ID, label); err != nil {
 				labelErrors = append(labelErrors, fmt.Sprintf("remove '%s': %v", label, err))
+				failed.add(fmt.Sprintf("remove label %q", label), err)
+			} else {
+				removed.record(onIssue, allRead, label, false)
 			}
 		}
+		changed = append(changed, removed.names("removed")...)
 		if len(labelErrors) > 0 {
-			return fmt.Errorf("failed to apply labels: %s", strings.Join(labelErrors, "; "))
+			return stopped(fmt.Errorf("failed to apply labels: %s", strings.Join(labelErrors, "; ")), failed)
 		}
 		updates = append(updates, fmt.Sprintf("%d label(s) removed", len(opts.removeLabels)))
 	}
 
 	// Output confirmation
-	fmt.Fprintf(cmd.OutOrStdout(), "Updated issue #%d: %s\n", opts.issueNumber, strings.Join(updates, ", "))
-	fmt.Fprintf(cmd.OutOrStdout(), "%s\n", issue.URL)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Updated issue #%d: %s\n", opts.issueNumber, strings.Join(updates, ", "))
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", stripControlChars(issue.URL))
 
 	return nil
 }

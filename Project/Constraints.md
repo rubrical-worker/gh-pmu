@@ -1,6 +1,6 @@
 # Constraints: gh-pmu
 
-**Last Updated:** 2026-10-19
+**Last Updated:** 2026-12-23
 
 ---
 
@@ -27,7 +27,7 @@
 
 | Requirement | Specification |
 |-------------|---------------|
-| OS support | Windows, macOS, Linux (amd64, arm64 release binaries); CI builds and tests natively on Linux and macOS only — Windows is cross-compiled by GoReleaser, not in the CI build matrix |
+| OS support | Windows, macOS, Linux (amd64, arm64 release binaries); CI tests and builds natively on Linux, macOS and Windows (`ci.yml` matrix); the Windows test job runs without `-race`, and coverage is collected on Linux only |
 | gh CLI version | v2.0+ |
 | GitHub | Projects v2 (not classic) |
 
@@ -109,4 +109,4 @@
 
 ---
 
-*See also: Architecture.md, Tech-Stack.md*
+*See also: Architecture.md, ../CHARTER.md (Tech Stack)*

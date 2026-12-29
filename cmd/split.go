@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
@@ -108,10 +107,20 @@ func runSplit(cmd *cobra.Command, args []string, opts *splitOptions) error {
 
 // runSplitWithDeps is the testable implementation of runSplit
 func runSplitWithDeps(cmd *cobra.Command, args []string, opts *splitOptions, client splitClient, owner, repo string, issueNum int) error {
+	// Tasks come from one place: with --from, task arguments would be ignored.
+	if opts.from != "" && len(args) > 1 {
+		return fmt.Errorf("cannot use task arguments with --from; give one or the other")
+	}
+
 	// Get the parent issue
 	parentIssue, err := client.GetIssue(owner, repo, issueNum)
 	if err != nil {
 		return fmt.Errorf("failed to get issue #%d: %w", issueNum, err)
+	}
+	// Checked before anything is created: an unresolved parent would fail only
+	// at the links, leaving every sub-issue orphaned (#1158).
+	if err := requireResolvedIssue(parentIssue, issueNum); err != nil {
+		return err
 	}
 
 	// Determine tasks to create
@@ -149,9 +158,10 @@ func runSplitWithDeps(cmd *cobra.Command, args []string, opts *splitOptions, cli
 		if opts.json {
 			return outputSplitJSON(cmd, parentIssue, tasks, "dry-run")
 		}
-		cmd.Printf("Would create %d sub-issue(s) under #%d: %s\n\n", len(tasks), parentIssue.Number, parentIssue.Title)
+		cmd.Printf("Would create %d sub-issue(s) under #%d: %s\n\n", len(tasks), parentIssue.Number, stripControlChars(parentIssue.Title))
 		for i, task := range tasks {
-			cmd.Printf("  %d. %s\n", i+1, task)
+			// Each task is a title to be, taken from text such as the parent's body.
+			cmd.Printf("  %d. %s\n", i+1, stripControlChars(task))
 		}
 		return nil
 	}
@@ -168,7 +178,7 @@ func runSplitWithDeps(cmd *cobra.Command, args []string, opts *splitOptions, cli
 		// Create the issue
 		newIssue, err := client.CreateIssue(owner, repo, task, "", nil)
 		if err != nil {
-			cmd.PrintErrf("Failed to create sub-issue %q: %v\n", task, err)
+			_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Failed to create sub-issue %q: %v\n", task, err)
 			failures.add(fmt.Sprintf("create sub-issue %q", task), err)
 			failed = append(failed, task)
 			continue
@@ -178,14 +188,14 @@ func runSplitWithDeps(cmd *cobra.Command, args []string, opts *splitOptions, cli
 		// record it so --json and the summary surface it (still counted as created
 		// since the issue exists).
 		if err := client.AddSubIssue(parentIssue.ID, newIssue.ID); err != nil {
-			cmd.PrintErrf("Created #%d but failed to link as sub-issue: %v\n", newIssue.Number, err)
+			_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Created #%d but failed to link as sub-issue: %v\n", newIssue.Number, err)
 			failures.add(fmt.Sprintf("link #%d to #%d", newIssue.Number, parentIssue.Number), err)
 			linkFailed = append(linkFailed, newIssue.Number)
 		}
 
 		created = append(created, *newIssue)
 		if !opts.json {
-			cmd.Printf("Created sub-issue #%d: %s\n", newIssue.Number, newIssue.Title)
+			cmd.Printf("Created sub-issue #%d: %s\n", newIssue.Number, stripControlChars(newIssue.Title))
 		}
 	}
 
@@ -218,8 +228,9 @@ func parseChecklist(text string) []string {
 	var tasks []string
 
 	// Match unchecked checklist items: - [ ] Task text
-	// Regex: starts with - [ ] followed by whitespace and task text
-	re := regexp.MustCompile(`(?m)^[\s]*-\s*\[\s*\]\s*(.+)$`)
+	// Only spaces and tabs may separate the parts: \s also matches newlines,
+	// which let an empty checkbox take the next line as its task text.
+	re := regexp.MustCompile(`(?m)^[ \t]*-[ \t]*\[[ \t]*\][ \t]*(\S.*)$`)
 
 	matches := re.FindAllStringSubmatch(text, -1)
 	for _, match := range matches {
@@ -234,7 +245,13 @@ func parseChecklist(text string) []string {
 	return tasks
 }
 
+// The lists in either split document are arrays, never null, when they are
+// empty (#1149).
 func outputSplitJSON(cmd *cobra.Command, parent *api.Issue, tasks []string, status string) error {
+	if tasks == nil {
+		tasks = []string{}
+	}
+
 	output := map[string]interface{}{
 		"status": status,
 		"parent": map[string]interface{}{
@@ -246,9 +263,7 @@ func outputSplitJSON(cmd *cobra.Command, parent *api.Issue, tasks []string, stat
 		"tasks":     tasks,
 	}
 
-	encoder := json.NewEncoder(cmd.OutOrStdout())
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(output)
+	return writeJSON(cmd.OutOrStdout(), output, "  ")
 }
 
 func outputSplitJSONCreated(cmd *cobra.Command, parent *api.Issue, created []api.Issue, failed []string, linkFailed []int) error {
@@ -273,6 +288,9 @@ func outputSplitJSONCreated(cmd *cobra.Command, parent *api.Issue, created []api
 		status = "partial"
 	}
 
+	if failed == nil {
+		failed = []string{}
+	}
 	if linkFailed == nil {
 		linkFailed = []int{}
 	}
@@ -292,7 +310,5 @@ func outputSplitJSONCreated(cmd *cobra.Command, parent *api.Issue, created []api
 		"linkFailed":      linkFailed,
 	}
 
-	encoder := json.NewEncoder(cmd.OutOrStdout())
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(output)
+	return writeJSON(cmd.OutOrStdout(), output, "  ")
 }

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,12 +9,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
+	"github.com/mattn/go-isatty"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -76,6 +80,9 @@ type viewOptions struct {
 	// default names, Status and Priority.
 	statusField   string
 	priorityField string
+	// branchField names the board field --json branch reads, as the config
+	// maps it. Empty means Branch or the legacy Release.
+	branchField string
 }
 
 // viewAvailableFields lists all available JSON fields for the view command
@@ -220,12 +227,12 @@ func runViewWithConfig(cmd *cobra.Command, args []string, opts *viewOptions, cfg
 
 	// Parse all issue references
 	var refs []viewIssueRef
-	var parseErrors []string
+	var parseErrors []viewParseError
 
 	for _, arg := range args {
 		owner, repo, number, err := parseIssueReference(arg)
 		if err != nil {
-			parseErrors = append(parseErrors, fmt.Sprintf("%s: %v", arg, err))
+			parseErrors = append(parseErrors, viewParseError{arg, err})
 			continue
 		}
 		if owner == "" || repo == "" {
@@ -238,10 +245,20 @@ func runViewWithConfig(cmd *cobra.Command, args []string, opts *viewOptions, cfg
 		refs = append(refs, viewIssueRef{owner, repo, number})
 	}
 
-	// The board fields --json status and --json priority read, as the config
+	// With no valid reference there is nothing to fetch, so the arguments are
+	// refused before the client is created (#1134).
+	if len(refs) == 0 && len(parseErrors) > 0 {
+		for _, pe := range parseErrors {
+			warnViewParseError(pe)
+		}
+		return fmt.Errorf("no valid issue numbers provided: %w", parseErrors[0].err)
+	}
+
+	// The board fields --json status, priority and branch read, as the config
 	// maps them (#1027).
 	opts.statusField = cfg.GetFieldNameOr("status", "Status")
 	opts.priorityField = cfg.GetFieldNameOr("priority", "Priority")
+	opts.branchField = cfg.GetFieldNameOr("branch", "")
 
 	// Create API client
 	client, err := newClient()
@@ -257,7 +274,7 @@ func runViewWithConfig(cmd *cobra.Command, args []string, opts *viewOptions, cfg
 	if project, perr := client.GetProject(cfg.Project.Owner, cfg.Project.Number); perr == nil {
 		opts.projectID = project.ID
 	} else {
-		fmt.Fprintf(os.Stderr, "Warning: could not resolve configured project; cross-project field filtering disabled: %v\n", perr)
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: could not resolve configured project; cross-project field filtering disabled: %v\n", perr)
 	}
 
 	// Single-issue path (backward compatible, unchanged behavior)
@@ -269,8 +286,19 @@ func runViewWithConfig(cmd *cobra.Command, args []string, opts *viewOptions, cfg
 	return runViewMulti(cmd, opts, client, refs, parseErrors)
 }
 
+// viewParseError is an argument view could not read as an issue reference.
+type viewParseError struct {
+	arg string
+	err error
+}
+
+// warnViewParseError reports an argument view could not read.
+func warnViewParseError(pe viewParseError) {
+	_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: %s: %v\n", pe.arg, pe.err)
+}
+
 // runViewMulti handles viewing multiple issues with batch API calls
-func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs []viewIssueRef, parseErrors []string) error {
+func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs []viewIssueRef, parseErrors []viewParseError) error {
 	// Validate single-issue-only flags
 	if opts.bodyFile {
 		return fmt.Errorf("--body-file is only supported for single issue")
@@ -288,9 +316,14 @@ func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs
 		return fmt.Errorf("cannot use --json with --comments; use --json comments instead")
 	}
 
+	// Arguments, issues, sub-issues, parents or comments that fail are reported
+	// once the rest are printed (#938, #939, #1133).
+	var loadFailures partialFailures
+
 	// Report parse errors to stderr
 	for _, pe := range parseErrors {
-		fmt.Fprintf(os.Stderr, "Warning: %s\n", pe)
+		warnViewParseError(pe)
+		loadFailures.add(fmt.Sprintf("parse %q", pe.arg), pe.err)
 	}
 
 	if len(refs) == 0 {
@@ -308,10 +341,6 @@ func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs
 		grouped[key] = append(grouped[key], ref.number)
 		refOrder = append(refOrder, issueKey(ref))
 	}
-
-	// Issues, sub-issues, parents or comments that fail to load are reported
-	// once the rest are printed (#938, #939).
-	var loadFailures partialFailures
 
 	// Fetch all data with batch calls
 	allIssues := make(map[issueKey]*api.Issue)
@@ -396,7 +425,7 @@ func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs
 	var results []viewResult
 	for _, k := range refOrder {
 		if e, ok := allErrors[k]; ok && e != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to get issue #%d: %v\n", k.number, e)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to get issue #%d: %v\n", k.number, e)
 			loadFailures.add(fmt.Sprintf("load #%d", k.number), e)
 			continue
 		}
@@ -430,7 +459,7 @@ func runViewMulti(cmd *cobra.Command, opts *viewOptions, client viewClient, refs
 	if outErr != nil {
 		return outErr
 	}
-	return loadFailures.err(fmt.Sprintf("showed %d of %d issues", len(results), len(refOrder)))
+	return loadFailures.err(fmt.Sprintf("showed %d of %d issues", len(results), len(refOrder)+len(parseErrors)))
 }
 
 // outputViewMultiJSON outputs multiple issues as a JSON array
@@ -440,22 +469,11 @@ func outputViewMultiJSON(cmd *cobra.Command, opts *viewOptions, results []viewRe
 	var jsonArray []map[string]interface{}
 	for _, r := range results {
 		fullOutput := buildViewJSONOutput(r.issue, r.fieldValues, r.subIssues, r.parentIssue, r.comments)
-		filteredOutput := filterViewJSONFields(fullOutput, requestedFields, opts.statusField, opts.priorityField)
+		filteredOutput := filterViewJSONFields(fullOutput, requestedFields, opts.statusField, opts.priorityField, opts.branchField)
 		jsonArray = append(jsonArray, filteredOutput)
 	}
 
-	jsonBytes, err := json.MarshalIndent(jsonArray, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to encode JSON: %w", err)
-	}
-
-	if opts.jq != "" {
-		return applyJQFilter(jsonBytes, opts.jq)
-	}
-
-	w := cmd.OutOrStdout()
-	fmt.Fprintln(w, string(jsonBytes))
-	return nil
+	return writeViewJSON(cmd, opts, jsonArray)
 }
 
 // outputViewMultiTable outputs multiple issues sequentially with separators
@@ -463,9 +481,9 @@ func outputViewMultiTable(cmd *cobra.Command, results []viewResult) error {
 	w := cmd.OutOrStdout()
 	for i, r := range results {
 		if i > 0 {
-			fmt.Fprintln(w)
-			fmt.Fprintln(w, strings.Repeat("\u2550", 60))
-			fmt.Fprintln(w)
+			_, _ = fmt.Fprintln(w)
+			_, _ = fmt.Fprintln(w, strings.Repeat("\u2550", 60))
+			_, _ = fmt.Fprintln(w)
 		}
 		if err := outputViewTable(cmd, r.issue, r.fieldValues, r.subIssues, r.parentIssue, r.comments); err != nil {
 			return err
@@ -486,6 +504,19 @@ func runViewWithDeps(cmd *cobra.Command, opts *viewOptions, client viewClient, o
 		}
 		if opts.comments {
 			return fmt.Errorf("cannot use --json with --comments; use --json comments instead")
+		}
+	}
+	// --body-file and --body-stdout each output the body alone, so neither can
+	// be combined with the other or with --comments (#1158).
+	if opts.bodyFile && opts.bodyStdout {
+		return fmt.Errorf("cannot use --body-file with --body-stdout")
+	}
+	if opts.comments {
+		if opts.bodyFile {
+			return fmt.Errorf("cannot use --comments with --body-file")
+		}
+		if opts.bodyStdout {
+			return fmt.Errorf("cannot use --comments with --body-stdout")
 		}
 	}
 
@@ -512,7 +543,7 @@ func runViewWithDeps(cmd *cobra.Command, opts *viewOptions, client viewClient, o
 
 	// Handle --body-stdout flag: output body directly to stdout
 	if opts.bodyStdout {
-		fmt.Fprint(cmd.OutOrStdout(), issue.Body)
+		_, _ = fmt.Fprint(cmd.OutOrStdout(), issue.Body)
 		return nil
 	}
 
@@ -620,22 +651,22 @@ func outputViewJSON(cmd *cobra.Command, opts *viewOptions, issue *api.Issue, fie
 	requestedFields := parseJSONFields(opts.jsonFields, viewAvailableFields)
 
 	// Filter output to only requested fields
-	filteredOutput := filterViewJSONFields(fullOutput, requestedFields, opts.statusField, opts.priorityField)
+	filteredOutput := filterViewJSONFields(fullOutput, requestedFields, opts.statusField, opts.priorityField, opts.branchField)
 
-	// Encode to JSON
-	jsonBytes, err := json.MarshalIndent(filteredOutput, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to encode JSON: %w", err)
+	return writeViewJSON(cmd, opts, filteredOutput)
+}
+
+// writeViewJSON writes value as view's --json output, through the --jq filter
+// when there is one.
+func writeViewJSON(cmd *cobra.Command, opts *viewOptions, value any) error {
+	if opts.jq == "" {
+		return writeJSON(cmd.OutOrStdout(), value, "  ")
 	}
-
-	// Apply jq filter if specified
-	if opts.jq != "" {
-		return applyJQFilter(jsonBytes, opts.jq)
+	var encoded bytes.Buffer
+	if err := writeJSON(&encoded, value, "  "); err != nil {
+		return err
 	}
-
-	// Output JSON
-	fmt.Fprintln(cmd.OutOrStdout(), string(jsonBytes))
-	return nil
+	return applyJQFilter(encoded.Bytes(), opts.jq)
 }
 
 // buildViewJSONOutput constructs the full JSON output structure
@@ -742,14 +773,20 @@ func viewFieldValue(values map[string]string, name string) string {
 
 // filterViewJSONFields returns a map with only the requested fields. The
 // "status" and "priority" keys read the board fields named statusField and
-// priorityField; an empty name means the default, Status or Priority.
-func filterViewJSONFields(output ViewJSONOutput, fields []string, statusField, priorityField string) map[string]interface{} {
+// priorityField; an empty name means the default, Status or Priority. The
+// "branch" key reads the field named branchField, or Branch and then the legacy
+// Release when that name is empty.
+func filterViewJSONFields(output ViewJSONOutput, fields []string, statusField, priorityField, branchField string) map[string]interface{} {
 	result := make(map[string]interface{})
 	if statusField == "" {
 		statusField = "Status"
 	}
 	if priorityField == "" {
 		priorityField = "Priority"
+	}
+	branchFields := []string{branchField}
+	if branchField == "" {
+		branchFields = []string{BranchFieldName, LegacyReleaseFieldName}
 	}
 
 	for _, field := range fields {
@@ -792,10 +829,12 @@ func filterViewJSONFields(output ViewJSONOutput, fields []string, statusField, p
 			}
 		case "branch":
 			// Extract branch from fieldValues (project field)
-			if val, ok := output.FieldValues["Branch"]; ok && val != "" {
-				result["branch"] = val
-			} else {
-				result["branch"] = nil
+			result["branch"] = nil
+			for _, name := range branchFields {
+				if val := viewFieldValue(output.FieldValues, name); val != "" {
+					result["branch"] = val
+					break
+				}
 			}
 		case "subIssues":
 			if output.SubIssues != nil {
@@ -819,17 +858,70 @@ func filterViewJSONFields(output ViewJSONOutput, fields []string, statusField, p
 	return result
 }
 
+// stripControlChars removes the C0 and C1 control characters, and DEL, from
+// remote text before it reaches a terminal, so that it cannot carry ANSI or OSC
+// sequences. Newline and tab are kept. A byte that is not valid UTF-8, which a
+// terminal may read as a C1 control, becomes U+FFFD.
+func stripControlChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// controlStripper passes what is written to it through stripControlChars. Each
+// write must hold whole characters, as each fmt.Fprint call does.
+type controlStripper struct{ w io.Writer }
+
+func (c controlStripper) Write(p []byte) (int, error) {
+	if _, err := io.WriteString(c.w, stripControlChars(string(p))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// writeJSON writes value to w as JSON and a newline, indented by indent, or on
+// one line when indent is empty. Every command writes its --json output through
+// it: encoding/json escapes the C0 controls but leaves DEL and the C1 controls
+// raw, so those are written as \u00XX escapes. They can stand only inside a JSON
+// string, so the output parses to the same values.
+func writeJSON(w io.Writer, value any, indent string) error {
+	var encoded bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
+	encoder.SetIndent("", indent)
+	if err := encoder.Encode(value); err != nil {
+		return fmt.Errorf("failed to encode JSON: %w", err)
+	}
+
+	var escaped bytes.Buffer
+	for _, r := range encoded.String() {
+		if r >= 0x7f && r <= 0x9f {
+			fmt.Fprintf(&escaped, `\u%04x`, r)
+			continue
+		}
+		escaped.WriteRune(r)
+	}
+	if _, err := w.Write(escaped.Bytes()); err != nil {
+		return fmt.Errorf("failed to write JSON: %w", err)
+	}
+	return nil
+}
+
 func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.FieldValue, subIssues []api.SubIssue, parentIssue *api.Issue, comments []api.Comment) error {
-	w := cmd.OutOrStdout()
+	// Everything the table holds but its own layout is text from GitHub, which
+	// other users can write, and the table adds no control sequences itself.
+	w := controlStripper{cmd.OutOrStdout()}
 
 	// Title and state
-	fmt.Fprintf(w, "%s #%d\n", issue.Title, issue.Number)
-	fmt.Fprintf(w, "State: %s\n", issue.State)
-	fmt.Fprintf(w, "URL: %s\n", issue.URL)
-	fmt.Fprintln(w)
+	_, _ = fmt.Fprintf(w, "%s #%d\n", issue.Title, issue.Number)
+	_, _ = fmt.Fprintf(w, "State: %s\n", issue.State)
+	_, _ = fmt.Fprintf(w, "URL: %s\n", issue.URL)
+	_, _ = fmt.Fprintln(w)
 
 	// Author
-	fmt.Fprintf(w, "Author: @%s\n", issue.Author.Login)
+	_, _ = fmt.Fprintf(w, "Author: @%s\n", issue.Author.Login)
 
 	// Assignees
 	if len(issue.Assignees) > 0 {
@@ -837,7 +929,7 @@ func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.Fie
 		for _, a := range issue.Assignees {
 			assignees = append(assignees, "@"+a.Login)
 		}
-		fmt.Fprintf(w, "Assignees: %s\n", strings.Join(assignees, ", "))
+		_, _ = fmt.Fprintf(w, "Assignees: %s\n", strings.Join(assignees, ", "))
 	}
 
 	// Labels
@@ -846,33 +938,33 @@ func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.Fie
 		for _, l := range issue.Labels {
 			labels = append(labels, l.Name)
 		}
-		fmt.Fprintf(w, "Labels: %s\n", strings.Join(labels, ", "))
+		_, _ = fmt.Fprintf(w, "Labels: %s\n", strings.Join(labels, ", "))
 	}
 
 	// Milestone
 	if issue.Milestone != nil {
-		fmt.Fprintf(w, "Milestone: %s\n", issue.Milestone.Title)
+		_, _ = fmt.Fprintf(w, "Milestone: %s\n", issue.Milestone.Title)
 	}
 
 	// Project field values
 	if len(fieldValues) > 0 {
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "Project Fields:")
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w, "Project Fields:")
 		for _, fv := range fieldValues {
-			fmt.Fprintf(w, "  %s: %s\n", fv.Field, fv.Value)
+			_, _ = fmt.Fprintf(w, "  %s: %s\n", fv.Field, fv.Value)
 		}
 	}
 
 	// Parent issue
 	if parentIssue != nil {
-		fmt.Fprintln(w)
-		fmt.Fprintf(w, "Parent Issue: #%d - %s\n", parentIssue.Number, parentIssue.Title)
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintf(w, "Parent Issue: #%d - %s\n", parentIssue.Number, parentIssue.Title)
 	}
 
 	// Sub-issues with progress bar
 	if len(subIssues) > 0 {
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "Sub-Issues:")
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w, "Sub-Issues:")
 		closedCount := 0
 		for _, sub := range subIssues {
 			state := "[ ]"
@@ -885,11 +977,11 @@ func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.Fie
 				parentRepo := issue.Repository.Owner + "/" + issue.Repository.Name
 				subRepo := sub.Repository.Owner + "/" + sub.Repository.Name
 				if subRepo != parentRepo {
-					fmt.Fprintf(w, "  %s %s#%d - %s\n", state, subRepo, sub.Number, sub.Title)
+					_, _ = fmt.Fprintf(w, "  %s %s#%d - %s\n", state, subRepo, sub.Number, sub.Title)
 					continue
 				}
 			}
-			fmt.Fprintf(w, "  %s #%d - %s\n", state, sub.Number, sub.Title)
+			_, _ = fmt.Fprintf(w, "  %s #%d - %s\n", state, sub.Number, sub.Title)
 		}
 
 		// Progress bar and percentage
@@ -899,7 +991,7 @@ func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.Fie
 			percentage = (closedCount * 100) / total
 		}
 		progressBar := renderProgressBar(closedCount, total, 20)
-		fmt.Fprintf(w, "\n%s %d of %d sub-issues complete (%d%%)\n", progressBar, closedCount, total, percentage)
+		_, _ = fmt.Fprintf(w, "\n%s %d of %d sub-issues complete (%d%%)\n", progressBar, closedCount, total, percentage)
 	}
 
 	// Body. Branch trackers created before the template fix carry a dead
@@ -910,19 +1002,19 @@ func outputViewTable(cmd *cobra.Command, issue *api.Issue, fieldValues []api.Fie
 		body = stripEmptySubIssuesSection(body)
 	}
 	if body != "" {
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "---")
-		fmt.Fprintln(w, body)
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w, "---")
+		_, _ = fmt.Fprintln(w, body)
 	}
 
 	// Comments
 	if len(comments) > 0 {
-		fmt.Fprintln(w)
-		fmt.Fprintf(w, "Comments (%d):\n", len(comments))
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintf(w, "Comments (%d):\n", len(comments))
 		for _, c := range comments {
-			fmt.Fprintln(w)
-			fmt.Fprintf(w, "@%s commented on %s:\n", c.Author, c.CreatedAt)
-			fmt.Fprintln(w, c.Body)
+			_, _ = fmt.Fprintln(w)
+			_, _ = fmt.Fprintf(w, "@%s commented on %s:\n", c.Author, c.CreatedAt)
+			_, _ = fmt.Fprintln(w, c.Body)
 		}
 	}
 
@@ -981,6 +1073,9 @@ func renderProgressBar(completed, total, width int) string {
 func writeBodyToFile(w io.Writer, number int, body string) error {
 	// Create tmp directory if it doesn't exist
 	tmpDir := "tmp"
+	if err := refuseLink(tmpDir); err != nil {
+		return fmt.Errorf("cannot write body file: %w", err)
+	}
 	if err := os.MkdirAll(tmpDir, 0750); err != nil {
 		return fmt.Errorf("failed to create tmp directory: %w", err)
 	}
@@ -989,12 +1084,33 @@ func writeBodyToFile(w io.Writer, number int, body string) error {
 	filename := fmt.Sprintf("issue-%d.md", number)
 	filePath := filepath.Join(tmpDir, filename)
 
+	if err := refuseLink(filePath); err != nil {
+		return fmt.Errorf("cannot write body file: %w", err)
+	}
 	if err := os.WriteFile(filePath, []byte(body), 0600); err != nil {
 		return fmt.Errorf("failed to write body file: %w", err)
 	}
 
-	fmt.Fprintln(w, filePath)
+	_, _ = fmt.Fprintln(w, filePath)
 	return nil
+}
+
+// refuseLink returns an error when path, about to be written, is a link. A
+// cloned repository can ship one, and a write through it can reach a file
+// outside the project (#1148). A path that no file has is no link.
+func refuseLink(path string) error {
+	info, err := templateLstat(path)
+	if noSuchFile(runtime.GOOS, err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, isLink, err := readLink(path, info)
+	if isLink {
+		return fmt.Errorf("%s is a link", path)
+	}
+	return err
 }
 
 // parseIssueNumber parses a string into an issue number
@@ -1032,20 +1148,17 @@ func parseIssueReference(s string) (owner, repo string, number int, err error) {
 
 	// Check for owner/repo#number format
 	if idx := strings.Index(s, "#"); idx > 0 {
-		// Has # with something before it - could be owner/repo#number
-		repoRef := s[:idx]
-		numStr := s[idx+1:]
-
-		if slashIdx := strings.Index(repoRef, "/"); slashIdx > 0 {
-			owner = repoRef[:slashIdx]
-			repo = repoRef[slashIdx+1:]
-
-			number, err = parseIssueNumber(numStr)
-			if err != nil {
-				return "", "", 0, err
-			}
-			return owner, repo, number, nil
+		// Anything before the # names a repository, so a half-typed one is
+		// refused rather than replaced with the default (#1134).
+		owner, repo, err = splitOwnerRepo(s[:idx], "issue reference")
+		if err != nil {
+			return "", "", 0, err
 		}
+		number, err = parseIssueNumber(s[idx+1:])
+		if err != nil {
+			return "", "", 0, err
+		}
+		return owner, repo, number, nil
 	}
 
 	// Try parsing as simple number or #number
@@ -1078,11 +1191,14 @@ func parseIssueURL(url string) (owner, repo string, number int, err error) {
 		return "", "", 0, fmt.Errorf("invalid GitHub issue URL format")
 	}
 
-	owner = parts[0]
-	repo = parts[1]
-
 	if parts[2] != "issues" {
 		return "", "", 0, fmt.Errorf("URL is not an issue URL (expected /issues/)")
+	}
+
+	// An empty component is refused, not replaced with the default (#1134).
+	owner, repo, err = splitOwnerRepo(parts[0]+"/"+parts[1], "issue reference")
+	if err != nil {
+		return "", "", 0, err
 	}
 
 	// Parse issue number (may have anchor suffix like #issuecomment-123)
@@ -1105,9 +1221,9 @@ func listAvailableFields(cmd *cobra.Command, fields []string) error {
 	copy(sorted, fields)
 	sort.Strings(sorted)
 
-	fmt.Fprintln(cmd.OutOrStdout(), "Specify one or more comma-separated fields for `--json`:")
+	_, _ = fmt.Fprintln(cmd.OutOrStdout(), "Specify one or more comma-separated fields for `--json`:")
 	for _, field := range sorted {
-		fmt.Fprintf(cmd.OutOrStdout(), "  %s\n", field)
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  %s\n", field)
 	}
 	return nil
 }
@@ -1196,6 +1312,13 @@ func parseJSONFields(input string, available []string) []string {
 	return result
 }
 
+// stdoutIsTerminal reports whether os.Stdout is a terminal. It is a variable so
+// that tests can force one.
+var stdoutIsTerminal = func() bool {
+	fd := os.Stdout.Fd()
+	return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
+}
+
 // applyJQFilter applies a jq expression to JSON input and outputs the result
 func applyJQFilter(jsonBytes []byte, jqExpr string) error {
 	if err := validateJQFilter(jqExpr); err != nil {
@@ -1205,7 +1328,26 @@ func applyJQFilter(jsonBytes []byte, jqExpr string) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "jq", jqExpr)
 	cmd.Stdin = strings.NewReader(string(jsonBytes))
+	// jq writes the C1 controls in remote text as is, so what a terminal would
+	// read is held until jq exits and stripped; jq then does not color it.
+	// Output that goes elsewhere is data and keeps its bytes.
 	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	var stdout bytes.Buffer
+	terminal := stdoutIsTerminal()
+	if terminal {
+		cmd.Stdout = &stdout
+	}
+	// jq's error messages quote the values it could not work with, which are
+	// remote text. Held until jq exits, so that no character is split between
+	// two writes.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if terminal {
+		if _, writeErr := io.WriteString(controlStripper{os.Stdout}, stdout.String()); writeErr != nil && err == nil {
+			err = fmt.Errorf("failed to write jq output: %w", writeErr)
+		}
+	}
+	_, _ = io.WriteString(controlStripper{os.Stderr}, stderr.String())
+	return err
 }

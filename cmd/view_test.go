@@ -9,8 +9,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
@@ -590,6 +593,7 @@ func TestViewCommand_ParsesIssueNumber(t *testing.T) {
 }
 
 func TestViewCommand_ParsesIssueReference(t *testing.T) {
+	const badIssueRef = "invalid issue reference format: expected owner/repo"
 	tests := []struct {
 		name       string
 		arg        string
@@ -597,17 +601,28 @@ func TestViewCommand_ParsesIssueReference(t *testing.T) {
 		wantRepo   string
 		wantNumber int
 		wantErr    bool
+		errText    string // text the error must hold, "" for any error
 	}{
-		{"number only", "123", "", "", 123, false},
-		{"with hash", "#123", "", "", 123, false},
-		{"full reference", "owner/repo#123", "owner", "repo", 123, false},
-		{"invalid", "invalid", "", "", 0, true},
+		{"number only", "123", "", "", 123, false, ""},
+		{"with hash", "#123", "", "", 123, false, ""},
+		{"full reference", "owner/repo#123", "owner", "repo", 123, false, ""},
+		{"invalid", "invalid", "", "", 0, true, ""},
 		// URL formats
-		{"https URL", "https://github.com/owner/repo/issues/123", "owner", "repo", 123, false},
-		{"http URL", "http://github.com/owner/repo/issues/123", "owner", "repo", 123, false},
-		{"URL with anchor", "https://github.com/owner/repo/issues/123#issuecomment-456", "owner", "repo", 123, false},
-		{"invalid URL - not issues", "https://github.com/owner/repo/pulls/123", "", "", 0, true},
-		{"invalid URL - too short", "https://github.com/owner", "", "", 0, true},
+		{"https URL", "https://github.com/owner/repo/issues/123", "owner", "repo", 123, false, ""},
+		{"http URL", "http://github.com/owner/repo/issues/123", "owner", "repo", 123, false, ""},
+		{"URL with anchor", "https://github.com/owner/repo/issues/123#issuecomment-456", "owner", "repo", 123, false, ""},
+		{"invalid URL - not issues", "https://github.com/owner/repo/pulls/123", "", "", 0, true, ""},
+		{"invalid URL - too short", "https://github.com/owner", "", "", 0, true, ""},
+		{"URL with empty repo", "https://github.com/owner//issues/5", "", "", 0, true, badIssueRef},
+		{"URL with empty owner", "https://github.com//repo/issues/5", "", "", 0, true, badIssueRef},
+		// A half-typed repository before "#" is not a request for the default one.
+		{"empty repo", "owner/#5", "", "", 0, true, badIssueRef},
+		{"empty owner", "/repo#5", "", "", 0, true, badIssueRef},
+		{"extra component", "owner/repo/extra#5", "", "", 0, true, badIssueRef},
+		{"missing component", "owner#5", "", "", 0, true, badIssueRef},
+		{"space in owner", "own er/repo#5", "", "", 0, true, badIssueRef},
+		{"space before the hash", "owner/repo #5", "", "", 0, true, badIssueRef},
+		{"tab in repo", "owner/re\tpo#5", "", "", 0, true, badIssueRef},
 	}
 
 	for _, tt := range tests {
@@ -616,6 +631,9 @@ func TestViewCommand_ParsesIssueReference(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Errorf("parseIssueReference(%q) error = %v, wantErr %v", tt.arg, err, tt.wantErr)
 				return
+			}
+			if err != nil && !strings.Contains(err.Error(), tt.errText) {
+				t.Errorf("parseIssueReference(%q) error = %v, want one holding %q", tt.arg, err, tt.errText)
 			}
 			if !tt.wantErr {
 				if owner != tt.wantOwner {
@@ -627,6 +645,41 @@ func TestViewCommand_ParsesIssueReference(t *testing.T) {
 				if number != tt.wantNumber {
 					t.Errorf("parseIssueReference(%q) number = %v, want %v", tt.arg, number, tt.wantNumber)
 				}
+			}
+		})
+	}
+}
+
+// An argument list with no valid reference is refused before the first
+// request, reads included (#1134).
+func TestIssueReference_RejectedMakesNoAPICall(t *testing.T) {
+	const emptyRepo = "https://github.com/owner//issues/5"
+	const emptyOwner = "https://github.com//repo/issues/5"
+	tests := [][]string{
+		{"view", emptyRepo},
+		{"view", emptyOwner},
+		{"view", "owner/#5"},
+		{"view", "owner/#5", "/repo#6"},
+		{"move", emptyRepo, "--status", "done"},
+		{"move", emptyOwner, "--status", "done"},
+		{"sub", "add", emptyRepo, "6"},
+		{"sub", "create", "--parent", emptyRepo, "--title", "x"},
+		{"sub", "list", emptyRepo},
+		{"sub", "remove", emptyRepo, "6"},
+		{"sub", "remove", "1", emptyRepo},
+		{"sub", "remove", "1", "owner/#5"},
+		{"sub", "remove", "1", "2", "owner/#5"},
+	}
+
+	for _, args := range tests {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			requests, err := runRecorded(t, baseConfig(), args...)
+
+			if err == nil || !strings.Contains(err.Error(), "invalid issue reference format") {
+				t.Errorf("error = %v, want one naming the issue reference", err)
+			}
+			if len(requests) != 0 {
+				t.Errorf("made API requests for a rejected reference: %v", requests)
 			}
 		})
 	}
@@ -1181,12 +1234,98 @@ func TestRunViewWithConfig_MultiJSONStatusAndPriorityReadConfiguredFields(t *tes
 	}
 }
 
+// runBranchView runs view from cfg on, as `gh pmu view <args> --json branch`
+// does, and returns what it printed.
+func runBranchView(t *testing.T, mock *mockViewClient, cfg *config.Config, args ...string) []byte {
+	t.Helper()
+	buf := new(bytes.Buffer)
+	cmd := createViewTestCmd(buf)
+	opts := &viewOptions{jsonFields: "branch"}
+	err := runViewWithConfig(cmd, args, opts, cfg, func() (viewProjectClient, error) {
+		return mock, nil
+	})
+	if err != nil {
+		t.Fatalf("runViewWithConfig() error = %v", err)
+	}
+	return buf.Bytes()
+}
+
+// #1156: --json branch reads the board field the config maps the branch key
+// to, matching its name ignoring case.
+func TestRunViewWithConfig_JSONBranchReadsConfiguredField(t *testing.T) {
+	mock := newMockViewClient()
+	mock.fieldValues = []api.FieldValue{
+		{Field: "Branch", Value: "stale"},
+		{Field: "Target Line", Value: "release/v1.0.0"},
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "o", Number: 1},
+		Repositories: []string{"o/r"},
+		Fields:       map[string]config.Field{"branch": {Field: "target line"}},
+	}
+
+	var decoded map[string]interface{}
+	out := runBranchView(t, mock, cfg, "42")
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		t.Fatalf("expected valid JSON, got error: %v\noutput: %s", err, out)
+	}
+	if decoded["branch"] != "release/v1.0.0" {
+		t.Errorf("branch = %v, want the Target Line field's value release/v1.0.0", decoded["branch"])
+	}
+}
+
+// The multi-issue path reads the same configured field.
+func TestRunViewWithConfig_MultiJSONBranchReadsConfiguredField(t *testing.T) {
+	mock := newMultiMockViewClient()
+	mock.fieldValuesMap = map[int][]api.FieldValue{
+		42: {{Field: "Target Line", Value: "release/v1.0.0"}},
+		43: {{Field: "Branch", Value: "stale"}},
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "o", Number: 1},
+		Repositories: []string{"o/r"},
+		Fields:       map[string]config.Field{"branch": {Field: "target line"}},
+	}
+
+	var decoded []map[string]interface{}
+	out := runBranchView(t, mock, cfg, "42", "43")
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		t.Fatalf("expected a JSON array, got error: %v\noutput: %s", err, out)
+	}
+	if len(decoded) != 2 {
+		t.Fatalf("expected 2 issues, got %d: %s", len(decoded), out)
+	}
+	if decoded[0]["branch"] != "release/v1.0.0" || decoded[1]["branch"] != nil {
+		t.Errorf("branch = %v/%v, want release/v1.0.0 and null", decoded[0]["branch"], decoded[1]["branch"])
+	}
+}
+
+// With no branch field mapped, --json branch reads Branch or the legacy Release
+// field, as list does.
+func TestRunViewWithConfig_JSONBranchWithoutMappingReadsDefaultNames(t *testing.T) {
+	for _, name := range []string{"branch", "Release"} {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockViewClient()
+			mock.fieldValues = []api.FieldValue{{Field: name, Value: "release/v1.0.0"}}
+
+			var decoded map[string]interface{}
+			out := runBranchView(t, mock, mappedFieldsViewConfig(), "42")
+			if err := json.Unmarshal(out, &decoded); err != nil {
+				t.Fatalf("expected valid JSON, got error: %v\noutput: %s", err, out)
+			}
+			if decoded["branch"] != "release/v1.0.0" {
+				t.Errorf("branch = %v, want release/v1.0.0 from the %s field", decoded["branch"], name)
+			}
+		})
+	}
+}
+
 // A configured name that differs from the board's field name only in case
 // still finds the field, as list and board do.
 func TestFilterViewJSONFields_ConfiguredFieldNameMatchesIgnoringCase(t *testing.T) {
 	output := ViewJSONOutput{FieldValues: map[string]string{"Workflow": "Ready", "Urgency": "P0"}}
 
-	result := filterViewJSONFields(output, []string{"status", "priority"}, "workflow", "URGENCY")
+	result := filterViewJSONFields(output, []string{"status", "priority"}, "workflow", "URGENCY", "")
 
 	if result["status"] != "Ready" {
 		t.Errorf("status = %v, want Ready from the Workflow field", result["status"])
@@ -1867,6 +2006,47 @@ func TestRunViewWithDeps_BodyFile(t *testing.T) {
 	}
 }
 
+// A cloned repository can ship tmp, or the file in it, as a link, and a write
+// through it would reach a file outside the project (#1148).
+func TestRunViewWithDeps_BodyFile_LinkIsRefusedAndOutsideFileIsUnchanged(t *testing.T) {
+	tests := map[string]struct {
+		link     string // the link in the project
+		target   string // where it leads, relative to the directory outside
+		junction bool   // the link is seen as a Windows junction is
+	}{
+		"tmp directory":                    {link: "tmp", target: "."},
+		"tmp directory seen as a junction": {link: "tmp", target: ".", junction: true},
+		"target file":                      {link: "tmp/issue-42.md", target: "issue-42.md"},
+		"dangling target file":             {link: "tmp/issue-42.md", target: "missing.md"},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir, outside := t.TempDir(), t.TempDir()
+			writeFileAt(t, outside, "issue-42.md", "keep")
+			symlinkAt(t, dir, filepath.Join(outside, tt.target), tt.link)
+			if tt.junction {
+				seenAsIrregular(t, filepath.Join(dir, tt.link))
+			}
+			chdirTemp(t, dir)
+			mock := newMockViewClient()
+			mock.issue = &api.Issue{Number: 42, Body: "issue text"}
+
+			err := runViewWithDeps(newViewCommand(), &viewOptions{bodyFile: true}, mock, "owner", "repo", 42)
+
+			if err == nil || !strings.Contains(err.Error(), "is a link") {
+				t.Errorf("expected the link to be refused, got %v", err)
+			}
+			if content, readErr := os.ReadFile(filepath.Join(outside, "issue-42.md")); readErr != nil || string(content) != "keep" {
+				t.Errorf("file outside the project = %q, %v, want it unchanged", content, readErr)
+			}
+			if _, statErr := os.Lstat(filepath.Join(outside, "missing.md")); !os.IsNotExist(statErr) {
+				t.Errorf("expected nothing to be created outside the project, got %v", statErr)
+			}
+		})
+	}
+}
+
 // ============================================================================
 // Body Stdout Tests
 // ============================================================================
@@ -1910,7 +2090,7 @@ func TestRunViewWithDeps_BodyStdout(t *testing.T) {
 	err := runViewWithDeps(cmd, opts, mock, "owner", "repo", 42)
 
 	// Restore stdout and read captured output
-	w.Close()
+	_ = w.Close()
 	os.Stdout = oldStdout
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -1946,7 +2126,7 @@ func TestRunViewWithDeps_BodyStdout_EmptyBody(t *testing.T) {
 	err := runViewWithDeps(cmd, opts, mock, "owner", "repo", 99)
 
 	// Restore stdout and read captured output
-	w.Close()
+	_ = w.Close()
 	os.Stdout = oldStdout
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -2006,6 +2186,46 @@ func TestRunViewWithDeps_JSONWithCommentsError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "cannot use --json with --comments") {
 		t.Errorf("expected mutual exclusivity error, got: %v", err)
+	}
+}
+
+// #1158: two output flags that each take over the output are refused, rather
+// than one of them being ignored.
+func TestRunViewWithDeps_ConflictingOutputFlagsError(t *testing.T) {
+	cases := map[string]struct {
+		opts viewOptions
+		want string
+	}{
+		"body file with body stdout": {viewOptions{bodyFile: true, bodyStdout: true}, "cannot use --body-file with --body-stdout"},
+		"comments with body file":    {viewOptions{comments: true, bodyFile: true}, "cannot use --comments with --body-file"},
+		"comments with body stdout":  {viewOptions{comments: true, bodyStdout: true}, "cannot use --comments with --body-stdout"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			// --body-file writes under the working directory.
+			origDir, err := os.Getwd()
+			if err != nil {
+				t.Fatalf("failed to get the working directory: %v", err)
+			}
+			if err := os.Chdir(t.TempDir()); err != nil {
+				t.Fatalf("failed to change directory: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+			cmd := newViewCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			opts := tc.opts
+
+			err = runViewWithDeps(cmd, &opts, newMockViewClient(), "owner", "repo", 42)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if out.Len() != 0 {
+				t.Errorf("a refused call printed output: %q", out.String())
+			}
+		})
 	}
 }
 
@@ -2117,7 +2337,7 @@ func TestFilterViewJSONFields_SelectsRequestedFields(t *testing.T) {
 		Author: "testuser",
 	}
 
-	result := filterViewJSONFields(output, []string{"number", "title"}, "", "")
+	result := filterViewJSONFields(output, []string{"number", "title"}, "", "", "")
 
 	if result["number"] != 42 {
 		t.Errorf("expected number 42, got %v", result["number"])
@@ -2186,7 +2406,7 @@ func TestFilterViewJSONFields_StatusFromFieldValues(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"status"}, "", "")
+	result := filterViewJSONFields(output, []string{"status"}, "", "", "")
 
 	if result["status"] != "In Progress" {
 		t.Errorf("expected status 'In Progress', got %v", result["status"])
@@ -2206,7 +2426,7 @@ func TestFilterViewJSONFields_PriorityFromFieldValues(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"priority"}, "", "")
+	result := filterViewJSONFields(output, []string{"priority"}, "", "", "")
 
 	if result["priority"] != "P1" {
 		t.Errorf("expected priority 'P1', got %v", result["priority"])
@@ -2226,7 +2446,7 @@ func TestFilterViewJSONFields_BranchFromFieldValues(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"branch"}, "", "")
+	result := filterViewJSONFields(output, []string{"branch"}, "", "", "")
 
 	if result["branch"] != "release/v1.0" {
 		t.Errorf("expected branch 'release/v1.0', got %v", result["branch"])
@@ -2243,7 +2463,7 @@ func TestFilterViewJSONFields_StatusNullWhenNotInProject(t *testing.T) {
 		FieldValues: map[string]string{}, // No project fields
 	}
 
-	result := filterViewJSONFields(output, []string{"status"}, "", "")
+	result := filterViewJSONFields(output, []string{"status"}, "", "", "")
 
 	if result["status"] != nil {
 		t.Errorf("expected status nil when not in project, got %v", result["status"])
@@ -2263,7 +2483,7 @@ func TestFilterViewJSONFields_PriorityNullWhenNotSet(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"priority"}, "", "")
+	result := filterViewJSONFields(output, []string{"priority"}, "", "", "")
 
 	if result["priority"] != nil {
 		t.Errorf("expected priority nil when not set, got %v", result["priority"])
@@ -2284,7 +2504,7 @@ func TestFilterViewJSONFields_MultipleProjectFields(t *testing.T) {
 		},
 	}
 
-	result := filterViewJSONFields(output, []string{"status", "priority", "branch"}, "", "")
+	result := filterViewJSONFields(output, []string{"status", "priority", "branch"}, "", "", "")
 
 	if result["status"] != "Done" {
 		t.Errorf("expected status 'Done', got %v", result["status"])
@@ -2312,7 +2532,7 @@ func TestFilterViewJSONFields_AllStatusValues(t *testing.T) {
 			},
 		}
 
-		result := filterViewJSONFields(output, []string{"status"}, "", "")
+		result := filterViewJSONFields(output, []string{"status"}, "", "", "")
 
 		if result["status"] != status {
 			t.Errorf("expected status %q, got %v", status, result["status"])
@@ -2356,7 +2576,7 @@ func TestRunViewMulti_JSONArray(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
+	_ = w.Close()
 	os.Stdout = old
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -2383,6 +2603,37 @@ func TestRunViewMulti_JSONArray(t *testing.T) {
 	}
 }
 
+// brokenPipeWriter fails every write with err.
+type brokenPipeWriter struct{ err error }
+
+func (w brokenPipeWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestRunViewMulti_JSONWriteFailureIsReturned(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	cmd := &cobra.Command{}
+	cmd.SetOut(brokenPipeWriter{err: writeErr})
+	opts := &viewOptions{jsonFields: "number"}
+	refs := []viewIssueRef{{owner: "o", repo: "r", number: 42}}
+
+	err := runViewMulti(cmd, opts, newMultiMockViewClient(), refs, nil)
+
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected the write failure to be returned, got: %v", err)
+	}
+}
+
+func TestOutputViewJSON_WriteFailureIsReturned(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	cmd := &cobra.Command{}
+	cmd.SetOut(brokenPipeWriter{err: writeErr})
+
+	err := outputViewJSON(cmd, &viewOptions{jsonFields: "number"}, &api.Issue{Number: 42}, nil, nil, nil, nil)
+
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected the write failure to be returned, got: %v", err)
+	}
+}
+
 func TestRunViewMulti_TableWithSeparator(t *testing.T) {
 	mock := newMultiMockViewClient()
 
@@ -2400,7 +2651,7 @@ func TestRunViewMulti_TableWithSeparator(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
+	_ = w.Close()
 	os.Stdout = old
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -2451,7 +2702,7 @@ func TestRunViewMulti_SameNumberDifferentRepos(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
+	_ = w.Close()
 	os.Stdout = old
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -2494,8 +2745,8 @@ func TestRunViewMulti_InvalidIssuePartialSuccess(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
-	wErr.Close()
+	_ = w.Close()
+	_ = wErr.Close()
 	os.Stdout = old
 	os.Stderr = oldErr
 	var buf bytes.Buffer
@@ -2580,7 +2831,7 @@ func TestRunViewMulti_JQWithArray(t *testing.T) {
 
 	err := runViewMulti(cmd, opts, mock, refs, nil)
 
-	w.Close()
+	_ = w.Close()
 	os.Stdout = old
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -2866,5 +3117,332 @@ func TestApplyJQFilter_NormalFilterRuns(t *testing.T) {
 	}
 	if got := strings.TrimSpace(buf.String()); got != "3" {
 		t.Errorf("Expected jq to evaluate length to 3, got %q", got)
+	}
+}
+
+// ============================================================================
+// Terminal control character stripping (#1089)
+// ============================================================================
+
+// hostileText is remote text as another GitHub user could author it: a CSI
+// color sequence (ESC), an OSC 52 clipboard write, the C1 CSI, OSC and ST code
+// points, a bare C1 byte that is not valid UTF-8, a carriage return, DEL and a
+// backspace.
+const hostileText = "a\x1b[31mb\x1b]52;c;ZXZpbA==\x07c\u009b2Jd\u009d0;t\u009ce\x9b1mf\rg\x7fh\b"
+
+// assertNoControlChars fails when output holds a control character other than
+// newline or tab, or a byte that is not valid UTF-8 (a bare C1 byte is one).
+func assertNoControlChars(t *testing.T, output string) {
+	t.Helper()
+	if !utf8.ValidString(output) {
+		t.Errorf("output holds bytes that are not valid UTF-8: %q", output)
+	}
+	for _, r := range output {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			t.Errorf("output holds control character %U: %q", r, output)
+			return
+		}
+	}
+}
+
+// hostileViewClient returns a mock whose every remote string view prints holds
+// hostileText, each behind its own marker.
+func hostileViewClient() *mockViewClient {
+	mock := newMockViewClient()
+	mock.issue = &api.Issue{
+		Number:     42,
+		Title:      "title-" + hostileText,
+		State:      "state-" + hostileText,
+		URL:        "url-" + hostileText,
+		Body:       "body-" + hostileText + "\nsecond\tline",
+		Repository: api.Repository{Owner: "owner", Name: "repo"},
+		Author:     api.Actor{Login: "author-" + hostileText},
+		Assignees:  []api.Actor{{Login: "assignee-" + hostileText}},
+		Labels:     []api.Label{{Name: "label-" + hostileText}},
+		Milestone:  &api.Milestone{Title: "milestone-" + hostileText},
+	}
+	mock.fieldValues = []api.FieldValue{{Field: "field-" + hostileText, Value: "value-" + hostileText}}
+	mock.parentIssue = &api.Issue{Number: 1, Title: "parent-" + hostileText}
+	mock.subIssues = []api.SubIssue{
+		{Number: 43, Title: "sub-" + hostileText},
+		{Number: 44, Title: "cross", Repository: api.Repository{Owner: "subowner-" + hostileText, Name: "other"}},
+	}
+	mock.comments = []api.Comment{{
+		Author:    "commenter-" + hostileText,
+		CreatedAt: "created-" + hostileText,
+		Body:      "comment-" + hostileText + "\nreply\tline",
+	}}
+	return mock
+}
+
+func TestViewTable_StripsControlCharactersFromRemoteText(t *testing.T) {
+	cmd := &cobra.Command{}
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	err := runViewWithDeps(cmd, &viewOptions{comments: true}, hostileViewClient(), "owner", "repo", 42)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	output := buf.String()
+
+	assertNoControlChars(t, output)
+	for _, marker := range []string{
+		"title-", "state-", "url-", "body-", "author-", "assignee-", "label-", "milestone-",
+		"field-", "value-", "parent-", "sub-", "subowner-", "commenter-", "created-", "comment-",
+	} {
+		// The text around a removed control character is kept.
+		if !strings.Contains(output, marker+"a[31mb]52;c;ZXZpbA==c2Jd0;te") {
+			t.Errorf("%s text is missing from the output: %q", marker, output)
+		}
+	}
+	for _, kept := range []string{"\nsecond\tline\n", "\nreply\tline\n"} {
+		if !strings.Contains(output, kept) {
+			t.Errorf("newlines and tabs should be kept, missing %q in: %q", kept, output)
+		}
+	}
+}
+
+func TestViewBodyStdout_LeavesControlCharactersRaw(t *testing.T) {
+	mock := hostileViewClient()
+	cmd := &cobra.Command{}
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	if err := runViewWithDeps(cmd, &viewOptions{bodyStdout: true}, mock, "owner", "repo", 42); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if buf.String() != mock.issue.Body {
+		t.Errorf("--body-stdout should write the body as is, got %q, want %q", buf.String(), mock.issue.Body)
+	}
+}
+
+func TestViewBodyFile_LeavesControlCharactersRaw(t *testing.T) {
+	mock := hostileViewClient()
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatalf("failed to chdir: %v", err)
+	}
+	defer func() { _ = os.Chdir(origDir) }()
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+
+	if err := runViewWithDeps(cmd, &viewOptions{bodyFile: true}, mock, "owner", "repo", 42); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	written, err := os.ReadFile(filepath.Join("tmp", "issue-42.md"))
+	if err != nil {
+		t.Fatalf("failed to read body file: %v", err)
+	}
+	if string(written) != mock.issue.Body {
+		t.Errorf("--body-file should write the body as is, got %q, want %q", written, mock.issue.Body)
+	}
+}
+
+func TestViewJSON_KeepsControlCharacterValues(t *testing.T) {
+	mock := hostileViewClient()
+	// JSON cannot carry the byte that is not valid UTF-8, so leave it out.
+	mock.issue.Title = "\x1b]0;t\x07\u009b2J"
+	cmd := &cobra.Command{}
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	if err := runViewWithDeps(cmd, &viewOptions{jsonFields: "title"}, mock, "owner", "repo", 42); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got map[string]string
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if got["title"] != mock.issue.Title {
+		t.Errorf("--json should keep the title as is, got %q, want %q", got["title"], mock.issue.Title)
+	}
+}
+
+// encoding/json escapes the C0 controls but leaves DEL and the C1 controls raw,
+// and a terminal acts on them.
+func TestViewJSON_EscapesDELAndC1Controls(t *testing.T) {
+	const title = "t\x7f\u0080\u009b2J\u009f\u00a0é"
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "one issue", args: []string{"42"}},
+		{name: "several issues", args: []string{"42", "43"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := hostileViewClient()
+			mock.issue.Title = title
+			mock.issues = map[int]*api.Issue{42: mock.issue, 43: {Number: 43, Title: title}}
+			cmd := &cobra.Command{}
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			err := runViewWithConfig(cmd, tc.args, &viewOptions{jsonFields: "title"}, baseConfig(), func() (viewProjectClient, error) {
+				return sweepViewClient{mockViewClient: mock}, nil
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			output := buf.String()
+
+			want := `"t\u007f\u0080\u009b2J\u009f` + "\u00a0é\""
+			if got := strings.Count(output, want); got != len(tc.args) {
+				t.Errorf("want %d escaped titles %s, got %d in: %q", len(tc.args), want, got, output)
+			}
+			values := jsonStrings(t, output)
+			if len(values) != len(tc.args) {
+				t.Fatalf("want %d values, got %q", len(tc.args), values)
+			}
+			for _, value := range values {
+				if value != title {
+					t.Errorf("the value should parse unchanged, got %q, want %q", value, title)
+				}
+			}
+		})
+	}
+}
+
+// runJQToFile runs applyJQFilter with os.Stdout set to a file and returns what
+// the file holds. A file is not a terminal.
+func runJQToFile(t *testing.T, input, expr string) (string, error) {
+	t.Helper()
+	f, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
+	if err != nil {
+		t.Fatalf("failed to create capture file: %v", err)
+	}
+	oldOut := os.Stdout
+	os.Stdout = f
+	defer func() { os.Stdout = oldOut }()
+	runErr := applyJQFilter([]byte(input), expr)
+	if err := f.Close(); err != nil {
+		t.Fatalf("failed to close capture file: %v", err)
+	}
+	written, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatalf("failed to read capture file: %v", err)
+	}
+	return string(written), runErr
+}
+
+func forceStdoutTerminal(t *testing.T) {
+	t.Helper()
+	orig := stdoutIsTerminal
+	stdoutIsTerminal = func() bool { return true }
+	t.Cleanup(func() { stdoutIsTerminal = orig })
+}
+
+// fakeJQ puts a jq on PATH that prints output and exits with code, for bytes the
+// real jq escapes.
+func fakeJQ(t *testing.T, output string, code int) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Skipping: the stand-in jq is a shell script")
+	}
+	dir := t.TempDir()
+	data := filepath.Join(dir, "output")
+	if err := os.WriteFile(data, []byte(output), 0o600); err != nil {
+		t.Fatalf("failed to write output: %v", err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\n/bin/cat %q\nexit %d\n", data, code)
+	if err := os.WriteFile(filepath.Join(dir, "jq"), []byte(script), 0o700); err != nil {
+		t.Fatalf("failed to write jq: %v", err)
+	}
+	t.Setenv("PATH", dir)
+}
+
+const hostileJQOutput = hostileText + "\nsecond\tline\n"
+
+func TestApplyJQFilter_StripsControlCharactersOnTerminal(t *testing.T) {
+	forceStdoutTerminal(t)
+	fakeJQ(t, hostileJQOutput, 0)
+
+	output, err := runJQToFile(t, `{}`, ".")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertNoControlChars(t, output)
+	// The byte that is not valid UTF-8 becomes U+FFFD.
+	if want := "a[31mb]52;c;ZXZpbA==c2Jd0;te\ufffd1mfgh\nsecond\tline\n"; output != want {
+		t.Errorf("want the text around the controls, newlines and tabs, got %q, want %q", output, want)
+	}
+}
+
+// What jq printed before it failed is stripped and shown, and the failure is
+// still returned.
+func TestApplyJQFilter_FailedRunOnTerminal(t *testing.T) {
+	forceStdoutTerminal(t)
+	fakeJQ(t, "partial\x1b[31m\n", 5)
+
+	output, err := runJQToFile(t, `{}`, ".")
+
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 5 {
+		t.Errorf("want jq's exit status 5, got: %v", err)
+	}
+	if want := "partial[31m\n"; output != want {
+		t.Errorf("got %q, want %q", output, want)
+	}
+}
+
+func TestApplyJQFilter_KeepsBytesWhenNotTerminal(t *testing.T) {
+	fakeJQ(t, hostileJQOutput, 0)
+
+	output, err := runJQToFile(t, `{}`, ".")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if output != hostileJQOutput {
+		t.Errorf("jq's output should be unchanged, got %q, want %q", output, hostileJQOutput)
+	}
+}
+
+// The real jq writes a C1 control in a string as is.
+func TestApplyJQFilter_StripsRealJQOutputOnTerminal(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("Skipping: jq not on PATH")
+	}
+	forceStdoutTerminal(t)
+
+	output, err := runJQToFile(t, `{"title":"a\u009b2J\u007fb"}`, ".title")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertNoControlChars(t, output)
+	if !strings.Contains(output, "a2J") {
+		t.Errorf("want the title, got %q", output)
+	}
+}
+
+func TestApplyJQFilter_ReportsFailedWriteOnTerminal(t *testing.T) {
+	forceStdoutTerminal(t)
+	fakeJQ(t, "3\n", 0)
+	path := filepath.Join(t.TempDir(), "stdout")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatalf("failed to create file: %v", err)
+	}
+	readOnly, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("failed to open file: %v", err)
+	}
+	defer func() { _ = readOnly.Close() }()
+	oldOut := os.Stdout
+	os.Stdout = readOnly
+	defer func() { os.Stdout = oldOut }()
+
+	err = applyJQFilter([]byte(`{}`), ".")
+
+	if err == nil || !strings.Contains(err.Error(), "failed to write jq output") {
+		t.Errorf("want the failed write to be returned, got: %v", err)
 	}
 }

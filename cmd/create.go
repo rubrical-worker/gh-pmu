@@ -1,15 +1,23 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 
+	ghapi "github.com/cli/go-gh/v2/pkg/api"
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/spf13/cobra"
@@ -130,24 +138,58 @@ func validateCreateFlags(opts *createOptions) error {
 }
 
 // parseIssueFromFile reads and parses a YAML/JSON issue definition file. It is the
-// single parse implementation shared by pre-flight validation and execution.
+// single parse implementation shared by pre-flight validation and execution. A
+// key that issueFromFile does not have is an error, so a misspelled one cannot
+// drop its metadata unnoticed.
 func parseIssueFromFile(path string) (*issueFromFile, error) {
-	data, err := os.ReadFile(path)
+	content, err := readLimitedFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read file %s: %w", path, err)
 	}
+	data := []byte(content)
 
 	var issueData issueFromFile
 	if strings.HasSuffix(path, ".json") {
-		if err := json.Unmarshal(data, &issueData); err != nil {
+		if err := decodeIssueJSON(data, &issueData); err != nil {
 			return nil, fmt.Errorf("failed to parse JSON file: %w", err)
 		}
 	} else {
-		if err := yaml.Unmarshal(data, &issueData); err != nil {
+		if err := decodeIssueYAML(data, &issueData); err != nil {
 			return nil, fmt.Errorf("failed to parse YAML file: %w", err)
 		}
 	}
 	return &issueData, nil
+}
+
+// decodeIssueYAML decodes data into issueData, refusing unknown keys, those of a
+// later document included.
+func decodeIssueYAML(data []byte, issueData *issueFromFile) error {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	err := decoder.Decode(issueData)
+	// A later document may only be empty, as after a closing ---.
+	for err == nil {
+		var later any
+		if err = decoder.Decode(&later); err == nil && later != nil {
+			return errors.New("a second YAML document holds content; an issue file defines one issue in one document")
+		}
+	}
+	// io.EOF ends the documents; a file may hold none.
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
+// decodeIssueJSON decodes data into issueData, refusing unknown keys.
+func decodeIssueJSON(data []byte, issueData *issueFromFile) error {
+	// Unmarshal refuses anything after the value, which a Decoder leaves unread.
+	if err := json.Unmarshal(data, issueData); err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(&issueFromFile{})
 }
 
 // validateCreateFromFileFlags validates --from-file inputs before API client creation.
@@ -203,25 +245,10 @@ func runCreate(cmd *cobra.Command, opts *createOptions) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
-	// Determine repository
-	var owner, repo string
-	if opts.repo != "" {
-		// Use --repo flag
-		repoParts := strings.Split(opts.repo, "/")
-		if len(repoParts) != 2 {
-			return fmt.Errorf("invalid --repo format: expected owner/repo, got %s", opts.repo)
-		}
-		owner, repo = repoParts[0], repoParts[1]
-	} else {
-		// Use config
-		if len(cfg.Repositories) == 0 {
-			return fmt.Errorf("no repository configured")
-		}
-		repoParts := strings.Split(cfg.Repositories[0], "/")
-		if len(repoParts) != 2 {
-			return fmt.Errorf("invalid repository format in config: %s", cfg.Repositories[0])
-		}
-		owner, repo = repoParts[0], repoParts[1]
+	// Determine repository (--repo flag takes precedence over config)
+	owner, repo, err := resolveRepoDefaults(cfg, opts.repo)
+	if err != nil {
+		return err
 	}
 
 	// Validate flags before creating API client (fail fast without network)
@@ -290,7 +317,7 @@ func runCreateWithDeps(cmd *cobra.Command, opts *createOptions, cfg *config.Conf
 		if body != "" {
 			return fmt.Errorf("cannot use --template with --body or --body-file")
 		}
-		content, err := loadIssueTemplate(owner, repo, opts.template)
+		content, err := loadIssueTemplate(owner, repo, opts.template, isPrimaryRepo(cfg, owner, repo))
 		if err != nil {
 			return fmt.Errorf("failed to load template: %w", err)
 		}
@@ -302,11 +329,9 @@ func runCreateWithDeps(cmd *cobra.Command, opts *createOptions, cfg *config.Conf
 	}
 
 	// IDPF validation for create
-	if cfg.IsIDPF() && opts.status != "" {
-		statusValue := cfg.ResolveFieldValue("status", opts.status)
-		if err := validateCreateOptions(statusValue, body, opts.release); err != nil {
-			return err
-		}
+	gateWaivers, err := checkIDPFCreate(cfg, opts.status, body, opts.release)
+	if err != nil {
+		return err
 	}
 
 	// Merge labels: config defaults + command line
@@ -324,10 +349,11 @@ func runCreateWithDeps(cmd *cobra.Command, opts *createOptions, cfg *config.Conf
 		printCreateDryRun(cmd, cfg, targets, createPreview{
 			repo: owner + "/" + repo, title: title, bodySource: createBodySource(opts),
 			labels: labels, assignees: opts.assignees, milestone: opts.milestone,
-			status: opts.status, priority: opts.priority,
+			status: opts.status, priority: opts.priority, gateWaivers: gateWaivers,
 		})
 		return nil
 	}
+	printGateWaivers(cmd.OutOrStdout(), gateWaivers)
 
 	// Create the issue with extended options
 	issue, err := client.CreateIssueWithOptions(owner, repo, title, body, labels, opts.assignees, opts.milestone)
@@ -352,7 +378,7 @@ func finishCreate(client createClient, cfg *config.Config, targets *createTarget
 	failedSteps, unset, firstErr := setCreateFields(client, cfg, targets, itemID, status, priority)
 	printCreatedIssue(issue)
 	for _, u := range unset {
-		fmt.Fprintf(os.Stderr, "Warning: %s\n", u)
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: %s\n", u)
 	}
 	if len(failedSteps) > 0 {
 		return createPartialSuccess(issue, failedSteps, firstErr)
@@ -363,14 +389,16 @@ func finishCreate(client createClient, cfg *config.Config, targets *createTarget
 // createPreview is what create would write, for --dry-run.
 type createPreview struct {
 	repo, title, bodySource, milestone, status, priority string
-	labels, assignees                                    []string
+	labels, assignees, gateWaivers                       []string
 }
 
 // printCreateDryRun reports the resolved repository, project, fields and body
 // source without creating anything (#929). Status and priority fall back to
 // the config defaults exactly as a real create would apply them.
 func printCreateDryRun(cmd *cobra.Command, cfg *config.Config, targets *createTargets, p createPreview) {
-	w := cmd.OutOrStdout()
+	// Every value below may come from GitHub or .gh-pmu.json, and the preview
+	// adds no control sequences of its own (#1117).
+	w := controlStripper{cmd.OutOrStdout()}
 	orNone := func(values []string) string {
 		if len(values) == 0 {
 			return "(none)"
@@ -405,17 +433,18 @@ func printCreateDryRun(cmd *cobra.Command, cfg *config.Config, targets *createTa
 		milestone = "(none)"
 	}
 
-	fmt.Fprintln(w, "Dry run: no issue will be created.")
-	fmt.Fprintf(w, "  Repository: %s\n", p.repo)
-	fmt.Fprintf(w, "  Project:    %s (%s #%d)\n", targets.project.Title, targets.projectOwner, targets.projectNumber)
-	fmt.Fprintf(w, "  Title:      %s\n", p.title)
-	fmt.Fprintf(w, "  Body:       %s\n", p.bodySource)
-	fmt.Fprintf(w, "  Labels:     %s\n", orNone(p.labels))
-	fmt.Fprintf(w, "  Assignees:  %s\n", orNone(p.assignees))
-	fmt.Fprintf(w, "  Milestone:  %s\n", milestone)
-	fmt.Fprintf(w, "  Status:     %s\n", fieldValue("status", "Status", p.status, cfg.Defaults.Status))
-	fmt.Fprintf(w, "  Priority:   %s\n", fieldValue("priority", "Priority", p.priority, cfg.Defaults.Priority))
-	fmt.Fprintf(w, "  Branch:     %s\n", branch)
+	_, _ = fmt.Fprintln(w, "Dry run: no issue will be created.")
+	printGateWaivers(w, p.gateWaivers) // after the banner, as for move (#951)
+	_, _ = fmt.Fprintf(w, "  Repository: %s\n", p.repo)
+	_, _ = fmt.Fprintf(w, "  Project:    %s (%s #%d)\n", targets.project.Title, targets.projectOwner, targets.projectNumber)
+	_, _ = fmt.Fprintf(w, "  Title:      %s\n", p.title)
+	_, _ = fmt.Fprintf(w, "  Body:       %s\n", p.bodySource)
+	_, _ = fmt.Fprintf(w, "  Labels:     %s\n", orNone(p.labels))
+	_, _ = fmt.Fprintf(w, "  Assignees:  %s\n", orNone(p.assignees))
+	_, _ = fmt.Fprintf(w, "  Milestone:  %s\n", milestone)
+	_, _ = fmt.Fprintf(w, "  Status:     %s\n", fieldValue("status", "Status", p.status, cfg.Defaults.Status))
+	_, _ = fmt.Fprintf(w, "  Priority:   %s\n", fieldValue("priority", "Priority", p.priority, cfg.Defaults.Priority))
+	_, _ = fmt.Fprintf(w, "  Branch:     %s\n", branch)
 }
 
 // createBodySource names where create takes the issue body from.
@@ -437,8 +466,8 @@ func createBodySource(opts *createOptions) string {
 }
 
 func printCreatedIssue(issue *api.Issue) {
-	fmt.Printf("Created issue #%d: %s\n", issue.Number, issue.Title)
-	fmt.Printf("%s\n", issue.URL)
+	fmt.Printf("Created issue #%d: %s\n", issue.Number, stripControlChars(issue.Title))
+	fmt.Printf("%s\n", stripControlChars(issue.URL))
 }
 
 func createPartialSuccess(issue *api.Issue, steps []string, err error) error {
@@ -500,13 +529,11 @@ func runCreateFromFileWithDeps(cmd *cobra.Command, opts *createOptions, cfg *con
 	}
 
 	// IDPF validation on the merged values — same gate as the normal create path,
-	// so from-file cannot bypass the IDPF rules (done needs body + checked boxes,
-	// ready/in_progress/... need a branch).
-	if cfg.IsIDPF() && status != "" {
-		statusValue := cfg.ResolveFieldValue("status", status)
-		if err := validateCreateOptions(statusValue, body, opts.release); err != nil {
-			return err
-		}
+	// so from-file cannot bypass the IDPF rules (in_review/done need body +
+	// checked boxes, ready/in_progress/... need a branch).
+	gateWaivers, err := checkIDPFCreate(cfg, status, body, opts.release)
+	if err != nil {
+		return err
 	}
 
 	// Resolve everything create reads from the API before writing anything, so
@@ -521,10 +548,11 @@ func runCreateFromFileWithDeps(cmd *cobra.Command, opts *createOptions, cfg *con
 		printCreateDryRun(cmd, cfg, targets, createPreview{
 			repo: owner + "/" + repo, title: title, bodySource: createBodySource(opts),
 			labels: labels, assignees: assignees, milestone: milestone,
-			status: status, priority: priority,
+			status: status, priority: priority, gateWaivers: gateWaivers,
 		})
 		return nil
 	}
+	printGateWaivers(cmd.OutOrStdout(), gateWaivers)
 
 	// Create the issue
 	issue, err := client.CreateIssueWithOptions(owner, repo, title, body, labels, assignees, milestone)
@@ -535,9 +563,34 @@ func runCreateFromFileWithDeps(cmd *cobra.Command, opts *createOptions, cfg *con
 	return finishCreate(client, cfg, targets, issue, status, priority)
 }
 
-// validateCreateOptions validates IDPF rules for issue creation
-func validateCreateOptions(status, body, release string) error {
-	statusLower := strings.ToLower(status)
+// checkIDPFCreate applies the IDPF rules to the status the new item will get:
+// the flag or file value, else defaults.status, as setCreateFields writes it
+// (#1095). It is a no-op without IDPF or when there is no status at all. It
+// returns the report of the gate marker lines it accepted, for the caller to
+// print as move and close do.
+func checkIDPFCreate(cfg *config.Config, status, body, release string) (gateWaivers []string, err error) {
+	if status == "" {
+		status = cfg.Defaults.Status
+	}
+	if !cfg.IsIDPF() || status == "" {
+		return nil, nil
+	}
+	resolved := cfg.ResolveFieldValue("status", status)
+	if err := validateCreateOptions(cfg, resolved, body, release); err != nil {
+		return nil, err
+	}
+	if _, waived := partitionUncheckedItems(body, cfg.CheckboxGateMarkers); checksCheckboxes(workflowStatus(cfg, resolved)) && len(waived) > 0 {
+		gateWaivers = []string{fmt.Sprintf("%d unchecked AC line(s) accepted as gates:\n    %s",
+			len(waived), strings.Join(trimItemPrefixes(waived), "\n    "))}
+	}
+	return gateWaivers, nil
+}
+
+// validateCreateOptions validates IDPF rules for issue creation. status is the
+// board option name, which the messages show; the rules apply to the workflow
+// status it stands for, as for move (#1107).
+func validateCreateOptions(cfg *config.Config, status, body, release string) error {
+	statusLower := strings.ToLower(workflowStatus(cfg, status))
 
 	// Rule 1: Body required for in_review/done
 	if statusLower == "in_review" || statusLower == "in review" || statusLower == "done" {
@@ -546,36 +599,43 @@ func validateCreateOptions(status, body, release string) error {
 		}
 	}
 
-	// Rule 2: All checkboxes must be checked for done
-	if statusLower == "done" {
-		unchecked := countUncheckedBoxes(body)
-		if unchecked > 0 {
-			return fmt.Errorf("cannot create issue as 'done' with %d unchecked checkbox(es)", unchecked)
+	// Rule 2: All checkboxes must be checked for in_review/done. A line ending
+	// in a configured gate marker is unchecked by design, as for move.
+	if checksCheckboxes(statusLower) {
+		blocking, _ := partitionUncheckedItems(body, cfg.CheckboxGateMarkers)
+		if len(blocking) > 0 {
+			return fmt.Errorf("cannot create issue as '%s' with %d unchecked checkbox(es)", status, len(blocking))
 		}
 	}
 
-	// Rule 3: Release required for ready/in_progress/in_review/done
-	requiresRelease := statusLower == "ready" ||
-		statusLower == "in progress" || statusLower == "in_progress" ||
+	// Rule 3: Release required for ready/in_progress/in_review/done. A new
+	// issue starts from backlog, so ready and in_progress are read as move
+	// reads them, through the config mapping (#1109).
+	requiresRelease := startsWorkFromBacklog(cfg, "backlog", status) ||
 		statusLower == "in_review" || statusLower == "in review" ||
 		statusLower == "done"
 	if requiresRelease && release == "" {
-		return fmt.Errorf("cannot create issue with status '%s' without --branch flag\nUse: gh pmu create --status %s --branch \"release/vX.Y.Z\"", status, strings.ToLower(status))
+		return fmt.Errorf("cannot create issue with status '%s' without --branch flag\nUse: gh pmu create --status %s --branch \"release/vX.Y.Z\"", status, suggestedStatusArg(cfg, status))
 	}
 
 	return nil
 }
 
-// findActiveBranchForCreate finds the active branch tracker from a list of issues
-// Returns nil if no active branch is found
-// Supports both "Branch: " (new) and "Release: " (legacy) title formats
-func findActiveBranchForCreate(issues []api.Issue) *api.Issue {
-	for i := range issues {
-		if strings.HasPrefix(issues[i].Title, "Branch: ") || strings.HasPrefix(issues[i].Title, "Release: ") {
-			return &issues[i]
+// suggestedStatusArg returns the --status value a refusal suggests for a board
+// option name: the workflow status the config maps to it, which resolves back to
+// an option. done and in_review come first, as their rules apply to an option
+// they share. A name that no mapping covers is returned as given, because the
+// board write matches case, and quoted if it holds a space.
+func suggestedStatusArg(cfg *config.Config, status string) string {
+	for _, key := range []string{"done", "in_review", "ready", "in_progress"} {
+		if mapped := cfg.ResolveFieldValue("status", key); mapped != key && strings.EqualFold(mapped, status) {
+			return key
 		}
 	}
-	return nil
+	if strings.Contains(status, " ") {
+		return `"` + status + `"`
+	}
+	return status
 }
 
 // stripBranchPrefix removes a single branch tracker prefix ("Branch: " or "Release: ") from a title.
@@ -584,6 +644,17 @@ func stripBranchPrefix(title string) string {
 		return strings.TrimPrefix(title, "Branch: ")
 	}
 	return strings.TrimPrefix(title, "Release: ")
+}
+
+// trackerBranchValue is the Branch field value for a branch tracker title: one
+// prefix stripped (#756), then any " (Codename)" suffix and surrounding space.
+// create and list both use it, so list matches what create wrote.
+func trackerBranchValue(title string) string {
+	value := stripBranchPrefix(title)
+	if idx := strings.Index(value, " ("); idx > 0 {
+		value = value[:idx]
+	}
+	return strings.TrimSpace(value)
 }
 
 // resolveCreateBranchValue resolves the --branch/--release value: "current"
@@ -597,12 +668,14 @@ func resolveCreateBranchValue(client createClient, owner, repo, branchFlag strin
 	if err != nil {
 		return "", fmt.Errorf("failed to get branch issues: %w", err)
 	}
-	activeRelease := findActiveBranchForCreate(releaseIssues)
-	if activeRelease == nil {
+	if len(findAllActiveBranches(releaseIssues)) == 0 {
 		return "", fmt.Errorf("no active branch found. Run 'gh pmu branch start' to create one")
 	}
-	// Support both "Branch: " and "Release: " prefixes
-	return stripBranchPrefix(activeRelease.Title), nil
+	tracker, err := resolveSingleActiveBranchTracker(releaseIssues)
+	if err != nil {
+		return "", err
+	}
+	return trackerBranchValue(tracker.Title), nil
 }
 
 // createTargets is everything create reads from the API before it writes.
@@ -640,6 +713,12 @@ func isConfiguredRepo(cfg *config.Config, owner, repo string) bool {
 		}
 	}
 	return false
+}
+
+// isPrimaryRepo reports whether owner/repo is the first configured repository,
+// the one whose local files describe it.
+func isPrimaryRepo(cfg *config.Config, owner, repo string) bool {
+	return len(cfg.Repositories) > 0 && strings.EqualFold(cfg.Repositories[0], owner+"/"+repo)
 }
 
 // checkCreateProjectTarget refuses a --repo naming a repository the config does
@@ -680,6 +759,13 @@ func resolveCreateTargets(client createClient, cfg *config.Config, projectRef, o
 	if err != nil {
 		return nil, fmt.Errorf("failed to get project fields: %w", err)
 	}
+	// A mapped branch field the board lacks is refused here, as move
+	// refuses it: failing after the issue exists, a re-run would create a second
+	// one (#1162).
+	branchFieldName := resolveConfiguredBranchFieldName(cfg, projectFields)
+	if branchFlag != "" && cfg.GetFieldNameOr("branch", "") != "" && findProjectField(projectFields, branchFieldName) == nil {
+		return nil, fmt.Errorf("--branch: no field named %q in the project; nothing was created", branchFieldName)
+	}
 	branchValue, err := resolveCreateBranchValue(client, owner, repo, branchFlag)
 	if err != nil {
 		return nil, err
@@ -690,7 +776,7 @@ func resolveCreateTargets(client createClient, cfg *config.Config, projectRef, o
 		projectNumber:   projectNumber,
 		overridden:      projectRef != "",
 		fields:          projectFields,
-		branchFieldName: ResolveBranchFieldName(projectFields),
+		branchFieldName: branchFieldName,
 		branchValue:     branchValue,
 	}, nil
 }
@@ -715,7 +801,7 @@ func setCreateFields(client createClient, cfg *config.Config, targets *createTar
 			}
 		}
 		if err := client.SetProjectItemField(projectID, itemID, fieldName, value); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to %s: %v\n", step, err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to %s: %v\n", step, err)
 			failedSteps = append(failedSteps, step)
 			if firstErr == nil {
 				firstErr = fmt.Errorf("failed to %s: %w", step, err)
@@ -770,68 +856,393 @@ const maxBodyFileSize = 1 * 1024 * 1024
 
 // readBodyFile reads the body content from a file or stdin with a 1MB size limit.
 func readBodyFile(path string) (string, error) {
-	var content []byte
-	var err error
-
-	if path == "-" {
-		content, err = io.ReadAll(io.LimitReader(os.Stdin, maxBodyFileSize+1))
-	} else {
-		info, statErr := os.Stat(path)
-		if statErr != nil {
-			return "", statErr
-		}
-		if info.Size() > maxBodyFileSize {
-			return "", fmt.Errorf("file %s exceeds maximum size of 1MB", path)
-		}
-		content, err = os.ReadFile(path)
+	if path != "-" {
+		return readLimitedFile(path)
 	}
+	return readBounded(os.Stdin)
+}
 
+// readBounded reads r to its end, refusing more than maxBodyFileSize without
+// reading the rest.
+func readBounded(r io.Reader) (string, error) {
+	content, err := io.ReadAll(io.LimitReader(r, maxBodyFileSize+1))
 	if err != nil {
 		return "", err
 	}
 	if int64(len(content)) > maxBodyFileSize {
 		return "", fmt.Errorf("input exceeds maximum size of 1MB")
 	}
-
 	return string(content), nil
 }
 
-// loadIssueTemplate loads an issue template from the repository
-func loadIssueTemplate(owner, repo, templateName string) (string, error) {
-	// First, try to find it locally in .github/ISSUE_TEMPLATE/
-	localPaths := []string{
-		filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".md"),
-		filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yml"),
-		filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yaml"),
-		filepath.Join(".github", "ISSUE_TEMPLATE", templateName),
+// readLimitedFile reads a file, refusing one over maxBodyFileSize.
+func readLimitedFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if info.Size() > maxBodyFileSize {
+		return "", fmt.Errorf("file %s exceeds maximum size of 1MB", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	// The stat size of a pipe or device is 0, so the read is bounded as well.
+	return readBounded(f)
+}
+
+// templateFetcher is the REST call loadIssueTemplate makes.
+type templateFetcher interface {
+	Get(path string, response interface{}) error
+}
+
+var newTemplateClient = func() (templateFetcher, error) {
+	return api.NewRESTClient()
+}
+
+// validateTemplateName rejects a --template value that could leave the template
+// directory or alter the REST request built from it.
+func validateTemplateName(name string) error {
+	if strings.ContainsAny(name, `/\?#%`) || strings.Contains(name, "..") {
+		return fmt.Errorf("invalid --template %q: a template name cannot contain /, \\, .., ?, # or %%", name)
+	}
+	return nil
+}
+
+// errWindowsInvalidName is ERROR_INVALID_NAME, which syscall names on no
+// platform and does not count as fs.ErrNotExist.
+const errWindowsInvalidName = syscall.Errno(123)
+
+// noSuchFile reports whether a stat error on goos means that no file has the
+// name: none exists, or none can, a parent being a file, the name too long or,
+// on Windows, holding a character it forbids. Any other error leaves that
+// unknown.
+func noSuchFile(goos string, err error) bool {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENAMETOOLONG) {
+		return true
+	}
+	// 123 is a different error elsewhere.
+	return goos == "windows" && errors.Is(err, errWindowsInvalidName)
+}
+
+// These are how local template links are seen. Tests replace them to stand in
+// for a Windows junction, share or mapped drive.
+var (
+	templateLstat      = os.Lstat
+	templateReadlink   = os.Readlink
+	templateVolumeName = filepath.VolumeName
+	templateGetwd      = os.Getwd
+	templateDriveShare = driveShare
+)
+
+// maxTemplateLinks bounds the links followed for one template, so that a cycle
+// ends in an error.
+const maxTemplateLinks = 40
+
+// errOutsideTemplateDir refuses a local template that leads out of
+// .github/ISSUE_TEMPLATE.
+var errOutsideTemplateDir = errors.New("it resolves outside .github/ISSUE_TEMPLATE")
+
+// readLink returns where path, whose Lstat gave info, leads, and whether it is a
+// link. To Go a Windows junction is not a symlink but an irregular file that is
+// not a directory. Readlink answers ENOENT for any other kind of reparse point,
+// such as a cloud placeholder, which is no link.
+func readLink(path string, info fs.FileInfo) (string, bool, error) {
+	symlink := info.Mode()&fs.ModeSymlink != 0
+	if !symlink && (info.Mode()&fs.ModeIrregular == 0 || info.IsDir()) {
+		return "", false, nil
+	}
+	target, err := templateReadlink(path)
+	if !symlink && errors.Is(err, syscall.ENOENT) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return target, true, nil
+}
+
+// plainShare rewrites the long and device forms of a share path to
+// \\host\share. Go 1.23 gives \\?\UNC\host\share the volume \\?\UNC, which is the
+// same for every host and lets ".." climb from one share to another.
+func plainShare(path string) string {
+	slashed := filepath.ToSlash(path)
+	for _, prefix := range []string{"//?/UNC/", "//./UNC/", "/??/UNC/"} {
+		if len(slashed) >= len(prefix) && strings.EqualFold(slashed[:len(prefix)], prefix) {
+			return strings.Repeat(string(filepath.Separator), 2) + path[len(prefix):]
+		}
+	}
+	return path
+}
+
+// splitRoot separates path into its root, empty for a relative path, and the
+// rest. A share is named in its plain form.
+func splitRoot(path string) (root, rest string) {
+	path = plainShare(filepath.FromSlash(path))
+	root = templateVolumeName(path)
+	rest = path[len(root):]
+	if strings.HasPrefix(rest, string(filepath.Separator)) {
+		root, rest = root+string(filepath.Separator), rest[1:]
+	}
+	return root, rest
+}
+
+// isDriveVolume reports whether volume is a drive letter, such as Z:.
+func isDriveVolume(volume string) bool {
+	return len(volume) == 2 && volume[1] == ':'
+}
+
+// mappedShare returns the volume of the share that drive is mapped to, and "" for
+// a drive that is not mapped to one.
+func mappedShare(drive string) (string, error) {
+	share, err := templateDriveShare(drive)
+	if err != nil {
+		return "", fmt.Errorf("cannot tell whether it resolves outside .github/ISSUE_TEMPLATE: the share of drive %s is unknown: %w", drive, err)
+	}
+	return templateVolumeName(plainShare(share)), nil
+}
+
+// checkLinkRoot refuses the root of a link target on a share or device other
+// than the working directory's, or one it cannot show to be that. A drive mapped
+// to a share counts as that share, and a local drive is let through. It is called
+// before anything is looked up there, since a lookup on a share sends a request
+// to its host, and the repository chose the link (#1142). A volume GUID path is
+// let through: it names a local volume, and is what Readlink returns for a
+// mounted folder, while a link to a share it returns as \\host\share
+// (normaliseLinkPath in Go's os/file_windows.go).
+func checkLinkRoot(root string) error {
+	volume := templateVolumeName(root)
+	slashed := strings.ReplaceAll(volume, `\`, "/")
+	// \??\ is the object manager's own name for the device prefix.
+	shareOrDevice := (strings.HasPrefix(slashed, "//") || strings.HasPrefix(slashed, "/??")) && !strings.HasPrefix(slashed, "//?/Volume{")
+	if !shareOrDevice && !isDriveVolume(volume) {
+		return nil
+	}
+	wd, err := templateGetwd()
+	if err != nil {
+		return err
+	}
+	own := templateVolumeName(plainShare(wd))
+	if strings.EqualFold(volume, own) {
+		return nil
+	}
+	if isDriveVolume(volume) {
+		if volume, err = mappedShare(volume); err != nil || volume == "" {
+			return err
+		}
+	}
+	if isDriveVolume(own) {
+		if own, err = mappedShare(own); err != nil {
+			return err
+		}
+	}
+	if !strings.EqualFold(volume, own) {
+		return errOutsideTemplateDir
+	}
+	return nil
+}
+
+// followLinks returns path with every link on it followed. It stands in for
+// filepath.EvalSymlinks, which fails on a junction inside a path and returns one
+// at its end unchanged.
+func followLinks(path string) (string, error) {
+	resolved, rest := splitRoot(path)
+	for links := 0; rest != ""; {
+		var name string
+		name, rest, _ = strings.Cut(rest, string(filepath.Separator))
+		// resolved holds no links, so joining "." or ".." to it is exact.
+		next := filepath.Join(resolved, name)
+		info, err := templateLstat(next)
+		if err != nil {
+			return "", err
+		}
+		target, isLink, err := readLink(next, info)
+		if err != nil {
+			return "", err
+		}
+		if !isLink {
+			if rest != "" && !info.IsDir() {
+				// Not syscall.ENOTDIR, which Windows words as a missing path.
+				return "", errors.New("it leads through a file, which is not a directory")
+			}
+			resolved = next
+			continue
+		}
+		if links++; links > maxTemplateLinks {
+			return "", errors.New("too many levels of links")
+		}
+		if rest != "" {
+			target += string(filepath.Separator) + rest
+		}
+		var root string
+		if root, rest = splitRoot(target); root != "" {
+			if err := checkLinkRoot(root); err != nil {
+				return "", err
+			}
+			resolved = root
+		}
+	}
+	return filepath.Clean(resolved), nil
+}
+
+// hasTemplateDir reports whether the working directory holds
+// .github/ISSUE_TEMPLATE. A cloned repository can ship links, and one at either
+// level could move the directory anywhere (.git included), so a link there is an
+// error, whatever it leads to.
+func hasTemplateDir() (bool, error) {
+	for _, dir := range []string{".github", filepath.Join(".github", "ISSUE_TEMPLATE")} {
+		info, err := templateLstat(dir)
+		if noSuchFile(runtime.GOOS, err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.IsDir() {
+			continue
+		}
+		// A link, or a file in the directory's place: no templates are there.
+		_, isLink, err := readLink(dir, info)
+		if isLink {
+			err = errors.New(".github/ISSUE_TEMPLATE is reached through a link")
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// liesIn reports whether path, which holds no links, is dir or lies under it.
+// Directories are compared by identity, so a path may be relative or absolute.
+func liesIn(dir os.FileInfo, path string) bool {
+	for {
+		if info, err := os.Stat(path); err == nil && os.SameFile(dir, info) {
+			return true
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return false
+		}
+		path = parent
+	}
+}
+
+// resolveLocalTemplate returns the file that path, a candidate in
+// .github/ISSUE_TEMPLATE, leads to, and refuses one outside that directory. path
+// stays relative, so the path above the working directory is walked only for an
+// absolute link.
+func resolveLocalTemplate(path string) (string, error) {
+	target, err := followLinks(path)
+	if err != nil {
+		return "", err
+	}
+	dir, err := os.Stat(filepath.Join(".github", "ISSUE_TEMPLATE"))
+	if err != nil {
+		return "", err
+	}
+	if !liesIn(dir, target) {
+		return "", errOutsideTemplateDir
+	}
+	return target, nil
+}
+
+// errIssueForm refuses a YAML issue form, whose source describes the fields of a
+// web form and is not an issue body.
+var errIssueForm = errors.New("it is a YAML issue form, which create cannot render; use a .md template or pass the body with --body-file")
+
+// isIssueForm reports whether path names a YAML issue form.
+func isIssueForm(path string) bool {
+	ext := filepath.Ext(path)
+	return strings.EqualFold(ext, ".yml") || strings.EqualFold(ext, ".yaml")
+}
+
+// loadIssueTemplate loads an issue template from owner/repo. useLocal reads the
+// working directory's .github/ISSUE_TEMPLATE first, so it is only for the
+// repository that directory belongs to.
+func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string, error) {
+	if err := validateTemplateName(templateName); err != nil {
+		return "", err
 	}
 
-	for _, path := range localPaths {
-		info, statErr := os.Stat(path)
-		if statErr != nil {
-			continue
+	// A name ending in .md is already the file's name, here and in the
+	// repository.
+	isFileName := strings.EqualFold(filepath.Ext(templateName), ".md")
+
+	if useLocal {
+		// First, try to find it locally in .github/ISSUE_TEMPLATE/
+		bare := filepath.Join(".github", "ISSUE_TEMPLATE", templateName)
+		found, err := hasTemplateDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot use local template %s: %w", bare, err)
 		}
-		if info.Size() > maxBodyFileSize {
-			continue
+		var localPaths []string
+		switch {
+		case found && isFileName:
+			localPaths = []string{bare}
+		case found:
+			localPaths = []string{
+				filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".md"),
+				filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yml"),
+				filepath.Join(".github", "ISSUE_TEMPLATE", templateName+".yaml"),
+				bare,
+			}
 		}
-		if content, err := os.ReadFile(path); err == nil {
-			return extractTemplateBody(string(content)), nil
+
+		// A candidate that exists is the template: one that cannot be used is
+		// an error, not a reason to take the remote template instead. Lstat, so
+		// a dangling link counts as existing.
+		for _, path := range localPaths {
+			if _, err := os.Lstat(path); noSuchFile(runtime.GOOS, err) {
+				continue
+			}
+			target, err := resolveLocalTemplate(path)
+			if err != nil {
+				return "", fmt.Errorf("cannot use local template %s: %w", path, err)
+			}
+			// A folder with the bare name is not a template.
+			if info, err := os.Stat(target); path == bare && err == nil && info.IsDir() {
+				continue
+			}
+			content, err := readLimitedFile(target)
+			if err != nil {
+				return "", fmt.Errorf("cannot use local template %s: %w", path, err)
+			}
+			// A link can lead from a .md name to a form.
+			if isIssueForm(path) || isIssueForm(target) {
+				return "", fmt.Errorf("cannot use local template %s: %w", path, errIssueForm)
+			}
+			return extractTemplateBody(content), nil
 		}
+	}
+
+	// Only a .md template is fetched, so a form named by its file would be
+	// asked for as name.yml.md and reported as not found.
+	if isIssueForm(templateName) {
+		return "", fmt.Errorf("cannot use template %s: %w", templateName, errIssueForm)
 	}
 
 	// Fall back to fetching from GitHub via go-gh REST client
-	restClient, err := api.NewRESTClient()
+	restClient, err := newTemplateClient()
 	if err != nil {
-		return "", fmt.Errorf("template '%s' not found (failed to create REST client: %w)", templateName, err)
+		return "", fmt.Errorf("failed to fetch template '%s': failed to create REST client: %w", templateName, err)
 	}
 
 	var fileContent struct {
 		Content string `json:"content"`
 	}
-	endpoint := fmt.Sprintf("repos/%s/%s/contents/.github/ISSUE_TEMPLATE/%s.md", owner, repo, templateName)
+	fileName := templateName
+	if !isFileName {
+		fileName += ".md"
+	}
+	endpoint := fmt.Sprintf("repos/%s/%s/contents/.github/ISSUE_TEMPLATE/%s", owner, repo, url.PathEscape(fileName))
 	err = restClient.Get(endpoint, &fileContent)
 	if err != nil {
-		return "", fmt.Errorf("template '%s' not found", templateName)
+		var httpErr *ghapi.HTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+			return "", fmt.Errorf("template '%s' not found: %w", templateName, err)
+		}
+		return "", fmt.Errorf("failed to fetch template '%s' from %s/%s: %w", templateName, owner, repo, err)
 	}
 
 	// Decode base64 content
@@ -846,26 +1257,17 @@ func loadIssueTemplate(owner, repo, templateName string) (string, error) {
 // extractTemplateBody extracts the body from a template file, handling YAML frontmatter
 func extractTemplateBody(content string) string {
 	lines := strings.Split(content, "\n")
-	if len(lines) == 0 {
-		return content
-	}
 
 	// Check for YAML frontmatter
-	if strings.TrimSpace(lines[0]) == "---" {
-		inFrontmatter := true
-		var bodyLines []string
+	if strings.TrimSpace(strings.TrimPrefix(lines[0], "\ufeff")) == "---" {
 		for i := 1; i < len(lines); i++ {
-			if strings.TrimSpace(lines[i]) == "---" && inFrontmatter {
-				inFrontmatter = false
-				continue
-			}
-			if !inFrontmatter {
-				bodyLines = append(bodyLines, lines[i])
+			if strings.TrimSpace(lines[i]) == "---" {
+				return strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
 			}
 		}
-		return strings.TrimSpace(strings.Join(bodyLines, "\n"))
 	}
 
+	// No frontmatter, or none that ends: the whole content is the body.
 	return content
 }
 

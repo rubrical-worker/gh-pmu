@@ -236,70 +236,6 @@ func TestWriteConfigWithMetadata_IncludesFields(t *testing.T) {
 	}
 }
 
-func TestSplitRepository(t *testing.T) {
-	tests := []struct {
-		name          string
-		input         string
-		expectedOwner string
-		expectedName  string
-	}{
-		{
-			name:          "valid owner/repo format",
-			input:         "rubrical-works/gh-pmu",
-			expectedOwner: "rubrical-works",
-			expectedName:  "gh-pmu",
-		},
-		{
-			name:          "simple owner/repo",
-			input:         "owner/repo",
-			expectedOwner: "owner",
-			expectedName:  "repo",
-		},
-		{
-			name:          "no slash - invalid input",
-			input:         "noslash",
-			expectedOwner: "",
-			expectedName:  "",
-		},
-		{
-			name:          "empty string",
-			input:         "",
-			expectedOwner: "",
-			expectedName:  "",
-		},
-		{
-			name:          "multiple slashes - takes first split",
-			input:         "owner/repo/extra",
-			expectedOwner: "owner",
-			expectedName:  "repo/extra",
-		},
-		{
-			name:          "only slash",
-			input:         "/",
-			expectedOwner: "",
-			expectedName:  "",
-		},
-		{
-			name:          "owner with trailing slash",
-			input:         "owner/",
-			expectedOwner: "owner",
-			expectedName:  "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			owner, name := splitRepository(tt.input)
-			if owner != tt.expectedOwner {
-				t.Errorf("splitRepository(%q) owner = %q, want %q", tt.input, owner, tt.expectedOwner)
-			}
-			if name != tt.expectedName {
-				t.Errorf("splitRepository(%q) name = %q, want %q", tt.input, name, tt.expectedName)
-			}
-		})
-	}
-}
-
 // A re-init rewrites .gh-pmu.json; the stored checksum must follow it, or
 // gh pmu config verify reports a MISMATCH nothing caused (#972).
 func TestWriteConfigWithMetadata_UpdatesStoredChecksum(t *testing.T) {
@@ -1443,28 +1379,6 @@ func TestInitNonInteractive_InvalidRepoFormat(t *testing.T) {
 	errOutput := errBuf.String()
 	if !strings.Contains(errOutput, "owner/repo") && !strings.Contains(errOutput, "invalid repo format") {
 		t.Errorf("Expected error to mention format issue, got: %s", errOutput)
-	}
-}
-
-func TestInitNonInteractive_OwnerInferredFromRepo(t *testing.T) {
-	// Test that owner is correctly inferred from repo
-	// This tests the splitRepository function which is used internally
-	tests := []struct {
-		repo          string
-		expectedOwner string
-	}{
-		{"myorg/myrepo", "myorg"},
-		{"company/repo-name", "company"},
-		{"user123/project", "user123"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.repo, func(t *testing.T) {
-			owner, _ := splitRepository(tt.repo)
-			if owner != tt.expectedOwner {
-				t.Errorf("Expected owner %q from repo %q, got %q", tt.expectedOwner, tt.repo, owner)
-			}
-		})
 	}
 }
 
@@ -3553,6 +3467,108 @@ func TestInit_YesWithUnreadableConfig_RefusesWithoutForce(t *testing.T) {
 	}
 }
 
+// init --yes --force on either path refuses an existing config it cannot
+// replace (here a directory by the config's name): --force only covers a file
+// init can write over, and a write that would fail must fail before any remote
+// step runs, not after the project was copied, reconciled or linked (#1050).
+// The run fails before a client is built and leaves the directory in place.
+func TestInit_YesForceWithUnwritableConfig_RefusesBeforeAnyClient(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--framework", "none", "--yes", "--force"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--framework", "none", "--yes", "--force"},
+	}
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, ".gh-pmu.json"), 0755); err != nil {
+				t.Fatalf("Failed to seed an unreadable config: %v", err)
+			}
+			oldWd, _ := os.Getwd()
+			if err := os.Chdir(dir); err != nil {
+				t.Fatalf("Failed to chdir: %v", err)
+			}
+			defer func() { _ = os.Chdir(oldWd) }()
+			clientCalls := stubInitClient(t)
+
+			cmd := NewRootCommand()
+			cmd.SetArgs(args)
+			errBuf := new(bytes.Buffer)
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(errBuf)
+
+			if err := cmd.Execute(); err == nil {
+				t.Fatal("Expected init --yes --force to refuse a config it cannot replace")
+			}
+			if *clientCalls != 0 {
+				t.Errorf("Expected no client built before the refusal, got %d", *clientCalls)
+			}
+			configPath := filepath.Join(dir, ".gh-pmu.json")
+			if !strings.Contains(errBuf.String(), "cannot be replaced") {
+				t.Errorf("Expected the refusal to say the config cannot be replaced, got: %s", errBuf.String())
+			}
+			if info, err := os.Stat(configPath); err != nil || !info.IsDir() {
+				t.Errorf("Expected the directory left in place (err %v)", err)
+			}
+		})
+	}
+}
+
+// guardExisting with --force refuses an unparsable config that cannot be opened
+// for writing, naming the file, rather than letting the run reach a write that
+// fails after its remote steps (#1050).
+func TestGuardExisting_ForceWithReadOnlyUnparsableConfig_Refuses(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, ".gh-pmu.json")
+	if err := os.WriteFile(configPath, []byte("not json"), 0444); err != nil {
+		t.Fatalf("Failed to seed a read-only config: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(configPath, 0644) })
+	if f, err := os.OpenFile(configPath, os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+		t.Skip("a read-only file is still writable here (running as root)")
+	}
+
+	target, err := resolveInitTarget(dir)
+	if err != nil {
+		t.Fatalf("resolveInitTarget failed: %v", err)
+	}
+	err = target.guardExisting(true, true)
+	if err == nil {
+		t.Fatal("Expected --force to refuse a config it cannot write over")
+	}
+	if !strings.Contains(err.Error(), configPath) || !strings.Contains(err.Error(), "cannot be replaced") {
+		t.Errorf("Expected the refusal to name %q and say it cannot be replaced, got: %v", configPath, err)
+	}
+}
+
+// guardExisting with --yes refuses a readable config that cannot be opened for
+// writing: the run would otherwise read it, run its remote steps and fail only
+// at the final write (#1050).
+func TestGuardExisting_YesWithReadOnlyReadableConfig_Refuses(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, ".gh-pmu.json")
+	if err := os.WriteFile(configPath, []byte(`{"project":{"owner":"test","number":46}}`), 0444); err != nil {
+		t.Fatalf("Failed to seed a read-only config: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(configPath, 0644) })
+	if f, err := os.OpenFile(configPath, os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+		t.Skip("a read-only file is still writable here (running as root)")
+	}
+
+	target, err := resolveInitTarget(dir)
+	if err != nil {
+		t.Fatalf("resolveInitTarget failed: %v", err)
+	}
+	err = target.guardExisting(true, false)
+	if err == nil {
+		t.Fatal("Expected --yes to refuse a config it cannot write over")
+	}
+	if !strings.Contains(err.Error(), configPath) || !strings.Contains(err.Error(), "cannot be replaced") {
+		t.Errorf("Expected the refusal to name %q and say it cannot be replaced, got: %v", configPath, err)
+	}
+}
+
 // idpfReconcileFields is a project whose required fields validate and whose
 // Priority field lacks P3: the IDPF branch of init sends exactly one options
 // update (P3 appended), and a non-IDPF run sends none. That update is how a
@@ -3776,5 +3792,557 @@ func TestInit_ReinitWithNonCanonicalIDPFFramework_RunsIDPFBranchOnBothPaths(t *t
 				}
 			})
 		}
+	}
+}
+
+// On a re-init, an explicit --framework wins over the framework preserved from
+// the existing config on both init paths: a config carrying none, re-initialized
+// with --framework IDPF, runs the IDPF branch and is written as IDPF (#1066).
+func TestInit_ReinitWithExplicitFramework_FlagWinsOverPreservedFramework(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes", "--framework", "IDPF"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force", "--framework", "IDPF"},
+	}
+	body := `{"project":{"owner":"test","number":46},"repositories":["test/repo"],"framework":"none"}`
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+
+			run := runInitInDir(t, dir, body, args)
+			if run.err != nil {
+				t.Fatalf("init failed: %v\n%s", run.err, run.stderr)
+			}
+			assertIDPFReconcileRan(t, run.fake)
+
+			cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+			if err != nil {
+				t.Fatalf("Failed to load rewritten config: %v", err)
+			}
+			if cfg.Framework != "IDPF" {
+				t.Errorf("Expected the explicit --framework IDPF written over the preserved none, got %q", cfg.Framework)
+			}
+		})
+	}
+}
+
+// On a re-init with no --framework, a framework preserved from the existing
+// config that is outside the accepted set and not IDPF-prefixed (a typo such as
+// ipdf) is rejected on both init paths before any API call. The refusal names
+// the value, and the config is left untouched (#1066).
+func TestInit_ReinitWithUnknownPreservedFramework_RejectedBeforeAnyAPICall(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force"},
+	}
+	for name, args := range paths {
+		for _, framework := range []string{"ipdf", "scrum"} {
+			t.Run(name+"/"+framework, func(t *testing.T) {
+				dir := t.TempDir()
+				body := `{"project":{"owner":"test","number":46},"repositories":["test/repo"],"framework":"` + framework + `"}`
+
+				run := runInitInDir(t, dir, body, args)
+				if run.err == nil {
+					t.Fatalf("Expected re-init over framework %q to be rejected", framework)
+				}
+				if !strings.Contains(run.stderr, fmt.Sprintf("%q", framework)) {
+					t.Errorf("Expected the refusal to name the value %q, got: %s", framework, run.stderr)
+				}
+				if run.clientCalls != 0 {
+					t.Errorf("Expected no client built before the refusal, got %d", run.clientCalls)
+				}
+				if after, err := os.ReadFile(filepath.Join(dir, ".gh-pmu.json")); err != nil || string(after) != body {
+					t.Errorf("Expected the existing config untouched, got %q (err %v)", after, err)
+				}
+			})
+		}
+	}
+}
+
+// On a re-init with no --framework, a preserved framework in the accepted set
+// (any case) or IDPF-prefixed is kept as found on both init paths, and the IDPF
+// branch runs exactly when config.IsIDPFFramework reads it as IDPF (#1066).
+func TestInit_ReinitWithAcceptedPreservedFramework_KeptAsFound(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force"},
+	}
+	cases := []struct {
+		framework string
+		idpf      bool
+	}{
+		{"IDPF", true},
+		{"idpf", true},
+		{"IDPF-Agile", true},
+		{"idpf-agile", true},
+		{"none", false},
+		{"None", false},
+	}
+	for name, args := range paths {
+		for _, tc := range cases {
+			t.Run(name+"/"+tc.framework, func(t *testing.T) {
+				dir := t.TempDir()
+				body := `{"project":{"owner":"test","number":46},"repositories":["test/repo"],"framework":"` + tc.framework + `"}`
+
+				run := runInitInDir(t, dir, body, args)
+				if run.err != nil {
+					t.Fatalf("init over framework %q failed: %v\n%s", tc.framework, run.err, run.stderr)
+				}
+				if tc.idpf {
+					assertIDPFReconcileRan(t, run.fake)
+				} else if len(run.fake.updateOptionsCalls) != 0 {
+					t.Errorf("Expected no IDPF reconcile for framework %q, got %d option updates", tc.framework, len(run.fake.updateOptionsCalls))
+				}
+
+				cfg, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+				if err != nil {
+					t.Fatalf("Failed to load rewritten config: %v", err)
+				}
+				if cfg.Framework != tc.framework {
+					t.Errorf("Expected the preserved framework %q kept as found, got %q", tc.framework, cfg.Framework)
+				}
+			})
+		}
+	}
+}
+
+// checkPreservedInitFramework accepts the accepted set in any case and any
+// IDPF-prefixed value, and refuses anything else with an error naming the value
+// and the config path.
+func TestCheckPreservedInitFramework(t *testing.T) {
+	cases := []struct {
+		value string
+		ok    bool
+	}{
+		{"IDPF", true}, {"idpf", true}, {"IDPF-Agile", true}, {"none", true}, {"NONE", true},
+		{"ipdf", false}, {"scrum", false}, {"nonee", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.value, func(t *testing.T) {
+			err := checkPreservedInitFramework(tc.value, "/x/.gh-pmu.json")
+			if tc.ok {
+				if err != nil {
+					t.Errorf("Expected %q kept, got: %v", tc.value, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Expected %q rejected", tc.value)
+			}
+			if !strings.Contains(err.Error(), fmt.Sprintf("%q", tc.value)) || !strings.Contains(err.Error(), "/x/.gh-pmu.json") {
+				t.Errorf("Expected the error to name %q and the config path, got: %v", tc.value, err)
+			}
+		})
+	}
+}
+
+// Re-init keeps the user's edits to the keys init writes, on both init paths:
+// defaults with labels, an added triage rule, a second repository, a custom
+// field alias and a renamed status value alias, next to the newly generated
+// value aliases (#1086).
+func TestInit_Reinit_KeepsUserEditsOnBothPaths(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force"},
+	}
+	existing := `{
+  "project": {"owner": "test", "number": 46},
+  "repositories": ["test/repo", "test/docs"],
+  "framework": "IDPF",
+  "defaults": {"priority": "p1", "status": "ready", "labels": ["team-a"]},
+  "fields": {
+    "area": {"field": "Area", "values": {"ui": "Frontend"}},
+    "status": {"field": "Status", "values": {"wip": "In progress"}}
+  },
+  "triage": {"stale": {"query": "is:open label:stale", "apply": {"labels": ["old"], "fields": {"priority": "p2"}}, "interactive": {"status": true}}}
+}`
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			run := runInitInDir(t, dir, existing, args)
+			if run.err != nil {
+				t.Fatalf("init failed: %v\n%s", run.err, run.stderr)
+			}
+
+			got, err := config.Load(filepath.Join(dir, ".gh-pmu.json"))
+			if err != nil {
+				t.Fatalf("Failed to load rewritten config: %v", err)
+			}
+			if got.Project.Number != 99 {
+				t.Fatalf("Expected the config rewritten for project #99, got #%d", got.Project.Number)
+			}
+			wantDefaults := config.Defaults{Priority: "p1", Status: "ready", Labels: []string{"team-a"}}
+			if !reflect.DeepEqual(got.Defaults, wantDefaults) {
+				t.Errorf("defaults = %+v, want %+v", got.Defaults, wantDefaults)
+			}
+			wantTriage := map[string]config.Triage{"stale": {
+				Query:       "is:open label:stale",
+				Apply:       config.TriageApply{Labels: []string{"old"}, Fields: map[string]string{"priority": "p2"}},
+				Interactive: config.TriageInteractive{Status: true},
+			}}
+			if !reflect.DeepEqual(got.Triage, wantTriage) {
+				t.Errorf("triage = %+v, want %+v", got.Triage, wantTriage)
+			}
+			if want := []string{"test/repo", "test/docs"}; !reflect.DeepEqual(got.Repositories, want) {
+				t.Errorf("repositories = %v, want %v", got.Repositories, want)
+			}
+			if area := got.Fields["area"]; area.Field != "Area" || area.Values["ui"] != "Frontend" {
+				t.Errorf("custom alias area = %+v, want it kept", area)
+			}
+			status := got.Fields["status"].Values
+			if status["wip"] != "In progress" {
+				t.Errorf("renamed status alias wip = %q, want %q", status["wip"], "In progress")
+			}
+			if status["backlog"] != "Backlog" || status["in_progress"] != "In progress" {
+				t.Errorf("Expected the generated status aliases added, got %v", status)
+			}
+		})
+	}
+}
+
+// reinitOver writes existing as dir's config, re-initializes it with metadata
+// for --repo owner/repo and returns the loaded result and the warnings.
+func reinitOver(t *testing.T, existing string, metadata *ProjectMetadata) (*config.Config, string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".gh-pmu.json")
+	if err := os.WriteFile(path, []byte(existing), 0600); err != nil {
+		t.Fatalf("write existing config: %v", err)
+	}
+	cfg := &InitConfig{ProjectOwner: "owner", ProjectNumber: 1, Repositories: []string{"owner/repo"}}
+	var warn bytes.Buffer
+	if err := writeConfigWithMetadata(dir, cfg, metadata, &warn); err != nil {
+		t.Fatalf("writeConfigWithMetadata: %v", err)
+	}
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("reload config: %v", err)
+	}
+	return loaded, warn.String()
+}
+
+// selectField is a single-select field's metadata with the named options.
+func selectField(name string, options ...string) FieldMetadata {
+	field := FieldMetadata{ID: "F_" + name, Name: name, DataType: "SINGLE_SELECT"}
+	for _, option := range options {
+		field.Options = append(field.Options, OptionMetadata{ID: "O_" + option, Name: option})
+	}
+	return field
+}
+
+// A --repo the existing list does not hold becomes the first repository, the
+// one commands act on, and the existing entries follow. One it holds, in any
+// case, leaves the list as the user wrote it (#1086).
+func TestWriteConfigWithMetadata_ReinitRepositories(t *testing.T) {
+	cases := map[string]struct {
+		existing string
+		want     []string
+	}{
+		"new --repo":           {`["owner/old","owner/docs"]`, []string{"owner/repo", "owner/old", "owner/docs"}},
+		"listed second":        {`["owner/docs","owner/repo"]`, []string{"owner/docs", "owner/repo"}},
+		"listed in other case": {`["Owner/Repo","owner/docs"]`, []string{"Owner/Repo", "owner/docs"}},
+		"empty existing list":  {`[]`, []string{"owner/repo"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, _ := reinitOver(t, `{"repositories":`+tc.existing+`}`, &ProjectMetadata{ProjectID: "PVT_x"})
+			if !reflect.DeepEqual(got.Repositories, tc.want) {
+				t.Errorf("repositories = %v, want %v", got.Repositories, tc.want)
+			}
+		})
+	}
+}
+
+// An existing value alias is kept, taking the board's spelling of its option.
+// One that names no option on the board gives way, with a warning, to a
+// generated alias of the same name, and is otherwise left as written (#1086).
+func TestWriteConfigWithMetadata_ReinitMergesValueAliases(t *testing.T) {
+	existing := `{"fields":{
+  "status":{"field":"Status","values":{"wip":"In Progress","done":"Complete","icebox":"Icebox"}},
+  "priority":{"field":"Priority","values":{"urgent":"P0","p1":"P2"}}
+}}`
+	got, warn := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x", Fields: []FieldMetadata{
+		selectField("Status", "In progress", "Done"),
+		selectField("Priority", "P0", "P1", "P2"),
+	}})
+
+	wantStatus := map[string]string{"wip": "In progress", "in_progress": "In progress", "done": "Done", "icebox": "Icebox"}
+	if !reflect.DeepEqual(got.Fields["status"].Values, wantStatus) {
+		t.Errorf("status values = %v, want %v", got.Fields["status"].Values, wantStatus)
+	}
+	wantPriority := map[string]string{"urgent": "P0", "p0": "P0", "p1": "P2", "p2": "P2"}
+	if !reflect.DeepEqual(got.Fields["priority"].Values, wantPriority) {
+		t.Errorf("priority values = %v, want %v", got.Fields["priority"].Values, wantPriority)
+	}
+	if !strings.Contains(warn, `"done"`) || !strings.Contains(warn, `"Complete"`) {
+		t.Errorf("Expected a warning naming the replaced alias and its old value, got: %q", warn)
+	}
+}
+
+// A status or priority alias pointed at another board field keeps that field
+// and takes its generated aliases from that field's options, never from the
+// standard field's (#1086).
+func TestWriteConfigWithMetadata_ReinitKeepsRepointedFieldAlias(t *testing.T) {
+	existing := `{"fields":{"priority":{"field":"Severity","values":{"sev1":"Critical"}}}}`
+	got, _ := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x", Fields: []FieldMetadata{
+		selectField("Priority", "P0", "P1", "P2"),
+		selectField("Severity", "Critical", "Minor"),
+	}})
+
+	want := config.Field{Field: "Severity", Values: map[string]string{"sev1": "Critical", "critical": "Critical", "minor": "Minor"}}
+	if !reflect.DeepEqual(got.Fields["priority"], want) {
+		t.Errorf("priority alias = %+v, want %+v", got.Fields["priority"], want)
+	}
+}
+
+// An existing config whose settings cannot all be read is reported, and the
+// readable ones are still carried over (#1086).
+func TestWriteConfigWithMetadata_ReinitWarnsOnUnreadableSettings(t *testing.T) {
+	existing := `{"repositories":["owner/repo","owner/docs"],"defaults":{"priority":"p1","status":"ready","labels":"team-a"}}`
+	got, warn := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x"})
+
+	if !strings.Contains(warn, "not carried over") || !strings.Contains(warn, "labels") {
+		t.Errorf("Expected a warning naming the setting that was not carried over, got: %q", warn)
+	}
+	if want := []string{"owner/repo", "owner/docs"}; !reflect.DeepEqual(got.Repositories, want) {
+		t.Errorf("repositories = %v, want %v", got.Repositories, want)
+	}
+}
+
+// An existing repositories entry that config validation rejects is reported and
+// left out, so re-init still writes a config the commands accept (#1086).
+func TestWriteConfigWithMetadata_ReinitDropsInvalidRepositories(t *testing.T) {
+	existing := `{"repositories":["myrepo","owner/docs",7]}`
+	got, warn := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x"})
+
+	if want := []string{"owner/repo", "owner/docs"}; !reflect.DeepEqual(got.Repositories, want) {
+		t.Errorf("repositories = %q, want %q", got.Repositories, want)
+	}
+	if !strings.Contains(warn, `"myrepo"`) {
+		t.Errorf("Expected a warning naming the dropped entry, got: %q", warn)
+	}
+}
+
+// A default that cannot be read takes the generated value rather than being
+// written empty, and the readable ones are kept (#1086).
+func TestWriteConfigWithMetadata_ReinitUnreadableDefaults(t *testing.T) {
+	cases := map[string]struct {
+		defaults string
+		want     config.Defaults
+	}{
+		"not an object":      {`"p1"`, config.Defaults{Priority: "p2", Status: "backlog"}},
+		"one mistyped value": {`{"priority":1,"status":"ready"}`, config.Defaults{Priority: "p2", Status: "ready"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, _ := reinitOver(t, `{"defaults":`+tc.defaults+`}`, &ProjectMetadata{ProjectID: "PVT_x"})
+			if !reflect.DeepEqual(got.Defaults, tc.want) {
+				t.Errorf("defaults = %+v, want %+v", got.Defaults, tc.want)
+			}
+		})
+	}
+}
+
+// An existing value alias replaces the generated one of any case, since value
+// aliases resolve case-insensitively: a remap such as P1 -> P2 still holds for
+// p1 after re-init (#1086).
+func TestWriteConfigWithMetadata_ReinitMatchesValueAliasesIgnoringCase(t *testing.T) {
+	existing := `{"fields":{"priority":{"field":"Priority","values":{"P1":"P2"}}}}`
+	cases := map[string][]FieldMetadata{
+		"options on the board":   {selectField("Priority", "P0", "P1", "P2")},
+		"field not on the board": nil,
+	}
+	for name, fields := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, _ := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x", Fields: fields})
+
+			want := map[string]string{"p0": "P0", "P1": "P2", "p2": "P2"}
+			if !reflect.DeepEqual(got.Fields["priority"].Values, want) {
+				t.Errorf("priority values = %v, want %v", got.Fields["priority"].Values, want)
+			}
+			if resolved := got.ResolveFieldValue("priority", "p1"); resolved != "P2" {
+				t.Errorf("p1 resolves to %q, want P2", resolved)
+			}
+		})
+	}
+}
+
+// Whatever a carried-over field alias names that the board does not have is
+// kept, as it may be deliberate, and reported (#1086).
+func TestWriteConfigWithMetadata_ReinitWarnsOnUnresolvableAliases(t *testing.T) {
+	board := []FieldMetadata{
+		selectField("Status", "Review"),
+		selectField("Priority", "P0"),
+		selectField("Area", "Frontend"),
+		{ID: "F_Team", Name: "Team", DataType: "TEXT"},
+	}
+	cases := map[string]struct {
+		alias, mapping string
+		warned         []string // nil: no warning at all
+	}{
+		"renamed option": {"status", `{"field":"Status","values":{"in_review":"In review"}}`,
+			[]string{`fields.status alias "in_review"`, `"In review"`}},
+		"custom alias value": {"area", `{"field":"Area","values":{"api":"Backend"}}`,
+			[]string{`fields.area alias "api"`, `"Backend"`}},
+		"repointed to absent field": {"priority", `{"field":"Severity","values":{"sev1":"Critical"}}`,
+			[]string{"fields.priority", `"Severity"`}},
+		"custom alias of absent field": {"size", `{"field":"Size","values":{"s":"Small"}}`,
+			[]string{"fields.size", `"Size"`}},
+		"value on the board":  {"area", `{"field":"Area","values":{"ui":"Frontend"}}`, nil},
+		"value of text field": {"team", `{"field":"Team","values":{"core":"Core team"}}`, nil},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, warn := reinitOver(t, `{"fields":{"`+tc.alias+`":`+tc.mapping+`}}`,
+				&ProjectMetadata{ProjectID: "PVT_x", Fields: board})
+
+			var want config.Field
+			if err := json.Unmarshal([]byte(tc.mapping), &want); err != nil {
+				t.Fatalf("parse mapping: %v", err)
+			}
+			for alias, value := range want.Values {
+				if got.Fields[tc.alias].Values[alias] != value {
+					t.Errorf("%s alias %q = %q, want %q kept", tc.alias, alias, got.Fields[tc.alias].Values[alias], value)
+				}
+			}
+			if tc.warned == nil && warn != "" {
+				t.Errorf("Expected no warning, got: %q", warn)
+			}
+			for _, part := range tc.warned {
+				if !strings.Contains(warn, part) {
+					t.Errorf("Expected the warning to contain %q, got: %q", part, warn)
+				}
+			}
+		})
+	}
+}
+
+// A triage rule or field alias that cannot be read is reported and left out
+// whole: written back partly decoded, a rule would carry an empty query, which
+// selects every open issue (#1086).
+func TestWriteConfigWithMetadata_ReinitDropsUnreadableEntries(t *testing.T) {
+	existing := `{
+  "triage": {"stale": {"query": 5, "apply": {"labels": ["old"]}}, "ok": {"query": "is:open"}},
+  "fields": {"area": "Area", "priority": {"field": "Severity", "values": "x"}}
+}`
+	got, warn := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x"})
+
+	if _, ok := got.Triage["stale"]; ok || got.Triage["ok"].Query != "is:open" {
+		t.Errorf("triage = %+v, want only the readable rule", got.Triage)
+	}
+	if area, ok := got.Fields["area"]; ok {
+		t.Errorf("Expected the unreadable alias area left out, got %+v", area)
+	}
+	if priority := got.Fields["priority"]; priority.Field != "Priority" || priority.Values["p0"] != "P0" {
+		t.Errorf("priority = %+v, want the generated alias", priority)
+	}
+	for _, name := range []string{"triage.stale", "fields.area", "fields.priority"} {
+		if !strings.Contains(warn, name) {
+			t.Errorf("Expected a warning naming %s, got: %q", name, warn)
+		}
+	}
+}
+
+// Keys a field alias carries that init does not model are written back, on an
+// alias init generates and on a custom one, as config.Save keeps them (#1086).
+func TestWriteConfigWithMetadata_ReinitKeepsUnmodeledAliasKeys(t *testing.T) {
+	existing := `{"fields":{
+  "status":{"field":"Status","values":{},"note":{"owner":"ops"}},
+  "area":{"field":"Area","note":"x"}
+}}`
+	got, _ := reinitOver(t, existing, &ProjectMetadata{ProjectID: "PVT_x"})
+
+	for alias, want := range map[string]string{"status": `"note":{"owner":"ops"}`, "area": `"note":"x"`} {
+		data, err := json.Marshal(got.Fields[alias])
+		if err != nil {
+			t.Fatalf("marshal %s: %v", alias, err)
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, data); err != nil {
+			t.Fatalf("compact %s: %v", alias, err)
+		}
+		if !strings.Contains(compact.String(), want) {
+			t.Errorf("fields.%s = %s, want %s kept", alias, compact.String(), want)
+		}
+	}
+}
+
+// #1111: both init paths name the project by its title, which other users can
+// write.
+func TestInit_SuccessLineStripsControlCharsFromProjectTitle(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--framework", "none"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--framework", "none"},
+	}
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			oldWd, _ := os.Getwd()
+			if err := os.Chdir(dir); err != nil {
+				t.Fatalf("Failed to chdir: %v", err)
+			}
+			defer func() { _ = os.Chdir(oldWd) }()
+
+			oldNewClient := newInitClient
+			newInitClient = func() (initClient, error) {
+				return &fakeInitCommandClient{
+					fakeInitClient: &fakeInitClient{},
+					project:        &api.Project{ID: "PVT_new99", Number: 99, Title: "Board " + hostileTitle},
+				}, nil
+			}
+			defer func() { newInitClient = oldNewClient }()
+
+			cmd := NewRootCommand()
+			cmd.SetArgs(args)
+			out := new(bytes.Buffer)
+			errBuf := new(bytes.Buffer)
+			cmd.SetOut(out)
+			cmd.SetErr(errBuf)
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("init failed: %v\n%s", err, errBuf.String())
+			}
+
+			assertStrippedOutput(t, out.String(), "for Board "+hostileTitleStripped+" (#99) [")
+		})
+	}
+}
+
+// init used to take everything after the first slash as the repository name, so
+// an extra component got as far as copying the project and writing a config
+// that every later command rejected (#1132).
+func TestInit_RepoWithExtraComponent_CopiesNoProjectAndWritesNoConfig(t *testing.T) {
+	paths := map[string]initOptions{
+		"--project":        {project: 99, repo: "owner/repo/extra"},
+		"--source-project": {sourceProject: 5, repo: "owner/repo/extra"},
+	}
+	for name, opts := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			chdirTemp(t, dir)
+
+			clients := 0
+			newClient := func() (initClient, error) {
+				clients++
+				return &fakeInitCommandClient{
+					fakeInitClient: &fakeInitClient{},
+					project:        &api.Project{ID: "PVT_new99", Number: 99, Title: "repo"},
+				}, nil
+			}
+			cmd := newInitCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+
+			err := runInitWithDeps(cmd, nil, &opts, newClient)
+
+			if err == nil || !strings.Contains(err.Error(), "invalid --repo format") {
+				t.Errorf("error = %v, want one naming --repo", err)
+			}
+			// Without a client, no project can have been copied or linked.
+			if clients != 0 {
+				t.Errorf("built %d API client(s) before rejecting --repo", clients)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, ".gh-pmu.json")); !os.IsNotExist(statErr) {
+				t.Errorf("expected no config to be written, stat error = %v", statErr)
+			}
+		})
 	}
 }

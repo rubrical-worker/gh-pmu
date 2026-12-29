@@ -1,5 +1,5 @@
 ---
-version: "v0.126.0"
+version: "v0.133.0"
 description: Create a proposal document and tracking issue, using the IDPF framework.
 argument-hint: "<title> [--prior-art] [--update [changes]] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -49,7 +49,7 @@ Otherwise, if `Proposal/[Name].md` exists, ask `Proposal/[Name].md already exist
 
 **Detection:** a descriptive phrase beyond the title (dash-separated explanation, sentence, multi-word detail) → title + description; a short phrase (1-4 words, no separator) → title only.
 #### Quick Mode
-Single prompt: `Briefly describe the proposal (problem and proposed solution):` — a description populates the template; decline/"skip" → placeholder sections.
+Single prompt: `Briefly describe the proposal (problem and proposed solution):` — a description populates the template; decline/"skip" → placeholder sections. Asks no question for `## Actors and Goals`: write the section with its "To be documented" placeholder.
 #### Guided Mode
 Prompt per section:
 1. **Problem Statement:** "What problem does this solve?"
@@ -57,7 +57,8 @@ Prompt per section:
 3. **Implementation Criteria:** "What defines 'done'? List the acceptance criteria."
 4. **Alternatives Considered:** "What alternatives did you consider and why reject them?" (skippable)
 5. **Impact Assessment:** "Scope, risk level (low/med/high), effort estimate?" (skippable)
-6. **Screen Discovery:** "Any screens affected?" (skippable — "skip" or "no")
+6. **Actors and Goals:** "Who are the actors? For each, give the goal, the trigger, the preconditions and the success outcome." (skippable)
+7. **Screen Discovery:** "Any screens affected?" (skippable — "skip" or "no")
    - **Yes:** offer `/catalog-screens` for the affected screens, or link existing `Screen-Specs/` files
    - **Existing specs found:** list them, ask which to reference
    - **None/skipped:** continue without screen references
@@ -79,7 +80,7 @@ AskUserQuestion({
 ```
 ### Step 3b: Apply the Update (`--update` only)
 **Trigger:** update mode from Step 1. **Replaces** Step 3's mode selection entirely — Quick/Guided author *new* proposals.
-**Text form (`--update <changes>`):** apply the changes to the existing document. **Preserve `**Tracking Issue:**`, `**Diagrams:**` and any `**Prior Art:**` section verbatim** unless the instruction names them — they record history, not content.
+**Text form (`--update <changes>`):** apply the changes to the existing document. **Preserve `**Tracking Issue:**`, `**Diagrams:**` and any `**Prior Art:**` section verbatim** unless the instruction names them — they record history, not content. **Leave `## Actors and Goals` unchanged unless the instruction names it**, even when it rewrites the Problem Statement or Proposed Solution.
 **Interactive form (bare `--update`):** offer the editable sections via `AskUserQuestion`, then prompt for each selected section's revision:
 ```javascript
 AskUserQuestion({
@@ -96,7 +97,7 @@ AskUserQuestion({
   }]
 });
 ```
-**Impact Assessment** is offered the same way when present. A skipped section is left exactly as it was, never reset to a placeholder.
+**Actors and Goals** and **Impact Assessment** are each offered the same way when present, in a second `multiSelect` question of the same call (the first already holds the four options `AskUserQuestion` accepts): one option per section present plus `None of these`, so it always has at least two. Neither present → ask the first question alone. A skipped section is left exactly as it was, never reset to a placeholder.
 #### Tracking-issue propagation
 **The update reaches the tracking issue's `### Summary`, and nothing else.** Resolve the number from `**Tracking Issue:**`, rewrite `### Summary` to match the revised Problem Statement and Proposed Solution via `gh pmu view $N --body-stdout` → edit → `gh pmu edit $N -F` → `rm`.
 **Preserve `**File:** Proposal/[Name].md` and the `### Lifecycle` checklist verbatim** — `/create-prd` reads `**File:**` to find the document. Leaving the issue stale reintroduces the divergence this mode exists to close.
@@ -105,7 +106,7 @@ AskUserQuestion({
 **Trigger:** sweep flag from Step 1; absent → skip entirely. Runs **before** composing, so findings change what gets written.
 **Additional to Step 2** (a filename check only).
 **Re-read `.claude/metadata/prior-art-sweep.json` from disk at use** (rule `01-anti-hallucination.md`, Externalized File References). Surfaces, excludes, stopwords, disposition signals and body formats live only there.
-1. **Resolve surfaces:** `node -e "console.log(JSON.stringify(require('./.claude/scripts/shared/lib/prior-art-surfaces.js').resolveSurfaces(require('./.claude/metadata/prior-art-sweep.json'), process.cwd())))"`. A configured surface absent from disk is skipped, not fatal. **Zero surfaces resolved is a failed sweep** — go to Error Handling, emit `PARTIAL`, never a clean result.
+1. **Resolve surfaces:** `node -e "console.log(JSON.stringify(require('./.claude/scripts/shared/lib/prior-art-surfaces.js').resolveSurfaces(require('./.claude/metadata/prior-art-sweep.json'), process.cwd())))"`. A configured surface absent from disk is skipped, not fatal. **`partial: true` is a failed sweep** — zero surfaces resolved, or only decision-record roots did (`reason` says which). Per Error Handling, still search what `resolved` lists and issue history, then emit `PARTIAL` in place of the found or none-found line, never a clean result. A STOP disposition still stops.
 2. **Derive terms** per `termDerivation` — feature nouns from title and description, **and** terms from the files a change of this shape would touch (not optional: prior work often shares no vocabulary with the request).
 3. **Search** resolved surfaces honoring `excludes`, plus issue history per `searchSurfaces.issueHistory` including closed issues.
 4. **Apply the `questions` block** to the results.
@@ -170,6 +171,10 @@ Template:
 
 [Solution description or "To be documented"]
 
+## Actors and Goals
+
+[One entry per actor: Actor, Goal, Trigger, Preconditions, Success outcome — or "To be documented"]
+
 ## Implementation Criteria
 
 - [ ] [Criterion 1]
@@ -185,6 +190,7 @@ Template:
 - **Risk:** [Low/Medium/High]
 - **Effort:** [Estimate]
 ```
+**Actors and Goals:** who wants what and when, one entry per actor. Step-by-step flows are not written in `## Actors and Goals`; `/paths` owns them.
 **Diagrams:** when a diagram path is specified (Guided mode or manually), change `**Diagrams:**` from "None" to the path(s). Create `Proposal/Diagrams/` lazily — only then. Naming: `Proposal/Diagrams/[Name]-*.md`, a `.md` holding a ```mermaid block, which renders on GitHub (e.g., `Proposal/Diagrams/Dark-Mode-Support-architecture.md`). The `mermaid-uml` skill, when installed, also writes an `.html` viewer beside it; `**Diagrams:**` names the `.md`.
 **"Document updated" AC (#3646).** When scope changes the project's architecture, constraints, test strategy or a key decision, **ASK USER** whether to add an AC naming the living document it updates — `Project/Architecture.md`, `Project/Constraints.md`, `Project/Test-Strategy.md`, or a `Construction/Design-Decisions/` entry — e.g. `- [ ] Project/Architecture.md updated to describe <the change>`. An AC may name `CHARTER.md` only when the work introduces a new kind of entity or adopts a new technology: a new Key Entities or Tech Stack row, with no count and no version. Never author an AC updating a count or version in `CHARTER.md` — counts are derived, versions live in the manifests; `/review-issue` flags one (`charter-ac-stored-value`). A declined prompt adds nothing.
 ### Step 5: Create Tracking Issue
@@ -255,18 +261,15 @@ rm $PROPOSAL_BODY_FILE
 Set the document's field to `**Tracking Issue:** #[issue-number]`. With `--target` the number is the companion's: write it into `<target-path>/Proposal/[Name].md`, or into the printed document when no `--target-path`.
 ### Step 6a: Commit Proposal
 **Skipped with `--target`** — nothing was written here; the user commits the companion's copy (Step 4).
-Commit the created/updated document so proposals are version-controlled immediately.
-**Guard:** Only commit if changes exist:
+Commit the created/updated document through the shared helper (#4311) so proposals are version-controlled immediately. New proposal:
 ```bash
-git diff --name-only -- "Proposal/"
-git diff --cached --name-only -- "Proposal/"
+node .claude/scripts/shared/commit-artifacts.js --issue $ISSUE_NUM --paths "Proposal/[Name].md" --message "docs: add proposal — [Title]"
 ```
-If no changes, skip silently. **Changes exist:**
+Modification of an existing proposal:
 ```bash
-git add "Proposal/[Name].md"
+node .claude/scripts/shared/commit-artifacts.js --issue $ISSUE_NUM --paths "Proposal/[Name].md" --message "docs: update proposal — [Title]"
 ```
-Message: `docs: add proposal — [Title] (Refs #$ISSUE_NUM)`; for modifications `docs: update proposal — [Title] (Refs #$ISSUE_NUM)`.
-**Note:** `Refs #` (not `Fixes #`) per workflow rules — the proposal issue stays open.
+The helper stages the named path only and commits as `Refs #$ISSUE_NUM — …`; it refuses `Fixes`/`Closes`/`Resolves` — the proposal issue stays open. JSON `status`: `committed` → continue; `noop` → no changes to the proposal file, skip silently; `failed` or `refused` → report its `error` and continue — never roll back the document write, the proposal stays on disk uncommitted.
 ### Step 7: Cleanup, Report, and STOP
 Three parts, in order. The prune is **part of** this step, and this step is **numbered** — `One task per numbered step` covers it, so an unpruned list surfaces as an unfinished task. The halt is part (3) and nowhere earlier: in the title it stopped readers before the prune (#2641).
 **(1) Prune the task list** (unconditional — every path, including early exits where Phase 1 created tasks and later phases never ran):
@@ -298,7 +301,7 @@ Say "/review-proposal #$ISSUE_NUM" or "/create-prd #$ISSUE_NUM", if ready
 | `gh pmu create` fails | "Failed to create issue: {error}" → STOP |
 | Special characters in title | Escape for shell safety |
 | Sweep: issue history unavailable (e.g. `gh` error) | Warn, emit `partialFormat` naming what ran and what failed, continue. Never claim a clean sweep. |
-| Sweep: **zero `searchSurfaces` resolved** | Warn, emit `partialFormat`, continue. A sweep that searched nothing is a failed sweep, not an empty one — never emit `noneFoundFormat` here. |
+| Sweep: **`partial: true`** — zero `searchSurfaces` resolved, or only decision-record roots | Warn, emit `partialFormat` naming `reason`, continue. A sweep that searched no code is a failed sweep, not an empty one — never emit `noneFoundFormat` here. |
 | Sweep: `prior-art-sweep.json` missing or unreadable | Warn, skip the sweep, emit no `**Prior Art:**` section. Absence correctly reads as "no sweep ran". |
 
 **End of /proposal Command**

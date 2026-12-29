@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -102,6 +101,18 @@ func runSubAdd(cmd *cobra.Command, args []string, opts *subAddOptions) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
+	return runSubAddWithDeps(cmd, args, opts, cfg, func() (subAddCommandClient, error) {
+		client, err := api.NewClient()
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+	})
+}
+
+// runSubAddWithDeps is runSubAdd from the loaded configuration on. newClient is
+// called only once the arguments have been accepted.
+func runSubAddWithDeps(cmd *cobra.Command, args []string, opts *subAddOptions, cfg *config.Config, newClient func() (subAddCommandClient, error)) error {
 	// Parse parent issue reference
 	parentOwner, parentRepo, parentNumber, err := parseIssueReference(args[0])
 	if err != nil {
@@ -157,7 +168,7 @@ func runSubAdd(cmd *cobra.Command, args []string, opts *subAddOptions) error {
 	}
 
 	// Create API client
-	client, err := api.NewClient()
+	client, err := newClient()
 	if err != nil {
 		return err
 	}
@@ -193,7 +204,7 @@ func runSubAdd(cmd *cobra.Command, args []string, opts *subAddOptions) error {
 			// Already linked to this very parent is the outcome asked for, not a
 			// failure (#945); a different parent keeps the original error.
 			if current, perr := client.GetParentIssue(childOwner, childRepo, childNumber); perr == nil && current != nil && current.ID == parentIssue.ID {
-				fmt.Fprintf(cmd.OutOrStdout(), "✓ Issue #%d is already a sub-issue of #%d\n", childNumber, parentNumber)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "✓ Issue #%d is already a sub-issue of #%d\n", childNumber, parentNumber)
 				return nil
 			}
 			return fmt.Errorf("issue #%d is already a sub-issue (issues can only have one parent)", childNumber)
@@ -201,19 +212,20 @@ func runSubAdd(cmd *cobra.Command, args []string, opts *subAddOptions) error {
 		return fmt.Errorf("failed to add sub-issue link: %w", err)
 	}
 
-	// Output confirmation - show repo info if cross-repo
-	w := cmd.OutOrStdout()
+	// Output confirmation - show repo info if cross-repo. Titles are text other
+	// users can write, and these lines add no control sequences themselves.
+	w := controlStripper{cmd.OutOrStdout()}
 	isCrossRepo := (parentOwner != childOwner || parentRepo != childRepo)
 	if isCrossRepo {
-		fmt.Fprintf(w, "✓ Linked %s/%s#%d as sub-issue of %s/%s#%d\n",
+		_, _ = fmt.Fprintf(w, "✓ Linked %s/%s#%d as sub-issue of %s/%s#%d\n",
 			childOwner, childRepo, childNumber,
 			parentOwner, parentRepo, parentNumber)
-		fmt.Fprintf(w, "  Parent: %s (%s/%s)\n", parentIssue.Title, parentOwner, parentRepo)
-		fmt.Fprintf(w, "  Child:  %s (%s/%s)\n", childIssue.Title, childOwner, childRepo)
+		_, _ = fmt.Fprintf(w, "  Parent: %s (%s/%s)\n", parentIssue.Title, parentOwner, parentRepo)
+		_, _ = fmt.Fprintf(w, "  Child:  %s (%s/%s)\n", childIssue.Title, childOwner, childRepo)
 	} else {
-		fmt.Fprintf(w, "✓ Linked issue #%d as sub-issue of #%d\n", childNumber, parentNumber)
-		fmt.Fprintf(w, "  Parent: %s\n", parentIssue.Title)
-		fmt.Fprintf(w, "  Child:  %s\n", childIssue.Title)
+		_, _ = fmt.Fprintf(w, "✓ Linked issue #%d as sub-issue of #%d\n", childNumber, parentNumber)
+		_, _ = fmt.Fprintf(w, "  Parent: %s\n", parentIssue.Title)
+		_, _ = fmt.Fprintf(w, "  Child:  %s\n", childIssue.Title)
 	}
 
 	return nil
@@ -224,6 +236,12 @@ type subAddChild struct {
 	owner  string
 	repo   string
 	number int
+}
+
+// subAddCommandClient is the API surface `gh pmu sub add` uses.
+type subAddCommandClient interface {
+	subAddClient
+	AddSubIssue(parentID, childID string) error
 }
 
 // subAddClient is the API surface the multi-child path needs.
@@ -307,12 +325,13 @@ func addSubIssuesBatch(cmd *cobra.Command, client subAddClient, parentIssue *api
 		}
 	}
 
-	w := cmd.OutOrStdout()
-	fmt.Fprintf(w, "Linking sub-issues to parent #%d: %s\n\n", parentNumber, parentIssue.Title)
+	// The lines carry issue titles, which other users can write.
+	w := controlStripper{cmd.OutOrStdout()}
+	_, _ = fmt.Fprintf(w, "Linking sub-issues to parent #%d: %s\n\n", parentNumber, parentIssue.Title)
 	for _, l := range lines {
-		fmt.Fprintln(w, "  "+l)
+		_, _ = fmt.Fprintln(w, "  "+l)
 	}
-	fmt.Fprintf(w, "\nSummary: %d linked, %d already linked, %d failed\n", linked, already, failed)
+	_, _ = fmt.Fprintf(w, "\nSummary: %d linked, %d already linked, %d failed\n", linked, already, failed)
 
 	return subAddBatchError(linked+already, failed, len(children))
 }
@@ -386,7 +405,7 @@ Examples:
 	cmd.Flags().BoolVar(&opts.inheritLabels, "inherit-labels", false, "Inherit labels from parent (same repo only)")
 	cmd.Flags().BoolVar(&opts.inheritAssign, "inherit-assignees", false, "Inherit assignees from parent (same repo only)")
 	cmd.Flags().BoolVar(&opts.inheritMilestone, "inherit-milestone", true, "Inherit milestone from parent (same repo only)")
-	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Resolve the parent, labels, assignees and milestone and print what would be created, without creating anything")
+	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Resolve the parent, assignees and project and print what would be created, without creating anything; labels and milestone are not checked")
 
 	_ = cmd.MarkFlagRequired("parent")
 	_ = cmd.MarkFlagRequired("title")
@@ -400,11 +419,23 @@ type subCreatePreview struct {
 	labels, assignees                      []string
 }
 
-// printSubCreateDryRun reports the resolved parent, target repository, labels,
-// assignees, milestone and project without creating or linking anything (#929).
+// subCreateClient is the API surface `gh pmu sub create` uses.
+type subCreateClient interface {
+	GetIssue(owner, repo string, number int) (*api.Issue, error)
+	ResolveAssignees(logins []string) ([]string, error)
+	CreateIssueWithOptions(owner, repo, title, body string, labels, assignees []string, milestone string) (*api.Issue, error)
+	AddSubIssue(parentID, childID string) error
+	GetProject(owner string, number int) (*api.Project, error)
+	AddIssueToProject(projectID, issueID string) (string, error)
+}
+
+// printSubCreateDryRun reports the resolved parent, target repository,
+// assignees and project, and the labels and milestone as requested or inherited,
+// without creating or linking anything (#929). Labels and milestone are not
+// looked up, which the --dry-run help says (#1153).
 // A --project that fails to resolve is an error here, unlike the real run's
 // warning: a dry run exists to surface exactly that before anything is written.
-func printSubCreateDryRun(cmd *cobra.Command, client *api.Client, cfg *config.Config, opts *subCreateOptions, p subCreatePreview) error {
+func printSubCreateDryRun(cmd *cobra.Command, client subCreateClient, cfg *config.Config, opts *subCreateOptions, p subCreatePreview) error {
 	project := "(none)"
 	if opts.projectNumber > 0 {
 		proj, err := client.GetProject(opts.projectOwner, opts.projectNumber)
@@ -433,16 +464,17 @@ func printSubCreateDryRun(cmd *cobra.Command, client *api.Client, cfg *config.Co
 		milestone = "(none)"
 	}
 
-	w := cmd.OutOrStdout()
-	fmt.Fprintln(w, "Dry run: no issue will be created or linked.")
-	fmt.Fprintf(w, "  Repository: %s\n", p.target)
-	fmt.Fprintf(w, "  Parent:     %s: %s\n", p.parent, p.parentTitle)
-	fmt.Fprintf(w, "  Title:      %s\n", opts.title)
-	fmt.Fprintf(w, "  Body:       %s\n", body)
-	fmt.Fprintf(w, "  Labels:     %s\n", orNone(p.labels))
-	fmt.Fprintf(w, "  Assignees:  %s\n", orNone(p.assignees))
-	fmt.Fprintf(w, "  Milestone:  %s\n", milestone)
-	fmt.Fprintf(w, "  Project:    %s\n", project)
+	// The parent and project titles are text other users can write.
+	w := controlStripper{cmd.OutOrStdout()}
+	_, _ = fmt.Fprintln(w, "Dry run: no issue will be created or linked.")
+	_, _ = fmt.Fprintf(w, "  Repository: %s\n", p.target)
+	_, _ = fmt.Fprintf(w, "  Parent:     %s: %s\n", p.parent, p.parentTitle)
+	_, _ = fmt.Fprintf(w, "  Title:      %s\n", opts.title)
+	_, _ = fmt.Fprintf(w, "  Body:       %s\n", body)
+	_, _ = fmt.Fprintf(w, "  Labels:     %s\n", orNone(p.labels))
+	_, _ = fmt.Fprintf(w, "  Assignees:  %s\n", orNone(p.assignees))
+	_, _ = fmt.Fprintf(w, "  Milestone:  %s\n", milestone)
+	_, _ = fmt.Fprintf(w, "  Project:    %s\n", project)
 	return nil
 }
 
@@ -462,10 +494,23 @@ func runSubCreate(cmd *cobra.Command, opts *subCreateOptions) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
+	return runSubCreateWithDeps(cmd, opts, cfg, func() (subCreateClient, error) {
+		client, err := api.NewClient()
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+	})
+}
+
+// runSubCreateWithDeps is runSubCreate from the loaded configuration on.
+// newClient is called only once the arguments have been accepted.
+func runSubCreateWithDeps(cmd *cobra.Command, opts *subCreateOptions, cfg *config.Config, newClient func() (subCreateClient, error)) error {
 	// Resolve --project before anything is written (#924). No refusal for a
 	// cross-repo child without it: sub create then adds to no project at all,
 	// so there is no wrong-board fallback.
 	if opts.project != "" {
+		var err error
 		if opts.projectOwner, opts.projectNumber, err = parseProjectRef(opts.project, cfg.Project.Owner); err != nil {
 			return err
 		}
@@ -512,11 +557,12 @@ func runSubCreate(cmd *cobra.Command, opts *subCreateOptions) error {
 		if rErr != nil {
 			return rErr
 		}
-		isCrossRepo = (targetOwner != parentOwner || targetRepo != parentRepo)
+		// GitHub owner and repository names are case-insensitive (#1153).
+		isCrossRepo = !strings.EqualFold(targetOwner, parentOwner) || !strings.EqualFold(targetRepo, parentRepo)
 	}
 
 	// Create API client
-	client, err := api.NewClient()
+	client, err := newClient()
 	if err != nil {
 		return err
 	}
@@ -583,14 +629,19 @@ func runSubCreate(cmd *cobra.Command, opts *subCreateOptions) error {
 		return fmt.Errorf("failed to create issue in %s/%s: %w", targetOwner, targetRepo, err)
 	}
 
-	// Link as sub-issue
-	w := cmd.OutOrStdout()
+	// Link as sub-issue. The lines printed from here on hold titles, which
+	// other users can write, and add no control sequences themselves.
+	w := controlStripper{cmd.OutOrStdout()}
 	err = client.AddSubIssue(parentIssue.ID, newIssue.ID)
 	if err != nil {
 		// Issue was created but linking failed - report as partial failure
-		fmt.Fprintf(w, "Created issue #%d: %s\n", newIssue.Number, newIssue.Title)
-		fmt.Fprintf(w, "%s\n", newIssue.URL)
-		return fmt.Errorf("issue #%d created but failed to link as sub-issue of #%d: %w", newIssue.Number, parentNumber, err)
+		_, _ = fmt.Fprintf(w, "Created issue #%d: %s\n", newIssue.Number, newIssue.Title)
+		_, _ = fmt.Fprintf(w, "%s\n", newIssue.URL)
+		steps := []string{fmt.Sprintf("link as sub-issue of #%d", parentNumber)}
+		if opts.projectNumber > 0 {
+			steps = append(steps, fmt.Sprintf("add to project %s (not attempted)", opts.project))
+		}
+		return subCreatePartialSuccess(newIssue, steps, err)
 	}
 
 	// Add to project if specified. The issue already exists, so a failure here is
@@ -599,12 +650,12 @@ func runSubCreate(cmd *cobra.Command, opts *subCreateOptions) error {
 	if opts.projectNumber > 0 {
 		project, err := client.GetProject(opts.projectOwner, opts.projectNumber)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to find project %s: %v\n", opts.project, err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to find project %s: %v\n", opts.project, err)
 			projectErr = err
 		} else {
 			_, err := client.AddIssueToProject(project.ID, newIssue.ID)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: failed to add issue to project: %v\n", err)
+				_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to add issue to project: %v\n", err)
 				projectErr = err
 			}
 		}
@@ -612,44 +663,52 @@ func runSubCreate(cmd *cobra.Command, opts *subCreateOptions) error {
 
 	// Output confirmation
 	if isCrossRepo {
-		fmt.Fprintf(w, "✓ Created cross-repo sub-issue %s/%s#%d under parent %s/%s#%d\n",
+		_, _ = fmt.Fprintf(w, "✓ Created cross-repo sub-issue %s/%s#%d under parent %s/%s#%d\n",
 			targetOwner, targetRepo, newIssue.Number,
 			parentOwner, parentRepo, parentNumber)
 	} else {
-		fmt.Fprintf(w, "✓ Created sub-issue #%d under parent #%d\n", newIssue.Number, parentNumber)
+		_, _ = fmt.Fprintf(w, "✓ Created sub-issue #%d under parent #%d\n", newIssue.Number, parentNumber)
 	}
-	fmt.Fprintf(w, "  Title:  %s\n", newIssue.Title)
-	fmt.Fprintf(w, "  Parent: %s\n", parentIssue.Title)
+	_, _ = fmt.Fprintf(w, "  Title:  %s\n", newIssue.Title)
+	_, _ = fmt.Fprintf(w, "  Parent: %s\n", parentIssue.Title)
 	if isCrossRepo {
-		fmt.Fprintf(w, "  Repo:   %s/%s\n", targetOwner, targetRepo)
+		_, _ = fmt.Fprintf(w, "  Repo:   %s/%s\n", targetOwner, targetRepo)
 	}
 	if len(labels) > 0 {
-		fmt.Fprintf(w, "  Labels: %s\n", strings.Join(labels, ", "))
+		_, _ = fmt.Fprintf(w, "  Labels: %s\n", strings.Join(labels, ", "))
 	}
 	if len(assignees) > 0 {
-		fmt.Fprintf(w, "  Assignees: @%s\n", strings.Join(assignees, ", @"))
+		_, _ = fmt.Fprintf(w, "  Assignees: @%s\n", strings.Join(assignees, ", @"))
 	}
-	if milestone != "" {
-		fmt.Fprintf(w, "  Milestone: %s\n", milestone)
+	// The requested milestone is not necessarily set: an unknown one is only
+	// warned about (#1153).
+	if newIssue.Milestone != nil {
+		_, _ = fmt.Fprintf(w, "  Milestone: %s\n", newIssue.Milestone.Title)
 	}
 	if opts.projectNumber > 0 && projectErr == nil {
 		if opts.projectOwner == cfg.Project.Owner {
-			fmt.Fprintf(w, "  Project: #%d\n", opts.projectNumber)
+			_, _ = fmt.Fprintf(w, "  Project: #%d\n", opts.projectNumber)
 		} else {
-			fmt.Fprintf(w, "  Project: %s #%d\n", opts.projectOwner, opts.projectNumber)
+			_, _ = fmt.Fprintf(w, "  Project: %s #%d\n", opts.projectOwner, opts.projectNumber)
 		}
 	}
-	fmt.Fprintf(w, "🔗 %s\n", newIssue.URL)
+	_, _ = fmt.Fprintf(w, "🔗 %s\n", newIssue.URL)
 
 	if projectErr != nil {
-		return &api.PartialSuccessError{
-			Resource: fmt.Sprintf("sub-issue #%d", newIssue.Number),
-			URL:      newIssue.URL,
-			Steps:    []string{fmt.Sprintf("add to project %s", opts.project)},
-			Err:      projectErr,
-		}
+		return subCreatePartialSuccess(newIssue, []string{fmt.Sprintf("add to project %s", opts.project)}, projectErr)
 	}
 	return nil
+}
+
+// subCreatePartialSuccess reports the steps not done on an issue sub create has
+// already created, so a caller does not retry it into a duplicate (#938, #1153).
+func subCreatePartialSuccess(issue *api.Issue, steps []string, err error) error {
+	return &api.PartialSuccessError{
+		Resource: fmt.Sprintf("sub-issue #%d", issue.Number),
+		URL:      issue.URL,
+		Steps:    steps,
+		Err:      err,
+	}
 }
 
 // resolveInheritedAssignees returns the assignee logins to apply to a new
@@ -690,6 +749,13 @@ func resolveInheritedMilestone(explicit string, parentMilestone *api.Milestone, 
 		return parentMilestone.Title
 	}
 	return ""
+}
+
+// subListClient is the API surface `gh pmu sub list` uses.
+type subListClient interface {
+	GetIssue(owner, repo string, number int) (*api.Issue, error)
+	GetSubIssues(owner, repo string, number int) ([]api.SubIssue, error)
+	GetParentIssue(owner, repo string, number int) (*api.Issue, error)
 }
 
 type subListOptions struct {
@@ -770,6 +836,19 @@ func runSubList(cmd *cobra.Command, args []string, opts *subListOptions) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
+	return runSubListWithDeps(cmd, args, opts, cfg, func() (subListClient, error) {
+		client, err := api.NewClient()
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+	})
+}
+
+// runSubListWithDeps is runSubList from the loaded configuration on, with
+// opts.state and opts.relation already validated. newClient is called only once
+// the arguments have been accepted.
+func runSubListWithDeps(cmd *cobra.Command, args []string, opts *subListOptions, cfg *config.Config, newClient func() (subListClient, error)) error {
 	// Parse issue reference
 	issueOwner, issueRepo, issueNumber, err := parseIssueReference(args[0])
 	if err != nil {
@@ -802,7 +881,7 @@ func runSubList(cmd *cobra.Command, args []string, opts *subListOptions) error {
 	}
 
 	// Create API client
-	client, err := api.NewClient()
+	client, err := newClient()
 	if err != nil {
 		return err
 	}
@@ -817,13 +896,20 @@ func runSubList(cmd *cobra.Command, args []string, opts *subListOptions) error {
 	var result SubListResult
 	result.Issue = issue
 
-	// Get children (sub-issues)
-	if opts.relation == "children" || opts.relation == "all" {
+	// Get children (sub-issues). --relation parent lists none, but its --json
+	// summary still counts them (#1149).
+	listsChildren := opts.relation == "children" || opts.relation == "all"
+	if listsChildren || (opts.relation == "parent" && opts.json) {
 		subIssues, err := client.GetSubIssues(issueOwner, issueRepo, issueNumber)
 		if err != nil {
 			return fmt.Errorf("failed to get sub-issues: %w", err)
 		}
-		result.Children = filterSubIssuesByState(subIssues, opts.state)
+		// Counted before --state and --limit, which choose only what is shown
+		// (#1150).
+		result.Summary = summarizeSubIssues(subIssues)
+		if listsChildren {
+			result.Children = filterSubIssuesByState(subIssues, opts.state)
+		}
 	}
 
 	// Get parent. A failed fetch is an error, as for children, not "no parent"
@@ -853,12 +939,18 @@ func runSubList(cmd *cobra.Command, args []string, opts *subListOptions) error {
 			if err != nil {
 				return fmt.Errorf("failed to get siblings: %w", err)
 			}
-			// Filter out the current issue from siblings
+			// Filter out the current issue from siblings, by ID: a sibling in
+			// another repository can have the same number.
 			var filteredSiblings []api.SubIssue
 			for _, sib := range siblings {
-				if sib.Number != issueNumber {
+				if sib.ID != issue.ID {
 					filteredSiblings = append(filteredSiblings, sib)
 				}
+			}
+			// With no children listed, the summary is of the siblings, counted
+			// as children are (#1149).
+			if opts.relation == "siblings" {
+				result.Summary = summarizeSubIssues(filteredSiblings)
 			}
 			result.Siblings = filterSubIssuesByState(filteredSiblings, opts.state)
 		}
@@ -889,6 +981,23 @@ type SubListResult struct {
 	Parent   *api.Issue
 	Children []api.SubIssue
 	Siblings []api.SubIssue
+	// Summary counts all the issue's sub-issues, or all its siblings under
+	// --relation siblings, shown or not. The table under --relation parent
+	// prints no count, and none is made.
+	Summary SubListSummary
+}
+
+// summarizeSubIssues counts sub-issues by state.
+func summarizeSubIssues(subIssues []api.SubIssue) SubListSummary {
+	summary := SubListSummary{Total: len(subIssues)}
+	for _, sub := range subIssues {
+		if sub.State == "CLOSED" {
+			summary.Closed++
+		} else {
+			summary.Open++
+		}
+	}
+	return summary
 }
 
 // filterSubIssuesByState filters sub-issues by state (open, closed, all)
@@ -967,16 +1076,18 @@ func outputSubListJSON(w io.Writer, subIssues []api.SubIssue, parent *api.Issue)
 		}
 	}
 
-	encoder := json.NewEncoder(w)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(output)
+	return writeJSON(w, output, "  ")
 }
 
 func outputSubListTable(w io.Writer, subIssues []api.SubIssue, parent *api.Issue) error {
-	fmt.Fprintf(w, "Sub-issues of #%d: %s\n\n", parent.Number, parent.Title)
+	// Titles are text other users can write, and the table adds no control
+	// sequences itself.
+	w = controlStripper{w}
+
+	_, _ = fmt.Fprintf(w, "Sub-issues of #%d: %s\n\n", parent.Number, parent.Title)
 
 	if len(subIssues) == 0 {
-		fmt.Fprintln(w, "No sub-issues found.")
+		_, _ = fmt.Fprintln(w, "No sub-issues found.")
 		return nil
 	}
 
@@ -1002,13 +1113,13 @@ func outputSubListTable(w io.Writer, subIssues []api.SubIssue, parent *api.Issue
 		// Show repo info if there are cross-repo sub-issues
 		if hasCrossRepo && sub.Repository.Owner != "" && sub.Repository.Name != "" {
 			subRepo := sub.Repository.Owner + "/" + sub.Repository.Name
-			fmt.Fprintf(w, "  %s %s#%d - %s\n", state, subRepo, sub.Number, sub.Title)
+			_, _ = fmt.Fprintf(w, "  %s %s#%d - %s\n", state, subRepo, sub.Number, sub.Title)
 		} else {
-			fmt.Fprintf(w, "  %s #%d - %s\n", state, sub.Number, sub.Title)
+			_, _ = fmt.Fprintf(w, "  %s #%d - %s\n", state, sub.Number, sub.Title)
 		}
 	}
 
-	fmt.Fprintf(w, "\nProgress: %d/%d complete\n", closedCount, len(subIssues))
+	_, _ = fmt.Fprintf(w, "\nProgress: %d/%d complete\n", closedCount, len(subIssues))
 
 	return nil
 }
@@ -1017,8 +1128,8 @@ func outputSubListTable(w io.Writer, subIssues []api.SubIssue, parent *api.Issue
 type SubListJSONExtended struct {
 	Issue    SubListIssueJSON   `json:"issue"`
 	Parent   *SubListParentJSON `json:"parent,omitempty"`
-	Children []SubListItem      `json:"children,omitempty"`
-	Siblings []SubListItem      `json:"siblings,omitempty"`
+	Children []SubListItem      `json:"children"`
+	Siblings []SubListItem      `json:"siblings"`
 	Summary  SubListSummary     `json:"summary"`
 }
 
@@ -1044,6 +1155,7 @@ func outputSubListJSONExtended(w io.Writer, result SubListResult, relation strin
 			State:  result.Issue.State,
 			URL:    result.Issue.URL,
 		},
+		Summary: result.Summary,
 	}
 
 	// Add parent if present
@@ -1056,106 +1168,81 @@ func outputSubListJSONExtended(w io.Writer, result SubListResult, relation strin
 		}
 	}
 
-	// Add children
-	if len(result.Children) > 0 {
-		output.Children = make([]SubListItem, 0, len(result.Children))
-		for _, sub := range result.Children {
-			repoStr := ""
-			if sub.Repository.Owner != "" && sub.Repository.Name != "" {
-				repoStr = sub.Repository.Owner + "/" + sub.Repository.Name
-			}
-			output.Children = append(output.Children, SubListItem{
-				Number:     sub.Number,
-				Title:      sub.Title,
-				State:      sub.State,
-				URL:        sub.URL,
-				Repository: repoStr,
-			})
-		}
-	}
+	output.Children = subListItems(result.Children)
+	output.Siblings = subListItems(result.Siblings)
 
-	// Add siblings
-	if len(result.Siblings) > 0 {
-		output.Siblings = make([]SubListItem, 0, len(result.Siblings))
-		for _, sub := range result.Siblings {
-			repoStr := ""
-			if sub.Repository.Owner != "" && sub.Repository.Name != "" {
-				repoStr = sub.Repository.Owner + "/" + sub.Repository.Name
-			}
-			output.Siblings = append(output.Siblings, SubListItem{
-				Number:     sub.Number,
-				Title:      sub.Title,
-				State:      sub.State,
-				URL:        sub.URL,
-				Repository: repoStr,
-			})
-		}
-	}
+	return writeJSON(w, output, "  ")
+}
 
-	// Build summary
-	for _, sub := range result.Children {
-		output.Summary.Total++
-		if sub.State == "CLOSED" {
-			output.Summary.Closed++
-		} else {
-			output.Summary.Open++
+// subListItems returns sub-issues as --json lists them: an array even when
+// there are none, never null (#1149).
+func subListItems(subIssues []api.SubIssue) []SubListItem {
+	items := make([]SubListItem, 0, len(subIssues))
+	for _, sub := range subIssues {
+		repoStr := ""
+		if sub.Repository.Owner != "" && sub.Repository.Name != "" {
+			repoStr = sub.Repository.Owner + "/" + sub.Repository.Name
 		}
+		items = append(items, SubListItem{
+			Number:     sub.Number,
+			Title:      sub.Title,
+			State:      sub.State,
+			URL:        sub.URL,
+			Repository: repoStr,
+		})
 	}
-
-	encoder := json.NewEncoder(w)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(output)
+	return items
 }
 
 func outputSubListTableExtended(w io.Writer, result SubListResult, relation string) error {
+	// Titles are text other users can write, and the table adds no control
+	// sequences itself.
+	w = controlStripper{w}
+
 	// Header
-	fmt.Fprintf(w, "Issue #%d: %s\n", result.Issue.Number, result.Issue.Title)
-	fmt.Fprintln(w)
+	_, _ = fmt.Fprintf(w, "Issue #%d: %s\n", result.Issue.Number, result.Issue.Title)
+	_, _ = fmt.Fprintln(w)
 
 	// Show parent if requested and present
 	if (relation == "parent" || relation == "all") && result.Parent != nil {
-		fmt.Fprintln(w, "Parent:")
+		_, _ = fmt.Fprintln(w, "Parent:")
 		state := "OPEN"
 		if result.Parent.State == "CLOSED" {
 			state = "CLOSED"
 		}
-		fmt.Fprintf(w, "  #%d - %s [%s]\n", result.Parent.Number, result.Parent.Title, state)
-		fmt.Fprintln(w)
+		_, _ = fmt.Fprintf(w, "  #%d - %s [%s]\n", result.Parent.Number, result.Parent.Title, state)
+		_, _ = fmt.Fprintln(w)
 	}
 
 	// Show children if requested
 	if relation == "children" || relation == "all" {
-		fmt.Fprintln(w, "Children:")
-		if len(result.Children) == 0 {
-			fmt.Fprintln(w, "  No sub-issues found.")
+		_, _ = fmt.Fprintln(w, "Children:")
+		if len(result.Children) == 0 && result.Summary.Total > 0 {
+			_, _ = fmt.Fprintln(w, "  No matching sub-issues.")
+		} else if len(result.Children) == 0 {
+			_, _ = fmt.Fprintln(w, "  No sub-issues found.")
 		} else {
 			printSubIssueList(w, result.Children, result.Issue)
 		}
-		fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w)
 	}
 
 	// Show siblings if requested
 	if relation == "siblings" || relation == "all" {
-		fmt.Fprintln(w, "Siblings:")
+		_, _ = fmt.Fprintln(w, "Siblings:")
 		if result.Parent == nil {
-			fmt.Fprintln(w, "  No parent issue (not a sub-issue).")
+			_, _ = fmt.Fprintln(w, "  No parent issue (not a sub-issue).")
 		} else if len(result.Siblings) == 0 {
-			fmt.Fprintln(w, "  No sibling issues found.")
+			_, _ = fmt.Fprintln(w, "  No sibling issues found.")
 		} else {
 			printSubIssueList(w, result.Siblings, result.Issue)
 		}
-		fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w)
 	}
 
 	// Show progress summary for children
-	if (relation == "children" || relation == "all") && len(result.Children) > 0 {
-		closedCount := 0
-		for _, sub := range result.Children {
-			if sub.State == "CLOSED" {
-				closedCount++
-			}
-		}
-		fmt.Fprintf(w, "Progress: %d/%d complete\n", closedCount, len(result.Children))
+	if (relation == "children" || relation == "all") && result.Summary.Total > 0 {
+		_, _ = fmt.Fprintf(w, "Progress: %d/%d complete\n", result.Summary.Closed, result.Summary.Total)
 	}
 
 	return nil
@@ -1187,9 +1274,9 @@ func printSubIssueList(w io.Writer, subIssues []api.SubIssue, referenceIssue *ap
 		// Show repo info if there are cross-repo sub-issues
 		if hasCrossRepo && sub.Repository.Owner != "" && sub.Repository.Name != "" {
 			subRepo := sub.Repository.Owner + "/" + sub.Repository.Name
-			fmt.Fprintf(w, "  %s %s#%d - %s\n", state, subRepo, sub.Number, sub.Title)
+			_, _ = fmt.Fprintf(w, "  %s %s#%d - %s\n", state, subRepo, sub.Number, sub.Title)
 		} else {
-			fmt.Fprintf(w, "  %s #%d - %s\n", state, sub.Number, sub.Title)
+			_, _ = fmt.Fprintf(w, "  %s #%d - %s\n", state, sub.Number, sub.Title)
 		}
 	}
 }
@@ -1227,6 +1314,12 @@ Examples:
 	return cmd
 }
 
+// subRemoveClient is the API surface `gh pmu sub remove` uses.
+type subRemoveClient interface {
+	GetIssue(owner, repo string, number int) (*api.Issue, error)
+	RemoveSubIssue(parentID, childID string) error
+}
+
 func runSubRemove(cmd *cobra.Command, args []string, opts *subRemoveOptions) error {
 	// Load configuration
 	cwd, err := os.Getwd()
@@ -1243,6 +1336,18 @@ func runSubRemove(cmd *cobra.Command, args []string, opts *subRemoveOptions) err
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
+	return runSubRemoveWithDeps(cmd, args, opts, cfg, func() (subRemoveClient, error) {
+		client, err := api.NewClient()
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+	})
+}
+
+// runSubRemoveWithDeps is runSubRemove from the loaded configuration on.
+// newClient is called only once the arguments have been accepted.
+func runSubRemoveWithDeps(cmd *cobra.Command, args []string, opts *subRemoveOptions, cfg *config.Config, newClient func() (subRemoveClient, error)) error {
 	// Parse parent issue reference
 	parentOwner, parentRepo, parentNumber, err := parseIssueReference(args[0])
 	if err != nil {
@@ -1273,21 +1378,6 @@ func runSubRemove(cmd *cobra.Command, args []string, opts *subRemoveOptions) err
 		parentRepo = defaultRepo
 	}
 
-	// Create API client
-	client, err := api.NewClient()
-	if err != nil {
-		return err
-	}
-
-	// Validate parent issue exists
-	parentIssue, err := client.GetIssue(parentOwner, parentRepo, parentNumber)
-	if err != nil {
-		return fmt.Errorf("failed to get parent issue #%d: %w", parentNumber, err)
-	}
-	if err := requireResolvedIssue(parentIssue, parentNumber); err != nil {
-		return err
-	}
-
 	// Parse all child issue references (args[1:])
 	type childRef struct {
 		owner  string
@@ -1316,6 +1406,21 @@ func runSubRemove(cmd *cobra.Command, args []string, opts *subRemoveOptions) err
 			repo:   childRepo,
 			number: childNumber,
 		})
+	}
+
+	// Create API client
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+
+	// Validate parent issue exists
+	parentIssue, err := client.GetIssue(parentOwner, parentRepo, parentNumber)
+	if err != nil {
+		return fmt.Errorf("failed to get parent issue #%d: %w", parentNumber, err)
+	}
+	if err := requireResolvedIssue(parentIssue, parentNumber); err != nil {
+		return err
 	}
 
 	// Track results for batch operations
@@ -1355,27 +1460,28 @@ func runSubRemove(cmd *cobra.Command, args []string, opts *subRemoveOptions) err
 		results = append(results, fmt.Sprintf("✓ #%d: %s", child.number, childIssue.Title))
 	}
 
-	// Output results
-	w := cmd.OutOrStdout()
+	// Output results. Titles are text other users can write, and these lines add
+	// no control sequences themselves.
+	w := controlStripper{cmd.OutOrStdout()}
 	if len(children) == 1 {
 		// Single child - use simple output format
 		if successCount == 1 {
-			fmt.Fprintf(w, "✓ Removed sub-issue link: #%d is no longer a sub-issue of #%d\n", children[0].number, parentNumber)
-			fmt.Fprintf(w, "  Former parent: %s\n", parentIssue.Title)
+			_, _ = fmt.Fprintf(w, "✓ Removed sub-issue link: #%d is no longer a sub-issue of #%d\n", children[0].number, parentNumber)
+			_, _ = fmt.Fprintf(w, "  Former parent: %s\n", parentIssue.Title)
 		} else {
 			// Print the failure message
 			for _, r := range results {
-				fmt.Fprintln(w, r)
+				_, _ = fmt.Fprintln(w, r)
 			}
 			return fmt.Errorf("failed to remove sub-issue")
 		}
 	} else {
 		// Multiple children - use batch output format
-		fmt.Fprintf(w, "Removing sub-issues from parent #%d: %s\n\n", parentNumber, parentIssue.Title)
+		_, _ = fmt.Fprintf(w, "Removing sub-issues from parent #%d: %s\n\n", parentNumber, parentIssue.Title)
 		for _, r := range results {
-			fmt.Fprintln(w, "  "+r)
+			_, _ = fmt.Fprintln(w, "  "+r)
 		}
-		fmt.Fprintf(w, "\nSummary: %d succeeded, %d failed\n", successCount, failCount)
+		_, _ = fmt.Fprintf(w, "\nSummary: %d succeeded, %d failed\n", successCount, failCount)
 
 		if err := subRemoveBatchError(successCount, failCount, len(children)); err != nil {
 			return err

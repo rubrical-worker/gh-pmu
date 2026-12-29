@@ -9,7 +9,6 @@ import (
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
-	"github.com/rubrical-works/gh-pmu/internal/integrity"
 	"github.com/spf13/cobra"
 )
 
@@ -121,7 +120,9 @@ func runStatusUpdateWithDeps(cmd *cobra.Command, cfg *config.Config, configDir s
 		return err
 	}
 
-	out := cmd.OutOrStdout()
+	// Field and option names come from the board, and the report adds no
+	// control sequences of its own.
+	out := controlStripper{cmd.OutOrStdout()}
 	current := field.Options
 	if plan.Changed {
 		updated, err := client.UpdateProjectFieldOptions(field.ID, plan.Options)
@@ -129,23 +130,29 @@ func runStatusUpdateWithDeps(cmd *cobra.Command, cfg *config.Config, configDir s
 			return err
 		}
 		current = updated
-		fmt.Fprintf(out, "Updated %s field on %s:\n", field.Name, project.Title)
+		_, _ = fmt.Fprintf(out, "Updated %s field on %s:\n", field.Name, stripControlChars(project.Title))
 	} else {
-		fmt.Fprintf(out, "%s field on %s already has the required values and default colors.\n", field.Name, project.Title)
+		_, _ = fmt.Fprintf(out, "%s field on %s already has the required values and default colors.\n", field.Name, stripControlChars(project.Title))
 	}
 	for _, entry := range plan.Entries {
-		line := fmt.Sprintf("  %-18s %s", entry.Name, strings.Join(entry.Actions, ", "))
+		// An existing option's name is text project admins can write: stripped
+		// before it is padded.
+		line := fmt.Sprintf("  %-18s %s", stripControlChars(entry.Name), strings.Join(entry.Actions, ", "))
 		if entry.Previous != "" {
 			line += fmt.Sprintf(" (was %q)", entry.Previous)
 		}
-		fmt.Fprintln(out, line)
+		_, _ = fmt.Fprintln(out, line)
 	}
 
 	refreshStatusConfig(cfg, field, current, plan)
+	// Read before the save, so a checksum that already mismatched is kept (#1060).
+	checksumState := preStampChecksumState(configDir)
 	if err := cfg.Save(configDir); err != nil {
 		return fmt.Errorf("status field updated but .gh-pmu.json could not be saved: %w", err)
 	}
-	_ = integrity.UpdateChecksumForConfig(filepath.Join(configDir, config.ConfigFileName))
+	if err := syncChecksumAfterWrite(configDir, checksumState, "status --update", cmd.ErrOrStderr()); err != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
+	}
 	return nil
 }
 

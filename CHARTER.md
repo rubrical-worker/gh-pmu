@@ -1,7 +1,7 @@
 # Project Charter: GitHub Praxis Management Utility
 
 **Status:** Active
-**Last Updated:** 2026-11-16
+**Last Updated:** 2026-12-09
 
 ## Vision
 
@@ -60,6 +60,7 @@ Managing GitHub Projects through the `gh` CLI is fragmented. Project field updat
 - Targeting another project board from create commands (`--project`)
 - Checkbox gate markers for intentionally open acceptance criteria
 - Dry-run previews for create and branch-start commands
+- Static security analysis in CI (gosec and CodeQL over the Go code and GitHub Actions workflows)
 
 ## Out of Scope
 

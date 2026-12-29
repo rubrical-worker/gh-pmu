@@ -209,7 +209,9 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 		return err
 	}
 
-	w := cmd.OutOrStdout()
+	// Titles, field names and option names are text from GitHub or
+	// .gh-pmu.json, and move adds no control sequences of its own (#1116).
+	w := io.Writer(controlStripper{cmd.OutOrStdout()})
 	validation, err := validateMove(w, opts, cfg, client, issuesToUpdate, plan)
 	if err != nil {
 		return err
@@ -218,8 +220,13 @@ func runMoveWithDeps(cmd *cobra.Command, args []string, opts *moveOptions, cfg *
 	multiIssueMode := len(args) > 1 || opts.recursive
 	if multiIssueMode || opts.dryRun {
 		proceed, err := previewMove(w, opts, issuesToUpdate, plan, validation)
-		if err != nil || !proceed {
+		if err != nil {
 			return err
+		}
+		if !proceed {
+			// A dry run stops here. An argument or sub-issue tree it could not
+			// resolve is missing from the preview, so it still fails (#1133).
+			return moveFailures.err(fmt.Sprintf("previewed %d issue(s)", len(issuesToUpdate)))
 		}
 	}
 
@@ -270,13 +277,20 @@ func resolveMoveTargets(args []string, opts *moveOptions, cfg *config.Config, cl
 		return nil, nil, err
 	}
 
+	// Parsed before the first request: with no valid reference there is
+	// nothing to read, and what is wrong with the arguments is the answer
+	// (#1134).
+	issueRefs, collectionErrors := parseMoveArgs(args, defaultOwner, defaultRepo, failures)
+	if len(issueRefs) == 0 {
+		printMoveErrors(collectionErrors)
+		return nil, nil, fmt.Errorf("no valid issues to update: %w", failures.first)
+	}
+
 	// Get project (once for all issues)
 	project, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get project: %w", err)
 	}
-
-	issueRefs, collectionErrors := parseMoveArgs(args, defaultOwner, defaultRepo, failures)
 
 	items, err := fetchMoveItems(client, project.ID, issueRefs)
 	if err != nil {
@@ -329,14 +343,19 @@ func resolveMoveTargets(args []string, opts *moveOptions, cfg *config.Config, cl
 		}
 	}
 
-	for _, errMsg := range collectionErrors {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", errMsg)
-	}
+	printMoveErrors(collectionErrors)
 
 	if len(issuesToUpdate) == 0 {
 		return nil, nil, fmt.Errorf("no valid issues to update")
 	}
 	return project, issuesToUpdate, nil
+}
+
+// printMoveErrors reports the arguments and issues a move could not take up.
+func printMoveErrors(messages []string) {
+	for _, msg := range messages {
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Error: %s\n", msg)
+	}
 }
 
 // moveDefaultRepo determines the default repository (--repo flag takes
@@ -384,13 +403,10 @@ func parseMoveArgs(args []string, defaultOwner, defaultRepo string, failures *pa
 }
 
 // fetchMoveItems gets the project items of the referenced issues with a
-// targeted query, falling back to a full fetch when that query fails. With no
-// valid reference it still fetches, so the errors are reported properly.
+// targeted query, falling back to a full fetch when that query fails.
 func fetchMoveItems(client moveClient, projectID string, issueRefs []api.IssueRef) ([]api.ProjectItem, error) {
-	if len(issueRefs) > 0 {
-		if items, err := client.GetProjectItemsByIssues(projectID, issueRefs); err == nil {
-			return items, nil
-		}
+	if items, err := client.GetProjectItemsByIssues(projectID, issueRefs); err == nil {
+		return items, nil
 	}
 	items, err := client.GetProjectItems(projectID, nil)
 	if err != nil {
@@ -407,7 +423,7 @@ func collectMoveSubIssues(client moveClient, projectID string, root api.IssueRef
 	// Collect sub-issue tree (maps may be partially populated from root query)
 	subIssues, err := collectSubIssuesRecursive(client, root.Owner, root.Repo, root.Number, index.ids, index.fields, index.data, 1, maxDepth)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to collect sub-issues for #%d: %v\n", root.Number, err)
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to collect sub-issues for #%d: %v\n", root.Number, err)
 		failures.add(fmt.Sprintf("move sub-issues of #%d", root.Number), err)
 	}
 
@@ -426,7 +442,7 @@ func collectMoveSubIssues(client moveClient, projectID string, root api.IssueRef
 	if serr != nil {
 		// Swallowing this made the affected sub-issues look like they
 		// were "(not in project, will skip)". Surface the real cause.
-		fmt.Fprintf(os.Stderr, "Warning: failed to enrich %d sub-issue(s) with project data; they may be misreported as not in project: %v\n", len(missingRefs), serr)
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to enrich %d sub-issue(s) with project data; they may be misreported as not in project: %v\n", len(missingRefs), serr)
 		failures.add(fmt.Sprintf("move %d sub-issue(s) of #%d", len(missingRefs), root.Number), serr)
 		return subIssues
 	}
@@ -462,7 +478,8 @@ type movePlan struct {
 	priorityFieldName string
 
 	// Project fields are fetched once for the whole move. --clear needs them
-	// before any change is shown or made, to resolve and vet each field (#995);
+	// before any change is shown or made, to resolve and vet each field (#995),
+	// and so do --branch and --backlog under a fields.branch mapping (#1162);
 	// otherwise executeMove fetches them.
 	projectFields []api.ProjectField
 	fieldsFetched bool
@@ -507,24 +524,42 @@ func planMoveChanges(opts *moveOptions, cfg *config.Config, client moveClient, p
 			}
 			plan.releaseValue = current
 		}
-		plan.describe("Branch -> %s", plan.releaseValue)
+		// --branch current takes the value from the tracker issue's title.
+		plan.describe("Branch -> %s", stripControlChars(plan.releaseValue))
 	}
 
 	plan.statusFieldName = cfg.GetFieldNameOr("status", "Status")
 	plan.priorityFieldName = cfg.GetFieldNameOr("priority", "Priority")
 
-	if len(opts.clear) > 0 {
+	// A mapped branch field the board lacks is refused here: written later, it
+	// would fail alone and leave the status changed without the branch (#1162).
+	vetBranchField := (opts.branch != "" || opts.backlog) && cfg.GetFieldNameOr("branch", "") != ""
+	if vetBranchField || len(opts.clear) > 0 {
 		var err error
 		plan.projectFields, err = client.GetProjectFields(projectID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get project fields: %w", err)
 		}
 		plan.fieldsFetched = true
+	}
+	if vetBranchField {
+		name := resolveConfiguredBranchFieldName(cfg, plan.projectFields)
+		if findProjectField(plan.projectFields, name) == nil {
+			flag := "--branch"
+			if opts.backlog {
+				flag = "--backlog"
+			}
+			return nil, fmt.Errorf("%s: no field named %q in the project; nothing was changed", flag, name)
+		}
+	}
+
+	if len(opts.clear) > 0 {
+		var err error
 		plan.clearFields, err = resolveClearFields(cfg, opts.clear, plan.projectFields)
 		if err != nil {
 			return nil, err
 		}
-		if err := checkClearConflicts(opts, plan.clearFields, ResolveBranchFieldName(plan.projectFields), plan.statusFieldName, plan.priorityFieldName); err != nil {
+		if err := checkClearConflicts(opts, plan.clearFields, resolveConfiguredBranchFieldName(cfg, plan.projectFields), plan.statusFieldName, plan.priorityFieldName); err != nil {
 			return nil, err
 		}
 		for _, name := range plan.clearFields {
@@ -541,19 +576,18 @@ func (p *movePlan) describe(format string, a ...interface{}) {
 }
 
 // currentBranchForMove resolves --branch current to the active branch, read
-// from the branch tracker in the first issue's repository.
+// from the branch tracker in the first issue's repository. It refuses zero or
+// several active trackers, and writes the same value create and list use.
 func currentBranchForMove(client moveClient, first issueInfo) (string, error) {
 	branchIssues, err := client.GetOpenIssuesByLabel(first.Owner, first.Repo, "branch")
 	if err != nil {
 		return "", fmt.Errorf("failed to get branch issues: %w", err)
 	}
-	activeTracker := findActiveBranchForMove(branchIssues)
-	if activeTracker == nil {
-		return "", fmt.Errorf("no active branch found")
+	tracker, err := resolveSingleActiveBranchTracker(branchIssues)
+	if err != nil {
+		return "", err
 	}
-	// Support both "Branch: " and "Release: " prefixes for backwards compatibility
-	releaseValue := strings.TrimPrefix(activeTracker.Title, "Branch: ")
-	return strings.TrimPrefix(releaseValue, "Release: "), nil
+	return trackerBranchValue(tracker.Title), nil
 }
 
 // moveValidation is the outcome of the IDPF checks on a move.
@@ -588,12 +622,13 @@ func validateMove(w io.Writer, opts *moveOptions, cfg *config.Config, client mov
 		activeReleases = discoverActiveReleases(releaseIssues)
 	}
 
+	branchFieldName := customBranchMapping(cfg)
 	for _, info := range issuesToUpdate {
 		if info.ItemID == "" {
 			v.results[info.Number] = "skip"
 			continue // Skip issues not in project
 		}
-		ctx := buildValidationContext(info.Number, info.Body, info.FieldValues, activeReleases)
+		ctx := buildValidationContext(info.Number, info.Body, info.FieldValues, plan.statusFieldName, branchFieldName, activeReleases)
 		if err := validateStatusTransition(cfg, ctx, plan.statusValue, plan.releaseValue, opts.force); err != nil {
 			v.errors.Add(*err)
 			v.results[info.Number] = err.Message
@@ -602,7 +637,7 @@ func validateMove(w io.Writer, opts *moveOptions, cfg *config.Config, client mov
 		// Lines ending in a configured gate marker are unchecked by design:
 		// reported as accepted, never counted as a --force bypass (#923).
 		blocking, waived := partitionUncheckedItems(info.Body, cfg.CheckboxGateMarkers)
-		if checksCheckboxes(plan.statusValue) && len(waived) > 0 {
+		if checksCheckboxes(workflowStatus(cfg, plan.statusValue)) && len(waived) > 0 {
 			v.gateWaivers = append(v.gateWaivers, fmt.Sprintf("#%d: %d unchecked AC line(s) accepted as gates:\n    %s",
 				info.Number, len(waived), strings.Join(trimItemPrefixes(waived), "\n    ")))
 		}
@@ -628,11 +663,11 @@ func validateMove(w io.Writer, opts *moveOptions, cfg *config.Config, client mov
 	// confirmation to bypass (issue #778: --force implies --yes), so no
 	// additional confirmation gate is required here.
 	if len(v.forceWarnings) > 0 {
-		fmt.Fprintf(w, "Warning: --force bypasses checkbox validation:\n")
+		_, _ = fmt.Fprintf(w, "Warning: --force bypasses checkbox validation:\n")
 		for _, warning := range v.forceWarnings {
-			fmt.Fprintf(w, "  %s\n", warning)
+			_, _ = fmt.Fprintf(w, "  %s\n", warning)
 		}
-		fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w)
 	}
 	// Report gate waivers so a pass is never silent about what it accepted.
 	// A dry run reports them after its banner instead (#951).
@@ -646,43 +681,44 @@ func validateMove(w io.Writer, opts *moveOptions, cfg *config.Config, client mov
 // goes ahead only with --yes.
 func previewMove(w io.Writer, opts *moveOptions, issuesToUpdate []issueInfo, plan *movePlan, validation *moveValidation) (proceed bool, err error) {
 	if opts.dryRun {
-		fmt.Fprintln(w, "Dry run - no changes will be made")
-		fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w, "Dry run - no changes will be made")
+		_, _ = fmt.Fprintln(w)
 		printGateWaivers(w, validation.gateWaivers)
 	}
 
-	fmt.Fprintf(w, "Issues to update (%d):\n", len(issuesToUpdate))
+	_, _ = fmt.Fprintf(w, "Issues to update (%d):\n", len(issuesToUpdate))
 	for _, info := range issuesToUpdate {
 		indent := strings.Repeat("  ", info.Depth)
 		status := validation.results[info.Number]
+		title := stripControlChars(info.Title)
 		if info.ItemID == "" {
-			fmt.Fprintf(w, "%s* #%d - %s (not in project, will skip)\n", indent, info.Number, info.Title)
+			_, _ = fmt.Fprintf(w, "%s* #%d - %s (not in project, will skip)\n", indent, info.Number, title)
 		} else if opts.dryRun && status != "" && status != "pass" && status != "pass (--force)" && status != "skip" {
 			// Show validation failure in dry-run mode
-			fmt.Fprintf(w, "%s* #%d - %s [FAIL: %s]\n", indent, info.Number, info.Title, status)
+			_, _ = fmt.Fprintf(w, "%s* #%d - %s [FAIL: %s]\n", indent, info.Number, title, status)
 		} else if opts.dryRun && status == "pass (--force)" {
-			fmt.Fprintf(w, "%s* #%d - %s [PASS with --force]\n", indent, info.Number, info.Title)
+			_, _ = fmt.Fprintf(w, "%s* #%d - %s [PASS with --force]\n", indent, info.Number, title)
 		} else {
-			fmt.Fprintf(w, "%s* #%d - %s\n", indent, info.Number, info.Title)
+			_, _ = fmt.Fprintf(w, "%s* #%d - %s\n", indent, info.Number, title)
 		}
 	}
 
-	fmt.Fprintln(w, "\nChanges to apply:")
+	_, _ = fmt.Fprintln(w, "\nChanges to apply:")
 	for _, desc := range plan.changeDescriptions {
-		fmt.Fprintf(w, "  * %s\n", desc)
+		_, _ = fmt.Fprintf(w, "  * %s\n", desc)
 	}
 
 	if opts.dryRun {
 		// Show validation summary in dry-run mode
 		if validation.errors.HasErrors() {
-			fmt.Fprintln(w)
-			fmt.Fprintln(w, "Validation would FAIL:")
+			_, _ = fmt.Fprintln(w)
+			_, _ = fmt.Fprintln(w, "Validation would FAIL:")
 			for _, e := range validation.errors.Errors {
-				fmt.Fprintf(w, "  - Issue #%d: %s\n", e.IssueNumber, e.Message)
+				_, _ = fmt.Fprintf(w, "  - Issue #%d: %s\n", e.IssueNumber, e.Message)
 			}
-			fmt.Fprintln(w, "\nFix all issues or use --force to bypass.")
+			_, _ = fmt.Fprintln(w, "\nFix all issues or use --force to bypass.")
 		} else {
-			fmt.Fprintln(w, "\nValidation: PASS")
+			_, _ = fmt.Fprintln(w, "\nValidation: PASS")
 		}
 		return false, nil
 	}
@@ -690,7 +726,7 @@ func previewMove(w io.Writer, opts *moveOptions, issuesToUpdate []issueInfo, pla
 	if !opts.yes {
 		return false, fmt.Errorf("use --yes to confirm bulk update of %d issues", len(issuesToUpdate))
 	}
-	fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w)
 	return true, nil
 }
 
@@ -749,8 +785,7 @@ func executeMove(w io.Writer, cfg *config.Config, client moveClient, projectID s
 		}
 	}
 
-	// Resolve branch field name (Branch for new projects, Release for legacy)
-	branchFieldName := ResolveBranchFieldName(projectFields)
+	branchFieldName := resolveConfiguredBranchFieldName(cfg, projectFields)
 
 	run := &moveRun{
 		client:        client,
@@ -770,13 +805,13 @@ func executeMove(w io.Writer, cfg *config.Config, client moveClient, projectID s
 	for _, info := range issuesToUpdate {
 		indent := strings.Repeat("  ", info.Depth)
 		if multiIssueMode {
-			fmt.Fprintf(w, "%sUpdating #%d... ", indent, info.Number)
+			_, _ = fmt.Fprintf(w, "%sUpdating #%d... ", indent, info.Number)
 		}
 
 		if info.ItemID == "" {
 			skippedCount++
 			if multiIssueMode {
-				fmt.Fprintln(w, "skipped (not in project)")
+				_, _ = fmt.Fprintln(w, "skipped (not in project)")
 			}
 			continue
 		}
@@ -784,7 +819,7 @@ func executeMove(w io.Writer, cfg *config.Config, client moveClient, projectID s
 		if !run.applyToIssue(info, itemResults, batched) {
 			errorCount++
 			if multiIssueMode {
-				fmt.Fprintln(w, "failed")
+				_, _ = fmt.Fprintln(w, "failed")
 			}
 			continue
 		}
@@ -793,24 +828,24 @@ func executeMove(w io.Writer, cfg *config.Config, client moveClient, projectID s
 
 		updatedCount++
 		if multiIssueMode {
-			fmt.Fprintln(w, "done")
+			_, _ = fmt.Fprintln(w, "done")
 		} else {
-			fmt.Fprintf(w, "Updated issue #%d: %s\n", info.Number, info.Title)
+			_, _ = fmt.Fprintf(w, "Updated issue #%d: %s\n", info.Number, stripControlChars(info.Title))
 			for _, desc := range plan.changeDescriptions {
-				fmt.Fprintf(w, "  * %s\n", desc)
+				_, _ = fmt.Fprintf(w, "  * %s\n", desc)
 			}
-			fmt.Fprintf(w, "https://github.com/%s/%s/issues/%d\n", info.Owner, info.Repo, info.Number)
+			_, _ = fmt.Fprintf(w, "https://github.com/%s/%s/issues/%d\n", info.Owner, info.Repo, info.Number)
 		}
 	}
 
 	if multiIssueMode {
-		fmt.Fprintf(w, "\nSummary: %d updated, %d skipped, %d failed\n", updatedCount, skippedCount, errorCount)
+		_, _ = fmt.Fprintf(w, "\nSummary: %d updated, %d skipped, %d failed\n", updatedCount, skippedCount, errorCount)
 	}
 
 	// IDPF: Warn about potential workflow rule violations after --force bypass
 	if cfg.IsIDPF() && len(validation.forceWarnings) > 0 && updatedCount > 0 {
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "WARNING: Workflow rules may have been violated.")
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w, "WARNING: Workflow rules may have been violated.")
 	}
 
 	return failures.result(fmt.Sprintf("updated %d issue(s)", updatedCount), updatedCount)
@@ -842,7 +877,7 @@ func (r *moveRun) batchUpdate(issuesToUpdate []issueInfo) (map[string][]api.Batc
 	results, err := r.client.BatchUpdateProjectItemFields(r.projectID, allUpdates, r.projectFields)
 	if err != nil {
 		// Batch failed entirely - fall back to sequential updates
-		fmt.Fprintf(os.Stderr, "Warning: batch update failed, falling back to sequential: %v\n", err)
+		_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: batch update failed, falling back to sequential: %v\n", err)
 		return itemResults, true
 	}
 
@@ -861,7 +896,7 @@ func (r *moveRun) batchUpdate(issuesToUpdate []issueInfo) (map[string][]api.Batc
 		batchFailedItems[result.ItemID] = true
 		if !reportedBatchErrs[result.Error] {
 			reportedBatchErrs[result.Error] = true
-			fmt.Fprintf(os.Stderr, "Warning: batch update failed, falling back to sequential: %s\n", result.Error)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: batch update failed, falling back to sequential: %s\n", result.Error)
 		}
 	}
 
@@ -897,7 +932,7 @@ func (r *moveRun) reportBatchResults(info issueInfo, itemRes []api.BatchUpdateRe
 	ok := true
 	for _, res := range itemRes {
 		if !res.Success {
-			fmt.Fprintf(os.Stderr, "Warning: failed to set %s for #%d: %s\n", res.FieldName, info.Number, res.Error)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to set %s for #%d: %s\n", res.FieldName, info.Number, res.Error)
 			r.failures.add(fmt.Sprintf("set %s on #%d", res.FieldName, info.Number), fmt.Errorf("%s", res.Error))
 			ok = false
 		}
@@ -913,7 +948,7 @@ func (r *moveRun) setFieldsSequentially(info issueInfo) bool {
 		if err := api.WithRetry(func() error {
 			return r.client.SetProjectItemFieldWithFields(r.projectID, info.ItemID, s.field, s.value, r.projectFields)
 		}, 3); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to %s for #%d: %v\n", s.step, info.Number, err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to %s for #%d: %v\n", s.step, info.Number, err)
 			r.failures.add(fmt.Sprintf("%s on #%d", s.step, info.Number), err)
 			return false
 		}
@@ -929,7 +964,7 @@ func (r *moveRun) clearFields(info issueInfo) bool {
 		if err := api.WithRetry(func() error {
 			return r.client.ClearProjectItemField(r.projectID, info.ItemID, name, r.projectFields)
 		}, 3); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to clear %s for #%d: %v\n", name, info.Number, err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to clear %s for #%d: %v\n", name, info.Number, err)
 			r.failures.add(fmt.Sprintf("clear %s on #%d", name, info.Number), err)
 			ok = false
 		}
@@ -947,13 +982,13 @@ func (r *moveRun) syncAssignedLabel(info issueInfo) {
 	if r.plan.releaseValue != "" {
 		// Adding to a branch — add 'assigned' label
 		if err := r.client.AddLabelToIssue(info.Owner, info.Repo, info.IssueID, "assigned"); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to add 'assigned' label to #%d: %v\n", info.Number, err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to add 'assigned' label to #%d: %v\n", info.Number, err)
 			r.failures.add(fmt.Sprintf("add 'assigned' label to #%d", info.Number), err)
 		}
 	} else if r.plan.clearRelease && (info.State == "OPEN" || info.State == "open" || info.State == "") {
 		// Returning to backlog — remove 'assigned' label (only for open issues)
 		if err := r.client.RemoveLabelFromIssue(info.Owner, info.Repo, info.IssueID, "assigned"); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to remove 'assigned' label from #%d: %v\n", info.Number, err)
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to remove 'assigned' label from #%d: %v\n", info.Number, err)
 			r.failures.add(fmt.Sprintf("remove 'assigned' label from #%d", info.Number), err)
 		}
 	}
@@ -961,8 +996,8 @@ func (r *moveRun) syncAssignedLabel(info issueInfo) {
 
 // resolveClearFields maps each --clear argument to the project field it names,
 // in order and without duplicates (#995). "branch" and "release" name the
-// project's branch field (Branch, or legacy Release); a config field alias
-// names its mapped field; anything else is matched against the project's
+// branch field (the config-mapped one, else Branch or legacy Release); a config
+// field alias names its mapped field; anything else is matched against the project's
 // field names, exactly first, then ignoring case. A name the project lacks,
 // or a field shown from an organization issue field (#932), which
 // ClearProjectV2ItemFieldValue cannot clear, refuses the whole move before
@@ -980,7 +1015,7 @@ func resolveClearFields(cfg *config.Config, names []string, fields []api.Project
 		candidate := name
 		switch {
 		case key == "branch" || key == "release":
-			candidate = ResolveBranchFieldName(fields)
+			candidate = resolveConfiguredBranchFieldName(cfg, fields)
 		case cfg.Fields[name].Field != "":
 			candidate = cfg.Fields[name].Field
 		case cfg.Fields[key].Field != "":
@@ -1096,12 +1131,12 @@ func collectSubIssuesRecursive(client moveClient, owner, repo string, number int
 		var nextLevel []parentInfo
 
 		for repoKey, parents := range repoParents {
-			parts := strings.SplitN(repoKey, "/", 2)
-			if len(parts) != 2 {
+			repoOwner, repoName, err := splitOwnerRepo(repoKey, "sub-issue repository")
+			if err != nil {
 				continue
 			}
 
-			subIssuesMap := c.fetchSubIssues(parts[0], parts[1], parents)
+			subIssuesMap := c.fetchSubIssues(repoOwner, repoName, parents)
 
 			for _, p := range parents {
 				infos, children := c.processParentSubIssues(p, subIssuesMap[p.number], maxDepth)
@@ -1145,7 +1180,7 @@ func (c *subIssueCollector) fetchSubIssues(repoOwner, repoName string, parents [
 		for _, p := range parents {
 			subIssues, ferr := c.client.GetSubIssues(p.owner, p.repo, p.number)
 			if ferr != nil {
-				fmt.Fprintf(os.Stderr, "Warning: failed to get sub-issues for #%d: %v\n", p.number, ferr)
+				_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to get sub-issues for #%d: %v\n", p.number, ferr)
 				c.unlisted = append(c.unlisted, fmt.Sprintf("#%d", p.number))
 				if c.firstErr == nil {
 					c.firstErr = ferr
@@ -1214,18 +1249,6 @@ func (c *subIssueCollector) processParentSubIssues(parent parentInfo, subIssues 
 	return infos, nextLevel
 }
 
-// findActiveBranchForMove finds the active branch tracker from a list of issues
-// Returns the first open branch issue found (there should only be one active at a time)
-// Supports both "Branch: " (new) and "Release: " (legacy) prefixes for backwards compatibility
-func findActiveBranchForMove(issues []api.Issue) *api.Issue {
-	for i := range issues {
-		if strings.HasPrefix(issues[i].Title, "Branch: ") || strings.HasPrefix(issues[i].Title, "Release: ") {
-			return &issues[i]
-		}
-	}
-	return nil
-}
-
 // printGateWaivers writes the unchecked lines accepted via configured gate
 // markers (#923), followed by a blank line; it writes nothing when there are none.
 func printGateWaivers(w io.Writer, gateWaivers []string) {
@@ -1233,7 +1256,7 @@ func printGateWaivers(w io.Writer, gateWaivers []string) {
 		return
 	}
 	for _, g := range gateWaivers {
-		fmt.Fprintf(w, "%s\n", g)
+		_, _ = fmt.Fprintf(w, "%s\n", g)
 	}
-	fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w)
 }

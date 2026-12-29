@@ -1,7 +1,7 @@
 ---
-version: "v0.126.0"
+version: "v0.133.0"
 description: Discover and catalog screen elements from source code, using the IDPF framework.
-argument-hint: "[#NN] [--help]"
+argument-hint: "[#NN] [--from-screenshot <path> | --from-screenshots <dir>] [--help]"
 copyright: "Rubrical Works (c) 2026"
 ---
 
@@ -16,11 +16,11 @@ Catalogs UI screen elements from source into per-screen specs. Fully interactive
 | `#NN` | No | Enhancement, bug, or proposal issue: context plus spec-reference writeback. |
 | `--from-screenshot <path>` | No | AC11 — extract one spec from a screenshot. Validated by `validateScreenshotFile` (`.claude/scripts/shared/lib/screenshot-input.js`; NFR-3 mime allowlist png/jpeg/webp). |
 | `--from-screenshots <dir>` | No | AC12 — bulk-extract; each file validated by `validateScreenshotFile`, non-images skipped with warning. |
-| `--showcase` | No | Living Style Guide showcase (#2429, Story 1.3): catalog entries as UI Components and Iconography. Mutually exclusive with `--apply-decisions`. |
-| `--apply-decisions` | No | Apply pending `Design-System/showcase/decisions.json` decisions without the server (#2429, Story 1.4); implicit resume otherwise — `applyCatalogScreens` (`.claude/scripts/shared/showcase-resume.js`) logs rows to `Mockups/.showcase-applied.jsonl`. |
 | `--help` | No | Open this command's docs page. Takes precedence over every other argument and performs no action. |
 
 **`--help` takes precedence over every other argument and performs no action:** run `node .claude/scripts/shared/command-help.js catalog-screens`, report its output, and STOP.
+
+**Removed flags (#4253):** `--showcase` and `--apply-decisions` were removed with the Living Style Guide showcase; this command starts no server. When one is passed, never drop it and carry on: report `{flag} was removed. Open this project in Praxis Hub Manager to view Mockups/.` for each one, then STOP: create no task list and run no step.
 Former arguments (screen names, `--scope`, `--update`) are now part of the interactive flow.
 ## Execution Instructions
 **REQUIRED:** Before executing:
@@ -41,7 +41,7 @@ Former arguments (screen names, `--scope`, `--update`) are now part of the inter
 gh issue view #NN --json body,title,labels
 ```
 2. Extract issue type (labels) and screen/feature names; hold for Q2 and Step 7 writeback
-**Step 1b: Discover Existing Content** — before any question, list every `Mockups/{Name}/` and its `Specs/` (last-updated dates, element counts) to shape questions and options.
+**Step 1b: Discover Existing Content** — before any question, run `node .claude/scripts/shared/lib/mockup-set-deprecation.js list` (`ok: false` → report its `error` and STOP) and list the current sets it returns (`deprecated: false`) — never a deprecated set or `Mockups/Deprecated/` — and each one's `Specs/` (last-updated dates, element counts) to shape questions and options. A deprecated set is not current: Q1's condition and Q2 leave it out.
 **Step 1c: Interactive Question Flow**
 **Spec-literal option lists (#2383 design decision):** the lists below are the contract. Present each question with its options **verbatim**. Context may only **pre-select** a listed option — never substitute, omit (a question whose options are still valid), or invent options. Keep the full list visible so the user can override. Rationale: `Construction/Design-Decisions/2026-04-19-mockups-catalog-screens-spec-literal-questions.md`.
 #### Step 1c-i: Mode Selection (Q1–Q3)
@@ -50,11 +50,12 @@ gh issue view #NN --json body,title,labels
 - "Update existing screen specs" (replaces `--update`)
 - "Re-scan source for changes" (replaces `--update` with diff)
 - "Initialize full screen catalog" (brownfield — `node .claude/scripts/shared/lib/bulk-discover-screens.js` seeds `Mockups/screen-catalog.json`, writes a `placeholder: true` spec per screen at `Mockups/Catalog/Specs/{Name}.json` (never overwriting) so every `canonicalSpec` resolves and Step 6 validation passes, then renders `Mockups/NAVIGATION.md` via `navigation-graph.js`. Refs #2340, #3089)
-No existing specs in any `Mockups/*/Specs/` → skip Q1, default "Create new screen specs".
+No existing specs in any current set's `Specs/` → skip Q1, default "Create new screen specs".
 **Q2: Which mockup set should these specs belong to?** Use `AskUserQuestion`:
-- Each existing `Mockups/{Name}/` as an option — **directory name verbatim**. Do NOT annotate with type, element count, or metadata; set names only.
+- Each current `Mockups/{Name}/` set as an option (deprecated sets are left out, Step 1b) — **directory name verbatim**. Do NOT annotate with type, element count, or metadata; set names only.
 - "Create a new mockup set"
-**Q2a** (if "Create a new mockup set"): ask the name via `AskUserQuestion` free text. Creates `Mockups/{Name}/Specs/`.
+- No current set → Q2 is not asked (`AskUserQuestion` needs at least 2 options); continue at Q2a.
+**Q2a** (if "Create a new mockup set"): ask the name via `AskUserQuestion` free text. Creates `Mockups/{Name}/Specs/`. `Deprecated` and the name of a marked set are refused, in any letter case: report why (`Mockups/Deprecated/` holds retired sets; a marked set is deprecated) and ask Q2a again.
 **Q3: How should screens be discovered?**
 **Always ask in the Create-new flow — full option set verbatim.** Do NOT substitute (e.g., "Re-scan {screenName}" for "Scan source code automatically") or drop options; only pre-select. Every discovery path must remain reachable.
 Use `AskUserQuestion`:
@@ -240,5 +241,6 @@ The prune is **part of** this step, and this step is **numbered**, so an unprune
 | `Mockups/{Name}/Specs/` missing | Create directory automatically |
 | File collision on write | Ask user: overwrite, alternative name, or skip |
 | Schema file missing | "Shared schema not found at .claude/metadata/screen-spec-schema.json" → STOP |
+| A flag listed under **Removed flags** is passed | "{flag} was removed. Open this project in Praxis Hub Manager to view Mockups/." → STOP. Never discarded silently. |
 
 **End of /catalog-screens Command**

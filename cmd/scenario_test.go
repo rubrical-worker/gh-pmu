@@ -1455,7 +1455,7 @@ func TestScenario_BranchClose_TagsReleaseWhenRequested(t *testing.T) {
 		t.Fatalf("runBranchCloseWithDeps() error = %v (output %q)", err, buf.String())
 	}
 
-	if len(client.gitTags) != 1 || client.gitTags[0] != "release/v2.0.0" {
+	if len(client.gitTags) != 1 || client.gitTags[0] != "v2.0.0" {
 		t.Errorf("expected the tag to be cut from the tracker's branch name, got %v", client.gitTags)
 	}
 	if got := handler.requestsFor("CloseIssue"); len(got) != 1 {
@@ -1841,8 +1841,8 @@ func TestScenario_SubCreate_LinkFailureStillReportsCreatedIssue(t *testing.T) {
 	if !strings.Contains(buf.String(), "Created issue #22") {
 		t.Errorf("expected the created issue to be reported despite the link failure, got:\n%s", buf.String())
 	}
-	if !strings.Contains(err.Error(), "created but failed to link") {
-		t.Errorf("expected a partial-failure error, got: %v", err)
+	if !api.IsPartialSuccess(err) || !strings.Contains(err.Error(), "link as sub-issue of #10") {
+		t.Errorf("expected a partial-success error naming the link step, got: %v", err)
 	}
 }
 

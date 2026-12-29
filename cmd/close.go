@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -45,6 +46,11 @@ Reason aliases:
   completed    →  "completed"
 
 Both underscore and space versions are accepted and normalized.
+
+In an IDPF project, --update-status applies the same checks as moving to
+done with 'gh pmu move': the body must not be empty and every checkbox must
+be checked. When a check fails, or cannot be run, the status is unchanged and
+the issue stays open.
 
 Examples:
   # Close as not planned (using underscore alias)
@@ -122,20 +128,38 @@ func runClose(cmd *cobra.Command, args []string, opts *closeOptions) error {
 	return runCloseWithDeps(cmd, client, owner, repo, issueNum, normalizedReason, opts.comment, updateStatus)
 }
 
+// errDoneUnverified marks a status move that failed before the done transition
+// rules could be checked. Like a refusal, it stops the close: going ahead would
+// close an issue nothing had validated (#1093).
+var errDoneUnverified = errors.New("could not verify the done transition rules")
+
 // runCloseWithDeps moves the issue to done when updateStatus is non-nil, then
-// closes it. A failed status move warns and the close goes ahead, but the
+// closes it. A move the transition rules refuse, or one that fails before they
+// are checked (#1093), stops the command: the issue stays open and nothing is
+// written. Any other failed status move warns and the close goes ahead, but the
 // command returns a partial-success error so the exit code shows the issue was
-// closed without reaching done (#980). A failed close is a plain failure.
+// closed without reaching done (#980). A failed close is a plain failure, and
+// says so when the move had already succeeded, leaving the issue done but open.
 func runCloseWithDeps(cmd *cobra.Command, client closeClient, owner, repo string, issueNum int, normalizedReason, comment string, updateStatus func() error) error {
 	var failures partialFailures
+	moved := false
 	if updateStatus != nil {
 		if err := updateStatus(); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to update status: %v\n", err)
+			var refusal *ValidationError
+			if errors.As(err, &refusal) || errors.Is(err, errDoneUnverified) {
+				return fmt.Errorf("issue #%d not closed and its status not changed: %w", issueNum, err)
+			}
+			_, _ = fmt.Fprintf(controlStripper{os.Stderr}, "Warning: failed to update status: %v\n", err)
 			failures.add(fmt.Sprintf("move #%d to done", issueNum), err)
+		} else {
+			moved = true
 		}
 	}
 
 	if err := runCloseWithClient(cmd, client, owner, repo, issueNum, normalizedReason, comment); err != nil {
+		if moved {
+			return fmt.Errorf("issue #%d was moved to done but not closed: %w", issueNum, err)
+		}
 		return err
 	}
 	return failures.err(fmt.Sprintf("closed issue #%d", issueNum))
@@ -144,11 +168,7 @@ func runCloseWithDeps(cmd *cobra.Command, client closeClient, owner, repo string
 // resolveCloseRepo determines the owner/repo from the --repo flag or config.
 func resolveCloseRepo(repoOverride string) (string, string, error) {
 	if repoOverride != "" {
-		parts := strings.Split(repoOverride, "/")
-		if len(parts) != 2 {
-			return "", "", fmt.Errorf("invalid --repo format: expected owner/repo, got %s", repoOverride)
-		}
-		return parts[0], parts[1], nil
+		return splitOwnerRepo(repoOverride, "--repo")
 	}
 
 	// Fall back to config
@@ -160,14 +180,7 @@ func resolveCloseRepo(repoOverride string) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("failed to load configuration: %w", err)
 	}
-	if len(cfg.Repositories) == 0 {
-		return "", "", fmt.Errorf("no repository specified and none configured (use --repo or configure in .gh-pmu.json)")
-	}
-	parts := strings.Split(cfg.Repositories[0], "/")
-	if len(parts) != 2 {
-		return "", "", fmt.Errorf("invalid repository format in config: %s", cfg.Repositories[0])
-	}
-	return parts[0], parts[1], nil
+	return resolveRepoDefaults(cfg, "")
 }
 
 // reasonToGraphQL maps normalized close reasons to GitHub GraphQL enum values.
@@ -203,7 +216,7 @@ func runCloseWithClient(cmd *cobra.Command, client closeClient, owner, repo stri
 		return fmt.Errorf("failed to close issue #%d: %w", issueNum, err)
 	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "✓ Closed issue #%d\n", issueNum)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "✓ Closed issue #%d\n", issueNum)
 	return nil
 }
 
@@ -217,10 +230,17 @@ func updateStatusToDone(issueNum int, repoOverride string) error {
 
 	cfg, err := config.LoadFromDirectory(cwd)
 	if err != nil {
+		// A config that is there but unreadable may be an IDPF one.
+		if _, findErr := config.FindConfigFile(cwd); findErr == nil {
+			return fmt.Errorf("%w: failed to load configuration: %w", errDoneUnverified, err)
+		}
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 
 	if err := cfg.Validate(); err != nil {
+		if cfg.IsIDPF() {
+			return fmt.Errorf("%w: invalid configuration: %w", errDoneUnverified, err)
+		}
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
@@ -236,21 +256,36 @@ func updateStatusToDone(issueNum int, repoOverride string) error {
 // updateStatusToDoneWithDeps is the testable implementation of updateStatusToDone
 func updateStatusToDoneWithDeps(issueNum int, repoOverride string, cfg *config.Config, client closeClient, stdout *os.File) error {
 	// Determine repository (--repo flag takes precedence over config)
-	var owner, repo string
-	if repoOverride != "" {
-		parts := strings.Split(repoOverride, "/")
-		if len(parts) != 2 {
-			return fmt.Errorf("invalid --repo format: expected owner/repo, got %s", repoOverride)
+	owner, repo, err := resolveRepoDefaults(cfg, repoOverride)
+	if err != nil {
+		return err
+	}
+
+	// Moving to done is subject to the same IDPF rules as move (#1093). The
+	// rules for done read only the body, so no field values or branch trackers
+	// are fetched. They are checked before the project lookups, so a lookup that
+	// fails, which lets the close go ahead, cannot skip them.
+	if cfg.IsIDPF() {
+		issue, err := client.GetIssue(owner, repo, issueNum)
+		if err != nil {
+			return fmt.Errorf("%w: failed to get issue #%d: %w", errDoneUnverified, issueNum, err)
 		}
-		owner, repo = parts[0], parts[1]
-	} else if len(cfg.Repositories) > 0 {
-		parts := strings.Split(cfg.Repositories[0], "/")
-		if len(parts) != 2 {
-			return fmt.Errorf("invalid repository format in config: %s", cfg.Repositories[0])
+		ctx := &issueValidationContext{Number: issueNum, Body: issue.Body}
+		if refusal := validateStatusTransition(cfg, ctx, "done", "", false); refusal != nil {
+			// The shared suggestions are written for move, and close has no --force.
+			switch {
+			case validateStatusTransition(cfg, ctx, "done", "", true) == nil:
+				refusal.Suggestion = closeForceSuggestion(issueNum, repoOverride)
+			case repoOverride != "":
+				// Without it, the suggested gh issue edit targets the current repository.
+				refusal.Suggestion += " --repo " + repoOverride
+			}
+			return refusal
 		}
-		owner, repo = parts[0], parts[1]
-	} else {
-		return fmt.Errorf("no repository specified and none configured (use --repo or configure in .gh-pmu.json)")
+		if _, waived := partitionUncheckedItems(issue.Body, cfg.CheckboxGateMarkers); len(waived) > 0 {
+			printGateWaivers(stdout, []string{fmt.Sprintf("#%d: %d unchecked AC line(s) accepted as gates:\n    %s",
+				issueNum, len(waived), strings.Join(trimItemPrefixes(waived), "\n    "))})
+		}
 	}
 
 	// Get project
@@ -276,6 +311,16 @@ func updateStatusToDoneWithDeps(issueNum int, repoOverride string, cfg *config.C
 		return fmt.Errorf("failed to update status: %w", err)
 	}
 
-	fmt.Fprintf(stdout, "✓ Updated issue #%d status to %s\n", issueNum, doneValue)
+	_, _ = fmt.Fprintf(stdout, "✓ Updated issue #%d status to %s\n", issueNum, stripControlChars(doneValue))
 	return nil
+}
+
+// closeForceSuggestion tells how to get past a refusal that --force bypasses,
+// naming the move that accepts the flag.
+func closeForceSuggestion(issueNum int, repoOverride string) string {
+	move := fmt.Sprintf("gh pmu move %d --status done --force", issueNum)
+	if repoOverride != "" {
+		move += " --repo " + repoOverride
+	}
+	return fmt.Sprintf("Complete these items before closing. To bypass, run '%s', then close without --update-status.\nClaude: Review GitHub-Workflow rules before using --force.", move)
 }

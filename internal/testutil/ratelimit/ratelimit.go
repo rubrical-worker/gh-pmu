@@ -121,16 +121,21 @@ type Config struct {
 	BaseDelay time.Duration
 	// MaxDelay caps any single wait, including a server Retry-After.
 	MaxDelay time.Duration
+	// MinRemainingQuota is the least core and GraphQL API quota that must
+	// remain for a run to start its fixture tests.
+	MinRemainingQuota int
 }
 
 // Environment variables read by ConfigFromEnv. Interval and delay values are
-// milliseconds.
+// milliseconds; EnvMinRemainingQuota is a number of API points.
 const (
 	EnvMinInterval      = "E2E_MIN_INTERVAL_MS"
 	EnvMutatingInterval = "E2E_MUTATING_INTERVAL_MS"
 	EnvMaxRetries       = "E2E_MAX_RATE_LIMIT_RETRIES"
 	EnvBaseDelay        = "E2E_RATE_LIMIT_BASE_DELAY_MS"
 	EnvMaxDelay         = "E2E_RATE_LIMIT_MAX_DELAY_MS"
+
+	EnvMinRemainingQuota = "E2E_MIN_REMAINING_QUOTA"
 )
 
 // DefaultConfig returns the settings used when no environment override is set.
@@ -141,6 +146,8 @@ func DefaultConfig() Config {
 		MaxRetries:       3,
 		BaseDelay:        5 * time.Second,
 		MaxDelay:         60 * time.Second,
+
+		MinRemainingQuota: 1000,
 	}
 }
 
@@ -171,12 +178,21 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	if cfg.BaseDelay <= 0 {
 		return Config{}, fmt.Errorf("%s=%q: want a positive integer (a zero base delay retries without waiting)", EnvBaseDelay, strings.TrimSpace(getenv(EnvBaseDelay)))
 	}
-	n, set, err := nonNegativeInt(getenv, EnvMaxRetries)
-	if err != nil {
-		return Config{}, err
+	counts := []struct {
+		name string
+		dst  *int
+	}{
+		{EnvMaxRetries, &cfg.MaxRetries},
+		{EnvMinRemainingQuota, &cfg.MinRemainingQuota},
 	}
-	if set {
-		cfg.MaxRetries = n
+	for _, c := range counts {
+		n, set, err := nonNegativeInt(getenv, c.name)
+		if err != nil {
+			return Config{}, err
+		}
+		if set {
+			*c.dst = n
+		}
 	}
 	return cfg, nil
 }
@@ -191,6 +207,28 @@ func nonNegativeInt(getenv func(string) string, name string) (int, bool, error) 
 		return 0, false, fmt.Errorf("%s=%q: want a non-negative integer", name, raw)
 	}
 	return n, true, nil
+}
+
+// CheckQuota reports why a run must not start on the remaining API quota: the
+// core or the GraphQL count is below floor. The error names each such resource
+// with its remaining count. A count equal to the floor passes.
+func CheckQuota(coreRemaining, graphQLRemaining, floor int) error {
+	var low []string
+	for _, r := range []struct {
+		name      string
+		remaining int
+	}{
+		{"core", coreRemaining},
+		{"GraphQL", graphQLRemaining},
+	} {
+		if r.remaining < floor {
+			low = append(low, fmt.Sprintf("%s has %d remaining", r.name, r.remaining))
+		}
+	}
+	if len(low) == 0 {
+		return nil
+	}
+	return fmt.Errorf("API quota too low: %s, want at least %d (%s)", strings.Join(low, ", "), floor, EnvMinRemainingQuota)
 }
 
 // Clock abstracts time so pacing and backoff are testable without sleeping.

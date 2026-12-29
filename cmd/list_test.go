@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -23,6 +25,9 @@ type mockListClient struct {
 	searchResults         []api.Issue
 	searchResultsByState  map[string][]api.Issue // state -> results (for dual-call tests)
 	projectFieldsForIssue map[string][]api.FieldValue
+	unknownIDs            map[string]bool // issues whose membership cannot be determined
+	nonMemberIDs          map[string]bool // issues with no item in the project
+	searchCap             int             // most results a search returns (0 for no cap)
 
 	// Call tracking
 	searchCalls           []api.SearchFilters
@@ -90,19 +95,47 @@ func (m *mockListClient) SearchRepositoryIssues(owner, repo string, filters api.
 		return nil, m.searchRepositoryIssuesErr
 	}
 	// Support state-based results for dual-call tests
-	if m.searchResultsByState != nil {
-		if results, ok := m.searchResultsByState[filters.State]; ok {
-			return results, nil
-		}
+	results := m.searchResults
+	if byState, ok := m.searchResultsByState[filters.State]; ok {
+		results = byState
 	}
-	return m.searchResults, nil
+	// Like the real client: a limit reached within the cap returns quietly,
+	// and running out of results short of the matches is an error.
+	if m.searchCap > 0 && len(results) > m.searchCap && (limit <= 0 || limit > m.searchCap) {
+		return nil, &api.SearchTruncatedError{IssueCount: len(results), Collected: m.searchCap}
+	}
+	if limit > 0 && len(results) > limit {
+		results = results[:limit]
+	}
+	return results, nil
 }
 
 func (m *mockListClient) GetProjectFieldsForIssues(projectID string, issueIDs []string) (map[string][]api.FieldValue, error) {
 	if m.getProjectFieldsForIssueErr != nil {
 		return nil, m.getProjectFieldsForIssueErr
 	}
-	return m.projectFieldsForIssue, nil
+	return mockFieldLookup(m.projectFieldsForIssue, m.nonMemberIDs, m.unknownIDs, issueIDs)
+}
+
+// mockFieldLookup answers as api.Client.GetProjectFieldsForIssues does: an
+// entry for every requested issue that is a member, none for those in
+// nonMembers, and a *api.MembershipUnknownError naming those in unknown.
+func mockFieldLookup(fields map[string][]api.FieldValue, nonMembers, unknown map[string]bool, issueIDs []string) (map[string][]api.FieldValue, error) {
+	result := make(map[string][]api.FieldValue)
+	var unknownIDs []string
+	for _, id := range issueIDs {
+		if unknown[id] {
+			unknownIDs = append(unknownIDs, id)
+			continue
+		}
+		if !nonMembers[id] {
+			result[id] = fields[id]
+		}
+	}
+	if len(unknownIDs) > 0 {
+		return result, &api.MembershipUnknownError{IssueIDs: unknownIDs}
+	}
+	return result, nil
 }
 
 // ============================================================================
@@ -1009,6 +1042,108 @@ func TestRunListWithDeps_ReleaseWithParentheses(t *testing.T) {
 	}
 }
 
+// #1088: with several active branches, --branch current must not pick one.
+func TestRunListWithDeps_BranchCurrentSeveralTrackers_ErrorsWithNames(t *testing.T) {
+	mock := newMockListClient()
+	mock.openIssuesByLabel = []api.Issue{
+		{Number: 100, Title: "Branch: release/v1.0.0 (Phoenix)"},
+		{Number: 101, Title: "Release: patch/v0.9.1"},
+	}
+	cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}, Repositories: []string{"o/r"}}
+
+	err := runListWithDeps(newListCommand(), &listOptions{branch: "current"}, cfg, mock)
+
+	want := "multiple active branches. Specify one: release/v1.0.0, patch/v0.9.1"
+	if err == nil || err.Error() != want {
+		t.Fatalf("expected error %q, got: %v", want, err)
+	}
+}
+
+// #1088: list filters on the value create and branch add write for the tracker.
+func TestRunListWithDeps_BranchCurrentFiltersOnTrackerVersion(t *testing.T) {
+	tests := []struct{ title, value string }{
+		{"Branch: release/v1.0.0 (Phoenix)", "release/v1.0.0"},
+		{"Branch: release/v1.0.0  (Phoenix)", "release/v1.0.0"}, // stray space
+		{"Branch: Release: something (Phoenix)", "Release: something"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.title, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.openIssuesByLabel = []api.Issue{{Number: 100, Title: tt.title}}
+			mock.searchResults = []api.Issue{
+				{ID: "on", Number: 1, Title: "On the branch", State: "OPEN"},
+				{ID: "off", Number: 2, Title: "Elsewhere", State: "OPEN"},
+			}
+			mock.projectFieldsForIssue["on"] = []api.FieldValue{{Field: "Branch", Value: tt.value}}
+			mock.projectFieldsForIssue["off"] = []api.FieldValue{{Field: "Branch", Value: "release/v2.0.0"}}
+			cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}, Repositories: []string{"o/r"}}
+			cmd := newListCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			if err := runListWithDeps(cmd, &listOptions{branch: "current"}, cfg, mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			output := buf.String()
+			if !strings.Contains(output, "On the branch") || strings.Contains(output, "Elsewhere") {
+				t.Errorf("expected only the issue on branch %q, got: %s", tt.value, output)
+			}
+		})
+	}
+}
+
+// #1156: --branch and --no-branch read the board field the config maps the
+// branch key to, matching its name ignoring case, and not the default names.
+func TestRunListWithDeps_BranchFiltersReadConfiguredField(t *testing.T) {
+	tests := []struct {
+		name string
+		opts listOptions
+		want []int
+	}{
+		{"branch", listOptions{branch: "release/v1.0.0", jsonFields: "number"}, []int{1}},
+		{"no-branch", listOptions{noBranch: true, jsonFields: "number"}, []int{2}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.projectItems = []api.ProjectItem{
+				{ID: "on", Issue: &api.Issue{Number: 1}, FieldValues: []api.FieldValue{{Field: "Target Line", Value: "release/v1.0.0"}}},
+				{ID: "off", Issue: &api.Issue{Number: 2}, FieldValues: []api.FieldValue{{Field: "Branch", Value: "release/v1.0.0"}}},
+			}
+			cfg := &config.Config{
+				Project: config.Project{Owner: "test-org", Number: 1},
+				Fields:  map[string]config.Field{"branch": {Field: "target line"}},
+			}
+			cmd := newListCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			if err := runListWithDeps(cmd, &tt.opts, cfg, mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var out struct {
+				Items []struct {
+					Number int `json:"number"`
+				} `json:"items"`
+			}
+			if err := json.Unmarshal(buf.Bytes(), &out); err != nil {
+				t.Fatalf("expected valid JSON, got error: %v\noutput: %s", err, buf.String())
+			}
+			var got []int
+			for _, item := range out.Items {
+				got = append(got, item.Number)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("listed issues %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestListCommand_Exists(t *testing.T) {
 	cmd := NewRootCommand()
 	cmd.SetArgs([]string{"list", "--help"})
@@ -1197,6 +1332,15 @@ func TestListCommand_EmptyJSONValueRejected(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "--json-fields") {
 		t.Errorf("Expected error to point at --json-fields, got: %v", err)
+	}
+}
+
+// #1158: --jq filters JSON output, so without --json it is refused rather than
+// ignored while the table prints.
+func TestListCommand_JQWithoutJSONRejected(t *testing.T) {
+	err := parseJSONFlagCommand(t, newListCommand(), []string{"--jq", ".items[].number"})
+	if err == nil || !strings.Contains(err.Error(), "--jq requires --json") {
+		t.Errorf("error = %v, want \"--jq requires --json\"", err)
 	}
 }
 
@@ -2032,8 +2176,9 @@ func TestFilterByLabel(t *testing.T) {
 // Full integration testing with actual GitHub API is done in integration tests.
 
 func TestFilterByHasSubIssues_FunctionSignatureCheck(t *testing.T) {
-	// Verify the function has the expected signature
-	var _ func(*cobra.Command, listClient, []api.ProjectItem) ([]api.ProjectItem, bool) = filterByHasSubIssues
+	// Verify the function has the expected signature: the conversion compiles
+	// only if it does.
+	var _ = (func(*cobra.Command, listClient, []api.ProjectItem) ([]api.ProjectItem, bool))(filterByHasSubIssues)
 }
 
 func TestFilterByHasSubIssues_EmptyItems(t *testing.T) {
@@ -2135,6 +2280,77 @@ func TestFilterByHasSubIssues_APIFailureIncludesItemsAndWarns(t *testing.T) {
 	}
 	if !strings.Contains(errOutput, "API rate limit exceeded") {
 		t.Errorf("Expected error message in warning, got: %s", errOutput)
+	}
+}
+
+// itemsFromFourRepositories returns issues #1 to #8, taking the repositories
+// in turn: enough repositories that an order taken from a map over them shows.
+func itemsFromFourRepositories() []api.ProjectItem {
+	repos := []string{"one", "two", "three", "four"}
+	var items []api.ProjectItem
+	for number := 1; number <= 8; number++ {
+		items = append(items, api.ProjectItem{
+			ID: fmt.Sprintf("item-%d", number),
+			Issue: &api.Issue{
+				Number:     number,
+				Repository: api.Repository{Owner: "owner", Name: repos[(number-1)%len(repos)]},
+			},
+		})
+	}
+	return items
+}
+
+// The order of the items, and so what --limit keeps, must not depend on map
+// iteration over their repositories (#1159).
+func TestRunListWithDeps_HasSubIssuesKeepsTheOriginalOrder(t *testing.T) {
+	cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
+	tests := []struct {
+		limit int
+		want  []int
+	}{
+		{limit: 0, want: []int{1, 2, 3, 4, 6, 7, 8}},
+		{limit: 3, want: []int{1, 2, 3}},
+	}
+
+	for _, tt := range tests {
+		for run := 1; run <= 50; run++ {
+			mock := newMockListClient()
+			mock.projectItems = itemsFromFourRepositories()
+			// #5 has no sub-issues.
+			mock.subIssueCounts = map[int]int{1: 1, 2: 1, 3: 1, 4: 1, 6: 1, 7: 1, 8: 1}
+			cmd := newListCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			opts := &listOptions{hasSubIssues: true, limit: tt.limit, jsonFields: "number"}
+			if err := runListWithDeps(cmd, opts, cfg, mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("--limit %d, run %d: listed issues = %v, want %v", tt.limit, run, got, tt.want)
+			}
+		}
+	}
+}
+
+func TestFilterByHasSubIssues_WarnsInTheOrderOfTheItems(t *testing.T) {
+	for run := 1; run <= 50; run++ {
+		mock := newMockListClient()
+		mock.getSubIssueCountsErr = errors.New("unavailable")
+		cmd := &cobra.Command{}
+		var errOut bytes.Buffer
+		cmd.SetErr(&errOut)
+
+		filterByHasSubIssues(cmd, mock, itemsFromFourRepositories())
+
+		var want string
+		for _, repo := range []string{"one", "two", "three", "four"} {
+			want += fmt.Sprintf("Warning: could not fetch sub-issue counts for owner/%s: unavailable\n", repo)
+		}
+		if got := errOut.String(); got != want {
+			t.Fatalf("run %d: warnings = %q, want %q", run, got, want)
+		}
 	}
 }
 
@@ -2875,7 +3091,7 @@ func TestRunListWithDeps_EnrichError(t *testing.T) {
 
 func TestEnrichIssuesWithProjectFields_EmptyInput(t *testing.T) {
 	mock := newMockListClient()
-	items, err := enrichIssuesWithProjectFields(mock, "proj-id", []api.Issue{})
+	items, _, err := enrichIssuesWithProjectFields(mock, "proj-id", []api.Issue{})
 
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
@@ -2898,7 +3114,7 @@ func TestEnrichIssuesWithProjectFields_WithFieldValues(t *testing.T) {
 		{ID: "issue-1", Number: 1, Title: "Test Issue"},
 	}
 
-	items, err := enrichIssuesWithProjectFields(mock, "proj-id", issues)
+	items, _, err := enrichIssuesWithProjectFields(mock, "proj-id", issues)
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
@@ -2918,7 +3134,7 @@ func TestEnrichIssuesWithProjectFields_NoFieldValues(t *testing.T) {
 		{ID: "issue-1", Number: 1, Title: "Test Issue"},
 	}
 
-	items, err := enrichIssuesWithProjectFields(mock, "proj-id", issues)
+	items, _, err := enrichIssuesWithProjectFields(mock, "proj-id", issues)
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
@@ -2960,5 +3176,545 @@ func TestApplyListJQFilter_NormalFilterRuns(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(out)); got != "3" {
 		t.Errorf("Expected jq to evaluate length to 3, got %q", got)
+	}
+}
+
+// ============================================================================
+// Project membership (#1091)
+// ============================================================================
+
+func TestRunListWithDeps_UnknownMembershipIsKeptAndWarned(t *testing.T) {
+	for _, state := range []string{"", "all"} {
+		t.Run("state "+state, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.searchResultsByState = map[string][]api.Issue{
+				"open": {membershipIssue("issue-7", 7, "Unsure")},
+				"":     {membershipIssue("issue-7", 7, "Unsure")},
+			}
+			mock.unknownIDs = map[string]bool{"issue-7": true}
+
+			cmd := newListCommand()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			err := runListWithDeps(cmd, &listOptions{state: state, jsonFields: "number"}, membershipConfig(), mock)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(out.String(), `"number": 7`) {
+				t.Errorf("expected the unknown-membership issue to stay listed, got: %s", out.String())
+			}
+			if !strings.Contains(errOut.String(), "could not determine project membership for #7;") {
+				t.Errorf("expected a warning naming #7, got: %q", errOut.String())
+			}
+		})
+	}
+}
+
+func TestRunListWithDeps_OmitsIssuesNotOnTheProject(t *testing.T) {
+	tests := []struct {
+		name  string
+		state string
+		limit int
+		want  []int
+	}{
+		{"no limit", "", 0, []int{2, 4, 5}},
+		{"limit counts project members", "", 2, []int{2, 4}},
+		{"limit across open and closed", "all", 3, []int{2, 4, 6}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockListClient()
+			open := []api.Issue{
+				membershipIssue("issue-1", 1, "Not on board"),
+				membershipIssue("issue-2", 2, "Member"),
+				membershipIssue("issue-3", 3, "Not on board"),
+				membershipIssue("issue-4", 4, "Member"),
+			}
+			if tt.state != "all" {
+				open = append(open, membershipIssue("issue-5", 5, "Member"))
+			}
+			mock.searchResultsByState = map[string][]api.Issue{
+				"":       open,
+				"open":   open,
+				"closed": {membershipIssue("issue-6", 6, "Member")},
+			}
+			mock.nonMemberIDs = map[string]bool{"issue-1": true, "issue-3": true}
+
+			cmd := newListCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			opts := &listOptions{state: tt.state, limit: tt.limit, jsonFields: "number"}
+			if err := runListWithDeps(cmd, opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var result struct {
+				Items []struct {
+					Number int `json:"number"`
+				} `json:"items"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+				t.Fatalf("invalid JSON %q: %v", out.String(), err)
+			}
+			var got []int
+			for _, item := range result.Items {
+				got = append(got, item.Number)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("listed issues = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// Open matches that already fill --limit leave no room for closed ones, so the
+// closed search is not widened through every closed issue looking for members.
+func TestRunListWithDeps_StateAllStopsWhenOpenIssuesFillTheLimit(t *testing.T) {
+	mock := newMockListClient()
+	mock.searchResultsByState = map[string][]api.Issue{
+		"open":   {membershipIssue("issue-1", 1, "Member"), membershipIssue("issue-2", 2, "Member")},
+		"closed": {membershipIssue("issue-3", 3, "Not on board"), membershipIssue("issue-4", 4, "Not on board"), membershipIssue("issue-5", 5, "Not on board")},
+	}
+	mock.nonMemberIDs = map[string]bool{"issue-3": true, "issue-4": true, "issue-5": true}
+
+	cmd := newListCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+
+	if err := runListWithDeps(cmd, &listOptions{state: "all", limit: 2, jsonFields: "number"}, membershipConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(mock.searchCalls) != 1 {
+		t.Errorf("expected only the open search, got %d searches with limits %v", len(mock.searchCalls), mock.searchLimits)
+	}
+}
+
+// GitHub search returns at most 1000 matches, so a capped list stops there and
+// shows the project items it found rather than failing.
+func TestRunListWithDeps_LimitKeepsMembersFoundWithinTheSearchCap(t *testing.T) {
+	tests := []struct {
+		name  string
+		state string
+		limit int
+		want  []int
+	}{
+		{"widened search", "", 3, []int{2, 5}},
+		{"limit above the cap", "", 1500, []int{2, 5}},
+		{"widened closed search keeps open items", "all", 3, []int{2001}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.searchCap = 1000
+			mock.nonMemberIDs = map[string]bool{}
+			var many []api.Issue
+			for n := 1; n <= 1200; n++ {
+				id := fmt.Sprintf("issue-%d", n)
+				many = append(many, membershipIssue(id, n, "Issue"))
+				mock.nonMemberIDs[id] = tt.state == "all" || (n != 2 && n != 5)
+			}
+			mock.searchResultsByState = map[string][]api.Issue{"": many}
+			if tt.state == "all" {
+				mock.searchResultsByState = map[string][]api.Issue{
+					"open":   {membershipIssue("issue-2001", 2001, "Member")},
+					"closed": many,
+				}
+			}
+
+			cmd := newListCommand()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			opts := &listOptions{state: tt.state, limit: tt.limit, jsonFields: "number"}
+			if err := runListWithDeps(cmd, opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("listed issues = %v, want %v", got, tt.want)
+			}
+			if !strings.Contains(errOut.String(), "stopped at the first 1000 matching") {
+				t.Errorf("expected a warning that the search stopped at 1000, got: %q", errOut.String())
+			}
+		})
+	}
+}
+
+// An unknown-membership issue has no field values to filter on, so the project
+// field filters keep it.
+func TestRunListWithDeps_UnknownMembershipSurvivesFieldFilters(t *testing.T) {
+	tests := []struct {
+		name string
+		opts listOptions
+	}{
+		{"status", listOptions{status: "backlog"}},
+		{"priority", listOptions{priority: "p1"}},
+		{"branch", listOptions{branch: "release/v1"}},
+		{"status with limit", listOptions{status: "backlog", limit: 5}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.searchResults = []api.Issue{
+				membershipIssue("issue-1", 1, "Filtered out"),
+				membershipIssue("issue-7", 7, "Unsure"),
+			}
+			mock.unknownIDs = map[string]bool{"issue-7": true}
+
+			cmd := newListCommand()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			opts := tt.opts
+			opts.jsonFields = "number"
+			if err := runListWithDeps(cmd, &opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, []int{7}) {
+				t.Errorf("listed issues = %v, want [7]", got)
+			}
+			if !strings.Contains(errOut.String(), "could not determine project membership for #7;") {
+				t.Errorf("expected a warning naming #7, got: %q", errOut.String())
+			}
+		})
+	}
+}
+
+// The warning names only issues that are in the output.
+func TestRunListWithDeps_UnknownMembershipBeyondTheLimitIsNotNamed(t *testing.T) {
+	mock := newMockListClient()
+	mock.searchResults = []api.Issue{
+		membershipIssue("issue-1", 1, "Not on board"),
+		membershipIssue("issue-2", 2, "Member"),
+		membershipIssue("issue-3", 3, "Member"),
+		membershipIssue("issue-7", 7, "Unsure"),
+	}
+	mock.nonMemberIDs = map[string]bool{"issue-1": true}
+	mock.unknownIDs = map[string]bool{"issue-7": true}
+
+	cmd := newListCommand()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+
+	if err := runListWithDeps(cmd, &listOptions{limit: 2, jsonFields: "number"}, membershipConfig(), mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, []int{2, 3}) {
+		t.Errorf("listed issues = %v, want [2 3]", got)
+	}
+	if errOut.Len() != 0 {
+		t.Errorf("expected no warning for an issue cut by --limit, got: %q", errOut.String())
+	}
+}
+
+// listedNumbers returns the issue numbers in list's JSON output.
+func listedNumbers(t *testing.T, output []byte) []int {
+	t.Helper()
+	var result struct {
+		Items []struct {
+			Number int `json:"number"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(output, &result); err != nil {
+		t.Fatalf("invalid JSON %q: %v", output, err)
+	}
+	var numbers []int
+	for _, item := range result.Items {
+		numbers = append(numbers, item.Number)
+	}
+	return numbers
+}
+
+// --limit takes any integer, and zero or less means no limit.
+func TestRunListWithDeps_StateAllNonPositiveLimitSearchesOpenAndClosed(t *testing.T) {
+	for _, limit := range []int{0, -1} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			mock := newMockListClient()
+			mock.searchResultsByState = map[string][]api.Issue{
+				"open":   {membershipIssue("issue-1", 1, "Open")},
+				"closed": {membershipIssue("issue-2", 2, "Closed")},
+			}
+
+			cmd := newListCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			opts := &listOptions{state: "all", limit: limit, jsonFields: "number"}
+			if err := runListWithDeps(cmd, opts, membershipConfig(), mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := listedNumbers(t, out.Bytes()); !reflect.DeepEqual(got, []int{1, 2}) {
+				t.Errorf("listed issues = %v, want [1 2]", got)
+			}
+		})
+	}
+}
+
+func TestOutputListJSON_WriteFailureIsReturned(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	cmd := &cobra.Command{}
+	cmd.SetOut(brokenPipeWriter{err: writeErr})
+
+	err := outputListJSON(cmd, nil, &listOptions{jsonFields: "number"})
+
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected the write failure to be returned, got: %v", err)
+	}
+}
+
+// #1106: issue titles are text other users can write, so the text output of
+// list, move, sub add and sub remove must not carry their control characters.
+
+// hostileTitle holds ESC (CSI and OSC sequences), BEL, U+009B (C1) and DEL.
+const hostileTitle = "a\x1b[31mred\x1b]0;t\x07 \u009b2J\x7f"
+
+// hostileTitleStripped is hostileTitle without its control characters.
+const hostileTitleStripped = "a[31mred]0;t 2J"
+
+func runListWithTitle(t *testing.T, title string, opts *listOptions) string {
+	t.Helper()
+	mock := newMockListClient()
+	mock.projectItems = []api.ProjectItem{
+		{ID: "item-1", Issue: &api.Issue{Number: 1, Title: title, State: "OPEN"}},
+	}
+	cfg := &config.Config{Project: config.Project{Owner: "test-org", Number: 1}}
+
+	cmd := newListCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := runListWithDeps(cmd, opts, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return buf.String()
+}
+
+func TestList_TableStripsControlCharsFromTitle(t *testing.T) {
+	out := runListWithTitle(t, hostileTitle, &listOptions{})
+
+	assertNoControlChars(t, out)
+	if !strings.Contains(out, hostileTitleStripped) {
+		t.Errorf("expected %q in output: %q", hostileTitleStripped, out)
+	}
+}
+
+// #1115: Status and Priority values are option names project admins can write.
+func TestList_TableStripsControlCharsFromStatusAndPriority(t *testing.T) {
+	cmd := newListCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	items := []api.ProjectItem{{
+		ID:    "item-1",
+		Issue: &api.Issue{Number: 1, Title: "title", State: "OPEN"},
+		FieldValues: []api.FieldValue{
+			{Field: "Status", Value: "status-" + hostileTitle},
+			{Field: "Priority", Value: "priority-" + hostileTitle},
+		},
+	}}
+
+	if err := outputTable(cmd, items, "Status", "Priority"); err != nil {
+		t.Fatalf("outputTable() error = %v", err)
+	}
+
+	out := buf.String()
+	assertNoControlChars(t, out)
+	for _, want := range []string{"status-" + hostileTitleStripped, "priority-" + hostileTitleStripped} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in output: %q", want, out)
+		}
+	}
+}
+
+// #1115: stripping is for the terminal table only; --json keeps the values.
+func TestList_JSONLeavesControlCharsInFieldValues(t *testing.T) {
+	cmd := newListCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	items := []api.ProjectItem{{
+		ID:    "item-1",
+		Issue: &api.Issue{Number: 1, Title: "title", State: "OPEN"},
+		FieldValues: []api.FieldValue{
+			{Field: "Status", Value: jsonHostileText},
+			{Field: "Priority", Value: jsonHostileText},
+		},
+	}}
+
+	if err := outputJSON(cmd, items); err != nil {
+		t.Fatalf("outputJSON() error = %v", err)
+	}
+
+	var got JSONOutput
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if len(got.Items) != 1 {
+		t.Fatalf("expected one item: %s", buf.String())
+	}
+	for _, field := range []string{"Status", "Priority"} {
+		if value := got.Items[0].FieldValues[field]; value != jsonHostileText {
+			t.Errorf("--json should keep %s as is, got %q, want %q", field, value, jsonHostileText)
+		}
+	}
+}
+
+// Truncation must not leave part of a rune behind: a lone continuation byte such
+// as 9B is the C1 control sequence introducer. The wide rune here straddles the
+// cut, so it is dropped whole.
+func TestList_TableTruncationLeavesNoPartialRune(t *testing.T) {
+	out := runListWithTitle(t, strings.Repeat("x", 46)+"日"+strings.Repeat("y", 10), &listOptions{})
+
+	assertNoControlChars(t, out)
+	if want := strings.Repeat("x", 46) + "..."; !strings.Contains(out, want) {
+		t.Errorf("expected %q in output: %q", want, out)
+	}
+}
+
+// encoding/json escapes the C0 controls but leaves DEL and the C1 controls raw,
+// and a terminal acts on them. U+00A0 and é are past the range and stay as is.
+func TestList_JSONEscapesDELAndC1Controls(t *testing.T) {
+	const title = "t\x7f\u0080\u009b2J\u009f\u00a0é"
+
+	out := runListWithTitle(t, title, &listOptions{jsonFields: "title"})
+
+	if want := `"t\u007f\u0080\u009b2J\u009f` + "\u00a0é\""; !strings.Contains(out, want) {
+		t.Errorf("want the escaped title %s in: %q", want, out)
+	}
+	var got struct {
+		Items []struct {
+			Title string `json:"title"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("invalid JSON: %v: %q", err, out)
+	}
+	if len(got.Items) != 1 || got.Items[0].Title != title {
+		t.Errorf("the title should parse unchanged, got %q", out)
+	}
+}
+
+func TestList_JSONKeepsTitleAsReceived(t *testing.T) {
+	out := runListWithTitle(t, hostileTitle, &listOptions{jsonFields: "title"})
+
+	var got struct {
+		Items []struct {
+			Title string `json:"title"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("invalid JSON: %v: %q", err, out)
+	}
+	if len(got.Items) != 1 || got.Items[0].Title != hostileTitle {
+		t.Errorf("JSON title changed: %q", out)
+	}
+}
+
+// #1140: jq writes a C1 control in a string as is, so what list --jq sends to a
+// terminal is stripped.
+func TestList_JQOutputStripsControlCharsOnTerminal(t *testing.T) {
+	forceStdoutTerminal(t)
+	fakeJQ(t, hostileJQOutput, 0)
+
+	out := runListWithTitle(t, "title", &listOptions{jsonFields: "title", jq: "."})
+
+	assertNoControlChars(t, out)
+	// The byte that is not valid UTF-8 becomes U+FFFD.
+	if want := "a[31mb]52;c;ZXZpbA==c2Jd0;te\ufffd1mfgh\nsecond\tline\n\n"; out != want {
+		t.Errorf("want the text around the controls, newlines and tabs, got %q, want %q", out, want)
+	}
+}
+
+// Output that does not go to a terminal is data for another program.
+func TestList_JQOutputKeepsBytesWhenNotTerminal(t *testing.T) {
+	fakeJQ(t, hostileJQOutput, 0)
+
+	out := runListWithTitle(t, "title", &listOptions{jsonFields: "title", jq: "."})
+
+	if want := hostileJQOutput + "\n"; out != want {
+		t.Errorf("jq's output should be unchanged, got %q, want %q", out, want)
+	}
+}
+
+// The real jq decodes the escapes list wrote and writes the C1 control raw.
+func TestList_RealJQOutputStripsC1OnTerminal(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("Skipping: jq not on PATH")
+	}
+	forceStdoutTerminal(t)
+
+	out := runListWithTitle(t, "a\u009b2J\x7fb", &listOptions{jsonFields: "title", jq: ".items[].title"})
+
+	assertNoControlChars(t, out)
+	if !strings.Contains(out, "a2J") {
+		t.Errorf("want the title, got %q", out)
+	}
+}
+
+// #1160: the title limit is in terminal columns, two for a CJK character or an
+// emoji, not in bytes.
+func TestList_TableTruncatesTitlesByDisplayWidth(t *testing.T) {
+	tests := []struct{ name, title, want string }{
+		{"CJK within the limit", strings.Repeat("漢", 25), strings.Repeat("漢", 25)},
+		{"CJK over the limit", strings.Repeat("漢", 26), strings.Repeat("漢", 23) + "..."},
+		{"emoji over the limit", "a" + strings.Repeat("🚀", 40), "a" + strings.Repeat("🚀", 23) + "..."},
+		{"combining mark stays with its letter", strings.Repeat("e\u0301", 60), strings.Repeat("e\u0301", 47) + "..."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := runListWithTitle(t, tt.title, &listOptions{})
+
+			assertStrippedOutput(t, out, "  "+tt.want+"  ")
+		})
+	}
+}
+
+// #1160: a wide title takes two columns a character, so the columns after it are
+// padded by display width. A tab in a title would move them too, and is shown as
+// a space.
+func TestOutputTable_AlignsColumnsAfterWideTitles(t *testing.T) {
+	buf := new(bytes.Buffer)
+	cmd := createTestCmd(buf)
+	item := func(number int, title string) api.ProjectItem {
+		return api.ProjectItem{
+			Issue:       &api.Issue{Number: number, Title: title},
+			FieldValues: []api.FieldValue{{Field: "Status", Value: "Done"}, {Field: "Priority", Value: "P1"}},
+		}
+	}
+
+	err := outputTable(cmd, []api.ProjectItem{item(1, "漢字🚀"), item(2, "a\tb")}, "Status", "Priority")
+
+	if err != nil {
+		t.Fatalf("outputTable() error = %v", err)
+	}
+	want := "NUMBER  TITLE   STATUS  PRIORITY  ASSIGNEES\n" +
+		"#1      漢字🚀  Done    P1        -\n" +
+		"#2      a b     Done    P1        -\n"
+	if got := buf.String(); got != want {
+		t.Errorf("got:\n%q\nwant:\n%q", got, want)
+	}
+}
+
+// failingWriter fails every write.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+// A failed write of the table is returned, not dropped.
+func TestOutputTable_ReturnsWriteError(t *testing.T) {
+	cmd := &cobra.Command{}
+	cmd.SetOut(failingWriter{})
+
+	err := outputTable(cmd, []api.ProjectItem{{Issue: &api.Issue{Number: 1, Title: "t"}}}, "Status", "Priority")
+
+	if err == nil {
+		t.Error("expected the write error to be returned")
 	}
 }

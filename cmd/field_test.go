@@ -265,6 +265,59 @@ func TestRunFieldCreate_ConfigUpdateFailureIsPartialSuccess(t *testing.T) {
 	}
 }
 
+// newChecksumFieldCreate returns a field create run's dependencies, with the
+// config written to a temp directory that is the working directory.
+func newChecksumFieldCreate(t *testing.T) (*cobra.Command, *bytes.Buffer, *mockFieldClient, *config.Config) {
+	t.Helper()
+	cmd, buf := newTestFieldCmd()
+	mock := &mockFieldClient{
+		project:      &api.Project{ID: "PVT_test", Title: "Test Project"},
+		createdField: &api.ProjectField{ID: "PVTF_new", Name: "PRD", DataType: "TEXT"},
+	}
+	cfg := &config.Config{Project: config.Project{Owner: "test-owner", Number: 1}, Repositories: []string{"test-owner/test-repo"}}
+	t.Cleanup(setupFieldTestDir(t, cfg))
+	return cmd, buf, mock, cfg
+}
+
+// field create rewrites .gh-pmu.json; a stored checksum that already differed
+// from the config before that write is left as it was, as the version stamp
+// leaves it (#1037), so config verify still reports the mismatch (#1060).
+func TestRunFieldCreate_PreExistingChecksumMismatch_LeavesStoredChecksum(t *testing.T) {
+	cmd, _, mock, cfg := newChecksumFieldCreate(t)
+	stored := seedStoredChecksum(t, ".", true)
+
+	if err := runFieldCreateWithDeps(cmd, "PRD", &fieldCreateOptions{fieldType: "text", yes: true}, cfg, mock); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	assertStoredChecksum(t, ".", stored, "field create over a pre-existing mismatch")
+}
+
+// A stored checksum that matched before field create follows the rewrite, so
+// the tool's own write does not open a mismatch.
+func TestRunFieldCreate_MatchingChecksum_FollowsTheWrite(t *testing.T) {
+	cmd, _, mock, cfg := newChecksumFieldCreate(t)
+	seedStoredChecksum(t, ".", false)
+
+	if err := runFieldCreateWithDeps(cmd, "PRD", &fieldCreateOptions{fieldType: "text", yes: true}, cfg, mock); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	assertStoredChecksum(t, ".", currentConfigChecksum(t, "."), "field create over a matching checksum")
+}
+
+// With no stored checksum, field create does not create one: recording one
+// would vouch for content nobody verified, as the version stamp declines to (#1060).
+func TestRunFieldCreate_NoStoredChecksum_CreatesNone(t *testing.T) {
+	cmd, _, mock, cfg := newChecksumFieldCreate(t)
+
+	if err := runFieldCreateWithDeps(cmd, "PRD", &fieldCreateOptions{fieldType: "text", yes: true}, cfg, mock); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	assertNoChecksumFile(t, ".", "field create with no stored checksum")
+}
+
 func TestRunFieldCreate_FieldAlreadyExists(t *testing.T) {
 	cmd, _ := newTestFieldCmd()
 
@@ -449,6 +502,40 @@ func TestRunFieldList_ShowsOrgIssueFieldKindAndOptions(t *testing.T) {
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("expected %q in output, got:\n%s", want, output)
+		}
+	}
+}
+
+// #1115: field and option names are text project admins can write, so field
+// list must not carry their control characters.
+func TestRunFieldList_StripsControlCharsFromFieldAndOptionNames(t *testing.T) {
+	cmd, buf := newTestFieldCmd()
+	mock := &mockFieldClient{
+		project: &api.Project{ID: "PVT_test", Title: "Test Project"},
+		fields: []api.ProjectField{
+			{ID: "F1", Name: "field-" + hostileText, DataType: "SINGLE_SELECT", Options: []api.FieldOption{
+				{ID: "O1", Name: "option-" + hostileText},
+				{ID: "O2", Name: "second-" + hostileText},
+			}},
+			{ID: "F2", Name: "orgfield-" + hostileText, DataType: "DATE",
+				IssueField: &api.IssueFieldInfo{ID: "IFD_1", DataType: "DATE"}},
+		},
+	}
+	cfg := &config.Config{Project: config.Project{Owner: "test-owner", Number: 1}}
+
+	if err := runFieldListWithDeps(cmd, cfg, mock); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	output := buf.String()
+	assertNoControlChars(t, output)
+	for _, want := range []string{
+		"  field-" + strippedHostileText + " (SINGLE_SELECT)\n",
+		"  orgfield-" + strippedHostileText + " (DATE, org issue field)\n",
+		"    Options: option-" + strippedHostileText + ", second-" + strippedHostileText + "\n",
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("expected %q in output: %q", want, output)
 		}
 	}
 }

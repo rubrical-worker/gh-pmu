@@ -361,6 +361,21 @@ func TestTerms_ContainsCopyright(t *testing.T) {
 	}
 }
 
+// TestEmbeddedText_NoCarriageReturns (#1119): a CRLF checkout would embed
+// carriage returns, which the tool would then print as its own text.
+func TestEmbeddedText_NoCarriageReturns(t *testing.T) {
+	embedded := map[string]string{
+		"terms.txt":    Terms(),
+		"defaults.yml": string(defaultsYAML),
+	}
+
+	for name, text := range embedded {
+		if n := strings.Count(text, "\r"); n > 0 {
+			t.Errorf("embedded %s holds %d carriage returns; pin it to eol=lf in .gitattributes and check it out again", name, n)
+		}
+	}
+}
+
 func TestIsStandardLabel(t *testing.T) {
 	defs := MustLoad()
 

@@ -18,7 +18,7 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const E2E_DIR = path.join(REPO_ROOT, 'test', 'e2e');
 
 // Shared harness files in test/e2e/: they test no command of their own.
-const INFRASTRUCTURE_TESTS = ['e2e_test.go', 'helpers_test.go', 'fixture_test.go', 'cleanup_test.go'];
+const INFRASTRUCTURE_TESTS = ['e2e_test.go', 'helpers_test.go', 'fixture_test.go', 'cleanup_test.go', 'fixture_literals_test.go'];
 
 const mappedTestFiles = () => new Set(Object.values(E2E_COVERAGE_MAP).flat());
 

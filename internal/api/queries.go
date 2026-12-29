@@ -1058,6 +1058,7 @@ func getMinimalProjectItemsPageAs[N typedFieldValue](c *Client, projectID string
 			ProjectV2 struct {
 				Items struct {
 					Nodes []struct {
+						ID      string
 						Content struct {
 							TypeName string `graphql:"__typename"`
 							Issue    struct {
@@ -1070,7 +1071,8 @@ func getMinimalProjectItemsPageAs[N typedFieldValue](c *Client, projectID string
 							} `graphql:"... on Issue"`
 						}
 						FieldValues struct {
-							Nodes []N
+							Nodes    []N
+							PageInfo pageInfo
 						} `graphql:"fieldValues(first: 20)"`
 					}
 					PageInfo struct {
@@ -1111,6 +1113,10 @@ func getMinimalProjectItemsPageAs[N typedFieldValue](c *Client, projectID string
 
 		// Parse field values
 		item.FieldValues = appendTypedFieldValues(item.FieldValues, node.FieldValues.Nodes)
+		item.FieldValues, err = c.appendRemainingFieldValues(item.FieldValues, node.ID, node.FieldValues.PageInfo)
+		if err != nil {
+			return nil, pageInfo{}, err
+		}
 
 		items = append(items, item)
 	}
@@ -1170,6 +1176,76 @@ const rawFieldValueSelection = `__typename
 	field { ... on ProjectV2Field { name } }
 }`
 
+// appendRemainingFieldValues appends to dst the field values of a project item
+// that follow its first page, described by first. A query for many items reads
+// one page of each item's values, and an item can hold more (#1166).
+func (c *Client) appendRemainingFieldValues(dst []FieldValue, itemID string, first pageInfo) ([]FieldValue, error) {
+	var cursor *string
+	for info := first; info.HasNextPage; {
+		next, err := nextCursor(cursor, info.EndCursor)
+		var nodes []rawFieldValueNode
+		if err == nil {
+			cursor = next
+			nodes, info, err = c.getFieldValuesPage(itemID, *cursor)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to read the remaining field values of project item %s: %w", itemID, err)
+		}
+		dst = appendRawFieldValues(dst, nodes)
+	}
+	return dst, nil
+}
+
+// getFieldValuesPage reads the page of a project item's field values that
+// follows the cursor after.
+func (c *Client) getFieldValuesPage(itemID, after string) ([]rawFieldValueNode, pageInfo, error) {
+	body, err := json.Marshal(map[string]interface{}{
+		"query": `query($itemId: ID!, $cursor: String!) { node(id: $itemId) { ... on ProjectV2Item {
+			fieldValues(first: 100, after: $cursor) {
+				nodes {
+					` + rawFieldValueSelection + `
+					` + c.issueFieldValueSelection() + `
+				}
+				pageInfo { hasNextPage endCursor }
+			}
+		} } }`,
+		"variables": map[string]interface{}{"itemId": itemID, "cursor": after},
+	})
+	if err != nil {
+		return nil, pageInfo{}, err
+	}
+	output, err := c.doRawGraphQLBody(body, nil)
+	if err != nil {
+		return nil, pageInfo{}, err
+	}
+
+	var response struct {
+		Data struct {
+			Node struct {
+				FieldValues *struct {
+					Nodes    []rawFieldValueNode `json:"nodes"`
+					PageInfo pageInfo            `json:"pageInfo"`
+				} `json:"fieldValues"`
+			} `json:"node"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(output, &response); err != nil {
+		return nil, pageInfo{}, fmt.Errorf("failed to parse the field values response: %w", err)
+	}
+	if len(response.Errors) > 0 {
+		return nil, pageInfo{}, fmt.Errorf("GraphQL errors: %s", response.Errors[0].Message)
+	}
+	// A response without the connection must not read as an empty last page.
+	page := response.Data.Node.FieldValues
+	if page == nil {
+		return nil, pageInfo{}, errors.New("the response holds no field values")
+	}
+	return page.Nodes, page.PageInfo, nil
+}
+
 // GetProjectItemsByIssues fetches project items for specific issues using a targeted query.
 // This is more efficient than GetProjectItems when you know which issues you need,
 // as it only fetches the specified issues rather than the entire project.
@@ -1228,6 +1304,7 @@ func (c *Client) GetProjectItemsByIssues(projectID string, refs []IssueRef) ([]P
 								`+rawFieldValueSelection+`
 								`+c.issueFieldValueSelection()+`
 							}
+							pageInfo { hasNextPage endCursor }
 						}
 					}
 				}
@@ -1313,7 +1390,8 @@ func (c *Client) GetProjectItemsByIssues(projectID string, refs []IssueRef) ([]P
 							ID string `json:"id"`
 						} `json:"project"`
 						FieldValues struct {
-							Nodes []rawFieldValueNode `json:"nodes"`
+							Nodes    []rawFieldValueNode `json:"nodes"`
+							PageInfo pageInfo            `json:"pageInfo"`
 						} `json:"fieldValues"`
 					} `json:"nodes"`
 				} `json:"projectItems"`
@@ -1354,6 +1432,10 @@ func (c *Client) GetProjectItemsByIssues(projectID string, refs []IssueRef) ([]P
 				// Build field values
 				var fieldValues []FieldValue
 				fieldValues = appendRawFieldValues(fieldValues, pItem.FieldValues.Nodes)
+				fieldValues, err = c.appendRemainingFieldValues(fieldValues, pItem.ID, pItem.FieldValues.PageInfo)
+				if err != nil {
+					return nil, err
+				}
 
 				items = append(items, ProjectItem{
 					ID: pItem.ID,
@@ -2064,8 +2146,26 @@ func (c *Client) SearchRepositoryIssues(owner, repo string, filters SearchFilter
 	return allIssues, nil
 }
 
+// MembershipUnknownError lists the issues for which a field lookup could not
+// tell whether they are items on the project (#1091): the issue belongs to more
+// projects than one projectItems page returns and the project was not among
+// them, or its own lookup failed.
+type MembershipUnknownError struct {
+	IssueIDs []string
+}
+
+func (e *MembershipUnknownError) Error() string {
+	return fmt.Sprintf("project membership unknown for %d issue(s): %s", len(e.IssueIDs), strings.Join(e.IssueIDs, ", "))
+}
+
 // GetProjectFieldsForIssues fetches project field values for multiple issues in batched queries.
-// Returns a map from issue node ID to its field values. Uses batching to avoid query size limits.
+// Uses batching to avoid query size limits.
+//
+// The returned map is keyed by issue node ID and has an entry, possibly with no
+// field values, for every issue that is an item on the project; an issue that is
+// not on it has none (#1091). When some memberships cannot be determined, the
+// map is returned together with a *MembershipUnknownError naming those issues,
+// which have no entry either.
 func (c *Client) GetProjectFieldsForIssues(projectID string, issueIDs []string) (map[string][]FieldValue, error) {
 	if len(issueIDs) == 0 {
 		return make(map[string][]FieldValue), nil
@@ -2074,6 +2174,7 @@ func (c *Client) GetProjectFieldsForIssues(projectID string, issueIDs []string) 
 	// Batch issues to avoid GraphQL query limits (max ~100 aliases per query)
 	const batchSize = 50
 	result := make(map[string][]FieldValue)
+	var unknown []string
 
 	for i := 0; i < len(issueIDs); i += batchSize {
 		end := i + batchSize
@@ -2083,7 +2184,10 @@ func (c *Client) GetProjectFieldsForIssues(projectID string, issueIDs []string) 
 		batch := issueIDs[i:end]
 
 		batchResult, err := c.getProjectFieldsForIssuesBatch(projectID, batch)
-		if err != nil {
+		var batchUnknown *MembershipUnknownError
+		if errors.As(err, &batchUnknown) {
+			unknown = append(unknown, batchUnknown.IssueIDs...)
+		} else if err != nil {
 			return nil, err
 		}
 
@@ -2092,10 +2196,14 @@ func (c *Client) GetProjectFieldsForIssues(projectID string, issueIDs []string) 
 		}
 	}
 
+	if len(unknown) > 0 {
+		return result, &MembershipUnknownError{IssueIDs: unknown}
+	}
 	return result, nil
 }
 
-// getProjectFieldsForIssuesBatch fetches project fields for a batch of issues using aliases
+// getProjectFieldsForIssuesBatch fetches project fields for a batch of issues
+// using aliases. It reports membership as GetProjectFieldsForIssues does.
 func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []string) (map[string][]FieldValue, error) {
 	for i, id := range issueIDs {
 		if err := validateNodeID(id); err != nil {
@@ -2119,6 +2227,7 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 							}
 						}
 					}
+					pageInfo { hasNextPage }
 				}
 			}
 		}`, i, id))
@@ -2145,6 +2254,9 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 						Nodes []rawFieldValueNode `json:"nodes"`
 					} `json:"fieldValues"`
 				} `json:"nodes"`
+				PageInfo struct {
+					HasNextPage bool `json:"hasNextPage"`
+				} `json:"pageInfo"`
 			} `json:"projectItems"`
 		} `json:"data"`
 		Errors []rawGraphQLError `json:"errors"`
@@ -2154,21 +2266,35 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 		return nil, fmt.Errorf("failed to parse batch project fields response: %w", err)
 	}
 	// Node aliases sit at the root ("n0"), so an alias-scoped error has the
-	// alias at path[0]; that issue is simply absent from the result.
+	// alias at path[0]; only that issue is affected.
 	if err := documentLevelError(response.Errors, 0); err != nil {
 		if c.issueFieldsRejected(err) {
 			return c.getProjectFieldsForIssuesBatch(projectID, issueIDs)
 		}
 		return nil, err
 	}
+	errored := make(map[string]bool, len(response.Errors))
+	for _, e := range response.Errors {
+		if len(e.Path) > 0 {
+			if alias, ok := e.Path[0].(string); ok {
+				errored[alias] = true
+			}
+		}
+	}
 
-	// Build result map
+	// Classify every requested issue, so that one the response leaves out is
+	// reported as unknown rather than read as a non-member.
 	result := make(map[string][]FieldValue)
-	for _, nodeData := range response.Data {
+	var unknown []string
+	for i, id := range issueIDs {
+		alias := fmt.Sprintf("n%d", i)
+		nodeData := response.Data[alias]
 		if nodeData.ID == "" {
+			unknown = append(unknown, id)
 			continue
 		}
 
+		member := false
 		var fieldValues []FieldValue
 		for _, projectItem := range nodeData.ProjectItems.Nodes {
 			// Only include field values from the target project
@@ -2176,12 +2302,21 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 				continue
 			}
 
+			member = true
 			fieldValues = appendRawFieldValues(fieldValues, projectItem.FieldValues.Nodes)
 		}
 
-		result[nodeData.ID] = fieldValues
+		switch {
+		case member:
+			result[id] = fieldValues
+		case errored[alias] || nodeData.ProjectItems.PageInfo.HasNextPage:
+			unknown = append(unknown, id)
+		}
 	}
 
+	if len(unknown) > 0 {
+		return result, &MembershipUnknownError{IssueIDs: unknown}
+	}
 	return result, nil
 }
 
@@ -2694,6 +2829,13 @@ func (c *Client) GetParentIssue(owner, repo string, number int) (*Issue, error) 
 					Title  string
 					State  string
 					URL    string `graphql:"url"`
+					// The parent can be in another repository than its child.
+					Repository struct {
+						Name  string
+						Owner struct {
+							Login string
+						}
+					}
 				} `graphql:"parent"`
 			} `graphql:"issue(number: $number)"`
 		} `graphql:"repository(owner: $owner, name: $repo)"`
@@ -2726,6 +2868,10 @@ func (c *Client) GetParentIssue(owner, repo string, number int) (*Issue, error) 
 		Title:  query.Repository.Issue.Parent.Title,
 		State:  query.Repository.Issue.Parent.State,
 		URL:    query.Repository.Issue.Parent.URL,
+		Repository: Repository{
+			Owner: query.Repository.Issue.Parent.Repository.Owner.Login,
+			Name:  query.Repository.Issue.Parent.Repository.Name,
+		},
 	}, nil
 }
 

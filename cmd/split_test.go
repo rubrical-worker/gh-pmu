@@ -17,6 +17,10 @@ type mockSplitClient struct {
 	createdIssues []*api.Issue
 	createIndex   int
 
+	// Write tracking
+	createdTitles []string
+	linkCalls     int
+
 	// Error injection
 	getIssueErr    error
 	createIssueErr error
@@ -44,6 +48,7 @@ func (m *mockSplitClient) GetIssue(owner, repo string, number int) (*api.Issue, 
 }
 
 func (m *mockSplitClient) CreateIssue(owner, repo, title, body string, labels []string) (*api.Issue, error) {
+	m.createdTitles = append(m.createdTitles, title)
 	if m.createIssueErr != nil {
 		return nil, m.createIssueErr
 	}
@@ -63,6 +68,7 @@ func (m *mockSplitClient) CreateIssue(owner, repo, title, body string, labels []
 }
 
 func (m *mockSplitClient) AddSubIssue(parentID, issueID string) error {
+	m.linkCalls++
 	return m.addSubIssueErr
 }
 
@@ -73,6 +79,7 @@ func (m *mockSplitClient) AddSubIssue(parentID, issueID string) error {
 func TestRunSplitWithDeps_DryRun(t *testing.T) {
 	mock := newMockSplitClient()
 	mock.issue = &api.Issue{
+		ID:     "issue-42",
 		Number: 42,
 		Title:  "Parent Issue",
 		Body:   "- [ ] Task 1\n- [ ] Task 2",
@@ -92,6 +99,48 @@ func TestRunSplitWithDeps_DryRun(t *testing.T) {
 	output := buf.String()
 	if !strings.Contains(output, "Would create") {
 		t.Error("expected 'Would create' in dry-run output")
+	}
+}
+
+// #1158: a parent that did not resolve, or two task sources at once, is
+// refused before any issue is created.
+func TestRunSplitWithDeps_RefusedBeforeAnyCreate(t *testing.T) {
+	cases := map[string]struct {
+		parent *api.Issue
+		args   []string
+		opts   splitOptions
+		want   string
+	}{
+		"unresolved parent": {
+			parent: &api.Issue{},
+			args:   []string{"42", "Task 1"},
+			want:   "issue #42 could not be resolved",
+		},
+		"task arguments with --from": {
+			parent: &api.Issue{ID: "p1", Number: 42, Body: "- [ ] From body"},
+			args:   []string{"42", "From args"},
+			opts:   splitOptions{from: "body"},
+			want:   "cannot use task arguments with --from",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockSplitClient()
+			mock.issue = tc.parent
+			cmd := newSplitCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+			opts := tc.opts
+
+			err := runSplitWithDeps(cmd, tc.args, &opts, mock, "owner", "repo", 42)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if len(mock.createdTitles) != 0 || mock.linkCalls != 0 {
+				t.Errorf("writes were made: created %v, %d link(s)", mock.createdTitles, mock.linkCalls)
+			}
+		})
 	}
 }
 
@@ -146,6 +195,7 @@ func TestRunSplitWithDeps_LinkFailureExposedInJSON(t *testing.T) {
 func TestRunSplitWithDeps_NoTasks(t *testing.T) {
 	mock := newMockSplitClient()
 	mock.issue = &api.Issue{
+		ID:     "issue-42",
 		Number: 42,
 		Title:  "Empty Issue",
 		Body:   "No checklist items here",
@@ -216,6 +266,7 @@ func TestRunSplitWithDeps_WithTaskArgs(t *testing.T) {
 func TestRunSplitWithDeps_JSONOutput(t *testing.T) {
 	mock := newMockSplitClient()
 	mock.issue = &api.Issue{
+		ID:     "issue-42",
 		Number: 42,
 		Title:  "Parent Issue",
 		Body:   "- [ ] Task 1",
@@ -327,6 +378,26 @@ Some description here.
 - [ ]	Task with tab
 `,
 			expected: []string{"Task with leading space", "Task with tab"},
+		},
+		{
+			name:     "empty checkbox does not take the following checked item",
+			input:    "- [ ] \n- [x] done\n",
+			expected: []string{},
+		},
+		{
+			name:     "empty checkbox does not take the following prose",
+			input:    "- [ ] \nSome ordinary prose.\n",
+			expected: []string{},
+		},
+		{
+			name:     "empty checkbox does not take prose after a blank line with CRLF endings",
+			input:    "- [ ]\r\n\r\nSome ordinary prose.\r\n",
+			expected: []string{},
+		},
+		{
+			name:     "empty checkbox leaves the following unchecked item intact",
+			input:    "- [ ] \n- [ ] Real task\n",
+			expected: []string{"Real task"},
 		},
 	}
 
@@ -863,4 +934,102 @@ func TestRunSplit_RejectsMalformedIssueNumber(t *testing.T) {
 			t.Errorf("expected runSplit's config load error, got %q", err.Error())
 		}
 	})
+}
+
+// #1111: issue titles, and checklist text that becomes titles, are text other
+// users can write.
+func hostileSplitClient() *mockSplitClient {
+	mock := newMockSplitClient()
+	mock.issue.Title = "parent " + hostileTitle
+	mock.issue.Body = "- [ ] task " + hostileTitle
+	mock.createdIssues = []*api.Issue{{ID: "new-1", Number: 101, Title: "task " + hostileTitle}}
+	return mock
+}
+
+func runHostileSplit(t *testing.T, opts *splitOptions) string {
+	t.Helper()
+	cmd := newSplitCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	if err := runSplitWithDeps(cmd, []string{"42"}, opts, hostileSplitClient(), "owner", "repo", 42); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return buf.String()
+}
+
+func TestSplit_DryRunStripsControlCharsFromTitles(t *testing.T) {
+	out := runHostileSplit(t, &splitOptions{from: "body", dryRun: true})
+
+	assertStrippedOutput(t, out,
+		"under #42: parent "+hostileTitleStripped+"\n",
+		"  1. task "+hostileTitleStripped+"\n")
+}
+
+func TestSplit_CreatedLineStripsControlCharsFromTitle(t *testing.T) {
+	out := runHostileSplit(t, &splitOptions{from: "body"})
+
+	assertStrippedOutput(t, out, "Created sub-issue #101: task "+hostileTitleStripped+"\n")
+}
+
+func TestSplit_JSONKeepsTitlesAsReceived(t *testing.T) {
+	for name, opts := range map[string]*splitOptions{
+		"dry run": {from: "body", dryRun: true, json: true},
+		"created": {from: "body", json: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got struct {
+				Parent  struct{ Title string }
+				Tasks   []string
+				Created []struct{ Title string }
+			}
+			out := runHostileSplit(t, opts)
+			if err := json.Unmarshal([]byte(out), &got); err != nil {
+				t.Fatalf("invalid JSON: %v: %q", err, out)
+			}
+			if got.Parent.Title != "parent "+hostileTitle {
+				t.Errorf("JSON parent title changed: %q", got.Parent.Title)
+			}
+			titles := got.Tasks
+			for _, c := range got.Created {
+				titles = append(titles, c.Title)
+			}
+			if len(titles) != 1 || titles[0] != "task "+hostileTitle {
+				t.Errorf("JSON title changed: %q", titles)
+			}
+		})
+	}
+}
+
+// #1149: the lists in split --json are arrays when there is nothing in them.
+func TestRunSplitWithDeps_JSONEmptyListsAreArrays(t *testing.T) {
+	cases := map[string]struct {
+		body string
+		key  string
+	}{
+		"no tasks":  {"No checklist items here", "tasks"},
+		"clean run": {"- [ ] Task 1", "failed"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := newMockSplitClient()
+			mock.issue.Body = tc.body
+			cmd := newSplitCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			err := runSplitWithDeps(cmd, []string{"42"}, &splitOptions{from: "body", json: true}, mock, "owner", "repo", 42)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var got map[string]json.RawMessage
+			if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+				t.Fatalf("invalid JSON: %v\n%s", err, out.String())
+			}
+			if string(got[tc.key]) != "[]" {
+				t.Errorf("%s = %s, want []", tc.key, got[tc.key])
+			}
+		})
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -91,6 +92,29 @@ type mockTriageClient struct {
 	addToProjectCalled bool
 	addLabelCalls      []string
 	setFieldCalls      []struct{ field, value string }
+	// projectFields is the project's fields. When nil, the project takes any
+	// value for a status or priority field under either spelling of its name.
+	projectFields    []api.ProjectField
+	projectFieldsErr error
+}
+
+func (m *mockTriageClient) GetProjectFields(projectID string) ([]api.ProjectField, error) {
+	if m.projectFieldsErr != nil {
+		return nil, m.projectFieldsErr
+	}
+	if m.projectFields != nil {
+		return m.projectFields, nil
+	}
+	return anyValueFields("Status", "status", "Priority", "priority"), nil
+}
+
+// anyValueFields is project fields that accept every value.
+func anyValueFields(names ...string) []api.ProjectField {
+	fields := make([]api.ProjectField, 0, len(names))
+	for _, name := range names {
+		fields = append(fields, api.ProjectField{ID: "F_" + name, Name: name, DataType: "TEXT"})
+	}
+	return fields
 }
 
 func (m *mockTriageClient) GetRepositoryIssues(owner, repo, state string) ([]api.Issue, error) {
@@ -220,7 +244,10 @@ func TestTriageCommand(t *testing.T) {
 
 func TestParseTriageApplyFields(t *testing.T) {
 	t.Run("parses single field", func(t *testing.T) {
-		result := parseTriageApplyFields("status:backlog")
+		result, err := parseTriageApplyFields("status:backlog")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 1 {
 			t.Errorf("Expected 1 field, got %d", len(result))
 		}
@@ -230,7 +257,10 @@ func TestParseTriageApplyFields(t *testing.T) {
 	})
 
 	t.Run("parses multiple fields", func(t *testing.T) {
-		result := parseTriageApplyFields("status:backlog,priority:p1")
+		result, err := parseTriageApplyFields("status:backlog,priority:p1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 2 {
 			t.Errorf("Expected 2 fields, got %d", len(result))
 		}
@@ -243,14 +273,20 @@ func TestParseTriageApplyFields(t *testing.T) {
 	})
 
 	t.Run("handles empty string", func(t *testing.T) {
-		result := parseTriageApplyFields("")
+		result, err := parseTriageApplyFields("")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(result) != 0 {
 			t.Errorf("Expected 0 fields, got %d", len(result))
 		}
 	})
 
 	t.Run("handles whitespace", func(t *testing.T) {
-		result := parseTriageApplyFields(" status : backlog , priority : p1 ")
+		result, err := parseTriageApplyFields(" status : backlog , priority : p1 ")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if result["status"] != "backlog" {
 			t.Errorf("Expected status=backlog, got %s", result["status"])
 		}
@@ -259,12 +295,164 @@ func TestParseTriageApplyFields(t *testing.T) {
 		}
 	})
 
-	t.Run("ignores invalid pairs", func(t *testing.T) {
-		result := parseTriageApplyFields("status:backlog,invalid,priority:p1")
-		if len(result) != 2 {
-			t.Errorf("Expected 2 fields (ignoring invalid), got %d", len(result))
+	t.Run("refuses invalid pairs", func(t *testing.T) {
+		if _, err := parseTriageApplyFields("status:backlog,invalid,priority:p1"); err == nil {
+			t.Error("Expected an error for a pair without a colon")
 		}
 	})
+}
+
+// #1158: a field update triage could not write, whether from --apply or from a
+// triage config, is refused before anything is written.
+func TestRunTriageWithDeps_RefusedApplyWritesNothing(t *testing.T) {
+	cases := map[string]struct {
+		apply       string            // ad-hoc --apply
+		configApply map[string]string // fields of the named config
+		want        string
+	}{
+		"equals instead of colon": {apply: "status=done", want: `invalid --apply pair "status=done"`},
+		"no value":                {apply: "priority", want: `invalid --apply pair "priority"`},
+		"empty value":             {apply: "status:", want: `invalid --apply pair "status:"`},
+		"empty key":               {apply: "status:done,:p1", want: `invalid --apply pair ":p1"`},
+		"unknown field":           {apply: "Nope:1", want: `field "Nope" not found in project`},
+		"unknown option":          {apply: "status:nosuch", want: `option "nosuch" not found for field "Status"`},
+		"unknown option in config": {
+			configApply: map[string]string{"status": "nosuch"},
+			want:        `option "nosuch" not found for field "Status"`,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := &mockTriageClient{
+				project:            &api.Project{ID: "proj-1"},
+				issues:             []api.Issue{{ID: "i1", Number: 1, Title: "One", State: "OPEN"}},
+				addToProjectItemID: "item-1",
+				projectFields: []api.ProjectField{
+					{ID: "f1", Name: "Status", DataType: "SINGLE_SELECT", Options: []api.FieldOption{{ID: "o1", Name: "done"}}},
+				},
+			}
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "owner", Number: 1},
+				Repositories: []string{"owner/repo"},
+				Fields:       map[string]config.Field{"status": {Field: "Status"}},
+				Triage: map[string]config.Triage{"mine": {
+					Query: "is:open",
+					Apply: config.TriageApply{Labels: []string{"triaged"}, Fields: tc.configApply},
+				}},
+			}
+			opts, args := &triageOptions{}, []string{"mine"}
+			if tc.apply != "" {
+				opts, args = &triageOptions{query: "is:open", apply: tc.apply}, nil
+			}
+			cmd := newTriageCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+
+			err := runTriageWithDeps(cmd, args, opts, cfg, mock)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if mock.addToProjectCalled || len(mock.addLabelCalls) != 0 || len(mock.setFieldCalls) != 0 {
+				t.Errorf("writes were made: added=%v labels=%v fields=%v", mock.addToProjectCalled, mock.addLabelCalls, mock.setFieldCalls)
+			}
+		})
+	}
+}
+
+// #1158: a config name brings its own query and actions, so --apply or --query
+// beside it is refused rather than one of the two being ignored.
+func TestRunTriageWithDeps_ConflictingSourcesError(t *testing.T) {
+	cases := map[string]struct {
+		opts triageOptions
+		want string
+	}{
+		"apply with a config name": {triageOptions{apply: "status:done"}, "cannot use --apply with a triage config name"},
+		"config name with query":   {triageOptions{query: "is:open"}, "cannot use --query with a triage config name"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mock := &mockTriageClient{
+				project:            &api.Project{ID: "proj-1"},
+				issues:             []api.Issue{{ID: "i1", Number: 1, Title: "One", State: "OPEN"}},
+				addToProjectItemID: "item-1",
+			}
+			cfg := &config.Config{
+				Project:      config.Project{Owner: "owner", Number: 1},
+				Repositories: []string{"owner/repo"},
+				Triage: map[string]config.Triage{"mine": {
+					Query: "is:open",
+					Apply: config.TriageApply{Labels: []string{"triaged"}},
+				}},
+			}
+			cmd := newTriageCommand()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+			opts := tc.opts
+
+			err := runTriageWithDeps(cmd, []string{"mine"}, &opts, cfg, mock)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if mock.addToProjectCalled || len(mock.addLabelCalls) != 0 || len(mock.setFieldCalls) != 0 {
+				t.Errorf("writes were made: added=%v labels=%v fields=%v", mock.addToProjectCalled, mock.addLabelCalls, mock.setFieldCalls)
+			}
+		})
+	}
+}
+
+// #1158: fields that cannot be fetched cannot be checked, so nothing is
+// written.
+func TestRunTriageWithDeps_ProjectFieldsErrorWritesNothing(t *testing.T) {
+	mock := &mockTriageClient{
+		project:          &api.Project{ID: "proj-1"},
+		issues:           []api.Issue{{ID: "i1", Number: 1, Title: "One", State: "OPEN"}},
+		projectFieldsErr: errors.New("fields unavailable"),
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "owner", Number: 1},
+		Repositories: []string{"owner/repo"},
+	}
+	cmd := newTriageCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runTriageWithDeps(cmd, nil, &triageOptions{query: "is:open", apply: "status:done"}, cfg, mock)
+
+	if err == nil || !strings.Contains(err.Error(), "failed to get project fields: fields unavailable") {
+		t.Errorf("error = %v, want the project fields failure", err)
+	}
+	if mock.addToProjectCalled || len(mock.setFieldCalls) != 0 {
+		t.Errorf("writes were made: added=%v fields=%v", mock.addToProjectCalled, mock.setFieldCalls)
+	}
+}
+
+// #1158: a triage config that clears a date field with an empty value still
+// runs.
+func TestRunTriageWithDeps_ConfigEmptyDateClearsField(t *testing.T) {
+	mock := &mockTriageClient{
+		project:            &api.Project{ID: "proj-1"},
+		issues:             []api.Issue{{ID: "i1", Number: 1, Title: "One", State: "OPEN"}},
+		addToProjectItemID: "item-1",
+		projectFields:      []api.ProjectField{{ID: "f1", Name: "due", DataType: "DATE"}},
+	}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "owner", Number: 1},
+		Repositories: []string{"owner/repo"},
+		Triage: map[string]config.Triage{"mine": {
+			Query: "is:open",
+			Apply: config.TriageApply{Fields: map[string]string{"due": ""}},
+		}},
+	}
+	cmd := newTriageCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	if err := runTriageWithDeps(cmd, []string{"mine"}, &triageOptions{}, cfg, mock); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(mock.setFieldCalls) != 1 || mock.setFieldCalls[0].field != "due" || mock.setFieldCalls[0].value != "" {
+		t.Errorf("field writes = %v, want due cleared", mock.setFieldCalls)
+	}
 }
 
 func TestMatchesTriageQuery(t *testing.T) {
@@ -466,6 +654,115 @@ func TestDescribeTriageActions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// severalTriageFields is a triage rule with enough fields that an order taken
+// from map iteration shows.
+func severalTriageFields() *config.Triage {
+	return &config.Triage{Apply: config.TriageApply{Fields: map[string]string{
+		"status":    "Ready",
+		"priority":  "P1",
+		"size":      "M",
+		"area":      "CLI",
+		"team":      "Core",
+		"iteration": "Now",
+	}}}
+}
+
+// Which fields are written before a failure, and how they are listed and
+// described, must not depend on map iteration (#1159).
+func TestApplyTriageRules_SetsFieldsInTheSameOrderOnEveryRun(t *testing.T) {
+	want := []string{"area", "iteration", "priority", "size", "status", "team"}
+
+	for run := 1; run <= 50; run++ {
+		mock := &mockTriageClient{addToProjectItemID: "item-1"}
+		err := applyTriageRules(mock, &config.Config{}, &api.Project{ID: "proj-1"}, &api.Issue{ID: "i1"}, severalTriageFields())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		var got []string
+		for _, call := range mock.setFieldCalls {
+			got = append(got, call.field)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("run %d: fields set in order %v, want %v", run, got, want)
+		}
+	}
+}
+
+func TestDescribeActions_ListsFieldsInTheSameOrderOnEveryRun(t *testing.T) {
+	const want = "area: CLI; iteration: Now; priority: P1; size: M; status: Ready; team: Core"
+
+	for run := 1; run <= 50; run++ {
+		if got := describeActions(severalTriageFields()); got != want {
+			t.Fatalf("run %d: describeActions = %q, want %q", run, got, want)
+		}
+	}
+}
+
+func TestDescribeTriageActions_DescribesFieldsInTheSameOrderOnEveryRun(t *testing.T) {
+	const want = "Actions to apply:\n" +
+		"  • Set area: CLI\n" +
+		"  • Set iteration: Now\n" +
+		"  • Set priority: P1\n" +
+		"  • Set size: M\n" +
+		"  • Set status: Ready\n" +
+		"  • Set team: Core\n"
+
+	for run := 1; run <= 50; run++ {
+		var out bytes.Buffer
+		cmd := newTriageCommand()
+		cmd.SetOut(&out)
+
+		describeTriageActions(cmd, &config.Config{}, severalTriageFields())
+
+		if got := out.String(); got != want {
+			t.Fatalf("run %d: output = %q, want %q", run, got, want)
+		}
+	}
+}
+
+func TestListTriageConfigs_SameOrderOnEveryRun(t *testing.T) {
+	want := []string{"estimate", "intake", "orphans", "stale", "tracked", "untriaged"}
+	cfg := &config.Config{Triage: map[string]config.Triage{}}
+	for _, name := range want {
+		cfg.Triage[name] = config.Triage{Query: "is:open"}
+	}
+
+	for _, jsonOutput := range []bool{false, true} {
+		for run := 1; run <= 50; run++ {
+			var out bytes.Buffer
+			cmd := newTriageCommand()
+			cmd.SetOut(&out)
+			if err := listTriageConfigs(cmd, cfg, jsonOutput); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var got []string
+			if jsonOutput {
+				var doc struct {
+					Configs []struct {
+						Name string `json:"name"`
+					} `json:"configs"`
+				}
+				if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+					t.Fatalf("invalid JSON %q: %v", out.String(), err)
+				}
+				for _, c := range doc.Configs {
+					got = append(got, c.Name)
+				}
+			} else {
+				// The first line is the header.
+				for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n")[1:] {
+					got = append(got, strings.Fields(line)[0])
+				}
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("json=%v, run %d: configs listed as %v, want %v", jsonOutput, run, got, want)
+			}
+		}
 	}
 }
 
@@ -720,25 +1017,34 @@ func TestSearchIssuesForTriage(t *testing.T) {
 		}
 	})
 
-	t.Run("skips invalid repository format", func(t *testing.T) {
-		mock := &mockTriageClient{
-			issues: []api.Issue{
-				{Number: 1, Title: "Issue 1", State: "OPEN"},
-			},
-		}
+	t.Run("fails on a configured repository entry with no slash before any search", func(t *testing.T) {
+		// #1063: a malformed entry is rejected input, like a repository the
+		// validators reject (#1029). It fails the command, naming the entry,
+		// and no repository is searched, not even a valid one listed first.
+		for _, repos := range [][]string{
+			{"invalid-format", "owner/repo"},
+			{"owner/repo", "invalid-format"},
+		} {
+			mock := &mockTriageClient{
+				issues: []api.Issue{
+					{Number: 1, Title: "Issue 1", State: "OPEN"},
+				},
+			}
+			cfg := &config.Config{Repositories: repos}
 
-		cfg := &config.Config{
-			Repositories: []string{"invalid-format", "owner/repo"},
-		}
-
-		issues, err := searchIssuesForTriage(mock, cfg, "is:open", "")
-		if err != nil {
-			t.Fatalf("searchIssuesForTriage() error = %v", err)
-		}
-
-		// Should only process valid repo
-		if len(issues) != 1 {
-			t.Errorf("expected 1 issue, got %d", len(issues))
+			issues, err := searchIssuesForTriage(mock, cfg, "is:open", "")
+			if !errors.Is(err, api.ErrInvalidInput) {
+				t.Fatalf("repos %v: expected an error matching api.ErrInvalidInput, got %v", repos, err)
+			}
+			if !strings.Contains(err.Error(), `"invalid-format"`) {
+				t.Errorf("repos %v: expected the error to name the entry, got %q", repos, err.Error())
+			}
+			if len(issues) != 0 {
+				t.Errorf("repos %v: expected no issues, got %d", repos, len(issues))
+			}
+			if mock.searchIssuesCalled {
+				t.Errorf("repos %v: expected no search call", repos)
+			}
 		}
 	})
 
@@ -819,8 +1125,8 @@ func TestSearchIssuesForTriage(t *testing.T) {
 		if err == nil {
 			t.Error("expected error for invalid repo format")
 		}
-		if !strings.Contains(err.Error(), "invalid repository format") {
-			t.Errorf("expected 'invalid repository format' error, got: %v", err)
+		if !strings.Contains(err.Error(), "invalid --repo format") {
+			t.Errorf("expected 'invalid --repo format' error, got: %v", err)
 		}
 	})
 
@@ -1409,8 +1715,21 @@ func TestSearchIssuesForTriage_InvalidTargetRepo(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for repository without a slash")
 	}
-	if !strings.Contains(err.Error(), "invalid repository format") {
-		t.Errorf("expected 'invalid repository format' error, got: %v", err)
+	if !strings.Contains(err.Error(), "invalid --repo format") {
+		t.Errorf("expected 'invalid --repo format' error, got: %v", err)
+	}
+}
+
+// A --repo value with no slash is malformed input, like a configured entry
+// with no slash: both fail with api.ErrInvalidInput, so a caller using
+// errors.Is sees the two cases the same way (#1071).
+func TestSearchIssuesForTriage_InvalidTargetRepoWrapsErrInvalidInput(t *testing.T) {
+	client := &mockTriageClient{}
+	cfg := &config.Config{Repositories: []string{"owner/repo"}}
+
+	_, err := searchIssuesForTriage(client, cfg, "is:open", "no-slash")
+	if !errors.Is(err, api.ErrInvalidInput) {
+		t.Errorf("expected an error matching api.ErrInvalidInput for --repo %q, got %v", "no-slash", err)
 	}
 }
 
@@ -1910,6 +2229,42 @@ func TestParseTriageQuery_StateIsReadFromWholeTokens(t *testing.T) {
 	}
 }
 
+// #1051: a double quote with no closing partner swallowed the rest of the
+// query into one token, so the state and label tokens after it were never
+// evaluated and the fragment went to the Search API with its stray quote,
+// where it could open a phrase over the qualifiers the search appends. An
+// unterminated quote is dropped and the query after it is split as usual.
+func TestParseTriageQuery_UnterminatedQuoteDoesNotSwallowTheRest(t *testing.T) {
+	tests := []struct {
+		name       string
+		query      string
+		wantState  string
+		wantLabels string
+		wantSearch string
+	}{
+		{"stray quote at the start", `"crash is:closed label:bug`, "closed", "bug", "crash"},
+		{"stray quote inside a qualifier", `label:"good first is:closed`, "closed", "good", "first"},
+		{"stray quote after a closed phrase", `"login crash" is:all "oops label:bug`, "all", "bug", `"login crash" oops`},
+		{"lone stray quote", `is:closed "`, "closed", "", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := parseTriageQuery(tt.query)
+
+			if result.state != tt.wantState {
+				t.Errorf("parseTriageQuery(%q).state = %q, want %q", tt.query, result.state, tt.wantState)
+			}
+			if got := strings.Join(result.labels, " "); got != tt.wantLabels {
+				t.Errorf("parseTriageQuery(%q) labels = %q, want %q", tt.query, got, tt.wantLabels)
+			}
+			if got := strings.Join(result.search, " "); got != tt.wantSearch {
+				t.Errorf("parseTriageQuery(%q) search tokens = %q, want %q", tt.query, got, tt.wantSearch)
+			}
+		})
+	}
+}
+
 // SearchRepositoryIssues adds its own is:open / is:closed from
 // SearchFilters.State, so a state token that reached SearchFilters.Search as
 // well would contradict it ("is:open -is:open" matches nothing). Every
@@ -1992,6 +2347,47 @@ func TestSearchIssuesForTriage_RepoQualifierIsNotForwardedAndIsReported(t *testi
 			}
 			if n := strings.Count(out, "not applied"); n != 1 {
 				t.Errorf("expected the repo: notice once, not once per repository; got %d in %q", n, out)
+			}
+		})
+	}
+}
+
+// org:, user: and owner: scope a search the way repo: does, and GitHub reads
+// them beside the repo:<owner>/<name> SearchRepositoryIssues adds as "either"
+// too, so forwarding one would select issues from repositories outside the
+// configured ones (#1054). Like repo:, they are withheld and reported.
+func TestSearchIssuesForTriage_ScopeQualifierIsNotForwardedAndIsReported(t *testing.T) {
+	for _, token := range []string{"org:other", "-org:other", "ORG:other", "user:someone", "-user:someone", "owner:someone", "-OWNER:someone"} {
+		t.Run(token, func(t *testing.T) {
+			mock := &mockTriageClient{
+				issues: []api.Issue{{Number: 1, State: "OPEN", Labels: []api.Label{{Name: "bug"}}}},
+			}
+			cfg := &config.Config{Repositories: []string{"owner/one", "owner/two"}}
+
+			oldErr := os.Stderr
+			r, w, _ := os.Pipe()
+			os.Stderr = w
+			issues, err := searchIssuesForTriage(mock, cfg, "is:open "+token+" label:bug", "")
+			_ = w.Close()
+			os.Stderr = oldErr
+			var stderr bytes.Buffer
+			_, _ = io.Copy(&stderr, r)
+
+			if err != nil {
+				t.Fatalf("searchIssuesForTriage() error = %v", err)
+			}
+			if strings.Contains(strings.ToLower(mock.lastSearchFilters.Search), strings.ToLower(strings.TrimPrefix(token, "-"))) {
+				t.Errorf("SearchFilters.Search = %q: the scope token %q must not be forwarded", mock.lastSearchFilters.Search, token)
+			}
+			if len(issues) != 2 {
+				t.Errorf("expected one issue from each of the two configured repositories, got %d", len(issues))
+			}
+
+			out := stderr.String()
+			for _, want := range []string{token, "not applied", "owner/one", "owner/two"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("stderr should contain %q, got %q", want, out)
+				}
 			}
 		})
 	}
@@ -2239,6 +2635,24 @@ func TestMatchesTriageQuery_MixedLabels_NegativePresent(t *testing.T) {
 	}
 }
 
+// GitHub's label: qualifier matches label names case-insensitively, so the
+// Search API returns an issue labelled 'bug' for 'label:Bug'; the cross-check
+// must not then discard it (#1052).
+func TestMatchesTriageQuery_PositiveLabelMatchesIgnoringCase(t *testing.T) {
+	issue := api.Issue{Labels: []api.Label{{Name: "bug"}}}
+	if !matchesTriageQuery(issue, "label:Bug") {
+		t.Error("Expected match: 'label:Bug' names the issue's 'bug' label, ignoring case as GitHub does")
+	}
+}
+
+// Likewise -label:Triaged excludes an issue labelled 'triaged' (#1052).
+func TestMatchesTriageQuery_NegativeLabelMatchesIgnoringCase(t *testing.T) {
+	issue := api.Issue{Labels: []api.Label{{Name: "triaged"}}}
+	if matchesTriageQuery(issue, "-label:Triaged") {
+		t.Error("Expected no match: '-label:Triaged' names the issue's 'triaged' label, ignoring case as GitHub does")
+	}
+}
+
 // Triage reported per-issue failures on stderr and returned nil, so a run that
 // failed some or all of its issues exited 0 (#980). Some failing is a partial
 // success; all failing is a failure.
@@ -2455,5 +2869,153 @@ func TestRunTriageWithDeps_JSONWithMatchesWritesOnlyJSONToStdout(t *testing.T) {
 				t.Errorf("stdout is not a single JSON document: %v\n%s", err, out.String())
 			}
 		})
+	}
+}
+
+// #1111: issue titles are text other users can write.
+func runTriageTableFor(t *testing.T, title string) string {
+	t.Helper()
+	cmd := newTriageCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputTriageTable(cmd, []api.Issue{{Number: 1, Title: title, State: "OPEN"}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return buf.String()
+}
+
+func TestOutputTriageTable_StripsControlCharsFromTitle(t *testing.T) {
+	out := runTriageTableFor(t, hostileTitle)
+
+	assertStrippedOutput(t, out, hostileTitleStripped+"  ")
+}
+
+// The title is stripped before it is truncated, so what is removed does not
+// count toward the width, and truncation leaves no part of a rune behind.
+func TestOutputTriageTable_TruncatesTheStrippedTitle(t *testing.T) {
+	out := runTriageTableFor(t, "\x1b\u009b\x7f"+strings.Repeat("x", 43))
+	assertStrippedOutput(t, out, strings.Repeat("x", 43)+"  ")
+
+	out = runTriageTableFor(t, strings.Repeat("x", 41)+"日"+strings.Repeat("y", 10))
+	assertStrippedOutput(t, out, strings.Repeat("x", 41)+"...")
+}
+
+func TestProcessTriageIssues_StripsControlCharsFromTitle(t *testing.T) {
+	mock := &mockTriageClient{addToProjectItemID: "item-1"}
+	cmd := newTriageCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+
+	err := processTriageIssues(cmd, &triageOptions{}, &config.Config{}, mock, &api.Project{ID: "proj-1"},
+		[]api.Issue{{ID: "i1", Number: 1, Title: hostileTitle}}, "ad-hoc", &config.Triage{})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertStrippedOutput(t, buf.String(), "Processed #1: "+hostileTitleStripped+"\n")
+}
+
+func TestOutputTriageJSON_KeepsTitleAsReceived(t *testing.T) {
+	cmd := newTriageCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputTriageJSON(cmd, []api.Issue{{Number: 1, Title: hostileTitle}}, "dry-run", "ad-hoc"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got triageJSONOutput
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON: %v: %q", err, buf.String())
+	}
+	if len(got.Issues) != 1 || got.Issues[0].Title != hostileTitle {
+		t.Errorf("JSON title changed: %q", buf.String())
+	}
+}
+
+// #1113: label names are text other users can write.
+func hostileLabelIssue() []api.Issue {
+	return []api.Issue{{Number: 1, Title: "T", State: "OPEN",
+		Labels: []api.Label{{Name: "a" + hostileTitle}, {Name: "b" + hostileTitle}}}}
+}
+
+func TestOutputTriageTable_StripsControlCharsFromLabels(t *testing.T) {
+	cmd := newTriageCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	if err := outputTriageTable(cmd, hostileLabelIssue()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertStrippedOutput(t, buf.String(), "a"+hostileTitleStripped+", b"+hostileTitleStripped+"\n")
+}
+
+func TestOutputTriageJSON_KeepsLabelNamesAsReceived(t *testing.T) {
+	cmd := newTriageCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	if err := outputTriageJSON(cmd, hostileLabelIssue(), "dry-run", "ad-hoc"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got triageJSONOutput
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON: %v: %q", err, buf.String())
+	}
+	want := []string{"a" + hostileTitle, "b" + hostileTitle}
+	if len(got.Issues) != 1 || !reflect.DeepEqual(got.Issues[0].Labels, want) {
+		t.Errorf("JSON labels changed: %q", buf.String())
+	}
+}
+
+// #1160: the title limit is in terminal columns, two for a CJK character or an
+// emoji, not in bytes.
+func TestOutputTriageTable_TruncatesTitlesByDisplayWidth(t *testing.T) {
+	tests := []struct{ name, title, want string }{
+		{"CJK within the limit", strings.Repeat("漢", 22), strings.Repeat("漢", 22)},
+		{"CJK over the limit", strings.Repeat("漢", 23), strings.Repeat("漢", 21) + "..."},
+		{"emoji over the limit", "a" + strings.Repeat("🚀", 40), "a" + strings.Repeat("🚀", 20) + "..."},
+		{"combining mark stays with its letter", strings.Repeat("e\u0301", 60), strings.Repeat("e\u0301", 42) + "..."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := runTriageTableFor(t, tt.title)
+
+			assertStrippedOutput(t, out, "  "+tt.want+"  ")
+		})
+	}
+}
+
+// #1160: a wide title takes two columns a character, so the columns after it are
+// padded by display width. A tab in a title would move them too, and is shown as
+// a space.
+func TestOutputTriageTable_AlignsColumnsAfterWideTitles(t *testing.T) {
+	cmd := newTriageCommand()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	err := outputTriageTable(cmd, []api.Issue{
+		{Number: 1, Title: "漢字🚀", State: "OPEN"},
+		{Number: 2, Title: "a\tb", State: "OPEN"},
+		// Every cell is kept to its line, not only the title.
+		{Number: 3, Title: "c\nd", State: "OPEN", Labels: []api.Label{{Name: "e\tf\ng"}}},
+		// An emoji written as a symbol and U+FE0F takes two columns.
+		{Number: 4, Title: "\u26a0\ufe0f", State: "OPEN"},
+		// A half-width katakana voiced mark takes a column of its own.
+		{Number: 5, Title: "\uff83\uff9e", State: "OPEN"},
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "NUMBER  TITLE   STATE  LABELS\n" +
+		"#1      漢字🚀  OPEN   -\n" +
+		"#2      a b     OPEN   -\n" +
+		"#3      c d     OPEN   e f g\n" +
+		"#4      \u26a0\ufe0f      OPEN   -\n" +
+		"#5      \uff83\uff9e      OPEN   -\n"
+	if got := buf.String(); got != want {
+		t.Errorf("got:\n%q\nwant:\n%q", got, want)
 	}
 }

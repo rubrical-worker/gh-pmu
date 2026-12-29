@@ -10,7 +10,6 @@ import (
 
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/defaults"
-	"github.com/rubrical-works/gh-pmu/internal/integrity"
 	"github.com/spf13/cobra"
 )
 
@@ -70,13 +69,13 @@ func runAccept(cmd *cobra.Command, opts *acceptOptions) error {
 	out := cmd.OutOrStdout()
 
 	// Display terms
-	fmt.Fprintln(out)
-	fmt.Fprintln(out, defaults.Terms())
+	_, _ = fmt.Fprintln(out)
+	_, _ = fmt.Fprintln(out, defaults.Terms())
 
 	// Shared acceptance notice
-	fmt.Fprintln(out, "NOTE: By accepting, you accept on behalf of all users and")
-	fmt.Fprintln(out, "collaborators of this repository's gh-pmu configuration.")
-	fmt.Fprintln(out)
+	_, _ = fmt.Fprintln(out, "NOTE: By accepting, you accept on behalf of all users and")
+	_, _ = fmt.Fprintln(out, "collaborators of this repository's gh-pmu configuration.")
+	_, _ = fmt.Fprintln(out)
 
 	if !opts.yes {
 		return fmt.Errorf("--yes flag is required to accept terms")
@@ -91,16 +90,20 @@ func runAccept(cmd *cobra.Command, opts *acceptOptions) error {
 		Version:  getVersion(),
 	}
 
-	if err := cfg.Save(filepath.Dir(configPath)); err != nil {
+	// Read before the save, so a checksum that already mismatched is kept (#1060).
+	configDir := filepath.Dir(configPath)
+	checksumState := preStampChecksumState(configDir)
+	if err := cfg.Save(configDir); err != nil {
 		return fmt.Errorf("failed to save acceptance: %w", err)
 	}
 
-	// Update checksum after saving config
-	if err := integrity.UpdateChecksumForConfig(configPath); err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
+	// Keep the stored checksum in step with the save, unless it already mismatched.
+	if err := syncChecksumAfterWrite(configDir, checksumState, "accept", cmd.ErrOrStderr()); err != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not update checksum: %v\n", err)
 	}
 
-	fmt.Fprintf(out, "Terms accepted by %s (v%s).\n", user, getVersion())
+	// The name comes from git config, which a repository can set.
+	_, _ = fmt.Fprintf(out, "Terms accepted by %s (v%s).\n", stripControlChars(user), getVersion())
 	return nil
 }
 
