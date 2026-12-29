@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	graphql "github.com/cli/shurcooL-graphql"
+	"github.com/vektah/gqlparser/v2"
 )
 
 func TestSafeGraphQLInt_ValidValues(t *testing.T) {
@@ -5588,5 +5589,164 @@ func TestGetProjectItemsForBoard_FieldNamesFallBackToStatusAndPriority(t *testin
 				t.Errorf("board Status/Priority = %q/%q, want the Status and Priority fields' values Stale/Old", items[0].Status, items[0].Priority)
 			}
 		})
+	}
+}
+
+// ============================================================================
+// Field values past the first page of a project item (#1166)
+// ============================================================================
+
+// fillerValueNodes returns n single-select value nodes, on fields "Filler 1"
+// onwards.
+func fillerValueNodes(n int) []string {
+	nodes := make([]string, n)
+	for i := range nodes {
+		nodes[i] = fmt.Sprintf(`{"__typename":"ProjectV2ItemFieldSingleSelectValue","name":"x","field":{"name":"Filler %d"}}`, i+1)
+	}
+	return nodes
+}
+
+const pagedBranchValueNode = `{"__typename":"ProjectV2ItemIssueFieldValue","field":{"name":"Branch"},"issueFieldValue":{"__typename":"IssueFieldTextValue","value":"patch/v1.1.1"}}`
+
+// fieldValuesPageJSON is a fieldValues connection. selected says whether the
+// query asked for its pageInfo, which a server returns only then.
+func fieldValuesPageJSON(selected bool, endCursor string, nodes ...string) string {
+	info := ""
+	if selected {
+		info = fmt.Sprintf(`,"pageInfo":{"hasNextPage":%t,"endCursor":%q}`, endCursor != "", endCursor)
+	}
+	return fmt.Sprintf(`"fieldValues":{"nodes":[%s]%s}`, strings.Join(nodes, ","), info)
+}
+
+// pagedFieldValuesBoard answers as a board whose one item holds 22 field
+// values: 20 with the item, then one on each of two more pages, Branch last.
+func pagedFieldValuesBoard(req scriptedRequest) string {
+	if req.Variables["itemId"] != nil {
+		var values string
+		switch req.Variables["cursor"] {
+		case "C20":
+			values = fieldValuesPageJSON(true, "C21", `{"__typename":"ProjectV2ItemFieldTextValue","text":"notes","field":{"name":"Notes"}}`)
+		case "C21":
+			values = fieldValuesPageJSON(true, "", pagedBranchValueNode)
+		}
+		return `{"data":{"node":{` + values + `}}}`
+	}
+	if req.Op == "GetProjectItemsMinimal" {
+		// The query selects the items' pageInfo whether or not it asks for
+		// each item's, and a server returns an item's id only when asked.
+		asked := strings.Count(req.Query, "pageInfo") == 2
+		id := ""
+		if asked {
+			id = `"id":"PVTI_1",`
+		}
+		return `{"data":{"node":{"items":{"nodes":[{` + id + `"content":{"__typename":"Issue","id":"I_kwDOAAAAAA1","number":41,` +
+			`"state":"OPEN","repository":{"nameWithOwner":"acme/app"}},` + fieldValuesPageJSON(asked, "C20", fillerValueNodes(20)...) +
+			`}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`
+	}
+	values := fieldValuesPageJSON(strings.Contains(req.Query, "pageInfo"), "C20", fillerValueNodes(20)...)
+	return `{"data":{"r0":{"i0_0":{"id":"I_kwDOAAAAAA1","number":41,"repository":{"nameWithOwner":"acme/app"},` +
+		`"projectItems":{"nodes":[{"id":"PVTI_1","project":{"id":"PVT_org"},` + values + `}]}}}}}`
+}
+
+func TestGetProjectItemsByIssues_ReturnsFieldValuesPastTheFirstPage(t *testing.T) {
+	client, _ := newScriptedClient(t, pagedFieldValuesBoard)
+
+	items, err := client.GetProjectItemsByIssues("PVT_org", []IssueRef{{Owner: "acme", Repo: "app", Number: 41}})
+
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items=%d err=%v", len(items), err)
+	}
+	values := fieldValueMap(items[0].FieldValues)
+	if len(items[0].FieldValues) != 22 || values["Notes"] != "notes" || values["Branch"] != "patch/v1.1.1" {
+		t.Errorf("Expected all 22 field values, got %d: Notes=%q Branch=%q",
+			len(items[0].FieldValues), values["Notes"], values["Branch"])
+	}
+}
+
+// The continuation document is assembled by hand, and sent only after a page
+// reports more values, so the empty responses of the schema capture tests never
+// reach it.
+func TestFieldValuesContinuationDocument_ValidatesAgainstVendoredSchema(t *testing.T) {
+	client, transport := newScriptedClient(t, pagedFieldValuesBoard)
+	if _, err := client.GetProjectItemsByIssues("PVT_org", []IssueRef{{Owner: "acme", Repo: "app", Number: 41}}); err != nil {
+		t.Fatalf("items by issue: %v", err)
+	}
+	if len(transport.requests) != 3 {
+		t.Fatalf("Expected the item query and two continuations, got %d requests", len(transport.requests))
+	}
+
+	schema := loadVendoredSchema(t)
+	for _, req := range transport.requests {
+		if _, errs := gqlparser.LoadQueryWithRules(schema, req.Query, nil); len(errs) > 0 {
+			t.Errorf("document does not validate: %v\n%s", errs, req.Query)
+		}
+	}
+}
+
+func TestGetProjectItemsMinimal_ReturnsFieldValuesPastTheFirstPage(t *testing.T) {
+	client, _ := newScriptedClient(t, pagedFieldValuesBoard)
+
+	items, err := client.GetProjectItemsMinimal("PVT_org", nil)
+
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items=%d err=%v", len(items), err)
+	}
+	values := fieldValueMap(items[0].FieldValues)
+	if len(items[0].FieldValues) != 22 || values["Branch"] != "patch/v1.1.1" {
+		t.Errorf("Expected all 22 field values, got %d: Branch=%q", len(items[0].FieldValues), values["Branch"])
+	}
+}
+
+// Values that cannot all be read fail the call, rather than leaving the item
+// with the ones read so far.
+func TestGetProjectItemsByIssues_UnreadableContinuationIsAnError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		response string
+		want     string
+	}{
+		"the item is gone":  {response: `{"data":{"node":null}}`, want: "the response holds no field values"},
+		"the request fails": {response: `<html>`, want: "could not be decoded"},
+		"cursor not advancing": {
+			response: `{"data":{"node":{` + fieldValuesPageJSON(true, "C20") + `}}}`,
+			want:     errPaginationStalled.Error(),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, _ := newScriptedClient(t, func(req scriptedRequest) string {
+				if req.Variables["itemId"] != nil {
+					return tc.response
+				}
+				return pagedFieldValuesBoard(req)
+			})
+
+			items, err := client.GetProjectItemsByIssues("PVT_org", []IssueRef{{Owner: "acme", Repo: "app", Number: 41}})
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "PVTI_1") {
+				t.Errorf("Expected an error naming the item and %q, got items=%v err=%v", tc.want, items, err)
+			}
+		})
+	}
+}
+
+// A server without organization issue fields rejects a document that selects
+// them, the continuation included.
+func TestFieldValuesContinuation_OmitsIssueFieldsTheServerRejected(t *testing.T) {
+	const rejection = `{"errors":[{"message":"No such type ProjectV2ItemIssueFieldValue, so it can't be a fragment condition"}]}`
+	client, transport := newScriptedClient(t, func(req scriptedRequest) string {
+		if strings.Contains(req.Query, "ProjectV2ItemIssueFieldValue") {
+			return rejection
+		}
+		return pagedFieldValuesBoard(req)
+	})
+	client.warnOut = io.Discard
+
+	items, err := client.GetProjectItemsByIssues("PVT_org", []IssueRef{{Owner: "acme", Repo: "app", Number: 41}})
+
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items=%d err=%v", len(items), err)
+	}
+	// The rejected item query, its repeat, and two continuations.
+	if len(transport.requests) != 4 {
+		t.Errorf("Expected 4 requests, got %d", len(transport.requests))
 	}
 }
