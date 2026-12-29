@@ -1170,6 +1170,76 @@ const rawFieldValueSelection = `__typename
 	field { ... on ProjectV2Field { name } }
 }`
 
+// appendRemainingFieldValues appends to dst the field values of a project item
+// that follow its first page, described by first. A query for many items reads
+// one page of each item's values, and an item can hold more (#1166).
+func (c *Client) appendRemainingFieldValues(dst []FieldValue, itemID string, first pageInfo) ([]FieldValue, error) {
+	var cursor *string
+	for info := first; info.HasNextPage; {
+		next, err := nextCursor(cursor, info.EndCursor)
+		var nodes []rawFieldValueNode
+		if err == nil {
+			cursor = next
+			nodes, info, err = c.getFieldValuesPage(itemID, *cursor)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to read the remaining field values of project item %s: %w", itemID, err)
+		}
+		dst = appendRawFieldValues(dst, nodes)
+	}
+	return dst, nil
+}
+
+// getFieldValuesPage reads the page of a project item's field values that
+// follows the cursor after.
+func (c *Client) getFieldValuesPage(itemID, after string) ([]rawFieldValueNode, pageInfo, error) {
+	body, err := json.Marshal(map[string]interface{}{
+		"query": `query($itemId: ID!, $cursor: String!) { node(id: $itemId) { ... on ProjectV2Item {
+			fieldValues(first: 100, after: $cursor) {
+				nodes {
+					` + rawFieldValueSelection + `
+					` + c.issueFieldValueSelection() + `
+				}
+				pageInfo { hasNextPage endCursor }
+			}
+		} } }`,
+		"variables": map[string]interface{}{"itemId": itemID, "cursor": after},
+	})
+	if err != nil {
+		return nil, pageInfo{}, err
+	}
+	output, err := c.doRawGraphQLBody(body, nil)
+	if err != nil {
+		return nil, pageInfo{}, err
+	}
+
+	var response struct {
+		Data struct {
+			Node struct {
+				FieldValues *struct {
+					Nodes    []rawFieldValueNode `json:"nodes"`
+					PageInfo pageInfo            `json:"pageInfo"`
+				} `json:"fieldValues"`
+			} `json:"node"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(output, &response); err != nil {
+		return nil, pageInfo{}, fmt.Errorf("failed to parse the field values response: %w", err)
+	}
+	if len(response.Errors) > 0 {
+		return nil, pageInfo{}, fmt.Errorf("GraphQL errors: %s", response.Errors[0].Message)
+	}
+	// A response without the connection must not read as an empty last page.
+	page := response.Data.Node.FieldValues
+	if page == nil {
+		return nil, pageInfo{}, errors.New("the response holds no field values")
+	}
+	return page.Nodes, page.PageInfo, nil
+}
+
 // GetProjectItemsByIssues fetches project items for specific issues using a targeted query.
 // This is more efficient than GetProjectItems when you know which issues you need,
 // as it only fetches the specified issues rather than the entire project.
@@ -1228,6 +1298,7 @@ func (c *Client) GetProjectItemsByIssues(projectID string, refs []IssueRef) ([]P
 								`+rawFieldValueSelection+`
 								`+c.issueFieldValueSelection()+`
 							}
+							pageInfo { hasNextPage endCursor }
 						}
 					}
 				}
@@ -1313,7 +1384,8 @@ func (c *Client) GetProjectItemsByIssues(projectID string, refs []IssueRef) ([]P
 							ID string `json:"id"`
 						} `json:"project"`
 						FieldValues struct {
-							Nodes []rawFieldValueNode `json:"nodes"`
+							Nodes    []rawFieldValueNode `json:"nodes"`
+							PageInfo pageInfo            `json:"pageInfo"`
 						} `json:"fieldValues"`
 					} `json:"nodes"`
 				} `json:"projectItems"`
@@ -1354,6 +1426,10 @@ func (c *Client) GetProjectItemsByIssues(projectID string, refs []IssueRef) ([]P
 				// Build field values
 				var fieldValues []FieldValue
 				fieldValues = appendRawFieldValues(fieldValues, pItem.FieldValues.Nodes)
+				fieldValues, err = c.appendRemainingFieldValues(fieldValues, pItem.ID, pItem.FieldValues.PageInfo)
+				if err != nil {
+					return nil, err
+				}
 
 				items = append(items, ProjectItem{
 					ID: pItem.ID,

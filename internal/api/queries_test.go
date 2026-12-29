@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	graphql "github.com/cli/shurcooL-graphql"
+	"github.com/vektah/gqlparser/v2"
 )
 
 func TestSafeGraphQLInt_ValidValues(t *testing.T) {
@@ -5588,5 +5589,84 @@ func TestGetProjectItemsForBoard_FieldNamesFallBackToStatusAndPriority(t *testin
 				t.Errorf("board Status/Priority = %q/%q, want the Status and Priority fields' values Stale/Old", items[0].Status, items[0].Priority)
 			}
 		})
+	}
+}
+
+// ============================================================================
+// Field values past the first page of a project item (#1166)
+// ============================================================================
+
+// fillerValueNodes returns n single-select value nodes, on fields "Filler 1"
+// onwards.
+func fillerValueNodes(n int) []string {
+	nodes := make([]string, n)
+	for i := range nodes {
+		nodes[i] = fmt.Sprintf(`{"__typename":"ProjectV2ItemFieldSingleSelectValue","name":"x","field":{"name":"Filler %d"}}`, i+1)
+	}
+	return nodes
+}
+
+const pagedBranchValueNode = `{"__typename":"ProjectV2ItemIssueFieldValue","field":{"name":"Branch"},"issueFieldValue":{"__typename":"IssueFieldTextValue","value":"patch/v1.1.1"}}`
+
+// fieldValuesPageJSON is a fieldValues connection. selected says whether the
+// query asked for its pageInfo, which a server returns only then.
+func fieldValuesPageJSON(selected bool, endCursor string, nodes ...string) string {
+	info := ""
+	if selected {
+		info = fmt.Sprintf(`,"pageInfo":{"hasNextPage":%t,"endCursor":%q}`, endCursor != "", endCursor)
+	}
+	return fmt.Sprintf(`"fieldValues":{"nodes":[%s]%s}`, strings.Join(nodes, ","), info)
+}
+
+// pagedFieldValuesBoard answers as a board whose one item holds 22 field
+// values: 20 with the item, then one on each of two more pages, Branch last.
+func pagedFieldValuesBoard(req scriptedRequest) string {
+	if req.Variables["itemId"] != nil {
+		var values string
+		switch req.Variables["cursor"] {
+		case "C20":
+			values = fieldValuesPageJSON(true, "C21", `{"__typename":"ProjectV2ItemFieldTextValue","text":"notes","field":{"name":"Notes"}}`)
+		case "C21":
+			values = fieldValuesPageJSON(true, "", pagedBranchValueNode)
+		}
+		return `{"data":{"node":{` + values + `}}}`
+	}
+	values := fieldValuesPageJSON(strings.Contains(req.Query, "pageInfo"), "C20", fillerValueNodes(20)...)
+	return `{"data":{"r0":{"i0_0":{"id":"I_kwDOAAAAAA1","number":41,"repository":{"nameWithOwner":"acme/app"},` +
+		`"projectItems":{"nodes":[{"id":"PVTI_1","project":{"id":"PVT_org"},` + values + `}]}}}}}`
+}
+
+func TestGetProjectItemsByIssues_ReturnsFieldValuesPastTheFirstPage(t *testing.T) {
+	client, _ := newScriptedClient(t, pagedFieldValuesBoard)
+
+	items, err := client.GetProjectItemsByIssues("PVT_org", []IssueRef{{Owner: "acme", Repo: "app", Number: 41}})
+
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items=%d err=%v", len(items), err)
+	}
+	values := fieldValueMap(items[0].FieldValues)
+	if len(items[0].FieldValues) != 22 || values["Notes"] != "notes" || values["Branch"] != "patch/v1.1.1" {
+		t.Errorf("Expected all 22 field values, got %d: Notes=%q Branch=%q",
+			len(items[0].FieldValues), values["Notes"], values["Branch"])
+	}
+}
+
+// The continuation document is assembled by hand, and sent only after a page
+// reports more values, so the empty responses of the schema capture tests never
+// reach it.
+func TestFieldValuesContinuationDocument_ValidatesAgainstVendoredSchema(t *testing.T) {
+	client, transport := newScriptedClient(t, pagedFieldValuesBoard)
+	if _, err := client.GetProjectItemsByIssues("PVT_org", []IssueRef{{Owner: "acme", Repo: "app", Number: 41}}); err != nil {
+		t.Fatalf("items by issue: %v", err)
+	}
+	if len(transport.requests) != 3 {
+		t.Fatalf("Expected the item query and two continuations, got %d requests", len(transport.requests))
+	}
+
+	schema := loadVendoredSchema(t)
+	for _, req := range transport.requests {
+		if _, errs := gqlparser.LoadQueryWithRules(schema, req.Query, nil); len(errs) > 0 {
+			t.Errorf("document does not validate: %v\n%s", errs, req.Query)
+		}
 	}
 }
