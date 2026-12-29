@@ -494,6 +494,13 @@ func assertLinkTargetUnchanged(t *testing.T, name string, write func(dir string)
 	}
 }
 
+// #1176: a repository can ship the checksum file as a link.
+func TestSaveChecksum_Link_LeavesTargetUnchanged(t *testing.T) {
+	assertLinkTargetUnchanged(t, ChecksumFileName, func(dir string) error {
+		return SaveChecksum(dir, "next-checksum")
+	})
+}
+
 // #1176: a repository can ship the throttle state file as a link.
 func TestRecordCheck_Link_LeavesTargetUnchanged(t *testing.T) {
 	assertLinkTargetUnchanged(t, ThrottleFileName, func(dir string) error {

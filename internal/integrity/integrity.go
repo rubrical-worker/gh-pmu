@@ -189,11 +189,24 @@ func ComputeChecksum(path string) (string, error) {
 	return fmt.Sprintf("%x", hash), nil
 }
 
+// writeStateFile writes one of gh pmu's own state files through a temporary
+// file and rename. A repository can ship such a name as a link, and
+// config.WriteFileAtomic writes through a link to its target, which can lie
+// outside the project (#1176). The user makes no link here to preserve, so a
+// link is refused.
+func writeStateFile(path string, data []byte) error {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a link", path)
+	}
+	return config.WriteFileAtomic(path, data, 0600)
+}
+
 // SaveChecksum writes a checksum string to the checksum file in dir, through
 // a temporary file and rename so a failed write keeps the previous checksum.
+// A checksum file that is a link is refused (see writeStateFile).
 func SaveChecksum(dir, checksum string) error {
 	path := filepath.Join(dir, ChecksumFileName)
-	return config.WriteFileAtomic(path, []byte(checksum+"\n"), 0600)
+	return writeStateFile(path, []byte(checksum+"\n"))
 }
 
 // LoadChecksum reads the stored checksum from the checksum file in dir.
@@ -256,8 +269,8 @@ func IsThrottled(dir string, local []byte, head string) (bool, error) {
 // RecordCheck writes the current timestamp, the checksum of the local config
 // content the check read and the HEAD commit id it ran against (from
 // HeadCommit, read before HEAD's content) to the throttle state file, through
-// a temporary file and rename. A state file that is a link is left alone and
-// reported as an error, so nothing is written to its target (#1176).
+// a temporary file and rename. A state file that is a link is refused (see
+// writeStateFile).
 func RecordCheck(dir string, local []byte, head string) error {
 	state := ThrottleState{
 		LastCheck:     time.Now().UTC().Format(time.RFC3339),
@@ -269,10 +282,7 @@ func RecordCheck(dir string, local []byte, head string) error {
 		return fmt.Errorf("failed to marshal throttle state: %w", err)
 	}
 	path := filepath.Join(dir, ThrottleFileName)
-	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%s is a link", path)
-	}
-	return config.WriteFileAtomic(path, data, 0600)
+	return writeStateFile(path, data)
 }
 
 // UpdateChecksumForConfig computes the checksum of the config file at path
