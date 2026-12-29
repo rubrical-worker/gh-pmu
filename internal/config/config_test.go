@@ -1577,9 +1577,11 @@ func TestSave_ConfigLinkedInsideThroughAJunctionIsWrittenThrough(t *testing.T) {
 
 	for _, tt := range tests {
 		for _, seed := range []bool{true, false} {
+			// No comma: the name goes into the temporary folder's path, and
+			// mklink reads a comma there as a separator.
 			name := tt.name
 			if !seed {
-				name += ", dangling"
+				name += " dangling"
 			}
 			t.Run(name, func(t *testing.T) {
 				l := newJunctionLayout(t)
@@ -1623,7 +1625,7 @@ func TestSave_ConfigLinkLeavingThroughAJunctionIsRefused(t *testing.T) {
 		{"dangling", "shared" + sep + "notes.json", false},
 		// shared leads to outside/sub, so ".." is outside.
 		{"parent of the junction", "shared" + sep + ".." + sep + "notes.json", true},
-		{"parent of the junction, dangling", "shared" + sep + ".." + sep + "notes.json", false},
+		{"parent of the junction dangling", "shared" + sep + ".." + sep + "notes.json", false},
 	}
 
 	for _, tt := range tests {
