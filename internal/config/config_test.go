@@ -1354,17 +1354,61 @@ func TestSave_ConfigLinkLeavingItsFolderIsRefused(t *testing.T) {
 // A write through a link to a missing file creates that file, so a dangling
 // link must not create one outside the folder either (#1174).
 func TestSave_DanglingConfigLinkLeavingItsFolderCreatesNothing(t *testing.T) {
-	project := t.TempDir()
-	outside := filepath.Join(t.TempDir(), "created.json")
-	linkOrSkip(t, outside, filepath.Join(project, ConfigFileName))
+	// Not filepath.Join, which would cancel "shared" against "..".
+	sep := string(filepath.Separator)
+	pastLinkedFolder := "shared" + sep + ".." + sep + "new.json"
 
-	err := (&Config{Version: "1.0.0"}).Save(project)
-
-	if err == nil || !strings.Contains(err.Error(), "outside the folder that holds it") {
-		t.Errorf("expected Save to refuse the link, got %v", err)
+	tests := []struct {
+		name string
+		// links maps each link in the project folder to its target. "shared"
+		// always leads to outside/sub.
+		links func(outside string) map[string]string
+	}{
+		{"absolute target", func(outside string) map[string]string {
+			return map[string]string{ConfigFileName: filepath.Join(outside, "new.json")}
+		}},
+		{"through a linked folder", func(string) map[string]string {
+			return map[string]string{ConfigFileName: filepath.Join("shared", "new.json")}
+		}},
+		{"parent of a linked folder", func(string) map[string]string {
+			return map[string]string{ConfigFileName: pastLinkedFolder}
+		}},
+		{"chain to the parent of a linked folder", func(string) map[string]string {
+			return map[string]string{ConfigFileName: "second.json", "second.json": pastLinkedFolder}
+		}},
 	}
-	if _, statErr := os.Lstat(outside); !errors.Is(statErr, fs.ErrNotExist) {
-		t.Errorf("expected no file to be created at the link's target, lstat returned %v", statErr)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			project := filepath.Join(root, "project")
+			outside := filepath.Join(root, "outside")
+			sub := filepath.Join(outside, "sub")
+			for _, dir := range []string{project, sub} {
+				if err := os.MkdirAll(dir, 0750); err != nil {
+					t.Fatalf("failed to create %s: %v", dir, err)
+				}
+			}
+			linkOrSkip(t, sub, filepath.Join(project, "shared"))
+			for name, target := range tt.links(outside) {
+				linkOrSkip(t, target, filepath.Join(project, name))
+			}
+
+			err := (&Config{Version: "1.0.0"}).Save(project)
+
+			if err == nil || !strings.Contains(err.Error(), "outside the folder that holds it") {
+				t.Errorf("expected Save to refuse the link, got %v", err)
+			}
+			for _, path := range []string{
+				filepath.Join(project, "new.json"),
+				filepath.Join(outside, "new.json"),
+				filepath.Join(sub, "new.json"),
+			} {
+				if _, statErr := os.Lstat(path); !errors.Is(statErr, fs.ErrNotExist) {
+					t.Errorf("expected no file at %s, lstat returned %v", path, statErr)
+				}
+			}
+		})
 	}
 }
 
@@ -1400,12 +1444,18 @@ func TestSave_ConfigLinkedInsideItsFolderIsWrittenThrough(t *testing.T) {
 		seed   bool   // whether the target exists before Save
 		// viaLink saves through a link to the project folder.
 		viaLink bool
+		// next, when set, makes target a second link, to next, which leads
+		// to real.json.
+		next string
 	}{
-		{"same folder", "real.json", true, false},
-		{"subfolder", filepath.Join("shared", "real.json"), true, false},
-		{"dangling", filepath.Join("shared", "real.json"), false, false},
-		{"name starting with two dots", "..real.json", true, false},
-		{"folder reached through a link", "real.json", true, true},
+		{"same folder", "real.json", true, false, ""},
+		{"subfolder", filepath.Join("shared", "real.json"), true, false, ""},
+		{"dangling", filepath.Join("shared", "real.json"), false, false, ""},
+		// Not filepath.Join, which would cancel "shared" against "..".
+		{"dangling chain", "next.json", false, false,
+			"shared" + string(filepath.Separator) + ".." + string(filepath.Separator) + "real.json"},
+		{"name starting with two dots", "..real.json", true, false, ""},
+		{"folder reached through a link", "real.json", true, true, ""},
 	}
 
 	for _, tt := range tests {
@@ -1415,6 +1465,10 @@ func TestSave_ConfigLinkedInsideItsFolderIsWrittenThrough(t *testing.T) {
 				t.Fatalf("failed to create the subfolder: %v", err)
 			}
 			target := filepath.Join(project, tt.target)
+			if tt.next != "" {
+				linkOrSkip(t, tt.next, target)
+				target = filepath.Join(project, "real.json")
+			}
 			if tt.seed {
 				if err := os.WriteFile(target, []byte("{}"), 0600); err != nil {
 					t.Fatalf("failed to seed the link target: %v", err)

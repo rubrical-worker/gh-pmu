@@ -615,20 +615,39 @@ func containedWritePath(path string) (string, error) {
 }
 
 // resolveDanglingLink returns the file that writing through link would create,
-// with the links on its folder followed. filepath.EvalSymlinks cannot do this
-// alone, because it needs the file to exist.
+// with every link on the way followed. filepath.EvalSymlinks cannot do this
+// alone, because it needs the file to exist. resolveSymlinkTarget cannot either:
+// it cancels a linked folder against a following ".." before the folder is
+// followed, so a target outside the folder can look like one inside (#1173).
 func resolveDanglingLink(link string) (string, error) {
-	target, err := resolveSymlinkTarget(link)
-	if err != nil {
-		return "", err
+	path := link
+	for hops := 0; hops < maxSymlinkHops; hops++ {
+		// filepath.Split and not filepath.Dir, which would clean the folder.
+		dir, base := filepath.Split(path)
+		dir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", err
+		}
+		// dir holds no links, so joining base to it is exact.
+		path = filepath.Join(dir, base)
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) || (err == nil && info.Mode()&os.ModeSymlink == 0) {
+			return path, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "", fmt.Errorf("failed to read symlink %s: %w", path, err)
+		}
+		if !filepath.IsAbs(target) {
+			// Not filepath.Join, which would clean the target.
+			target = dir + string(filepath.Separator) + target
+		}
+		path = target
 	}
-	// Not filepath.Dir, which would cancel a linked folder against a following
-	// "..".
-	dir, base := filepath.Split(target)
-	if dir, err = filepath.EvalSymlinks(dir); err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, base), nil
+	return "", fmt.Errorf("too many levels of symlinks resolving %s", link)
 }
 
 // atomicWriteFailpoint, when set, runs after WriteFileAtomic has written and
