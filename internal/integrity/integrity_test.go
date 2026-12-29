@@ -465,6 +465,42 @@ func TestRecordCheck_WritesTimestamp(t *testing.T) {
 	}
 }
 
+// assertLinkTargetUnchanged ships name in a fresh project directory as a link
+// to a file outside it, runs write, and asserts the write was refused and the
+// target kept its content (#1176).
+func assertLinkTargetUnchanged(t *testing.T, name string, write func(dir string) error) {
+	t.Helper()
+	dir := t.TempDir()
+	target := filepath.Join(t.TempDir(), "notes.txt")
+	previous := []byte("previous content\n")
+	if err := os.WriteFile(target, previous, 0600); err != nil {
+		t.Fatalf("failed to seed the link target: %v", err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+
+	writeErr := write(dir)
+
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("failed to read the link target: %v", err)
+	}
+	if string(got) != string(previous) {
+		t.Errorf("link target of %s was overwritten:\n got: %q\nwant: %q", name, got, previous)
+	}
+	if writeErr == nil || !strings.Contains(writeErr.Error(), "is a link") {
+		t.Errorf("expected the write of %s to be refused as a link, got: %v", name, writeErr)
+	}
+}
+
+// #1176: a repository can ship the throttle state file as a link.
+func TestRecordCheck_Link_LeavesTargetUnchanged(t *testing.T) {
+	assertLinkTargetUnchanged(t, ThrottleFileName, func(dir string) error {
+		return RecordCheck(dir, []byte(`{}`), testHead)
+	})
+}
+
 // assertFailedWriteLeavesPrevious seeds name in a fresh directory, forces
 // every atomic write to fail before its rename, runs write, and asserts the
 // write reported the failure, the previous content is unchanged and no

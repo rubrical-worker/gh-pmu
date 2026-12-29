@@ -256,7 +256,8 @@ func IsThrottled(dir string, local []byte, head string) (bool, error) {
 // RecordCheck writes the current timestamp, the checksum of the local config
 // content the check read and the HEAD commit id it ran against (from
 // HeadCommit, read before HEAD's content) to the throttle state file, through
-// a temporary file and rename.
+// a temporary file and rename. A state file that is a link is left alone and
+// reported as an error, so nothing is written to its target (#1176).
 func RecordCheck(dir string, local []byte, head string) error {
 	state := ThrottleState{
 		LastCheck:     time.Now().UTC().Format(time.RFC3339),
@@ -268,6 +269,9 @@ func RecordCheck(dir string, local []byte, head string) error {
 		return fmt.Errorf("failed to marshal throttle state: %w", err)
 	}
 	path := filepath.Join(dir, ThrottleFileName)
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a link", path)
+	}
 	return config.WriteFileAtomic(path, data, 0600)
 }
 
