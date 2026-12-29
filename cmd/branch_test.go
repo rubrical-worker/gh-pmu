@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -5418,4 +5420,98 @@ func TestRunBranchCloseWithDeps_TagErrorStripsControlChars(t *testing.T) {
 	}
 	assertStrippedOutput(t, err.Error(),
 		"failed to create git tag: invalid tag name: git ref name contains invalid characters: "+hostileTitleStripped)
+}
+
+// pagedBoardClient reads project items through the real API client, from a
+// board whose item for #41 holds its Branch value past the first 20 field
+// values (#1166). Everything else is the mock.
+type pagedBoardClient struct {
+	*mockBranchClient
+	board *api.Client
+}
+
+func (c pagedBoardClient) GetProjectItemsByIssues(projectID string, refs []api.IssueRef) ([]api.ProjectItem, error) {
+	return c.board.GetProjectItemsByIssues(projectID, refs)
+}
+
+// newPagedBoardClient puts branch in the Branch value of #41. A non-empty
+// refusal is the error the server answers the remaining values with.
+func newPagedBoardClient(t *testing.T, mock *mockBranchClient, branch, refusal string) pagedBoardClient {
+	t.Helper()
+	filler := make([]string, 20)
+	for i := range filler {
+		filler[i] = fmt.Sprintf(`{"__typename":"ProjectV2ItemFieldSingleSelectValue","name":"x","field":{"name":"Filler %d"}}`, i+1)
+	}
+	// A server returns a connection's pageInfo only to a query that asks.
+	firstPage := func(asked bool) string {
+		info := ""
+		if asked {
+			info = `,"pageInfo":{"hasNextPage":true,"endCursor":"C20"}`
+		}
+		return `"fieldValues":{"nodes":[` + strings.Join(filler, ",") + `]` + info + `}`
+	}
+	answer := func(query string, variables map[string]interface{}) string {
+		switch {
+		case variables["itemId"] == "ITEM_1" && variables["cursor"] == "C20":
+			if refusal != "" {
+				return fmt.Sprintf(`{"errors":[{"message":%q}]}`, refusal)
+			}
+			return fmt.Sprintf(`{"data":{"node":{"fieldValues":{"nodes":[{"__typename":"ProjectV2ItemIssueFieldValue",`+
+				`"field":{"name":"Branch"},"issueFieldValue":{"__typename":"IssueFieldTextValue","value":%q}}],`+
+				`"pageInfo":{"hasNextPage":false,"endCursor":"C21"}}}}}`, branch)
+		case strings.Contains(query, "r0: repository"):
+			return `{"data":{"r0":{"i0_0":{"id":"ISSUE_1","number":41,"title":"Moved away","state":"OPEN",` +
+				`"repository":{"nameWithOwner":"testowner/testrepo"},"projectItems":{"nodes":[{"id":"ITEM_1",` +
+				`"project":{"id":"PROJECT_1"},` + firstPage(strings.Contains(query, "pageInfo")) + `}]}}}}}`
+		}
+		return `{"errors":[{"message":"unexpected query"}]}`
+	}
+
+	api.SetTestTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var request struct {
+			Query     string                 `json:"query"`
+			Variables map[string]interface{} `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			return nil, err
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(answer(request.Query, request.Variables))),
+		}, nil
+	}))
+	api.SetTestAuthToken("test-token")
+	t.Cleanup(func() {
+		api.SetTestTransport(nil)
+		api.SetTestAuthToken("")
+	})
+	board, err := api.NewClient()
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	return pagedBoardClient{mockBranchClient: mock, board: board}
+}
+
+// orgBranchField is a Branch field that shows an organization issue field.
+func orgBranchField() api.ProjectField {
+	return api.ProjectField{Name: "Branch", IssueField: &api.IssueFieldInfo{ID: "IF_1", DataType: "TEXT"}}
+}
+
+func TestRunBranchCloseWithDeps_LeavesSubIssueWhoseBranchIsPastTheFirstFieldValues(t *testing.T) {
+	mock := issueFieldMock(orgBranchField(), "")
+	client := newPagedBoardClient(t, mock, "patch/v1.1.1", "")
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", yes: true}, statusUnreadableConfig(), client)
+
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if len(mock.setFieldCalls) != 0 || len(mock.removeLabelCalls) != 0 {
+		t.Errorf("Expected #41 unchanged, got writes %v and label removals %+v", fieldWrites(mock), mock.removeLabelCalls)
+	}
+	if want := "  #41 - Moved away (Branch: patch/v1.1.1)\n"; !strings.Contains(buf.String(), want) {
+		t.Errorf("Expected output to contain %q, got %q", want, buf.String())
+	}
 }
