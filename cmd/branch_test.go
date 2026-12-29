@@ -5515,3 +5515,20 @@ func TestRunBranchCloseWithDeps_LeavesSubIssueWhoseBranchIsPastTheFirstFieldValu
 		t.Errorf("Expected output to contain %q, got %q", want, buf.String())
 	}
 }
+
+// A remaining page that cannot be read may name another branch.
+func TestRunBranchCloseWithDeps_UnreadableRemainingFieldValuesHoldTheClose(t *testing.T) {
+	mock := issueFieldMock(orgBranchField(), "")
+	client := newPagedBoardClient(t, mock, "patch/v1.1.1", "values refused")
+	cmd, _ := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", yes: true}, statusUnreadableConfig(), client)
+
+	if err == nil || !strings.Contains(err.Error(), "remaining field values of project item ITEM_1: GraphQL errors: values refused") {
+		t.Fatalf("Expected an error naming the failure, got: %v", err)
+	}
+	if len(mock.setFieldCalls) != 0 || len(mock.removeLabelCalls) != 0 || len(mock.closeIssueCalls) != 0 {
+		t.Errorf("Expected nothing written, got setField=%+v removeLabel=%+v close=%+v",
+			mock.setFieldCalls, mock.removeLabelCalls, mock.closeIssueCalls)
+	}
+}
