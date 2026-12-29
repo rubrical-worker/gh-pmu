@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -550,6 +551,9 @@ func (c *Config) ApplyEnvOverrides() {
 // It takes a directory, not a file path. The previous signature accepted a full
 // path and silently discarded the basename, so any caller passing a
 // differently-named path had its data written elsewhere without warning (#874).
+//
+// A config file that is a link is written through to its target only while the
+// target is inside dir; any other link is refused (#1174).
 func (c *Config) Save(dir string) error {
 	// Changing the parameter from a path to a directory is not compile-enforced
 	// — both are strings — so catch the most likely stale call directly.
@@ -563,12 +567,68 @@ func (c *Config) Save(dir string) error {
 	}
 	jsonData = append(jsonData, '\n')
 
-	jsonPath := filepath.Join(dir, ConfigFileName)
+	jsonPath, err := containedWritePath(filepath.Join(dir, ConfigFileName))
+	if err != nil {
+		return fmt.Errorf("failed to write config file: %w", err)
+	}
 	if err := WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
 	return nil
+}
+
+// containedWritePath returns the file a write to path should replace: path
+// itself or, when path is a link, the link's resolved target. A cloned
+// repository can ship a link to a file of the user's, so a target outside the
+// folder that holds the link is an error (#1174). The caller writes to the
+// returned path, not to the link, so that the file written is the one checked.
+func containedWritePath(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return path, nil
+	}
+
+	// Both sides are compared with their links followed, so that a project
+	// reached through a linked folder still contains its own files.
+	folder, err := filepath.Abs(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	link := filepath.Join(folder, filepath.Base(path))
+	if folder, err = filepath.EvalSymlinks(folder); err != nil {
+		return "", err
+	}
+
+	target, err := filepath.EvalSymlinks(link)
+	if errors.Is(err, fs.ErrNotExist) {
+		target, err = resolveDanglingLink(link)
+	}
+	if err != nil {
+		return "", err
+	}
+
+	if rel, err := filepath.Rel(folder, target); err != nil || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("%s is a link to %s, outside the folder that holds it", path, target)
+	}
+	return target, nil
+}
+
+// resolveDanglingLink returns the file that writing through link would create,
+// with the links on its folder followed. filepath.EvalSymlinks cannot do this
+// alone, because it needs the file to exist.
+func resolveDanglingLink(link string) (string, error) {
+	target, err := resolveSymlinkTarget(link)
+	if err != nil {
+		return "", err
+	}
+	// Not filepath.Dir, which would cancel a linked folder against a following
+	// "..".
+	dir, base := filepath.Split(target)
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, base), nil
 }
 
 // atomicWriteFailpoint, when set, runs after WriteFileAtomic has written and
