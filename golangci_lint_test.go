@@ -64,16 +64,31 @@ func TestCILint_PinsOneExactGolangciLintVersion(t *testing.T) {
 	}
 }
 
-// The pin is on the 2.x line, the one .golangci.yml is written for.
-// golangci-lint-action supports it from v7 on; v6 and earlier install 1.x.
+// The action is pinned to a commit hash, since a tag can be moved, with the
+// release that hash belongs to in a trailing comment. The golangci-lint pin is
+// on the 2.x line, the one .golangci.yml is written for, which the action
+// supports from v7 on; v6 and earlier install 1.x.
 func TestCILint_ActionSupportsThePinnedReleaseLine(t *testing.T) {
 	step := loadCILintStep(t)
-	major, err := strconv.Atoi(strings.TrimPrefix(step.Uses, golangciLintAction+"v"))
+	if !regexp.MustCompile(`^` + golangciLintAction + `[0-9a-f]{40}$`).MatchString(step.Uses) {
+		t.Fatalf("ci.yml uses %q, want %s followed by a full commit hash", step.Uses, golangciLintAction)
+	}
+
+	// The YAML decoder drops comments, so the release is read from the file.
+	data, err := os.ReadFile(".github/workflows/ci.yml")
 	if err != nil {
-		t.Fatalf("ci.yml uses %q, want a major version tag such as %sv9", step.Uses, golangciLintAction)
+		t.Fatalf("read ci.yml: %v", err)
+	}
+	release := regexp.MustCompile(regexp.QuoteMeta(step.Uses) + ` # v(\d+)\.\d+\.\d+`).FindSubmatch(data)
+	if release == nil {
+		t.Fatalf("ci.yml does not name the release of %q in a comment such as # v9.3.0", step.Uses)
+	}
+	major, err := strconv.Atoi(string(release[1]))
+	if err != nil {
+		t.Fatalf("action major version %q: %v", release[1], err)
 	}
 	if version := step.With["version"]; !strings.HasPrefix(version, "v2.") || major < 7 {
-		t.Errorf("ci.yml uses %q with version %q, want a 2.x release installed by action v7 or later", step.Uses, version)
+		t.Errorf("ci.yml uses action v%d with version %q, want a 2.x release installed by action v7 or later", major, version)
 	}
 }
 

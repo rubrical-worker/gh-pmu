@@ -39,6 +39,8 @@ CI and the local gate run golangci-lint v2.16.0, and `.golangci.yml` is the conf
 
 A bump is one commit that changes the `version:` input of the golangci-lint step in `.github/workflows/ci.yml`, reviewed like any other change.
 
+The action itself is pinned to a commit hash, with its release in a trailing comment (`# v9.3.0`). To bump the action, change the hash and the comment together.
+
 1. Change `version:`, and in the same commit the version stated in this section and in `docs/development.md`; `golangci_lint_test.go` fails while they differ.
 2. Install the new version and run `golangci-lint config verify` and `golangci-lint run --timeout=5m ./...`.
 3. If the new version changes its default linters or checks, decide whether `.golangci.yml` changes too.
