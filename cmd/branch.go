@@ -1546,17 +1546,16 @@ type issueBranchFields struct {
 // config maps, and the one `move --branch` writes, which it resolves from the
 // project's fields whatever the config maps (#1163).
 func readIssueBranchFields(client branchClient, cfg *config.Config, projectID string, issues []api.Issue) (issueBranchFields, error) {
-	found := issueBranchFields{mapped: cfg.GetFieldNameOr("branch", "")}
+	var found issueBranchFields
 	fields, err := client.GetProjectFields(projectID)
 	if err != nil {
 		return found, fmt.Errorf("failed to get project fields: %w", err)
 	}
-	// Field reads and writes match names exactly, so the mapped field is
-	// spelled as the board spells it.
-	if field := findProjectField(fields, found.mapped); field != nil {
-		found.mapped = field.Name
-	}
-	if found.mapped != "" {
+	// Resolved against the board as `move --branch` resolves it: field reads and
+	// writes match names exactly, and the default mapping stands for Release on
+	// a board that has no Branch.
+	if cfg.GetFieldNameOr("branch", "") != "" {
+		found.mapped = resolveConfiguredBranchFieldName(cfg, fields)
 		found.names = append(found.names, found.mapped)
 	}
 	written := ResolveBranchFieldName(fields)
