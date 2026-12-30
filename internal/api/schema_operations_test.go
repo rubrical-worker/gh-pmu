@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/vektah/gqlparser/v2"
 	"github.com/vektah/gqlparser/v2/ast"
+	"github.com/vektah/gqlparser/v2/parser"
 	"github.com/vektah/gqlparser/v2/validator"
 )
 
@@ -262,11 +264,68 @@ func loadVendoredSchema(t *testing.T) *ast.Schema {
 	if err != nil {
 		t.Fatalf("vendored schema not found at %s: %v", vendoredSchemaPath, err)
 	}
-	schema, gerr := gqlparser.LoadSchema(&ast.Source{Name: "github.docs", Input: string(raw)})
-	if gerr != nil {
-		t.Fatalf("vendored schema failed to parse: %v", gerr)
+	schema, err := parseGitHubSchema(&ast.Source{Name: "github.docs", Input: string(raw)})
+	if err != nil {
+		t.Fatalf("vendored schema failed to parse: %v", err)
 	}
 	return schema
+}
+
+// parseGitHubSchema parses and validates GitHub's published schema.
+func parseGitHubSchema(src *ast.Source) (*ast.Schema, error) {
+	doc, err := parser.ParseSchemas(validator.Prelude, src)
+	if err != nil {
+		return nil, err
+	}
+	dropUnsharedDeprecations(doc)
+	return validator.ValidateSchemaDocument(doc)
+}
+
+// dropUnsharedDeprecations removes @deprecated from each field that implements
+// an interface field which is not deprecated. The vendored file is a verbatim
+// copy, so the adjustment is made to the parsed document.
+func dropUnsharedDeprecations(doc *ast.SchemaDocument) {
+	for _, def := range doc.Definitions {
+		for _, name := range def.Interfaces {
+			iface := doc.Definitions.ForName(name)
+			if iface == nil {
+				continue // validation reports the unknown interface
+			}
+			for _, required := range iface.Fields {
+				field := def.Fields.ForName(required.Name)
+				if field == nil || required.Directives.ForName("deprecated") != nil {
+					continue
+				}
+				field.Directives = slices.DeleteFunc(field.Directives, func(d *ast.Directive) bool {
+					return d.Name == "deprecated"
+				})
+			}
+		}
+	}
+}
+
+// GitHub deprecates fields, such as Project.id, whose interface field it keeps,
+// and gqlparser refuses a schema that does. Only that deprecation is set aside.
+func TestParseGitHubSchema_DropsOnlyDeprecationsTheInterfaceDoesNotShare(t *testing.T) {
+	schema, err := parseGitHubSchema(&ast.Source{Name: "test", Input: `
+		type Query { project: Project }
+		interface Node { id: ID! old: ID @deprecated }
+		type Project implements Node {
+			id: ID! @deprecated
+			old: ID @deprecated
+			creator: ID @deprecated
+		}
+	`})
+	if err != nil {
+		t.Fatalf("schema with a deprecated implementation of a live interface field: %v", err)
+	}
+
+	for field, want := range map[string]bool{"id": false, "old": true, "creator": true} {
+		got := schema.Types["Project"].Fields.ForName(field).Directives.ForName("deprecated") != nil
+		if got != want {
+			t.Errorf("Project.%s deprecated = %v, want %v", field, got, want)
+		}
+	}
 }
 
 // sourceOperationPattern finds the operation name passed to gql.Query or
