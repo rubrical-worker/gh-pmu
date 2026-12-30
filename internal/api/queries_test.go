@@ -5631,6 +5631,41 @@ func pagedFieldValuesBoard(req scriptedRequest) string {
 		}
 		return `{"data":{"node":{` + values + `}}}`
 	}
+	if req.Op == "GetProjectItems" {
+		asked := strings.Count(req.Query, "pageInfo") == 2
+		return `{"data":{"node":{"items":{"nodes":[{"id":"PVTI_1","content":{"__typename":"Issue","id":"I_kwDOAAAAAA1","number":41,` +
+			`"state":"OPEN","repository":{"nameWithOwner":"acme/app"}},` + fieldValuesPageJSON(asked, "C20", fillerValueNodes(20)...) +
+			`}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`
+	}
+	if req.Op == "GetIssueWithProjectFields" {
+		// The query selects the project items' pageInfo whether or not it asks
+		// for each item's values'.
+		asked := strings.Count(req.Query, "pageInfo") == 2
+		id := ""
+		if asked {
+			id = `"id":"PVTI_1",`
+		}
+		return `{"data":{"repository":{"issue":{"id":"I_kwDOAAAAAA1","number":41,"projectItems":{"nodes":[{` + id + `"project":{"id":"PVT_org"},` +
+			fieldValuesPageJSON(asked, "C20", fillerValueNodes(20)...) + `}],"pageInfo":{"hasNextPage":false}}}}}}`
+	}
+	if strings.Contains(req.Query, "n0: node(") {
+		asked := strings.Contains(req.Query, "endCursor")
+		id := ""
+		if asked {
+			id = `"id":"PVTI_1",`
+		}
+		return `{"data":{"n0":{"id":"I_kwDOAAAAAA1","projectItems":{"nodes":[{` + id + `"project":{"id":"PVT_org"},` +
+			fieldValuesPageJSON(asked, "C20", fillerValueNodes(20)...) + `}],"pageInfo":{"hasNextPage":false}}}}}`
+	}
+	if strings.Contains(req.Query, "i0: issue(") {
+		asked := strings.Contains(req.Query, "endCursor")
+		id := ""
+		if asked {
+			id = `"id":"PVTI_1",`
+		}
+		return `{"data":{"repository":{"i0":{"id":"I_kwDOAAAAAA1","number":41,"projectItems":{"nodes":[{` + id + `"project":{"id":"PVT_org"},` +
+			fieldValuesPageJSON(asked, "C20", fillerValueNodes(20)...) + `}]}}}}}`
+	}
 	if req.Op == "GetProjectItemsMinimal" {
 		// The query selects the items' pageInfo whether or not it asks for
 		// each item's, and a server returns an item's id only when asked.
@@ -5748,5 +5783,79 @@ func TestFieldValuesContinuation_OmitsIssueFieldsTheServerRejected(t *testing.T)
 	// The rejected item query, its repeat, and two continuations.
 	if len(transport.requests) != 4 {
 		t.Errorf("Expected 4 requests, got %d", len(transport.requests))
+	}
+}
+
+// pagedFieldValueReads are reads of pagedFieldValuesBoard's one item, each
+// returning the field values it got for it (#1167).
+var pagedFieldValueReads = map[string]func(c *Client) ([]FieldValue, error){
+	"project items": func(c *Client) ([]FieldValue, error) {
+		items, err := c.GetProjectItems("PVT_org", nil)
+		if len(items) != 1 {
+			return nil, err
+		}
+		return items[0].FieldValues, err
+	},
+	"issue with project fields": func(c *Client) ([]FieldValue, error) {
+		_, values, err := c.GetIssueWithProjectFields("PVT_org", "acme", "app", 41)
+		return values, err
+	},
+	"project fields for issues": func(c *Client) ([]FieldValue, error) {
+		byIssue, err := c.GetProjectFieldsForIssues("PVT_org", []string{"I_kwDOAAAAAA1"})
+		return byIssue["I_kwDOAAAAAA1"], err
+	},
+	"issues with project fields": func(c *Client) ([]FieldValue, error) {
+		_, values, _, err := c.GetIssuesWithProjectFieldsBatch("PVT_org", "acme", "app", []int{41})
+		return values[41], err
+	},
+}
+
+func TestFieldValueReads_ReturnValuesPastTheFirstPage(t *testing.T) {
+	for name, read := range pagedFieldValueReads {
+		t.Run(name, func(t *testing.T) {
+			client, _ := newScriptedClient(t, pagedFieldValuesBoard)
+
+			got, err := read(client)
+
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			values := fieldValueMap(got)
+			if len(got) != 22 || values["Notes"] != "notes" || values["Branch"] != "patch/v1.1.1" {
+				t.Errorf("Expected all 22 field values, got %d: Notes=%q Branch=%q", len(got), values["Notes"], values["Branch"])
+			}
+		})
+	}
+}
+
+func TestFieldValueReads_UnreadableContinuationIsAnError(t *testing.T) {
+	for name, read := range pagedFieldValueReads {
+		t.Run(name, func(t *testing.T) {
+			client, _ := newScriptedClient(t, func(req scriptedRequest) string {
+				if req.Variables["itemId"] != nil {
+					return `{"data":{"node":null}}`
+				}
+				return pagedFieldValuesBoard(req)
+			})
+
+			got, err := read(client)
+
+			if got != nil || err == nil || !strings.Contains(err.Error(), "PVTI_1") {
+				t.Errorf("Expected no values and an error naming the item, got values=%d err=%v", len(got), err)
+			}
+		})
+	}
+}
+
+// Parsing without a way to read an item's later pages must not pass the first
+// page off as all of its values.
+func TestParseIssuesBatchResponse_MorePagesWithoutAReaderIsAnError(t *testing.T) {
+	data := []byte(`{"data":{"repository":{"i0":{"number":41,"projectItems":{"nodes":[{"id":"PVTI_1",` +
+		fieldValuesPageJSON(true, "C20", fillerValueNodes(1)...) + `}]}}}}}`)
+
+	_, values, _, err := parseIssuesBatchResponse(data, []int{41}, "", "acme", "app")
+
+	if values != nil || err == nil || !strings.Contains(err.Error(), "PVTI_1") {
+		t.Errorf("Expected no values and an error naming the item, got values=%v err=%v", values, err)
 	}
 }

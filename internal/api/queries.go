@@ -479,7 +479,9 @@ func (c *Client) GetIssue(owner, repo string, number int) (*Issue, error) {
 	return issue, nil
 }
 
-// GetIssueWithProjectFields fetches an issue and its project field values in a single query.
+// GetIssueWithProjectFields fetches an issue and its project field values in a
+// single query, followed by one per further page of field values on an item that
+// holds more than the first page (#1167).
 // This is more efficient than calling GetIssue + GetProjectItems when you only need one issue.
 //
 // projectID scopes the returned field values to a single project board: an issue
@@ -536,11 +538,13 @@ func getIssueWithProjectFieldsAs[N typedFieldValue](c *Client, projectID, owner,
 				}
 				ProjectItems struct {
 					Nodes []struct {
+						ID      string
 						Project struct {
 							ID string
 						} `graphql:"project"`
 						FieldValues struct {
-							Nodes []N
+							Nodes    []N
+							PageInfo pageInfo
 						} `graphql:"fieldValues(first: 20)"`
 					}
 					PageInfo struct {
@@ -606,6 +610,10 @@ func getIssueWithProjectFieldsAs[N typedFieldValue](c *Client, projectID, owner,
 			continue
 		}
 		fieldValues = appendTypedFieldValues(fieldValues, projectItem.FieldValues.Nodes)
+		fieldValues, err = c.appendRemainingFieldValues(fieldValues, projectItem.ID, projectItem.FieldValues.PageInfo)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	return issue, fieldValues, nil
@@ -920,7 +928,8 @@ func getProjectItemsPageAs[N typedFieldValue](c *Client, projectID string, curso
 							} `graphql:"... on Issue"`
 						}
 						FieldValues struct {
-							Nodes []N
+							Nodes    []N
+							PageInfo pageInfo
 						} `graphql:"fieldValues(first: 20)"`
 					}
 					PageInfo struct {
@@ -987,6 +996,10 @@ func getProjectItemsPageAs[N typedFieldValue](c *Client, projectID string, curso
 
 		// Parse field values
 		item.FieldValues = appendTypedFieldValues(item.FieldValues, node.FieldValues.Nodes)
+		item.FieldValues, err = c.appendRemainingFieldValues(item.FieldValues, node.ID, node.FieldValues.PageInfo)
+		if err != nil {
+			return nil, pageInfo{}, err
+		}
 
 		items = append(items, item)
 	}
@@ -1244,6 +1257,19 @@ func (c *Client) getFieldValuesPage(itemID, after string) ([]rawFieldValueNode, 
 		return nil, pageInfo{}, errors.New("the response holds no field values")
 	}
 	return page.Nodes, page.PageInfo, nil
+}
+
+// fieldValuesReader appends to dst the field values of a project item that
+// follow its first page, as appendRemainingFieldValues does.
+type fieldValuesReader func(dst []FieldValue, itemID string, first pageInfo) ([]FieldValue, error)
+
+// refuseRemainingFieldValues is the fieldValuesReader of a parser given none:
+// it cannot read further pages, so it will not pass the first off as all.
+func refuseRemainingFieldValues(dst []FieldValue, itemID string, first pageInfo) ([]FieldValue, error) {
+	if first.HasNextPage {
+		return nil, fmt.Errorf("project item %s holds more field values than were read", itemID)
+	}
+	return dst, nil
 }
 
 // GetProjectItemsByIssues fetches project items for specific issues using a targeted query.
@@ -2219,12 +2245,14 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 				id
 				projectItems(first: 10) {
 					nodes {
+						id
 						project { id }
 						fieldValues(first: 20) {
 							nodes {
 								`+rawFieldValueSelection+`
 								`+c.issueFieldValueSelection()+`
 							}
+							pageInfo { hasNextPage endCursor }
 						}
 					}
 					pageInfo { hasNextPage }
@@ -2247,11 +2275,13 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 			ID           string `json:"id"`
 			ProjectItems struct {
 				Nodes []struct {
+					ID      string `json:"id"`
 					Project struct {
 						ID string `json:"id"`
 					} `json:"project"`
 					FieldValues struct {
-						Nodes []rawFieldValueNode `json:"nodes"`
+						Nodes    []rawFieldValueNode `json:"nodes"`
+						PageInfo pageInfo            `json:"pageInfo"`
 					} `json:"fieldValues"`
 				} `json:"nodes"`
 				PageInfo struct {
@@ -2304,6 +2334,10 @@ func (c *Client) getProjectFieldsForIssuesBatch(projectID string, issueIDs []str
 
 			member = true
 			fieldValues = appendRawFieldValues(fieldValues, projectItem.FieldValues.Nodes)
+			fieldValues, err = c.appendRemainingFieldValues(fieldValues, projectItem.ID, projectItem.FieldValues.PageInfo)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		switch {
@@ -3134,7 +3168,9 @@ func (c *Client) listOrgProjectsPage(owner string, cursor *string) ([]Project, p
 
 // GetIssuesWithProjectFieldsBatch fetches multiple issues with full detail
 // (including author, milestone, labels, assignees) and project field values
-// in a single GraphQL query. Optimized for the view command's batch mode.
+// in a single GraphQL query, followed by one per further page of field values on
+// an item that holds more than the first page (#1167). Optimized for the view
+// command's batch mode.
 //
 // projectID scopes the returned field values to a single project board; see
 // GetIssueWithProjectFields for the rationale. An empty projectID disables the
@@ -3167,12 +3203,14 @@ func (c *Client) GetIssuesWithProjectFieldsBatch(projectID, owner, repo string, 
 			milestone { title }
 			projectItems(first: 10) {
 				nodes {
+					id
 					project { id }
 					fieldValues(first: 20) {
 						nodes {
 							`+rawFieldValueSelection+`
 							`+c.issueFieldValueSelection()+`
 						}
+						pageInfo { hasNextPage endCursor }
 					}
 				}
 			}
@@ -3188,7 +3226,7 @@ func (c *Client) GetIssuesWithProjectFieldsBatch(projectID, owner, repo string, 
 		return nil, nil, nil, fmt.Errorf("failed to execute batch issues query: %w", err)
 	}
 
-	issues, fieldValues, issueErrors, err = parseIssuesBatchResponse(output, numbers, projectID, owner, repo)
+	issues, fieldValues, issueErrors, err = parseIssuesBatchResponse(output, numbers, projectID, owner, repo, c.appendRemainingFieldValues)
 	if c.issueFieldsRejected(err) {
 		return c.GetIssuesWithProjectFieldsBatch(projectID, owner, repo, numbers)
 	}
@@ -3225,8 +3263,14 @@ func documentLevelError(errs []rawGraphQLError, aliasIndex int) error {
 
 // parseIssuesBatchResponse parses the JSON response from a batch issues query.
 // projectID scopes field values to a single project board (#856); an empty
-// projectID disables that filter.
-func parseIssuesBatchResponse(data []byte, numbers []int, projectID, owner, repo string) (map[int]*Issue, map[int][]FieldValue, map[int]error, error) {
+// projectID disables that filter. reader supplies the field values that follow
+// an item's first page; without one, an item holding more is an error.
+func parseIssuesBatchResponse(data []byte, numbers []int, projectID, owner, repo string, reader ...fieldValuesReader) (map[int]*Issue, map[int][]FieldValue, map[int]error, error) {
+	readRemaining := refuseRemainingFieldValues
+	if len(reader) > 0 {
+		readRemaining = reader[0]
+	}
+
 	var response struct {
 		Data struct {
 			Repository map[string]json.RawMessage `json:"repository"`
@@ -3296,11 +3340,13 @@ func parseIssuesBatchResponse(data []byte, numbers []int, projectID, owner, repo
 			} `json:"milestone"`
 			ProjectItems struct {
 				Nodes []struct {
+					ID      string `json:"id"`
 					Project struct {
 						ID string `json:"id"`
 					} `json:"project"`
 					FieldValues struct {
-						Nodes []rawFieldValueNode `json:"nodes"`
+						Nodes    []rawFieldValueNode `json:"nodes"`
+						PageInfo pageInfo            `json:"pageInfo"`
 					} `json:"fieldValues"`
 				} `json:"nodes"`
 			} `json:"projectItems"`
@@ -3343,6 +3389,11 @@ func parseIssuesBatchResponse(data []byte, numbers []int, projectID, owner, repo
 				continue
 			}
 			fvs = appendRawFieldValues(fvs, projectItem.FieldValues.Nodes)
+			var err error
+			fvs, err = readRemaining(fvs, projectItem.ID, projectItem.FieldValues.PageInfo)
+			if err != nil {
+				return nil, nil, nil, err
+			}
 		}
 		fieldValues[num] = fvs
 	}
