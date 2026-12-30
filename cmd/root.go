@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -404,6 +405,11 @@ func checkAcceptance(cmd *cobra.Command) error {
 	}
 
 	cfg, err := config.LoadFromDirectory(cwd)
+	// A refused link is a config that is there, so whether the terms were
+	// accepted is unknown and the command stops (#1181).
+	if errors.Is(err, config.ErrLinkRootRefused) {
+		return fmt.Errorf("failed to load configuration: %w", err)
+	}
 	if err != nil {
 		// No config file — not initialized yet, skip acceptance check
 		return nil
@@ -439,6 +445,11 @@ func runDailyIntegrityCheck(cmd *cobra.Command) error {
 	}
 
 	configPath, err := config.FindConfigFile(cwd)
+	// A refused link is a config that is there, and one that cannot be compared.
+	if errors.Is(err, config.ErrLinkRootRefused) {
+		_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Warning: .gh-pmu config integrity could not be checked: %v\n", err)
+		return nil
+	}
 	if err != nil {
 		return nil // No config — skip
 	}
