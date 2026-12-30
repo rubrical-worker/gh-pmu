@@ -275,10 +275,10 @@ func runListWithDeps(cmd *cobra.Command, opts *listOptions, cfg *config.Config, 
 
 	// The board fields holding status and priority, as the config maps them
 	// (#1027); the filters and the table columns read the same two fields.
-	// The branch name stays empty when the config maps none (see isBranchField).
+	// The branch name stays empty without a custom mapping (see isBranchField).
 	statusFieldName := cfg.GetFieldNameOr("status", "Status")
 	priorityFieldName := cfg.GetFieldNameOr("priority", "Priority")
-	branchFieldName := cfg.GetFieldNameOr("branch", "")
+	branchFieldName := customBranchMapping(cfg)
 
 	// The project field filters below cannot test an issue whose membership is
 	// unknown, so withUnknown restores those they drop.
@@ -429,8 +429,9 @@ func resolveCurrentBranchForList(client listClient, repoFilter string) (string, 
 }
 
 // isBranchField reports whether the board field named name holds an issue's
-// branch: it is the configured field or, when the config maps none, "Branch" or
-// the legacy "Release". Names match ignoring case.
+// branch: it is the configured field or, when configured is empty (see
+// customBranchMapping), "Branch" or the legacy "Release". Names match ignoring
+// case.
 func isBranchField(name, configured string) bool {
 	if configured != "" {
 		return strings.EqualFold(name, configured)
@@ -439,7 +440,7 @@ func isBranchField(name, configured string) bool {
 }
 
 // filterByBranchFieldValue filters items by the branch field value. configured
-// is the branch field the config maps, or empty.
+// is the custom branch field the config maps, or empty.
 func filterByBranchFieldValue(items []api.ProjectItem, configured, value string) []api.ProjectItem {
 	var filtered []api.ProjectItem
 	for _, item := range items {
@@ -454,7 +455,7 @@ func filterByBranchFieldValue(items []api.ProjectItem, configured, value string)
 }
 
 // filterByEmptyBranchField filters items where the branch field is empty or not
-// set. configured is the branch field the config maps, or empty.
+// set. configured is the custom branch field the config maps, or empty.
 func filterByEmptyBranchField(items []api.ProjectItem, configured string) []api.ProjectItem {
 	var filtered []api.ProjectItem
 	for _, item := range items {
