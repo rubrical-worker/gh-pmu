@@ -3030,6 +3030,51 @@ func TestLoadIssueTemplate_RESTClientFailureIsNotReportedAsNotFound(t *testing.T
 	}
 }
 
+// Both names go into the request path as they are (#1193).
+func TestLoadIssueTemplate_InvalidOwnerOrRepoIsRefusedBeforeRequest(t *testing.T) {
+	cases := map[string]struct{ owner, repo string }{
+		"repository is dot-dot":       {"owner", ".."},
+		"repository is a dot":         {"owner", "."},
+		"repository holds a query":    {"owner", "repo?x=1"},
+		"repository holds a fragment": {"owner", "repo#x"},
+		"owner is dot-dot":            {"..", "repo"},
+		"owner holds a query":         {"owner?x=1", "repo"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			chdirTemp(t, t.TempDir())
+			fake := &fakeTemplateClient{content: "remote body"}
+			stubTemplateClient(t, fake)
+
+			_, err := loadIssueTemplate(tc.owner, tc.repo, "bug", true)
+
+			if !errors.Is(err, api.ErrInvalidInput) {
+				t.Errorf("expected an invalid input error, got: %v", err)
+			}
+			if len(fake.paths) != 0 {
+				t.Errorf("expected no REST request, got %v", fake.paths)
+			}
+		})
+	}
+}
+
+// An Enterprise Managed Users login holds an underscore (#1194).
+func TestLoadIssueTemplate_EnterpriseManagedUserOwnerIsRequested(t *testing.T) {
+	chdirTemp(t, t.TempDir())
+	fake := &fakeTemplateClient{content: "remote body"}
+	stubTemplateClient(t, fake)
+
+	_, err := loadIssueTemplate("mona-cat_octo", "repo", "bug", true)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []string{"repos/mona-cat_octo/repo/contents/.github/ISSUE_TEMPLATE/bug.md"}
+	if !reflect.DeepEqual(fake.paths, want) {
+		t.Errorf("requested %v, want %v", fake.paths, want)
+	}
+}
+
 func TestRunCreate_TemplateSourceFollowsTargetRepository(t *testing.T) {
 	cases := []struct {
 		name      string
