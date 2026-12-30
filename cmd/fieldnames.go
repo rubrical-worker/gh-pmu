@@ -21,28 +21,14 @@ const (
 
 // ResolveBranchFieldName returns the appropriate field name for branch tracking
 // based on available project fields. It checks for "Branch" first and falls back
-// to "Release" for backward compatibility with existing projects.
+// to "Release" for backward compatibility with existing projects. Either is found
+// ignoring case and returned as the board spells it, because field writes match
+// names exactly.
 func ResolveBranchFieldName(fields []api.ProjectField) string {
-	hasBranch := false
-	hasRelease := false
-
-	for _, f := range fields {
-		switch f.Name {
-		case BranchFieldName:
-			hasBranch = true
-		case LegacyReleaseFieldName:
-			hasRelease = true
+	for _, name := range []string{BranchFieldName, LegacyReleaseFieldName} {
+		if field := findProjectField(fields, name); field != nil {
+			return field.Name
 		}
-	}
-
-	// Prefer Branch field if it exists
-	if hasBranch {
-		return BranchFieldName
-	}
-
-	// Fall back to Release for existing projects
-	if hasRelease {
-		return LegacyReleaseFieldName
 	}
 
 	// Default to Branch for new projects (field may not exist yet)

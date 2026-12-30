@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -4514,6 +4515,10 @@ var unmappedBranchBoards = []struct {
 }{
 	{"Branch and Release", []string{"Release", "Branch"}, "Branch"},
 	{"legacy Release only", []string{"Release"}, "Release"},
+	// Field writes match exactly, so the write takes the board's spelling.
+	{"lower-cased release only", []string{"release"}, "release"},
+	{"lower-cased branch only", []string{"branch"}, "branch"},
+	{"lower-cased branch and Release", []string{"Release", "branch"}, "branch"},
 }
 
 func boardWithTextFields(names []string) []api.ProjectField {
@@ -4595,6 +4600,77 @@ func TestRunMoveWithDeps_DefaultBranchMappingUsesLegacyRelease(t *testing.T) {
 
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunMoveWithDeps_DefaultBranchMappingWritesLowerCasedBoardField(t *testing.T) {
+	for _, mapping := range []string{"Branch", "branch"} {
+		for _, board := range []string{"release", "branch"} {
+			t.Run(mapping+" mapping on "+board, func(t *testing.T) {
+				mock := setupMockWithIssue(1, "Issue", "item-1")
+				mock.projectFields = boardWithTextFields([]string{board})
+
+				if err := runMappedBranchMove(mock, mappedBranchConfig(mapping), &moveOptions{branch: "release/v1"}); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+
+				if len(mock.fieldUpdates) != 1 || mock.fieldUpdates[0].fieldName != board {
+					t.Errorf("field updates = %+v, want one of %s", mock.fieldUpdates, board)
+				}
+			})
+		}
+	}
+}
+
+// branch add writes the field under the name the board spells it, which is one
+// close and remove read.
+func TestRunBranchAddWithDeps_WritesLowerCasedBoardBranchField(t *testing.T) {
+	for _, mapping := range []string{"", "Branch"} {
+		for _, board := range []string{"release", "branch"} {
+			t.Run("mapping "+mapping+" on "+board, func(t *testing.T) {
+				mock, cfg := branchFieldCaseMock(board, "")
+				if mapping != "" {
+					cfg.Fields["branch"] = config.Field{Field: mapping}
+				}
+				cmd, _ := newTestBranchCmd()
+
+				err := runBranchAddWithDeps(cmd, &branchAddOptions{issueNumber: 41}, cfg, mock)
+
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if got, want := fieldWrites(mock), []string{"ITEM_1 " + board + "=release/v1.2.0"}; !slices.Equal(got, want) {
+					t.Errorf("writes = %v, want %v", got, want)
+				}
+				read, err := resolveIssueBranchFields(mock, cfg, "proj-1")
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !slices.Contains(read.names, board) {
+					t.Errorf("fields read = %q, want them to include %q", read.names, board)
+				}
+			})
+		}
+	}
+}
+
+// A custom mapped field leaves the board's own branch field as one that may still
+// hold a value written before the mapping, whatever case the board spells it in.
+func TestResolveIssueBranchFields_CustomMappingReadsLowerCasedLegacyField(t *testing.T) {
+	for _, board := range []string{"release", "branch"} {
+		t.Run(board, func(t *testing.T) {
+			mock, cfg := branchFieldCaseMock(board, "")
+			cfg.Fields["branch"] = config.Field{Field: "Target Line"}
+
+			read, err := resolveIssueBranchFields(mock, cfg, "proj-1")
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if want := []string{board}; !slices.Equal(read.names, want) {
+				t.Errorf("fields read = %q, want %q", read.names, want)
 			}
 		})
 	}
