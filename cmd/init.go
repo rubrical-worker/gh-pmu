@@ -532,6 +532,11 @@ func resolveInitTarget(startDir string) (*initTarget, error) {
 	target := &initTarget{Dir: dir, Existing: &existingConfigRaw{}}
 
 	existingPath, findErr := config.FindConfigFile(dir)
+	// A refused link is a config that is there. Going on as though there were
+	// none would read it, to carry its settings over (#1181).
+	if errors.Is(findErr, config.ErrLinkRootRefused) {
+		return nil, fmt.Errorf("%w\n  Remove the link, then rerun", findErr)
+	}
 	if findErr != nil {
 		return target, nil
 	}
