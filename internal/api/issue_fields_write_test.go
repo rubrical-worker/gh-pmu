@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/vektah/gqlparser/v2"
+	"github.com/vektah/gqlparser/v2/validator"
 )
 
 // Write-path tests for organization issue fields (#932). Each asserts which
@@ -279,6 +282,103 @@ func TestSetProjectItemField_IssueFieldUnresolvableValueFails(t *testing.T) {
 	}
 	if len(results) != 1 || results[0].Success || !strings.Contains(results[0].Error, `option "P9" not found`) {
 		t.Errorf("batch result = %+v, want a failed result naming the option", results)
+	}
+}
+
+// The call `branch remove` and `branch close` make on a board whose Branch is a
+// TEXT issue field (#1195).
+func TestSetProjectItemField_ClearsBranchHeldInTextIssueField(t *testing.T) {
+	c, transport := newScriptedClient(t, withWrites(func(req scriptedRequest) string {
+		switch req.Op {
+		case "GetProjectFields":
+			return projectFieldsJSON("Organization", "acme",
+				plainFieldNode("PVTF_branch", "Branch", "TEXT"))
+		case "GetOrganizationIssueFields":
+			return orgIssueFieldsJSON(false, "",
+				issueFieldNode("IssueFieldText", "IFT_branch", "Branch", "TEXT"))
+		case "GetProjectIssueFieldPairs":
+			return emptyPairsJSON
+		}
+		return ""
+	}))
+
+	if err := c.SetProjectItemField("PVT_org", "PVTI_1", "Branch", ""); err != nil {
+		t.Fatalf("clear Branch: %v", err)
+	}
+	writes := transport.requestsFor("SetIssueFieldValue")
+	if len(writes) != 1 {
+		t.Fatalf("setIssueFieldValue calls = %d, want 1", len(writes))
+	}
+	if _, entry := issueFieldInput(t, writes[0]); entry["fieldId"] != "IFT_branch" || entry["delete"] != true {
+		t.Errorf("clear entry = %v, want IFT_branch with delete:true", entry)
+	}
+}
+
+func TestSetProjectItemField_EmptyValueDeletesIssueField(t *testing.T) {
+	for _, kind := range []string{"TEXT", "NUMBER", "MULTI_SELECT"} {
+		t.Run(kind, func(t *testing.T) {
+			c, transport := newScriptedClient(t, withWrites(rubricalOrgHandler))
+			fields := []ProjectField{{
+				ID: "PVTF_x", Name: "Tags", DataType: "TEXT",
+				IssueField: &IssueFieldInfo{ID: "IF_x", DataType: kind},
+			}}
+
+			if err := c.SetProjectItemFieldWithFields("PVT_org", "PVTI_1", "Tags", "", fields); err != nil {
+				t.Fatalf("clear: %v", err)
+			}
+			results, err := c.BatchUpdateProjectItemFields("PVT_org", []FieldUpdate{
+				{ItemID: "PVTI_1", FieldName: "Tags", Value: ""},
+			}, fields)
+			if err != nil {
+				t.Fatalf("BatchUpdateProjectItemFields: %v", err)
+			}
+			if len(results) != 1 || !results[0].Success {
+				t.Fatalf("batch result = %+v, want one success", results)
+			}
+
+			writes := transport.requestsFor("SetIssueFieldValue")
+			if len(writes) != 2 {
+				t.Fatalf("setIssueFieldValue calls = %d, want 2 (single and batch)", len(writes))
+			}
+			for _, w := range writes {
+				_, entry := issueFieldInput(t, w)
+				if len(entry) != 2 || entry["fieldId"] != "IF_x" || entry["delete"] != true {
+					t.Errorf("clear entry = %v, want only fieldId IF_x and delete:true", entry)
+				}
+			}
+		})
+	}
+}
+
+// The offline half of the delete contract (#1195): the document and variables
+// sent are valid against the vendored schema, whose
+// IssueFieldCreateOrUpdateInput.delete names no field kind. Whether the live API
+// accepts delete for a given kind is not something a schema can show.
+func TestSetIssueFieldValue_DeleteVariablesValidateAgainstVendoredSchema(t *testing.T) {
+	schema := loadVendoredSchema(t)
+	c, transport := newScriptedClient(t, withWrites(rubricalOrgHandler))
+	fields := []ProjectField{{
+		ID: "PVTF_x", Name: "Tags", DataType: "TEXT",
+		IssueField: &IssueFieldInfo{ID: "IF_x", DataType: "TEXT"},
+	}}
+	if err := c.SetProjectItemFieldWithFields("PVT_org", "PVTI_1", "Tags", "", fields); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	writes := transport.requestsFor("SetIssueFieldValue")
+	if len(writes) != 1 {
+		t.Fatalf("setIssueFieldValue calls = %d, want 1", len(writes))
+	}
+
+	query, gerrs := gqlparser.LoadQueryWithRules(schema, writes[0].Query, nil)
+	if len(gerrs) > 0 {
+		t.Fatalf("SetIssueFieldValue document does not validate: %v", gerrs)
+	}
+	op := query.Operations.ForName("SetIssueFieldValue")
+	if op == nil {
+		t.Fatal("SetIssueFieldValue operation not found in the parsed document")
+	}
+	if _, err := validator.VariableValues(schema, op, writes[0].Variables); err != nil {
+		t.Errorf("delete variables do not validate against the vendored schema: %v\nvariables: %v", err, writes[0].Variables)
 	}
 }
 

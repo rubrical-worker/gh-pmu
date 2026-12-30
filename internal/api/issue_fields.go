@@ -333,12 +333,16 @@ func issueFieldEntry(field *ProjectField, value string) (IssueFieldCreateOrUpdat
 		return entry, fmt.Errorf("field %q is an organization issue field, and its option IDs came from cached .gh-pmu.json metadata because the live field query was unavailable; cached metadata cannot drive a write — retry when GitHub is reachable", field.Name)
 	}
 
+	// Delete names no value member, and the schema ties it to no kind, so it is
+	// sent for every kind, including those that cannot be set (#1195). The live
+	// API's answer to it is unverified; a rejection is returned as an error.
+	if value == "" {
+		entry.Delete = true
+		return entry, nil
+	}
+
 	switch field.IssueField.DataType {
 	case "SINGLE_SELECT":
-		if value == "" {
-			entry.Delete = true
-			return entry, nil
-		}
 		for _, opt := range field.Options {
 			if opt.Name == value {
 				entry.SingleSelectOptionID = opt.ID
@@ -347,10 +351,6 @@ func issueFieldEntry(field *ProjectField, value string) (IssueFieldCreateOrUpdat
 		}
 		return entry, fmt.Errorf("option %q not found for field %q", value, field.Name)
 	case "DATE":
-		if value == "" {
-			entry.Delete = true
-			return entry, nil
-		}
 		if _, err := time.Parse("2006-01-02", value); err != nil {
 			return entry, fmt.Errorf("invalid date format for field %q (expected YYYY-MM-DD): %s", field.Name, value)
 		}
