@@ -1102,8 +1102,8 @@ func SetDriveShare(lookup func(drive string) (string, error)) {
 
 // SetLinkVolumeName installs fn as the volume names a config link is followed
 // with and returns a function that restores the previous one. It is a test
-// seam: production code never calls it. It is exported so that the tests of cmd
-// can stand in for a share.
+// seam: production code never calls it. It is exported so that the tests of
+// other packages can stand in for a share.
 func SetLinkVolumeName(fn func(path string) string) (restore func()) {
 	previous := linkVolumeName
 	linkVolumeName = fn

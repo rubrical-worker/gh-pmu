@@ -3,6 +3,7 @@ package integrity
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1029,5 +1030,37 @@ func TestDiffJSON_SeveralChangesIncludingTypeChange_StableAndComplete(t *testing
 		if strings.Join(again, "|") != strings.Join(first, "|") {
 			t.Fatalf("run %d returned %v, first run returned %v", i, again, first)
 		}
+	}
+}
+
+// The checksum is taken on every non-exempt command and after init's write, so
+// it opens the config by the path that was checked, never a link by name
+// (#1181).
+func TestComputeChecksum_ConfigLinkToAnotherShareIsRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a local directory cannot stand in for a share")
+	}
+	outside := t.TempDir()
+	standIn := filepath.Join(outside, "shared.json")
+	if err := os.WriteFile(standIn, []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("failed to seed the stand-in: %v", err)
+	}
+	// The doubled separator is what makes the path read as one on a share.
+	share := "/" + outside
+	link := filepath.Join(t.TempDir(), config.ConfigFileName)
+	if err := os.Symlink("/"+standIn, link); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+	t.Cleanup(config.SetLinkVolumeName(func(path string) string {
+		if strings.HasPrefix(path, share) {
+			return path[:len(share)]
+		}
+		return filepath.VolumeName(path)
+	}))
+
+	checksum, err := ComputeChecksum(link)
+
+	if !errors.Is(err, config.ErrLinkRootRefused) {
+		t.Errorf("expected the link to be refused, got %q, %v", checksum, err)
 	}
 }

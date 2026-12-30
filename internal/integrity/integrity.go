@@ -179,9 +179,10 @@ type ComparisonResult struct {
 	Unchanged []string
 }
 
-// ComputeChecksum returns the SHA-256 hex digest of the file at path.
+// ComputeChecksum returns the SHA-256 hex digest of the config file at path. A
+// link is read by the path that was checked (config.ReadFile).
 func ComputeChecksum(path string) (string, error) {
-	data, err := os.ReadFile(path)
+	data, err := config.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("failed to read file for checksum: %w", err)
 	}

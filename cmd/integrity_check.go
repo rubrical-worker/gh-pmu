@@ -4,11 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
+	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/integrity"
 )
 
@@ -42,7 +42,7 @@ func runIntegrityCheck(configPath string, w io.Writer) error {
 	configName := filepath.Base(configPath)
 
 	// Read local config
-	localContent, err := os.ReadFile(configPath)
+	localContent, err := config.ReadFile(configPath)
 	if err != nil {
 		return nil // Can't read config — skip silently
 	}

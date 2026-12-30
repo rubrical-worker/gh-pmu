@@ -949,3 +949,30 @@ func TestRunDailyIntegrityCheck_WarningHoldsNoControlCharacters(t *testing.T) {
 	}
 	assertNoControlChars(t, stderr.String())
 }
+
+// The version refresh looks the config up by name in two places. Both refuse a
+// link it has not checked, whatever found the folder (#1181).
+func TestRefreshConfigVersion_ReadsDoNotFollowALinkToAnotherShare(t *testing.T) {
+	t.Run("existence check", func(t *testing.T) {
+		dir := t.TempDir()
+		shipConfigLinkToShare(t, dir)
+		var buf bytes.Buffer
+
+		refreshConfigVersionInDir(dir, "9.9.9", &buf)
+
+		// Getting past the check would warn that the refresh failed.
+		if buf.Len() != 0 {
+			t.Errorf("expected the refresh to stop at the link, got %q", buf.String())
+		}
+	})
+	t.Run("hint read", func(t *testing.T) {
+		dir := t.TempDir()
+		shipConfigLinkToShare(t, dir)
+
+		content, err := readConfigForHint(filepath.Join(dir, config.ConfigFileName))
+
+		if !errors.Is(err, config.ErrLinkRootRefused) {
+			t.Errorf("expected the link to be refused, got %q, %v", content, err)
+		}
+	})
+}

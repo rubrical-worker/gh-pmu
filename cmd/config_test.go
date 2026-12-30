@@ -15,6 +15,7 @@ import (
 	"github.com/rubrical-works/gh-pmu/internal/api"
 	"github.com/rubrical-works/gh-pmu/internal/config"
 	"github.com/rubrical-works/gh-pmu/internal/integrity"
+	"github.com/spf13/cobra"
 )
 
 func TestConfigVerify_NoConfig_ReturnsError(t *testing.T) {
@@ -2348,5 +2349,32 @@ func TestWriteAlertRow_ZeroWidthRunIsSplitIntoBoundedRows(t *testing.T) {
 	}
 	if got := strings.Count(buf.String(), "\u0301"); got != 3000 {
 		t.Errorf("rows hold %d of the value's 3000 characters", got)
+	}
+}
+
+// verify reads the config after it found it, and that read checks the link for
+// itself. The file is swapped for a link in between, through the resolver that
+// --resolve-view builds there (#1181).
+func TestConfigVerify_ReadDoesNotFollowALinkToAnotherShare(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, config.ConfigFileName)
+	if err := os.WriteFile(path, []byte(shippedShareConfig), 0o600); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+	cmd := &cobra.Command{}
+	cmd.SetOut(new(bytes.Buffer))
+	cmd.SetErr(new(bytes.Buffer))
+	swapForLink := func() (backlogViewResolver, error) {
+		if err := os.Remove(path); err != nil {
+			t.Fatalf("failed to remove config: %v", err)
+		}
+		shipConfigLinkToShare(t, dir)
+		return nil, errors.New("no client in this test")
+	}
+
+	err := runConfigVerifyWithDeps(cmd, &configVerifyOptions{dir: dir, resolveView: true}, swapForLink, nil)
+
+	if !errors.Is(err, config.ErrLinkRootRefused) {
+		t.Errorf("expected the read to refuse the link, got %v", err)
 	}
 }
