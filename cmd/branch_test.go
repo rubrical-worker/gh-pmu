@@ -4418,7 +4418,7 @@ func unlinkedIssueMock(values map[string]string, fields ...string) *mockBranchCl
 	return mock
 }
 
-// #1170: close searches the fields resolved against the board, not the raw
+// #1170: close searches the field resolved against the board, not the raw
 // mapping, so an issue with no sub-issue link is found on every board move writes.
 func TestRunBranchCloseWithDeps_FindsUnlinkedIssueByTheResolvedBranchField(t *testing.T) {
 	const own = "release/v1.2.0"
@@ -4427,7 +4427,6 @@ func TestRunBranchCloseWithDeps_FindsUnlinkedIssueByTheResolvedBranchField(t *te
 		"mapping differs in case":         {mapped: "branch", board: "Branch"},
 		"no mapping":                      {board: "Branch"},
 		"no mapping on legacy board":      {board: "Release"},
-		"mapped field missing":            {mapped: "Target Line", board: "Branch"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			mock := unlinkedIssueMock(map[string]string{tc.board: own}, tc.board)
@@ -4451,25 +4450,39 @@ func TestRunBranchCloseWithDeps_FindsUnlinkedIssueByTheResolvedBranchField(t *te
 	}
 }
 
-// #1170: found by the field an earlier move wrote, an issue the mapped field
-// puts on another branch is that branch's.
-func TestRunBranchCloseWithDeps_LeavesUnlinkedIssueTheMappedFieldPutsOnAnotherBranch(t *testing.T) {
-	mock := unlinkedIssueMock(map[string]string{"Target Line": "patch/v1.1.1", "Branch": "release/v1.2.0"},
-		"Target Line", "Branch")
-	cfg := statusUnreadableConfig()
-	cfg.Fields["branch"] = config.Field{Field: "Target Line"}
-	cmd, buf := newTestBranchCmd()
+// #1170: move, list and view use only the mapped field, so a value left in
+// another field does not put an unlinked issue on the closing branch.
+func TestRunBranchCloseWithDeps_IgnoresALeftoverBranchValueOnAnUnlinkedIssue(t *testing.T) {
+	const own, other = "release/v1.2.0", "patch/v1.1.1"
+	for name, tc := range map[string]struct {
+		mapped string
+		board  []string
+		values map[string]string
+	}{
+		"mapped field empty": {mapped: "Target Line", board: []string{"Target Line", "Branch"},
+			values: map[string]string{"Branch": own}},
+		"mapped field names another branch": {mapped: "Target Line", board: []string{"Target Line", "Branch"},
+			values: map[string]string{"Target Line": other, "Branch": own}},
+		"mapped Release beside Branch": {mapped: "Release", board: []string{"Release", "Branch"},
+			values: map[string]string{"Branch": own}},
+		"mapped field missing": {mapped: "Target Line", board: []string{"Branch"},
+			values: map[string]string{"Branch": own}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := unlinkedIssueMock(tc.values, tc.board...)
+			cfg := statusUnreadableConfig()
+			cfg.Fields["branch"] = config.Field{Field: tc.mapped}
+			cmd, _ := newTestBranchCmd()
 
-	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", yes: true}, cfg, mock)
+			err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: own, yes: true}, cfg, mock)
 
-	if err != nil {
-		t.Fatalf("Expected no error, got: %v", err)
-	}
-	if len(mock.setFieldCalls) != 0 {
-		t.Errorf("Expected #41 unchanged, got %+v", mock.setFieldCalls)
-	}
-	if !strings.Contains(buf.String(), "(Branch: patch/v1.1.1)") {
-		t.Errorf("Expected #41 reported, got %q", buf.String())
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			if len(mock.setFieldCalls) != 0 || len(mock.removeLabelCalls) != 0 {
+				t.Errorf("Expected #41 unchanged, got setField=%+v removeLabel=%+v", mock.setFieldCalls, mock.removeLabelCalls)
+			}
+		})
 	}
 }
 
@@ -4578,7 +4591,7 @@ func TestFindIssuesByBranchField_EmptyBranchMatchesNothing(t *testing.T) {
 		{IssueID: "ISSUE_1", IssueNumber: 41, Repository: "testowner/testrepo"},
 	}}
 
-	found, _, err := findIssuesByBranchField(mock, "PROJECT_1", []string{"Branch"}, "testowner", "testrepo", "", nil)
+	found, err := findIssuesByBranchField(mock, "PROJECT_1", "Branch", "testowner", "testrepo", "", nil)
 
 	if err != nil || len(found) != 0 {
 		t.Errorf("Expected no issues and no error, got %+v, %v", found, err)
