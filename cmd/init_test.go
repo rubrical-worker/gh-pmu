@@ -622,11 +622,11 @@ func TestWriteConfigWithMetadata_IncludesVersion(t *testing.T) {
 	}
 }
 
-// Nil metadata is returned as an error, and no test recovers from a nil
-// dereference instead (#1168). On Windows the Go runtime can write past the
-// bottom of a goroutine stack while it dispatches a hardware fault, and so
-// corrupt the heap of the test binary even though recover succeeds
-// (golang/go#81238).
+// writeConfigWithMetadata returns an error for nil metadata rather than
+// dereferencing it (#1168). A test that recovers from a nil dereference takes
+// a hardware fault, and on Windows the Go runtime can write past the bottom of
+// a goroutine stack while it dispatches one. That corrupts the heap of the test
+// binary although recover succeeds (golang/go#81238).
 func TestWriteConfigWithMetadata_NilMetadataReturnsError(t *testing.T) {
 	tmpDir := t.TempDir()
 
