@@ -15,6 +15,11 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// shellSafeBranchName matches a branch name that can stand unquoted as an
+// argument in any shell: the characters the api package accepts in a git ref,
+// with no leading hyphen, which would be read as a flag.
+var shellSafeBranchName = regexp.MustCompile(`^[a-zA-Z0-9._/][a-zA-Z0-9._/-]*$`)
+
 // parseOwnerRepo extracts owner and repo from the first configured repository
 func parseOwnerRepo(cfg *config.Config) (string, string, error) {
 	if len(cfg.Repositories) == 0 {
@@ -1327,15 +1332,25 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 			_, _ = fmt.Fprintf(w, "Would leave tracker issue #%d open until every %s can be read\n", targetBranch.Number, unreadWhat)
 			return nil
 		}
-		rerun := "gh pmu branch close " + opts.branchName + " --yes"
+		// The command is made to be copied into a shell, so a name that is not
+		// plain is left out rather than quoted: quoting differs between shells.
+		// Without it, close takes the name from the active tracker.
+		rerun, omitted := "gh pmu branch close", ""
+		if shellSafeBranchName.MatchString(opts.branchName) {
+			rerun += " " + opts.branchName
+		} else {
+			omitted = " The command leaves out the branch name, which holds characters a shell could act on: " +
+				"if more than one branch is active, add the name, quoted for your shell."
+		}
+		rerun += " --yes"
 		if opts.tag {
 			rerun += " --tag"
 		}
 		_, _ = fmt.Fprintf(errOut,
 			"Branch not closed: nothing was changed, and tracker issue #%d stays open. Fix the cause of "+
 				"the warnings above (an issue that is not on the project board must be added to it, or "+
-				"unlinked with 'gh pmu sub remove %d <issue>'), then run '%s' again.\n",
-			targetBranch.Number, targetBranch.Number, rerun)
+				"unlinked with 'gh pmu sub remove %d <issue>'), then run '%s' again.%s\n",
+			targetBranch.Number, targetBranch.Number, rerun, omitted)
 		return fmt.Errorf("branch %s not closed: could not read the %s of %d issue(s): %w",
 			stripControlChars(releaseVersion), unreadWhat, unreadCount, unreadErr)
 	}
