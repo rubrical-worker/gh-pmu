@@ -862,8 +862,11 @@ func writeConfig(dir string, cfg *InitConfig) error {
 		return fmt.Errorf("failed to marshal JSON config: %w", err)
 	}
 	jsonData = append(jsonData, '\n')
-	jsonPath := filepath.Join(dir, config.ConfigFileName)
-	if err := config.WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
+	writePath, err := config.ContainedWritePath(filepath.Join(dir, config.ConfigFileName))
+	if err != nil {
+		return fmt.Errorf("failed to write config file: %w", err)
+	}
+	if err := config.WriteFileAtomic(writePath, jsonData, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
@@ -960,8 +963,14 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 		return fmt.Errorf("failed to marshal JSON config: %w", err)
 	}
 	jsonData := append(indented.Bytes(), '\n')
+	// writePath is the file that was checked, and the one written. The checksum
+	// goes by jsonPath, to stay beside a link (#1178).
 	jsonPath := filepath.Join(dir, config.ConfigFileName)
-	if err := config.WriteFileAtomic(jsonPath, jsonData, 0600); err != nil {
+	writePath, err := config.ContainedWritePath(jsonPath)
+	if err != nil {
+		return fmt.Errorf("failed to write config file: %w", err)
+	}
+	if err := config.WriteFileAtomic(writePath, jsonData, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
