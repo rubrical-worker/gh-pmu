@@ -3768,3 +3768,18 @@ func TestRunListWithDeps_BranchFiltersReadReleaseForTheDefaultMapping(t *testing
 		})
 	}
 }
+
+// #1170: Branch is read before the legacy Release, as view reads them, so a
+// value left in Release does not put an issue with a Branch on that branch too.
+func TestFilterByBranchFieldValue_ReadsBranchBeforeRelease(t *testing.T) {
+	items := []api.ProjectItem{{ID: "both", FieldValues: []api.FieldValue{
+		{Field: "Release", Value: "release/v1.0.0"},
+		{Field: "Branch", Value: "release/v2.0.0"},
+	}}}
+
+	got := filterByBranchFieldValue(items, "", "release/v1.0.0")
+
+	if len(got) != 0 {
+		t.Errorf("Expected no issue on release/v1.0.0, got %+v", got)
+	}
+}
