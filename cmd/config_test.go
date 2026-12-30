@@ -2407,3 +2407,16 @@ func TestConfigVerify_LinkedChecksum_PrintsNothingFromTarget(t *testing.T) {
 		t.Errorf("verify printed the link target:\n%s", out)
 	}
 }
+
+// #1177: a linked checksum file is not followed to see whether its target
+// exists, so a dangling one does not read as absent.
+func TestPreStampChecksumState_DanglingLinkedChecksum_IsUnknown(t *testing.T) {
+	dir := t.TempDir()
+	symlinkAt(t, dir, filepath.Join(t.TempDir(), "missing"), integrity.ChecksumFileName)
+
+	got := preStampChecksumState(dir)
+
+	if got != checksumUnknown {
+		t.Errorf("preStampChecksumState = %d, want checksumUnknown (%d)", got, checksumUnknown)
+	}
+}

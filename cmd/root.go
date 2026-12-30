@@ -355,9 +355,11 @@ const (
 )
 
 // preStampChecksumState compares the config in dir with its stored checksum.
-// An empty checksum file reads as absent, as config verify reads it.
+// An empty checksum file reads as absent, as config verify reads it. The
+// presence check does not follow a link (#1177): one reads as unknown, because
+// LoadChecksum refuses it.
 func preStampChecksumState(dir string) preStampChecksum {
-	if _, err := os.Stat(filepath.Join(dir, integrity.ChecksumFileName)); err != nil {
+	if _, err := os.Lstat(filepath.Join(dir, integrity.ChecksumFileName)); err != nil {
 		return checksumAbsent
 	}
 	stored, err := integrity.LoadChecksum(dir)
