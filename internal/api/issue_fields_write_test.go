@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/vektah/gqlparser/v2"
+	"github.com/vektah/gqlparser/v2/validator"
 )
 
 // Write-path tests for organization issue fields (#932). Each asserts which
@@ -344,6 +347,38 @@ func TestSetProjectItemField_EmptyValueDeletesIssueField(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The offline half of the delete contract (#1195): the document and variables
+// sent are valid against the vendored schema, whose
+// IssueFieldCreateOrUpdateInput.delete names no field kind. Whether the live API
+// accepts delete for a given kind is not something a schema can show.
+func TestSetIssueFieldValue_DeleteVariablesValidateAgainstVendoredSchema(t *testing.T) {
+	schema := loadVendoredSchema(t)
+	c, transport := newScriptedClient(t, withWrites(rubricalOrgHandler))
+	fields := []ProjectField{{
+		ID: "PVTF_x", Name: "Tags", DataType: "TEXT",
+		IssueField: &IssueFieldInfo{ID: "IF_x", DataType: "TEXT"},
+	}}
+	if err := c.SetProjectItemFieldWithFields("PVT_org", "PVTI_1", "Tags", "", fields); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	writes := transport.requestsFor("SetIssueFieldValue")
+	if len(writes) != 1 {
+		t.Fatalf("setIssueFieldValue calls = %d, want 1", len(writes))
+	}
+
+	query, gerrs := gqlparser.LoadQueryWithRules(schema, writes[0].Query, nil)
+	if len(gerrs) > 0 {
+		t.Fatalf("SetIssueFieldValue document does not validate: %v", gerrs)
+	}
+	op := query.Operations.ForName("SetIssueFieldValue")
+	if op == nil {
+		t.Fatal("SetIssueFieldValue operation not found in the parsed document")
+	}
+	if _, err := validator.VariableValues(schema, op, writes[0].Variables); err != nil {
+		t.Errorf("delete variables do not validate against the vendored schema: %v\nvariables: %v", err, writes[0].Variables)
 	}
 }
 

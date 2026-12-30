@@ -333,8 +333,9 @@ func issueFieldEntry(field *ProjectField, value string) (IssueFieldCreateOrUpdat
 		return entry, fmt.Errorf("field %q is an organization issue field, and its option IDs came from cached .gh-pmu.json metadata because the live field query was unavailable; cached metadata cannot drive a write — retry when GitHub is reachable", field.Name)
 	}
 
-	// Delete names no value member, so it clears every kind, including those
-	// that cannot be set (#1195).
+	// Delete names no value member, and the schema ties it to no kind, so it is
+	// sent for every kind, including those that cannot be set (#1195). The live
+	// API's answer to it is unverified; a rejection is returned as an error.
 	if value == "" {
 		entry.Delete = true
 		return entry, nil
