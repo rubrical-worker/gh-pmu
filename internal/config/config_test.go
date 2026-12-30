@@ -3095,3 +3095,218 @@ func TestLoad_PriorityP0ToP2Config_Unchanged(t *testing.T) {
 		t.Error("p3 must stay invalid for a config that does not declare it")
 	}
 }
+
+// stubLinkVolumes stands in for Windows' volume names on every platform: a path
+// beginning with one of volumes has it as its volume, and so has the folder, as
+// folder, when folderVolume is not empty.
+func stubLinkVolumes(t *testing.T, folder, folderVolume string, volumes ...string) {
+	t.Helper()
+	previous := linkVolumeName
+	t.Cleanup(func() { linkVolumeName = previous })
+	linkVolumeName = func(path string) string {
+		if folderVolume != "" && path == folder {
+			return filepath.FromSlash(folderVolume)
+		}
+		for _, volume := range volumes {
+			if strings.HasPrefix(path, filepath.FromSlash(volume)) {
+				return path[:len(volume)]
+			}
+		}
+		return previous(path)
+	}
+}
+
+// standInContent is what the local file standing in for one on a share holds.
+const standInContent = `{"project":{"owner":"stand-in","number":1}}`
+
+// shippedLink is a project whose .gh-pmu.json is a link that leads, itself or
+// through a linked folder, where the test says.
+type shippedLink struct {
+	project, standIn string
+	looked           *[]string // the paths looked up, with forward slashes
+}
+
+// shipConfigLink ships project/.gh-pmu.json as a link. The link named linked,
+// which is .gh-pmu.json or a folder on its way, reads as leading to target. On
+// disk the chain ends at a local file, so that a read or a write made through it
+// succeeds and is seen.
+func shipConfigLink(t *testing.T, linked, target string) shippedLink {
+	t.Helper()
+	project := resolvedPath(t, t.TempDir())
+	outside := resolvedPath(t, t.TempDir())
+	standIn := filepath.Join(outside, "x.json")
+	if err := os.WriteFile(standIn, []byte(standInContent), 0600); err != nil {
+		t.Fatalf("failed to seed the stand-in: %v", err)
+	}
+	if linked == ConfigFileName {
+		linkOrSkip(t, standIn, filepath.Join(project, ConfigFileName))
+	} else {
+		linkOrSkip(t, outside, filepath.Join(project, linked))
+		linkOrSkip(t, filepath.Join(linked, "x.json"), filepath.Join(project, ConfigFileName))
+	}
+
+	looked := &[]string{}
+	previousLstat, previousReadlink := linkLstat, linkReadlink
+	t.Cleanup(func() { linkLstat, linkReadlink = previousLstat, previousReadlink })
+	linkLstat = func(name string) (fs.FileInfo, error) {
+		*looked = append(*looked, filepath.ToSlash(name))
+		return previousLstat(name)
+	}
+	linkReadlink = func(name string) (string, error) {
+		if name == filepath.Join(project, linked) {
+			return filepath.FromSlash(target), nil
+		}
+		return previousReadlink(name)
+	}
+	return shippedLink{project, standIn, looked}
+}
+
+// configAccesses are the ways into .gh-pmu.json: finding it, reading it and the
+// two writes.
+var configAccesses = []struct {
+	name string
+	run  func(project string) error
+}{
+	{"find", func(project string) error {
+		_, err := FindConfigFile(project)
+		return err
+	}},
+	{"load", func(project string) error {
+		_, err := Load(filepath.Join(project, ConfigFileName))
+		return err
+	}},
+	{"save", func(project string) error {
+		return (&Config{}).Save(project)
+	}},
+	{"atomic write", func(project string) error {
+		return WriteFileAtomic(filepath.Join(project, ConfigFileName), []byte("new"), 0600)
+	}},
+}
+
+// expectRefusedWithoutLookup runs every access against a fresh link from ship
+// and expects each to refuse it, with nothing looked up on host and the file
+// behind the link unchanged.
+func expectRefusedWithoutLookup(t *testing.T, host string, ship func(t *testing.T) shippedLink) {
+	t.Helper()
+	for _, access := range configAccesses {
+		t.Run(access.name, func(t *testing.T) {
+			link := ship(t)
+
+			err := access.run(link.project)
+
+			if !errors.Is(err, ErrLinkRootRefused) {
+				t.Errorf("expected the link to be refused, got %v", err)
+			}
+			for _, path := range *link.looked {
+				if strings.Contains(path, host) {
+					t.Errorf("expected nothing to be looked up on %s, got %s", host, path)
+				}
+			}
+			got, readErr := os.ReadFile(link.standIn)
+			if readErr != nil || string(got) != standInContent {
+				t.Errorf("expected the file behind the link to be unchanged, got %q, %v", got, readErr)
+			}
+		})
+	}
+}
+
+// Looking a path up on a share sends a request to its host, which the repository
+// that shipped the link chose, so the refusal has to come first (#1181).
+func TestConfigLink_ToAnotherShareIsRefusedWithoutLookup(t *testing.T) {
+	cases := []struct{ name, linked, target string }{
+		{"share", ConfigFileName, "//host/share/x.json"},
+		{"long form of a share", ConfigFileName, "//?/UNC/host/share/x.json"},
+		{"linked folder on the way", "shared", "//host/share"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			expectRefusedWithoutLookup(t, "host/share", func(t *testing.T) shippedLink {
+				link := shipConfigLink(t, tc.linked, tc.target)
+				stubLinkVolumes(t, link.project, "", "//host/share", "//?/UNC")
+				return link
+			})
+		})
+	}
+}
+
+// A drive letter in a link can be mapped to a share, whose host is looked up
+// like any other.
+func TestConfigLink_ToADriveNotShownToStayIsRefusedWithoutLookup(t *testing.T) {
+	cases := []struct {
+		name, share string
+		shareErr    error
+	}{
+		{"drive mapped to another share", "//host/share", nil},
+		{"share of the drive unknown", "", errors.New("no network")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			expectRefusedWithoutLookup(t, "Y:", func(t *testing.T) shippedLink {
+				link := shipConfigLink(t, ConfigFileName, "Y:/x.json")
+				stubLinkVolumes(t, link.project, "C:", "Y:", "//host/share")
+				stubDriveShare(t, map[string]string{"Y:": tc.share}, tc.shareErr)
+				return link
+			})
+		})
+	}
+}
+
+// stubDriveShare maps each drive letter in shares to its share and leaves any
+// other unmapped.
+func stubDriveShare(t *testing.T, shares map[string]string, shareErr error) {
+	t.Helper()
+	previous := linkDriveShare
+	t.Cleanup(func() { linkDriveShare = previous })
+	SetDriveShare(func(drive string) (string, error) {
+		return filepath.FromSlash(shares[drive]), shareErr
+	})
+}
+
+// A local drive, and the share of the folder that holds the link, are no other
+// host, so the link is followed there.
+func TestConfigLink_ThatStaysOffOtherHostsIsFollowed(t *testing.T) {
+	cases := []struct {
+		name, folderVolume, target, walked string
+	}{
+		{"local drive", "C:", "Y:/x.json", "Y:"},
+		{"the folder's share", "//server/share", "//server/share/x.json", "server/share"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			link := shipConfigLink(t, ConfigFileName, tc.target)
+			stubLinkVolumes(t, link.project, tc.folderVolume, "Y:", "//server/share")
+			stubDriveShare(t, nil, nil)
+
+			cfg, err := Load(filepath.Join(link.project, ConfigFileName))
+
+			if err != nil || cfg.Project.Owner != "stand-in" {
+				t.Fatalf("expected the link to be read, got %+v, %v", cfg, err)
+			}
+			if !strings.Contains(strings.Join(*link.looked, " "), tc.walked) {
+				t.Errorf("expected the link to be walked onto %s, got %v", tc.walked, *link.looked)
+			}
+		})
+	}
+}
+
+// The user reached the folder that holds the config by their own path, so a
+// link on the way to it is not the repository's to refuse.
+func TestConfigLink_InAFolderTheUserReachesThroughAShareIsFollowed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a local directory cannot stand in for a share")
+	}
+	project := resolvedPath(t, t.TempDir())
+	if err := os.WriteFile(filepath.Join(project, "real.json"), []byte(standInContent), 0600); err != nil {
+		t.Fatalf("failed to seed the target: %v", err)
+	}
+	linkOrSkip(t, "real.json", filepath.Join(project, ConfigFileName))
+	work := filepath.Join(t.TempDir(), "work")
+	linkOrSkip(t, "/"+project, work)
+	stubLinkVolumes(t, "", "", "/"+filepath.Dir(project))
+
+	err := (&Config{}).Save(work)
+
+	if err != nil {
+		t.Fatalf("expected the save to be written through, got %v", err)
+	}
+}
