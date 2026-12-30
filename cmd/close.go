@@ -230,8 +230,9 @@ func updateStatusToDone(issueNum int, repoOverride string) error {
 
 	cfg, err := config.LoadFromDirectory(cwd)
 	if err != nil {
-		// A config that is there but unreadable may be an IDPF one.
-		if _, findErr := config.FindConfigFile(cwd); findErr == nil {
+		// A config that is there but unreadable may be an IDPF one, and so may
+		// one behind a link that is not followed (#1181).
+		if _, findErr := config.FindConfigFile(cwd); findErr == nil || errors.Is(findErr, config.ErrLinkRootRefused) {
 			return fmt.Errorf("%w: failed to load configuration: %w", errDoneUnverified, err)
 		}
 		return fmt.Errorf("failed to load configuration: %w", err)

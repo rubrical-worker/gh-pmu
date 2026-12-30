@@ -1044,6 +1044,26 @@ func TestRunCloseWithDeps_UnusableConfigLeavesIssueOpen(t *testing.T) {
 	}
 }
 
+// A config link that is not followed is a config that is there, and may be an
+// IDPF one, so it stops the close like any other that cannot be used (#1181).
+func TestRunCloseWithDeps_ConfigLinkToAnotherShareLeavesIssueOpen(t *testing.T) {
+	dir := t.TempDir()
+	shipConfigLinkToShare(t, dir)
+	chdirTemp(t, dir)
+	mock := newMockCloseClient()
+	cmd := newCloseCommand()
+	cmd.SetOut(new(bytes.Buffer))
+
+	err := runCloseWithDeps(cmd, mock, "test-org", "test-repo", 42, "", "", func() error {
+		return updateStatusToDone(42, "test-org/test-repo")
+	})
+
+	assertCloseStopped(t, mock, err)
+	if !errors.Is(err, config.ErrLinkRootRefused) {
+		t.Errorf("expected the refusal of the link, got: %v", err)
+	}
+}
+
 // The body suggestion must edit the issue in the repository the close targeted.
 func TestRunCloseWithDeps_EmptyBodyRefusalNamesRepo(t *testing.T) {
 	mock := newMockCloseClient()
