@@ -552,13 +552,13 @@ func displayWidth(s string) int {
 }
 
 // clusterWidth returns the columns one character, as a reader sees it, takes.
-// go-runewidth gives it the width of its first visible rune, which is short when
-// a later rune has a column of its own, and for a flag, a keycap, and a
-// one-column symbol that U+FE0F or a skin tone turns into an emoji. Terminals
-// vary on these: counting more keeps text within its limit.
+// The width of its first visible rune is short when a later rune has a column of
+// its own, and for a flag, a keycap, and a one-column symbol that U+FE0F or a
+// skin tone turns into an emoji. Terminals vary on these: counting more keeps
+// text within its limit.
 func clusterWidth(cluster string) int {
-	width := cellWidth.StringWidth(cluster)
-	if later := laterRunesWidth(cluster); later > 0 {
+	width, later := runeWidths(cluster)
+	if later > 0 {
 		return width + later
 	}
 	if width == 1 && (uniseg.StringWidth(cluster) == 2 || // flag, U+FE0F
@@ -569,22 +569,24 @@ func clusterWidth(cluster string) int {
 	return width
 }
 
-// laterRunesWidth returns the columns of the runes after a character's first
-// visible one that a terminal draws on their own, such as a spacing vowel sign
-// or a half-width katakana voiced mark. Non-spacing and enclosing marks and
+// runeWidths returns the columns of a character's first visible rune, and of the
+// runes after it that a terminal draws on their own, such as a spacing vowel
+// sign or a half-width katakana voiced mark. Non-spacing and enclosing marks and
 // format characters take none, nor do the vowel and final jamo of a Hangul
 // syllable, and the symbols of a joined emoji are part of its one picture.
-func laterRunesWidth(cluster string) int {
-	width, seen := 0, false
+//
+// The character is measured rune by rune: what go-runewidth's StringWidth
+// counts for a whole one differs between its releases.
+func runeWidths(cluster string) (first, later int) {
 	for _, r := range cluster {
 		switch {
-		case !seen:
-			seen = cellWidth.RuneWidth(r) > 0
+		case first == 0:
+			first = cellWidth.RuneWidth(r)
 		case !unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf, unicode.S) && !isHangulVowelOrFinal(r):
-			width += cellWidth.RuneWidth(r)
+			later += cellWidth.RuneWidth(r)
 		}
 	}
-	return width
+	return first, later
 }
 
 // isHangulVowelOrFinal reports whether r is a Hangul vowel or final consonant
