@@ -135,10 +135,14 @@ func validateNodeID(id string) error {
 	return nil
 }
 
-// ValidateOwnerRepo applies this package's owner and repository rules, for a
-// caller that builds a request path itself.
+// ValidateOwnerRepo validates an owner/repo pair for a caller that builds a
+// request path itself. Unlike validateOwnerRepo it takes every user login as an
+// owner, the Enterprise Managed Users suffix included (see validLogin).
 func ValidateOwnerRepo(owner, repo string) error {
-	return validateOwnerRepo(owner, repo)
+	if !validLogin.MatchString(owner) || len(owner) > maxLoginLength {
+		return invalidInputf("owner is not a GitHub user or organization name: %q", owner)
+	}
+	return validateRepo(repo)
 }
 
 // validateOwnerRepo validates both halves of an owner/repo pair.

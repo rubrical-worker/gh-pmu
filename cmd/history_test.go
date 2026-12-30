@@ -2034,6 +2034,8 @@ func TestRunHistory_InvalidConfiguredRepositoryIsRefusedBeforeAnyRequest(t *test
 		"o?x=1/r",
 		"./r",
 		"../r",
+		// Too short a shortcode for an Enterprise Managed Users login.
+		"mona_ab/r",
 	} {
 		t.Run(repository, func(t *testing.T) {
 			setupHistoryRepo(t)
@@ -2050,6 +2052,24 @@ func TestRunHistory_InvalidConfiguredRepositoryIsRefusedBeforeAnyRequest(t *test
 				t.Errorf("expected no request, got %d client(s) and requests %v", *built, client.calls)
 			}
 		})
+	}
+}
+
+// #1175: an Enterprise Managed Users account's login holds an underscore, and
+// its repositories are read like any other.
+func TestRunHistory_ReadsRepositoryOfEnterpriseManagedUser(t *testing.T) {
+	setupHistoryRepo(t)
+	client := &fakeCommentClient{respond: commentPages()}
+	useCommentClient(t, client, nil)
+	cfg := &config.Config{Repositories: []string{"mona-cat_octo/repo"}}
+
+	err := runHistoryWithDeps(newHistoryCommand(), []string{"notes.txt"}, &historyOptions{limit: 50}, cfg, newCommitCommentClient)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(client.calls) != 1 || !strings.HasPrefix(client.calls[0], "repos/mona-cat_octo/repo/commits/") {
+		t.Errorf("expected one comments request for mona-cat_octo/repo, got %v", client.calls)
 	}
 }
 

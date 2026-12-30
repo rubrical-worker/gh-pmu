@@ -163,6 +163,40 @@ func TestValidateRepo_Invalid(t *testing.T) {
 	}
 }
 
+// #1175: an owner can be an Enterprise Managed Users account, whose login holds
+// an underscore.
+func TestValidateOwnerRepo_AcceptsEMUOwner(t *testing.T) {
+	for _, owner := range []string{"mona-cat_octo", "octo_admin", "octocat"} {
+		if err := ValidateOwnerRepo(owner, "repo"); err != nil {
+			t.Errorf("ValidateOwnerRepo(%q) unexpected error: %v", owner, err)
+		}
+	}
+}
+
+func TestValidateOwnerRepo_Invalid(t *testing.T) {
+	tests := []struct{ owner, repo string }{
+		{"", "repo"},
+		{"_octo", "repo"},
+		{"mona_", "repo"},
+		{"mona__octo", "repo"},
+		{"mona_cat_octo", "repo"},
+		{"mona-_octo", "repo"},
+		{"mona_ab", "repo"},
+		{"mona_abcdefghi", "repo"},
+		{"mona_oc-to", "repo"},
+		{strings.Repeat("a", 40), "repo"},
+		{strings.Repeat("a", 35) + "_octo", "repo"},
+		{"mona?x=1", "repo"},
+		{"..", "repo"},
+		{"mona_octo", ".."},
+	}
+	for _, tt := range tests {
+		if err := ValidateOwnerRepo(tt.owner, tt.repo); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("ValidateOwnerRepo(%q, %q) = %v, want an invalid input error", tt.owner, tt.repo, err)
+		}
+	}
+}
+
 func TestValidateLabelName_Valid(t *testing.T) {
 	valid := []string{
 		"bug",
