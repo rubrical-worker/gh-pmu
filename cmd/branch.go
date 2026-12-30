@@ -15,6 +15,11 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// shellSafeBranchName matches a branch name that can stand unquoted as an
+// argument in any shell: the characters the api package accepts in a git ref,
+// with no leading hyphen, which would be read as a flag.
+var shellSafeBranchName = regexp.MustCompile(`^[a-zA-Z0-9._/][a-zA-Z0-9._/-]*$`)
+
 // parseOwnerRepo extracts owner and repo from the first configured repository
 func parseOwnerRepo(cfg *config.Config) (string, string, error) {
 	if len(cfg.Repositories) == 0 {
@@ -1327,7 +1332,14 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 			_, _ = fmt.Fprintf(w, "Would leave tracker issue #%d open until every %s can be read\n", targetBranch.Number, unreadWhat)
 			return nil
 		}
-		rerun := "gh pmu branch close " + opts.branchName + " --yes"
+		// The command is made to be copied into a shell, so a name that is not
+		// plain is left out rather than quoted: quoting differs between shells.
+		// Without it, close takes the name from the active tracker.
+		rerun := "gh pmu branch close"
+		if shellSafeBranchName.MatchString(opts.branchName) {
+			rerun += " " + opts.branchName
+		}
+		rerun += " --yes"
 		if opts.tag {
 			rerun += " --tag"
 		}
