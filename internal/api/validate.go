@@ -89,10 +89,14 @@ func validateLogin(login string) error {
 	return nil
 }
 
-// validateRepo validates a GitHub repository name.
+// validateRepo validates a GitHub repository name. "." and ".." pass the
+// character set but are path segments, which would change a REST path.
 func validateRepo(repo string) error {
 	if repo == "" {
 		return invalidInputf("repo cannot be empty")
+	}
+	if repo == "." || repo == ".." {
+		return invalidInputf("repo cannot be %q", repo)
 	}
 	if !validRepo.MatchString(repo) {
 		return invalidInputf("repo contains invalid characters: %q", repo)
@@ -129,6 +133,12 @@ func validateNodeID(id string) error {
 		return invalidInputf("node ID contains invalid characters: %q", id)
 	}
 	return nil
+}
+
+// ValidateOwnerRepo applies this package's owner and repository rules, for a
+// caller that builds a request path itself.
+func ValidateOwnerRepo(owner, repo string) error {
+	return validateOwnerRepo(owner, repo)
 }
 
 // validateOwnerRepo validates both halves of an owner/repo pair.

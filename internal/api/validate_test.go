@@ -133,6 +133,7 @@ func TestValidateRepo_Valid(t *testing.T) {
 		"repo.with.dots",
 		"repo_with_underscores",
 		"Mixed-Case_1.0",
+		".github",
 		strings.Repeat("a", 100),
 	}
 	for _, v := range valid {
@@ -151,6 +152,9 @@ func TestValidateRepo_Invalid(t *testing.T) {
 		`has"quote`,
 		strings.Repeat("a", 101),
 		"tab\there",
+		// Path segments, not repository names (#1175).
+		".",
+		"..",
 	}
 	for _, v := range invalid {
 		if err := validateRepo(v); err == nil {

@@ -2022,6 +2022,37 @@ func TestRunHistory_FailedCommentsRequestReturnsPartialFailure(t *testing.T) {
 	}
 }
 
+// #1175: the configured owner and repository go into the path of an
+// authenticated request, so a name GitHub does not allow is refused first.
+func TestRunHistory_InvalidConfiguredRepositoryIsRefusedBeforeAnyRequest(t *testing.T) {
+	for _, repository := range []string{
+		"o/r?x=1",
+		"o/r#fragment",
+		"o/r%2F..",
+		"o/.",
+		"o/..",
+		"o?x=1/r",
+		"./r",
+		"../r",
+	} {
+		t.Run(repository, func(t *testing.T) {
+			setupHistoryRepo(t)
+			client := &fakeCommentClient{respond: commentPages()}
+			built := useCommentClient(t, client, nil)
+			cfg := &config.Config{Repositories: []string{repository}}
+
+			err := runHistoryWithDeps(newHistoryCommand(), []string{"notes.txt"}, &historyOptions{limit: 50}, cfg, newCommitCommentClient)
+
+			if !errors.Is(err, api.ErrInvalidInput) || !strings.Contains(fmt.Sprint(err), "invalid configured repository") {
+				t.Errorf("error = %v, want the configured repository refused as invalid input", err)
+			}
+			if *built != 0 || len(client.calls) != 0 {
+				t.Errorf("expected no request, got %d client(s) and requests %v", *built, client.calls)
+			}
+		})
+	}
+}
+
 // #1158: git reads a negative --max-count as no limit and 0 as no commits, so
 // a --limit below 1 is refused.
 func TestRunHistory_LimitBelowOneRejected(t *testing.T) {

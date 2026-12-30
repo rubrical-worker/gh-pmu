@@ -266,6 +266,14 @@ func sweepRepoConfig() *config.Config {
 	}
 }
 
+// sweepHistoryConfig is sweepRepoConfig with a repository history accepts: it
+// refuses one that is not a valid GitHub name before printing anything (#1175).
+func sweepHistoryConfig() *config.Config {
+	cfg := sweepRepoConfig()
+	cfg.Repositories = []string{"owner/repo"}
+	return cfg
+}
+
 // sweepOn attaches cmd's writers to command, which carries the flags the
 // command's function reads.
 func sweepOn(command, cmd *cobra.Command) *cobra.Command {
@@ -739,7 +747,7 @@ func TestControlCharacterSweep_ColumnsLineUp(t *testing.T) {
 				t.Setenv("GIT_COMMITTER_DATE", "2026-01-02T03:04:05Z")
 				sweepHistoryRepo(t, value)
 				// A directory gets the table; one file gets the detailed view.
-				return runHistoryWithDeps(cmd, []string{"src"}, &historyOptions{limit: 10}, sweepRepoConfig(), func() (commitCommentFetcher, error) {
+				return runHistoryWithDeps(cmd, []string{"src"}, &historyOptions{limit: 10}, sweepHistoryConfig(), func() (commitCommentFetcher, error) {
 					return &fakeCommentClient{respond: func(string) ([]commitCommentAPI, error) { return nil, nil }}, nil
 				})
 			}
@@ -1868,7 +1876,7 @@ func sweepHistory(opts historyOptions, path string, err error) sweepRun {
 			comment.User.Login = hostile("commenter")
 			return []commitCommentAPI{comment}, nil
 		}}
-		cfg := sweepRepoConfig()
+		cfg := sweepHistoryConfig()
 		run := opts
 		run.limit = 10
 		return runHistoryWithDeps(cmd, []string{path}, &run, cfg, func() (commitCommentFetcher, error) { return comments, nil })
@@ -1884,7 +1892,7 @@ func historySweepCases() []sweepCase {
 	return []sweepCase{
 		{
 			command: "history", variant: "one file",
-			want: []string{"author-", "subject-", "body-", "comment-", "commenter-", "created-", "owner-"},
+			want: []string{"author-", "subject-", "body-", "comment-", "commenter-", "created-"},
 			run:  sweepHistory(historyOptions{}, "src/file.txt", nil),
 		},
 		{
@@ -1908,7 +1916,7 @@ func historySweepCases() []sweepCase {
 			want: []string{"path-", "subject-"},
 			run: func(t *testing.T, cmd *cobra.Command) error {
 				sweepHistoryRepo(t, hostile)
-				return runHistoryWithDeps(cmd, []string{"src", ":!" + hostile("path")}, &historyOptions{limit: 10}, sweepRepoConfig(), sweepNoComments)
+				return runHistoryWithDeps(cmd, []string{"src", ":!" + hostile("path")}, &historyOptions{limit: 10}, sweepHistoryConfig(), sweepNoComments)
 			},
 		},
 		{
@@ -1929,7 +1937,7 @@ func historySweepCases() []sweepCase {
 						t.Fatalf("git %s failed: %v: %s", args[0], err, out)
 					}
 				}
-				return runHistoryWithDeps(cmd, []string{"src"}, &historyOptions{limit: 10, files: true}, sweepRepoConfig(), sweepNoComments)
+				return runHistoryWithDeps(cmd, []string{"src"}, &historyOptions{limit: 10, files: true}, sweepHistoryConfig(), sweepNoComments)
 			},
 		},
 		{
@@ -1937,7 +1945,7 @@ func historySweepCases() []sweepCase {
 			want: []string{"client-"},
 			run: func(t *testing.T, cmd *cobra.Command) error {
 				sweepHistoryRepo(t, hostile)
-				return runHistoryWithDeps(cmd, []string{"src/file.txt"}, &historyOptions{limit: 10}, sweepRepoConfig(),
+				return runHistoryWithDeps(cmd, []string{"src/file.txt"}, &historyOptions{limit: 10}, sweepHistoryConfig(),
 					func() (commitCommentFetcher, error) { return nil, errors.New(hostile("client")) })
 			},
 		},
@@ -1950,7 +1958,7 @@ func historySweepCases() []sweepCase {
 				sweepHistoryRepo(t, hostile)
 				// hostileInFile, because a file name must be valid UTF-8 on
 				// some systems.
-				return runHistoryWithDeps(cmd, []string{"src", ":!" + hostileInFile("path")}, &historyOptions{limit: 10, output: true}, sweepRepoConfig(), sweepNoComments)
+				return runHistoryWithDeps(cmd, []string{"src", ":!" + hostileInFile("path")}, &historyOptions{limit: 10, output: true}, sweepHistoryConfig(), sweepNoComments)
 			},
 		},
 	}
