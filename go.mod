@@ -1,6 +1,6 @@
 module github.com/rubrical-works/gh-pmu
 
-go 1.23.0
+go 1.27
 
 require (
 	github.com/charmbracelet/lipgloss v1.1.1

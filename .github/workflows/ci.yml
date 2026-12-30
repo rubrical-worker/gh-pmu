@@ -46,7 +46,7 @@ jobs:
       matrix:
         # macos-latest is out for now: GitHub cannot provide macOS runners.
         os: [ubuntu-latest, windows-latest]
-        go-version: ['1.23']
+        go-version: ['1.27']
     defaults:
       run:
         shell: bash
@@ -114,7 +114,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: '1.23'
+          go-version: '1.27'
           cache: true
 
       - name: Check formatting
@@ -157,7 +157,7 @@ jobs:
       matrix:
         # macos-latest is out for now: GitHub cannot provide macOS runners.
         os: [ubuntu-latest, windows-latest]
-        go-version: ['1.23']
+        go-version: ['1.27']
     defaults:
       run:
         shell: bash
@@ -204,7 +204,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.23"
+          go-version: "1.27"
           cache: true
 
       - name: Run GoReleaser

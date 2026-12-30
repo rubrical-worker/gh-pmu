@@ -4,7 +4,7 @@ Build, test, and contribute to gh-pmu.
 
 ## Prerequisites
 
-- Go 1.22 or later
+- Go 1.27 or later
 - GitHub CLI (`gh`) installed and authenticated
 - `project` scope enabled (`gh auth refresh -s project`)
 
