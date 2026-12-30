@@ -38,6 +38,7 @@ The ProjectV2 fields API returns an issue-backed field as an ordinary, option-le
 - Issue field option IDs are cached in `.gh-pmu.json` for the read fallback only. Writes never use cached issue field metadata (#917). A cache written before this change is refused, with `gh pmu init` as the remedy.
 - Only SINGLE_SELECT and DATE issue fields can be set to a value. Setting a MULTI_SELECT, NUMBER or TEXT one fails with the kind named.
 - Clearing (an empty value) sends `delete` for every kind, so `branch remove` and `branch close` can clear a branch held in any of them (#1195). `delete` on a kind other than SINGLE_SELECT and DATE has not been verified against the live API.
+- `checkFieldWrite` (`cmd/intake.go`), the check `intake` and `triage` make before writing, still refuses a MULTI_SELECT, NUMBER or TEXT issue field for every value, an empty one included.
 
 ## Issues Encountered
 
