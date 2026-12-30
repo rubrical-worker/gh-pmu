@@ -1548,10 +1548,11 @@ func readIssueBranchFields(client branchClient, cfg *config.Config, projectID st
 	return found, found.readValues(client, projectID, issues)
 }
 
-// resolveIssueBranchFields finds the Branch fields of the project: the one the
-// config maps, and the one `move --branch` writes, which it resolves from the
-// project's fields whatever the config maps (#1163). A field the project lacks
-// holds nothing and cannot be written, so it is left out (#1170).
+// resolveIssueBranchFields finds the Branch fields of the project: the one move
+// and create write, which is the mapped field when the config maps one, and the
+// board's Branch or legacy Release, which can still hold a value written before
+// the mapping (#1163). A field the project lacks holds nothing and cannot be
+// written, so it is left out (#1170).
 func resolveIssueBranchFields(client branchClient, cfg *config.Config, projectID string) (issueBranchFields, error) {
 	var found issueBranchFields
 	fields, err := client.GetProjectFields(projectID)
@@ -1572,10 +1573,9 @@ func resolveIssueBranchFields(client branchClient, cfg *config.Config, projectID
 	// Resolved against the board as `move --branch` resolves it: field reads and
 	// writes match names exactly, and the default mapping stands for Release on
 	// a board that has no Branch.
-	if cfg.GetFieldNameOr("branch", "") != "" {
-		if mapped := resolveConfiguredBranchFieldName(cfg, fields); add(mapped) {
-			found.mapped = mapped
-		}
+	written := resolveConfiguredBranchFieldName(cfg, fields)
+	if add(written) && cfg.GetFieldNameOr("branch", "") != "" {
+		found.mapped = written
 	}
 	add(ResolveBranchFieldName(fields))
 	return found, nil
