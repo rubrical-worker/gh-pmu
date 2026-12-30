@@ -4297,6 +4297,87 @@ func TestRunBranchRemoveWithDeps_ResolvesTheMappedFieldAgainstTheBoard(t *testin
 	}
 }
 
+// branchFieldCases are the mapping and board pairs on which the mapping as
+// written is not the field `move --branch` writes (#1170).
+var branchFieldCases = map[string]struct{ mapped, board string }{
+	"mapping differs in case":         {mapped: "branch", board: "Branch"},
+	"default mapping on legacy board": {mapped: "Branch", board: "Release"},
+	"no mapping":                      {board: "Branch"},
+	"no mapping on legacy board":      {board: "Release"},
+}
+
+// branchFieldCaseMock is removeIssueFieldMock on a board whose branch field is
+// board, holding value: writing any other branch field name fails.
+func branchFieldCaseMock(board, value string) (*mockBranchClient, *config.Config) {
+	mock := removeIssueFieldMock(api.ProjectField{Name: board}, "")
+	mock.branchFieldValues = map[string]map[string]string{board: {"ITEM_1": value}}
+	mock.setFieldErrs = map[string]error{}
+	for _, name := range []string{"branch", "Branch", "Release"} {
+		if name != board {
+			mock.setFieldErrs[name] = errors.New("field not found in project")
+		}
+	}
+	return mock, testBranchConfig()
+}
+
+func TestRunBranchAddWithDeps_WritesTheFieldMoveWrites(t *testing.T) {
+	for name, tc := range branchFieldCases {
+		t.Run(name, func(t *testing.T) {
+			mock, cfg := branchFieldCaseMock(tc.board, "")
+			if tc.mapped != "" {
+				cfg.Fields["branch"] = config.Field{Field: tc.mapped}
+			}
+			cmd, _ := newTestBranchCmd()
+
+			err := runBranchAddWithDeps(cmd, &branchAddOptions{issueNumber: 41}, cfg, mock)
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			if got, want := fieldWrites(mock), []string{"ITEM_1 " + tc.board + "=release/v1.2.0"}; !slices.Equal(got, want) {
+				t.Errorf("Expected writes %v, got %v", want, got)
+			}
+		})
+	}
+}
+
+// Without the board's fields add cannot tell which one to write.
+func TestRunBranchAddWithDeps_FieldLookupFailureWritesNothing(t *testing.T) {
+	mock, cfg := branchFieldCaseMock("Branch", "")
+	mock.getProjectFieldsErr = errors.New("fields refused")
+	cmd, _ := newTestBranchCmd()
+
+	err := runBranchAddWithDeps(cmd, &branchAddOptions{issueNumber: 41}, cfg, mock)
+
+	if err == nil || !strings.Contains(err.Error(), "failed to get project fields: fields refused") {
+		t.Fatalf("Expected the field lookup error, got: %v", err)
+	}
+	if len(mock.setFieldCalls) != 0 || len(mock.addSubIssueCalls) != 0 {
+		t.Errorf("Expected nothing written, got setField=%+v link=%+v", mock.setFieldCalls, mock.addSubIssueCalls)
+	}
+}
+
+func TestRunBranchRemoveWithDeps_ClearsTheFieldMoveWrites(t *testing.T) {
+	for name, tc := range branchFieldCases {
+		t.Run(name, func(t *testing.T) {
+			mock, cfg := branchFieldCaseMock(tc.board, "release/v1.2.0")
+			if tc.mapped != "" {
+				cfg.Fields["branch"] = config.Field{Field: tc.mapped}
+			}
+			cmd, _ := newTestBranchCmd()
+
+			err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 41}, cfg, mock)
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			if got, want := fieldWrites(mock), []string{"ITEM_1 " + tc.board + "="}; !slices.Equal(got, want) {
+				t.Errorf("Expected writes %v, got %v", want, got)
+			}
+		})
+	}
+}
+
 // close reads the fields through the same helper as remove.
 func TestRunBranchCloseWithDeps_ClearsReleaseForTheDefaultMappingOnALegacyBoard(t *testing.T) {
 	mock := reassignedMock()

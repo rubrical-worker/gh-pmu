@@ -776,13 +776,13 @@ func runBranchAddWithDeps(cmd *cobra.Command, opts *branchAddOptions, cfg *confi
 		return fmt.Errorf("failed to get project item for issue #%d: %w", opts.issueNumber, err)
 	}
 
-	// Set the Branch text field
-	branchField, ok := cfg.Fields["branch"]
-	if !ok {
-		return fmt.Errorf("branch field not configured")
+	// Set the Branch text field, resolved against the board as `move --branch`
+	// and create resolve it (#1170).
+	fields, err := client.GetProjectFields(project.ID)
+	if err != nil {
+		return fmt.Errorf("failed to get project fields: %w", err)
 	}
-
-	err = client.SetProjectItemField(project.ID, itemID, branchField.Field, releaseVersion)
+	err = client.SetProjectItemField(project.ID, itemID, resolveConfiguredBranchFieldName(cfg, fields), releaseVersion)
 	if err != nil {
 		return fmt.Errorf("failed to set branch field: %w", err)
 	}
@@ -858,10 +858,6 @@ func runBranchRemoveWithDeps(cmd *cobra.Command, opts *branchRemoveOptions, cfg 
 	itemID, err := client.GetProjectItemID(project.ID, issue.ID)
 	if err != nil {
 		return fmt.Errorf("failed to get project item for issue #%d: %w", opts.issueNumber, err)
-	}
-
-	if _, ok := cfg.Fields["branch"]; !ok {
-		return fmt.Errorf("branch field not configured")
 	}
 
 	// Check current field value (AC-039-3), as close does: an organization
