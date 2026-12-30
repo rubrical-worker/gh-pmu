@@ -1171,6 +1171,11 @@ func loadIssueTemplate(owner, repo, templateName string, useLocal bool) (string,
 		return "", fmt.Errorf("cannot use template %s: %w", templateName, errIssueForm)
 	}
 
+	// Both names go into the request path as they are.
+	if err := api.ValidateOwnerRepo(owner, repo); err != nil {
+		return "", fmt.Errorf("failed to fetch template '%s': %w", templateName, err)
+	}
+
 	// Fall back to fetching from GitHub via go-gh REST client
 	restClient, err := newTemplateClient()
 	if err != nil {
