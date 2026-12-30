@@ -575,7 +575,7 @@ func (c *Config) Save(dir string) error {
 	}
 	jsonData = append(jsonData, '\n')
 
-	jsonPath, err := containedWritePath(filepath.Join(dir, ConfigFileName))
+	jsonPath, err := ContainedWritePath(filepath.Join(dir, ConfigFileName))
 	if err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
@@ -586,12 +586,14 @@ func (c *Config) Save(dir string) error {
 	return nil
 }
 
-// containedWritePath returns the file a write to path should replace: path
+// ContainedWritePath returns the file a write to path should replace: path
 // itself or, when path is a link, the link's resolved target. A cloned
 // repository can ship a link to a file of the user's, so a target outside the
 // folder that holds the link is an error (#1174). The caller writes to the
 // returned path, not to the link, so that the file written is the one checked.
-func containedWritePath(path string) (string, error) {
+// Every write of a config file takes its path from here; init also asks before
+// its remote steps (#1178).
+func ContainedWritePath(path string) (string, error) {
 	info, err := os.Lstat(path)
 	if err != nil || info.Mode()&os.ModeSymlink == 0 {
 		return path, nil

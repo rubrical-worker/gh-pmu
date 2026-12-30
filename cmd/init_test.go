@@ -4467,6 +4467,66 @@ func TestInit_ConfigLinkWithDotDotWritesTheFileThatWasRead(t *testing.T) {
 	}
 }
 
+// linkTargetStates are what a shipped link can lead to: a file that is there,
+// and one that a write through the link would create.
+var linkTargetStates = map[string]bool{"existing target": true, "missing target": false}
+
+// shipConfigLinkOutside makes dir/.gh-pmu.json a link to a file in another
+// folder, seeded with shippedShareConfig when exists, and returns that file.
+func shipConfigLinkOutside(t *testing.T, dir string, exists bool) string {
+	t.Helper()
+	outside := filepath.Join(t.TempDir(), "outside.json")
+	if exists {
+		if err := os.WriteFile(outside, []byte(shippedShareConfig), 0o600); err != nil {
+			t.Fatalf("failed to seed the link target: %v", err)
+		}
+	}
+	symlinkAt(t, dir, outside, config.ConfigFileName)
+	return outside
+}
+
+// assertOutsideUntouched fails unless outside is as shipConfigLinkOutside left it.
+func assertOutsideUntouched(t *testing.T, outside string, exists bool) {
+	t.Helper()
+	got, err := os.ReadFile(outside)
+	if exists && (err != nil || string(got) != shippedShareConfig) {
+		t.Errorf("expected the file behind the link to be unchanged, got %q, %v", got, err)
+	}
+	if !exists && !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected no file to be created behind the link, got %q, %v", got, err)
+	}
+}
+
+// A cloned repository can ship .gh-pmu.json as a link, and init must not write
+// to a file outside the folder that holds it (#1178). It stops before the remote
+// steps, and neither --yes nor --force gets past the link.
+func TestInit_ConfigLinkLeavingItsFolderStopsBeforeAnyRemoteStep(t *testing.T) {
+	invocations := map[string][]string{
+		"--project":                      {"init", "--project", "99", "--repo", "test/repo"},
+		"--project --yes --force":        {"init", "--project", "99", "--repo", "test/repo", "--yes", "--force"},
+		"--source-project":               {"init", "--source-project", "5", "--repo", "test/repo"},
+		"--source-project --yes --force": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force"},
+	}
+	for invocation, args := range invocations {
+		for state, exists := range linkTargetStates {
+			t.Run(invocation+"/"+state, func(t *testing.T) {
+				dir := t.TempDir()
+				outside := shipConfigLinkOutside(t, dir, exists)
+
+				run := runInitInDir(t, dir, "", args)
+
+				if run.err == nil || !strings.Contains(run.err.Error(), "outside the folder that holds it") {
+					t.Errorf("expected init to refuse the link, got %v", run.err)
+				}
+				if run.clientCalls != 0 {
+					t.Errorf("expected init to stop before the remote steps, built %d clients", run.clientCalls)
+				}
+				assertOutsideUntouched(t, outside, exists)
+			})
+		}
+	}
+}
+
 // Each of init's own reads of the config refuses a link it has not checked,
 // whatever stopped init earlier: they open it by name (#1181).
 func TestInit_ConfigReadsDoNotFollowALinkToAnotherShare(t *testing.T) {

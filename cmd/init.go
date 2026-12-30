@@ -558,14 +558,22 @@ func resolveInitTarget(startDir string) (*initTarget, error) {
 }
 
 // guardExisting is the check both init paths make on the config already in the
-// target directory, before any API call. A config that cannot be read or parsed
-// is refused unless --force is passed: its project number and framework are
-// unknown, so the re-init guards cannot be applied to it. A readable one needs
+// target directory, before any API call. A config that is a link leading outside
+// that directory is refused first, whether or not the file it leads to exists,
+// because the write would replace or create that file; neither --yes nor --force
+// permits it (#1178). A config that cannot be read or parsed is refused unless
+// --force is passed: its project number and framework are unknown, so the
+// re-init guards cannot be applied to it. A readable one needs
 // --yes to be overwritten. Either way the config must be one the write can
 // replace: a directory by the config's name, or a file that cannot be opened
 // for writing, is refused here, even with --force, because the write at the end
 // of the run would otherwise fail only after the remote steps had run (#1050).
 func (t *initTarget) guardExisting(yes, force bool) error {
+	// Asked of the name init writes, not of ExistingPath, which is empty for a
+	// link to a missing file.
+	if _, err := config.ContainedWritePath(filepath.Join(t.Dir, config.ConfigFileName)); err != nil {
+		return fmt.Errorf("%w\n  Remove the link, then rerun", err)
+	}
 	if t.ExistingErr != nil && !force {
 		return fmt.Errorf("%w\n  Fix or remove the file, or rerun with --force to replace it", t.ExistingErr)
 	}
