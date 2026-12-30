@@ -11,16 +11,16 @@ import (
 // that would be escaped differently by Go's %q verb vs the GraphQL spec.
 //
 // See https://docs.github.com/en/graphql for server-side constraints:
-//   - owner: GitHub usernames are up to 39 chars, [a-zA-Z0-9] or hyphens (no
-//     leading/trailing hyphen).
+//   - owner: a user or organization name, so any user login (see login below).
 //   - repo:  up to 100 chars, [a-zA-Z0-9._-].
 //   - label: up to 50 chars; GitHub permits most printable characters but we
 //     additionally reject quotes, backslashes and control characters so the
 //     result is safe to embed in a Go-literal-quoted GraphQL string.
 //   - nodeID: opaque GraphQL node identifiers ([A-Za-z0-9_=-]).
-//   - login: a user login is an owner name, optionally followed by the
-//     Enterprise Managed Users suffix: one underscore and the enterprise's
-//     shortcode, "an alphanumeric string between three and eight characters"
+//   - login: a user login is [a-zA-Z0-9] or hyphens (no leading/trailing
+//     hyphen), optionally followed by the Enterprise Managed Users suffix: one
+//     underscore and the enterprise's shortcode, "an alphanumeric string
+//     between three and eight characters"
 //     (IDP-USERNAME_SHORT-CODE, e.g. "mona-cat_octo"). The setup user is
 //     SHORT-CODE_admin (e.g. "octo_admin"), which has the same shape.
 //     "Usernames, including underscore and short code, must not exceed 39
@@ -28,7 +28,6 @@ import (
 //     the two parts together. Source:
 //     https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/iam-configuration-reference/username-considerations-for-external-authentication
 var (
-	validOwner   = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
 	validLogin   = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:_[A-Za-z0-9]{3,8})?$`)
 	validRepo    = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 	validNodeID  = regexp.MustCompile(`^[A-Za-z0-9_=-]+$`)
@@ -57,12 +56,19 @@ func invalidInputf(format string, args ...interface{}) error {
 	return &invalidInputError{message: fmt.Sprintf(format, args...)}
 }
 
+// isOwnerLogin reports whether owner is a name a user or organization can have:
+// every user login, the Enterprise Managed Users suffix included (see
+// validLogin), up to maxLoginLength.
+func isOwnerLogin(owner string) bool {
+	return validLogin.MatchString(owner) && len(owner) <= maxLoginLength
+}
+
 // validateOwner validates a GitHub owner (user or organization) name.
 func validateOwner(owner string) error {
 	if owner == "" {
 		return invalidInputf("owner cannot be empty")
 	}
-	if !validOwner.MatchString(owner) {
+	if !isOwnerLogin(owner) {
 		return invalidInputf("owner contains invalid characters: %q", owner)
 	}
 	return nil
@@ -136,10 +142,10 @@ func validateNodeID(id string) error {
 }
 
 // ValidateOwnerRepo validates an owner/repo pair for a caller that builds a
-// request path itself. Unlike validateOwnerRepo it takes every user login as an
-// owner, the Enterprise Managed Users suffix included (see validLogin).
+// request path itself. It accepts the same pairs as validateOwnerRepo; only the
+// message for a rejected owner differs.
 func ValidateOwnerRepo(owner, repo string) error {
-	if !validLogin.MatchString(owner) || len(owner) > maxLoginLength {
+	if !isOwnerLogin(owner) {
 		return invalidInputf("owner is not a GitHub user or organization name: %q", owner)
 	}
 	return validateRepo(repo)

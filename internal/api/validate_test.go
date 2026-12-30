@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	graphql "github.com/cli/shurcooL-graphql"
 )
 
 func TestValidateOwner_Valid(t *testing.T) {
@@ -40,6 +42,93 @@ func TestValidateOwner_Invalid(t *testing.T) {
 		if err := validateOwner(v); err == nil {
 			t.Errorf("validateOwner(%q) expected error, got nil", v)
 		}
+	}
+}
+
+// #1194: the API layer takes every user login as an owner, so a repository or
+// project owned by an Enterprise Managed Users account is not refused.
+func TestValidateOwner_AcceptsEMUOwner(t *testing.T) {
+	valid := []string{
+		"mona-cat_octo",
+		"octo_admin",
+		"2abvd19d_admin",
+		strings.Repeat("a", 30) + "_abcdefgh",
+	}
+	for _, v := range valid {
+		if err := validateOwner(v); err != nil {
+			t.Errorf("validateOwner(%q) unexpected error: %v", v, err)
+		}
+		if err := validateOwnerRepo(v, "repo"); err != nil {
+			t.Errorf("validateOwnerRepo(%q) unexpected error: %v", v, err)
+		}
+	}
+}
+
+// The suffix does not loosen what else an owner may hold: a malformed suffix, a
+// login over 39 characters and GraphQL-breaking characters stay rejected.
+func TestValidateOwner_RejectsMalformedEMUOwner(t *testing.T) {
+	invalid := []string{
+		"_octo",
+		"mona_",
+		"mona__octo",
+		"mona_cat_octo",
+		"mona-_octo",
+		"mona_ab",
+		"mona_abcdefghi",
+		"mona_oc-to",
+		"mona_octo\n",
+		`mona_octo"`,
+		`mona\_octo`,
+		"mona_octo) { __schema",
+		strings.Repeat("a", 31) + "_abcdefgh",
+	}
+	for _, v := range invalid {
+		err := validateOwner(v)
+		if !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("validateOwner(%q) = %v, want an invalid input error", v, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "owner contains invalid characters") {
+			t.Errorf("validateOwner(%q) expected an invalid-characters error, got: %v", v, err)
+		}
+	}
+}
+
+// #1194: GetRepositoryID sends the request for an Enterprise Managed Users owner.
+func TestGetRepositoryID_SendsRequestForEMUOwner(t *testing.T) {
+	var sent interface{}
+	client := NewClientWithGraphQL(&queryMockClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			sent = variables["owner"]
+			return nil
+		},
+	})
+
+	if _, err := client.GetRepositoryID("mona-cat_octo", "repo"); err != nil {
+		t.Fatalf("GetRepositoryID unexpected error: %v", err)
+	}
+	if want := graphql.String("mona-cat_octo"); sent != want {
+		t.Errorf("owner variable = %#v, want %q", sent, want)
+	}
+}
+
+// #1194: the project views query calls validateOwner directly, without a repo.
+func TestGetProjectViewsPage_SendsRequestForEMUOwner(t *testing.T) {
+	var sent interface{}
+	client := NewClientWithGraphQL(&queryMockClient{
+		queryFunc: func(name string, query interface{}, variables map[string]interface{}) error {
+			sent = variables["owner"]
+			return nil
+		},
+	})
+
+	// The mock fills nothing in, so the answer reads as "owner not found"; only
+	// a refusal by the validator is a failure here.
+	if _, _, err := client.getProjectViewsPage("mona-cat_octo", 1, nil); errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("getProjectViewsPage refused the owner: %v", err)
+	}
+	if want := graphql.String("mona-cat_octo"); sent != want {
+		t.Errorf("owner variable = %#v, want %q", sent, want)
 	}
 }
 
