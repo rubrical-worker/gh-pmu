@@ -353,10 +353,7 @@ const ConfigFileName = ".gh-pmu.json"
 // Load reads and parses a configuration file from the given path.
 // Detects format (YAML or JSON) based on file extension.
 func Load(path string) (*Config, error) {
-	if _, err := resolveConfigLink(path); err != nil {
-		return nil, fmt.Errorf("failed to read config file: %w", err)
-	}
-	data, err := os.ReadFile(path)
+	data, err := ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
@@ -399,11 +396,12 @@ func FindConfigFile(startDir string) (string, error) {
 	searchDir := dir
 	for {
 		configPath := filepath.Join(searchDir, ConfigFileName)
-		// Checked first, because Stat follows a link.
-		if _, err := resolveConfigLink(configPath); errors.Is(err, ErrLinkRootRefused) {
+		// The file a link leads to is stated, not the link, which Stat would
+		// follow a second time and by its own rules.
+		if target, err := ResolveLink(configPath); errors.Is(err, ErrLinkRootRefused) {
 			return "", err
 		} else if err == nil {
-			if _, err := os.Stat(configPath); err == nil {
+			if _, err := configStat(target); err == nil {
 				return configPath, nil
 			}
 		}
@@ -617,13 +615,14 @@ func containedWritePath(path string) (string, error) {
 	return target, nil
 }
 
-// resolveConfigLink returns the file path leads to: path itself when it is no
-// link, and otherwise what followLinks gives. It returns an error for a link
-// that must not, or cannot, be followed. os.Stat, os.ReadFile and the like
-// follow a link without asking, and a lookup on a share sends a request to its
-// host, so none of them may be called on path then. A write goes to the
-// returned path, so that the file written is the one checked (#1181).
-func resolveConfigLink(path string) (string, error) {
+// ResolveLink returns the file path leads to: path itself when it is no link,
+// and otherwise what followLinks gives. It returns an error for a link that
+// must not, or cannot, be followed, matching ErrLinkRootRefused for one to
+// another share or device. os.Stat, os.ReadFile and the like follow a link
+// without asking, and a lookup on a share sends a request to its host. So
+// whatever opens a config file calls them on the returned path, never on path:
+// the file reached is then the one checked (#1181).
+func ResolveLink(path string) (string, error) {
 	info, err := os.Lstat(path)
 	if err != nil || info.Mode()&os.ModeSymlink == 0 {
 		// No link to follow. The caller's own access reports any failure.
@@ -634,6 +633,15 @@ func resolveConfigLink(path string) (string, error) {
 		return "", err
 	}
 	return followLinks(link)
+}
+
+// ReadFile reads the file at path, a config file, by the path ResolveLink gives.
+func ReadFile(path string) ([]byte, error) {
+	target, err := ResolveLink(path)
+	if err != nil {
+		return nil, err
+	}
+	return configReadFile(target)
 }
 
 // followLinks returns the absolute path with every link on it followed. A
@@ -772,7 +780,7 @@ func SetAtomicWriteFailpoint(fn func(tmpPath string) error) (restore func()) {
 // without that check a read-only file would be silently replaced. A link to
 // another share or device is refused with nothing looked up there (#1181).
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
-	if path, err = resolveConfigLink(path); err != nil {
+	if path, err = ResolveLink(path); err != nil {
 		return err
 	}
 	if info, statErr := os.Stat(path); statErr == nil {
@@ -957,6 +965,13 @@ func CreateTempFile(pattern string) (*os.File, error) {
 
 	return os.CreateTemp(tempDir, pattern)
 }
+
+// These reach a config file once any link on its name has been resolved. Tests
+// replace them to see what is looked up.
+var (
+	configStat     = os.Stat
+	configReadFile = os.ReadFile
+)
 
 // These are how refuseLink and followLinks see a path. Tests replace them to
 // stand in for a Windows junction.

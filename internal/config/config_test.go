@@ -3124,6 +3124,24 @@ const standInContent = `{"project":{"owner":"stand-in","number":1}}`
 type shippedLink struct {
 	project, standIn string
 	looked           *[]string // the paths looked up, with forward slashes
+	reached          *[]string // the paths the config was statted or read by
+}
+
+// recordConfigLookups returns the paths the config is statted or read by.
+func recordConfigLookups(t *testing.T) *[]string {
+	t.Helper()
+	reached := &[]string{}
+	previousStat, previousRead := configStat, configReadFile
+	t.Cleanup(func() { configStat, configReadFile = previousStat, previousRead })
+	configStat = func(name string) (fs.FileInfo, error) {
+		*reached = append(*reached, name)
+		return previousStat(name)
+	}
+	configReadFile = func(name string) ([]byte, error) {
+		*reached = append(*reached, name)
+		return previousRead(name)
+	}
+	return reached
 }
 
 // shipConfigLink ships project/.gh-pmu.json as a link. The link named linked,
@@ -3158,7 +3176,7 @@ func shipConfigLink(t *testing.T, linked, target string) shippedLink {
 		}
 		return previousReadlink(name)
 	}
-	return shippedLink{project, standIn, looked}
+	return shippedLink{project, standIn, looked, recordConfigLookups(t)}
 }
 
 // configAccesses are the ways into .gh-pmu.json: finding it, reading it and the
@@ -3196,6 +3214,9 @@ func expectRefusedWithoutLookup(t *testing.T, host string, ship func(t *testing.
 
 			if !errors.Is(err, ErrLinkRootRefused) {
 				t.Errorf("expected the link to be refused, got %v", err)
+			}
+			if len(*link.reached) != 0 {
+				t.Errorf("expected the config not to be statted or read, got %v", *link.reached)
 			}
 			for _, path := range *link.looked {
 				if strings.Contains(path, host) {
@@ -3277,13 +3298,16 @@ func TestConfigLink_ThatStaysOffOtherHostsIsFollowed(t *testing.T) {
 			stubLinkVolumes(t, link.project, tc.folderVolume, "Y:", "//server/share")
 			stubDriveShare(t, nil, nil)
 
-			cfg, err := Load(filepath.Join(link.project, ConfigFileName))
+			_, err := Load(filepath.Join(link.project, ConfigFileName))
 
-			if err != nil || cfg.Project.Owner != "stand-in" {
-				t.Fatalf("expected the link to be read, got %+v, %v", cfg, err)
+			// No file is where the link reads as leading, so the read finds none.
+			if errors.Is(err, ErrLinkRootRefused) || !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("expected the link to be followed to a missing file, got %v", err)
 			}
-			if !strings.Contains(strings.Join(*link.looked, " "), tc.walked) {
-				t.Errorf("expected the link to be walked onto %s, got %v", tc.walked, *link.looked)
+			for _, paths := range [][]string{*link.looked, *link.reached} {
+				if !strings.Contains(filepath.ToSlash(strings.Join(paths, " ")), tc.walked) {
+					t.Errorf("expected the link to be walked and read on %s, got %v", tc.walked, paths)
+				}
 			}
 		})
 	}
@@ -3321,7 +3345,7 @@ func TestConfigLink_InAFolderTheUserReachesThroughAShareIsFollowed(t *testing.T)
 // on a share.
 func shipDotDotChain(t *testing.T) (project, standIn string) {
 	t.Helper()
-	project = t.TempDir()
+	project = resolvedPath(t, t.TempDir())
 	standIn = filepath.Join(t.TempDir(), "x.json")
 	if err := os.WriteFile(standIn, []byte(standInContent), 0600); err != nil {
 		t.Fatalf("failed to seed the stand-in: %v", err)
@@ -3368,6 +3392,82 @@ func TestWriteFileAtomic_ConfigLinkWithDotDotWritesTheFileThatWasChecked(t *test
 			}
 			if got, err := os.ReadFile(standIn); err != nil || string(got) != standInContent {
 				t.Errorf("expected the file behind project/b to be unchanged, got %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// A read has to reach the file that was checked too: left to the OS, the link is
+// resolved a second time, and need not end at the same place (#1181). Here the
+// link on disk leads to other.json and reads as leading to checked.json, which
+// stands in for an OS that resolves it unlike the check.
+func TestConfigLink_IsReadWhereTheCheckLedNotWhereTheOSWould(t *testing.T) {
+	ship := func(t *testing.T, checked string) string {
+		t.Helper()
+		project := resolvedPath(t, t.TempDir())
+		for name, owner := range map[string]string{"other.json": "other", "checked.json": checked} {
+			if owner == "" {
+				continue
+			}
+			content := `{"project":{"owner":"` + owner + `","number":1}}`
+			if err := os.WriteFile(filepath.Join(project, name), []byte(content), 0600); err != nil {
+				t.Fatalf("failed to seed %s: %v", name, err)
+			}
+		}
+		linkOrSkip(t, "other.json", filepath.Join(project, ConfigFileName))
+		previous := linkReadlink
+		t.Cleanup(func() { linkReadlink = previous })
+		linkReadlink = func(name string) (string, error) {
+			if name == filepath.Join(project, ConfigFileName) {
+				return "checked.json", nil
+			}
+			return previous(name)
+		}
+		return project
+	}
+
+	t.Run("load", func(t *testing.T) {
+		project := ship(t, "checked")
+
+		cfg, err := Load(filepath.Join(project, ConfigFileName))
+
+		if err != nil || cfg.Project.Owner != "checked" {
+			t.Fatalf("expected checked.json to be read, got %+v, %v", cfg, err)
+		}
+	})
+	t.Run("find", func(t *testing.T) {
+		project := ship(t, "")
+
+		path, err := FindConfigFile(project)
+
+		if err == nil {
+			t.Errorf("expected no config, checked.json being missing, got %s", path)
+		}
+	})
+}
+
+// The layout of TestWriteFileAtomic_ConfigLinkWithDotDotWritesTheFileThatWasChecked,
+// read: neither the link's own name nor project/b may be handed to the OS.
+func TestConfigLink_WithDotDotIsReadByThePathThatWasChecked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the layout needs a \"..\" that is followed after the link ahead of it")
+	}
+	for _, access := range configAccesses[:2] { // find and load
+		t.Run(access.name, func(t *testing.T) {
+			project, _ := shipDotDotChain(t)
+			checked := filepath.Join(project, "sub", "b")
+			if err := os.WriteFile(checked, []byte(standInContent), 0600); err != nil {
+				t.Fatalf("failed to seed the target: %v", err)
+			}
+			reached := recordConfigLookups(t)
+
+			err := access.run(project)
+
+			if err != nil {
+				t.Fatalf("expected sub/b to be reached, got %v", err)
+			}
+			if len(*reached) != 1 || (*reached)[0] != checked {
+				t.Errorf("expected only %s to be looked up, got %v", checked, *reached)
 			}
 		})
 	}

@@ -493,7 +493,7 @@ func sourceProjectGuard(existingProjectNumber, sourceProject int, force bool) er
 // current project number, from the config at configPath. It reads that one
 // file and never searches parent directories.
 func readExistingRaw(configPath string) (*existingConfigRaw, error) {
-	data, err := os.ReadFile(configPath)
+	data, err := config.ReadFile(configPath)
 	if err != nil {
 		return nil, err
 	}
@@ -586,7 +586,15 @@ func (t *initTarget) guardExisting(yes, force bool) error {
 // probe. A path that no longer resolves (a dangling symlink) is replaceable,
 // as the write's own probe skips it too.
 func probeReplaceable(path string) error {
-	info, err := os.Stat(path)
+	// A link is resolved first, as the write does, and never followed by name.
+	target, err := config.ResolveLink(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(target)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -596,7 +604,7 @@ func probeReplaceable(path string) error {
 	if info.IsDir() {
 		return fmt.Errorf("%s is a directory", path)
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	f, err := os.OpenFile(target, os.O_WRONLY, 0)
 	if err != nil {
 		return err
 	}
@@ -929,7 +937,7 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 	// Re-init rebuilds the file from configFile: the user's edits to the keys it
 	// writes are merged in here (#1086), and keys it does not own, such as
 	// configIntegrity, are carried over from the existing file below (#936).
-	previous, _ := os.ReadFile(existingJSONPath)
+	previous, _ := config.ReadFile(existingJSONPath)
 	carryOverConfigEdits(configFile, previous, metadata, warn)
 
 	compact, err := json.Marshal(configFile)

@@ -4466,3 +4466,47 @@ func TestInit_ConfigLinkWithDotDotWritesTheFileThatWasRead(t *testing.T) {
 		t.Errorf("expected init to write sub/b, got %q, %v", got, err)
 	}
 }
+
+// Each of init's own reads of the config refuses a link it has not checked,
+// whatever stopped init earlier: they open it by name (#1181).
+func TestInit_ConfigReadsDoNotFollowALinkToAnotherShare(t *testing.T) {
+	t.Run("guard fields", func(t *testing.T) {
+		dir := t.TempDir()
+		shipConfigLinkToShare(t, dir)
+
+		raw, err := readExistingRaw(filepath.Join(dir, config.ConfigFileName))
+
+		if !errors.Is(err, config.ErrLinkRootRefused) {
+			t.Errorf("expected the link to be refused, got %+v, %v", raw, err)
+		}
+	})
+	t.Run("replaceable probe", func(t *testing.T) {
+		dir := t.TempDir()
+		shipConfigLinkToShare(t, dir)
+
+		err := probeReplaceable(filepath.Join(dir, config.ConfigFileName))
+
+		if !errors.Is(err, config.ErrLinkRootRefused) {
+			t.Errorf("expected the link to be refused, got %v", err)
+		}
+	})
+	t.Run("settings carried over", func(t *testing.T) {
+		dir := t.TempDir()
+		standIn := shipConfigLinkToShare(t, dir)
+		// A repository init would warn about, were the file read.
+		if err := os.WriteFile(standIn, []byte(`{"repositories":["not-a-repository"]}`), 0o600); err != nil {
+			t.Fatalf("failed to seed the stand-in: %v", err)
+		}
+		cfg := &InitConfig{ProjectOwner: "owner", ProjectNumber: 1, Repositories: []string{"owner/repo"}}
+		warn := new(bytes.Buffer)
+
+		err := writeConfigWithMetadata(dir, cfg, &ProjectMetadata{ProjectID: "PVT_test"}, warn)
+
+		if !errors.Is(err, config.ErrLinkRootRefused) {
+			t.Errorf("expected the write to be refused, got %v", err)
+		}
+		if warn.Len() != 0 {
+			t.Errorf("expected nothing to be read through the link, got %q", warn.String())
+		}
+	})
+}
