@@ -572,7 +572,7 @@ func (t *initTarget) guardExisting(yes, force bool) error {
 	// Asked of the name init writes, not of ExistingPath, which is empty for a
 	// link to a missing file.
 	if _, err := config.ContainedWritePath(filepath.Join(t.Dir, config.ConfigFileName)); err != nil {
-		return fmt.Errorf("%w\n  Remove the link, then rerun", err)
+		return fmt.Errorf("init cannot write %s: %w\n  Remove the link, then rerun", config.ConfigFileName, err)
 	}
 	if t.ExistingErr != nil && !force {
 		return fmt.Errorf("%w\n  Fix or remove the file, or rerun with --force to replace it", t.ExistingErr)

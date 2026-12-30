@@ -4527,6 +4527,32 @@ func TestInit_ConfigLinkLeavingItsFolderStopsBeforeAnyRemoteStep(t *testing.T) {
 	}
 }
 
+// A link that cannot be followed cannot be shown to stay inside its folder, or
+// be written through, so it stops init too, with an error naming the config.
+func TestInit_ConfigLinkThatCannotBeFollowedStopsBeforeAnyRemoteStep(t *testing.T) {
+	links := map[string]map[string]string{
+		"missing folder": {config.ConfigFileName: "missing/real.json"},
+		"cycle":          {config.ConfigFileName: "second.json", "second.json": config.ConfigFileName},
+	}
+	for name, targets := range links {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			for link, target := range targets {
+				symlinkAt(t, dir, target, link)
+			}
+
+			run := runInitInDir(t, dir, "", []string{"init", "--project", "99", "--repo", "test/repo"})
+
+			if run.err == nil || !strings.Contains(run.err.Error(), "cannot write "+config.ConfigFileName) {
+				t.Errorf("expected an error naming the config, got %v", run.err)
+			}
+			if run.clientCalls != 0 {
+				t.Errorf("expected init to stop before the remote steps, built %d clients", run.clientCalls)
+			}
+		})
+	}
+}
+
 // The link can appear after the guard has passed, so each writer checks where
 // it leads itself (#1178).
 func TestConfigWriters_RefuseALinkLeavingItsFolder(t *testing.T) {
