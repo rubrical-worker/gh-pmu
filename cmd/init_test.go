@@ -4467,6 +4467,163 @@ func TestInit_ConfigLinkWithDotDotWritesTheFileThatWasRead(t *testing.T) {
 	}
 }
 
+// linkTargetStates are what a shipped link can lead to: a file that is there,
+// and one that a write through the link would create.
+var linkTargetStates = map[string]bool{"existing target": true, "missing target": false}
+
+// shipConfigLinkOutside makes dir/.gh-pmu.json a link to a file in another
+// folder, seeded with shippedShareConfig when exists, and returns that file.
+func shipConfigLinkOutside(t *testing.T, dir string, exists bool) string {
+	t.Helper()
+	outside := filepath.Join(t.TempDir(), "outside.json")
+	if exists {
+		if err := os.WriteFile(outside, []byte(shippedShareConfig), 0o600); err != nil {
+			t.Fatalf("failed to seed the link target: %v", err)
+		}
+	}
+	symlinkAt(t, dir, outside, config.ConfigFileName)
+	return outside
+}
+
+// assertOutsideUntouched fails unless outside is as shipConfigLinkOutside left it.
+func assertOutsideUntouched(t *testing.T, outside string, exists bool) {
+	t.Helper()
+	got, err := os.ReadFile(outside)
+	if exists && (err != nil || string(got) != shippedShareConfig) {
+		t.Errorf("expected the file behind the link to be unchanged, got %q, %v", got, err)
+	}
+	if !exists && !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected no file to be created behind the link, got %q, %v", got, err)
+	}
+}
+
+// A cloned repository can ship .gh-pmu.json as a link, and init must not write
+// to a file outside the folder that holds it (#1178). It stops before the remote
+// steps, and neither --yes nor --force gets past the link.
+func TestInit_ConfigLinkLeavingItsFolderStopsBeforeAnyRemoteStep(t *testing.T) {
+	invocations := map[string][]string{
+		"--project":                      {"init", "--project", "99", "--repo", "test/repo"},
+		"--project --yes --force":        {"init", "--project", "99", "--repo", "test/repo", "--yes", "--force"},
+		"--source-project":               {"init", "--source-project", "5", "--repo", "test/repo"},
+		"--source-project --yes --force": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force"},
+	}
+	for invocation, args := range invocations {
+		for state, exists := range linkTargetStates {
+			t.Run(invocation+"/"+state, func(t *testing.T) {
+				dir := t.TempDir()
+				outside := shipConfigLinkOutside(t, dir, exists)
+
+				run := runInitInDir(t, dir, "", args)
+
+				if run.err == nil || !strings.Contains(run.err.Error(), "outside the folder that holds it") {
+					t.Errorf("expected init to refuse the link, got %v", run.err)
+				}
+				if run.clientCalls != 0 {
+					t.Errorf("expected init to stop before the remote steps, built %d clients", run.clientCalls)
+				}
+				assertOutsideUntouched(t, outside, exists)
+			})
+		}
+	}
+}
+
+// A link that cannot be followed cannot be shown to stay inside its folder, or
+// be written through, so it stops init too, with an error naming the config.
+func TestInit_ConfigLinkThatCannotBeFollowedStopsBeforeAnyRemoteStep(t *testing.T) {
+	links := map[string]map[string]string{
+		"missing folder": {config.ConfigFileName: "missing/real.json"},
+		"cycle":          {config.ConfigFileName: "second.json", "second.json": config.ConfigFileName},
+	}
+	for name, targets := range links {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			for link, target := range targets {
+				symlinkAt(t, dir, target, link)
+			}
+
+			run := runInitInDir(t, dir, "", []string{"init", "--project", "99", "--repo", "test/repo"})
+
+			if run.err == nil || !strings.Contains(run.err.Error(), "cannot write "+config.ConfigFileName) {
+				t.Errorf("expected an error naming the config, got %v", run.err)
+			}
+			if run.clientCalls != 0 {
+				t.Errorf("expected init to stop before the remote steps, built %d clients", run.clientCalls)
+			}
+		})
+	}
+}
+
+// The link can appear after the guard has passed, so each writer checks where
+// it leads itself (#1178).
+func TestConfigWriters_RefuseALinkLeavingItsFolder(t *testing.T) {
+	cfg := &InitConfig{ProjectOwner: "owner", ProjectNumber: 1, Repositories: []string{"owner/repo"}}
+	writers := map[string]func(dir string) error{
+		"writeConfig": func(dir string) error { return writeConfig(dir, cfg) },
+		"writeConfigWithMetadata": func(dir string) error {
+			return writeConfigWithMetadata(dir, cfg, &ProjectMetadata{ProjectID: "PVT_test"}, new(bytes.Buffer))
+		},
+	}
+	for writer, write := range writers {
+		for state, exists := range linkTargetStates {
+			t.Run(writer+"/"+state, func(t *testing.T) {
+				dir := t.TempDir()
+				outside := shipConfigLinkOutside(t, dir, exists)
+
+				err := write(dir)
+
+				if err == nil || !strings.Contains(err.Error(), "outside the folder that holds it") {
+					t.Errorf("expected the write to be refused, got %v", err)
+				}
+				assertOutsideUntouched(t, outside, exists)
+			})
+		}
+	}
+}
+
+// A link that stays inside its folder is still written through, to a missing
+// file too, and the checksum stays beside the link, where it is looked for.
+func TestInit_ConfigLinkInsideItsFolderIsWrittenThrough(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force"},
+	}
+	for path, args := range paths {
+		for state, exists := range linkTargetStates {
+			t.Run(path+"/"+state, func(t *testing.T) {
+				dir := t.TempDir()
+				target := filepath.Join(dir, "shared", "real.json")
+				if err := os.Mkdir(filepath.Dir(target), 0o750); err != nil {
+					t.Fatalf("failed to create the subfolder: %v", err)
+				}
+				if exists {
+					if err := os.WriteFile(target, []byte(shippedShareConfig), 0o600); err != nil {
+						t.Fatalf("failed to seed the link target: %v", err)
+					}
+				}
+				symlinkAt(t, dir, "shared/real.json", config.ConfigFileName)
+
+				run := runInitInDir(t, dir, "", args)
+
+				if run.err != nil {
+					t.Fatalf("init failed: %v\n%s", run.err, run.stderr)
+				}
+				written, err := os.ReadFile(target)
+				if err != nil || !strings.Contains(string(written), "PVT_new99") {
+					t.Errorf("expected init to write the link target, got %q, %v", written, err)
+				}
+				info, err := os.Lstat(filepath.Join(dir, config.ConfigFileName))
+				if err != nil || info.Mode()&os.ModeSymlink == 0 {
+					t.Errorf("expected the config to stay a link, got %v, %v", info, err)
+				}
+				stored, err := integrity.LoadChecksum(dir)
+				if err != nil || stored == "" {
+					t.Errorf("expected a checksum beside the link, got %q, %v", stored, err)
+				}
+			})
+		}
+	}
+}
+
 // Each of init's own reads of the config refuses a link it has not checked,
 // whatever stopped init earlier: they open it by name (#1181).
 func TestInit_ConfigReadsDoNotFollowALinkToAnotherShare(t *testing.T) {
