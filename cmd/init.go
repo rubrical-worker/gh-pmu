@@ -880,6 +880,9 @@ func writeConfigWithMetadata(dir string, cfg *InitConfig, metadata *ProjectMetad
 	if protectRepoRoot.Load() && isRepoRoot(dir) {
 		return ErrRepoRootProtected
 	}
+	if metadata == nil {
+		return errors.New("failed to write config file: no project metadata")
+	}
 
 	// Convert metadata to YAML format
 	var metadataFields []MetadataField

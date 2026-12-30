@@ -622,15 +622,12 @@ func TestWriteConfigWithMetadata_IncludesVersion(t *testing.T) {
 	}
 }
 
-func TestWriteConfigWithMetadata_NilMetadataPanics(t *testing.T) {
-	// Document that nil metadata causes a panic
-	// This test verifies the current behavior - the function does not handle nil metadata
-	defer func() {
-		if r := recover(); r == nil {
-			t.Error("Expected panic when metadata is nil, but function didn't panic")
-		}
-	}()
-
+// Nil metadata is returned as an error, and no test recovers from a nil
+// dereference instead (#1168). On Windows the Go runtime can write past the
+// bottom of a goroutine stack while it dispatches a hardware fault, and so
+// corrupt the heap of the test binary even though recover succeeds
+// (golang/go#81238).
+func TestWriteConfigWithMetadata_NilMetadataReturnsError(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	cfg := &InitConfig{
@@ -639,9 +636,10 @@ func TestWriteConfigWithMetadata_NilMetadataPanics(t *testing.T) {
 		Repositories:  []string{"owner/repo"},
 	}
 
-	// This should panic because metadata is nil
-	// Note: In production, metadata is always provided by the caller
-	_ = writeConfigWithMetadata(tmpDir, cfg, nil, io.Discard)
+	err := writeConfigWithMetadata(tmpDir, cfg, nil, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "no project metadata") {
+		t.Errorf("expected an error about the missing metadata, got: %v", err)
+	}
 }
 
 // ============================================================================
