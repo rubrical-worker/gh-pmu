@@ -3472,3 +3472,45 @@ func TestConfigLink_WithDotDotIsReadByThePathThatWasChecked(t *testing.T) {
 		})
 	}
 }
+
+// A relative link target starts from the folder the link is really in, not from
+// the name that folder was reached by. Here a/link leads to x/y, whose config is
+// a link to "../cfg.json": that is x/cfg.json, and canceling "link" against ".."
+// as text would give a/cfg.json, an unrelated file (#1173).
+func TestWriteFileAtomic_ConfigLinkReachedThroughALinkedFolderWritesTheFileThatIsRead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the layout needs a \"..\" that is followed after the link ahead of it")
+	}
+	config := func(owner string) []byte {
+		return []byte(`{"project":{"owner":"` + owner + `","number":1}}`)
+	}
+	root := resolvedPath(t, t.TempDir())
+	real := filepath.Join(root, "x", "y")
+	for _, dir := range []string{real, filepath.Join(root, "a")} {
+		if err := os.MkdirAll(dir, 0750); err != nil {
+			t.Fatalf("failed to create %s: %v", dir, err)
+		}
+	}
+	bystander := filepath.Join(root, "a", "cfg.json")
+	for path, owner := range map[string]string{filepath.Join(root, "x", "cfg.json"): "before", bystander: "bystander"} {
+		if err := os.WriteFile(path, config(owner), 0600); err != nil {
+			t.Fatalf("failed to seed %s: %v", path, err)
+		}
+	}
+	linked := filepath.Join(root, "a", "link")
+	linkOrSkip(t, real, linked)
+	linkOrSkip(t, filepath.Join("..", "cfg.json"), filepath.Join(real, ConfigFileName))
+	path := filepath.Join(linked, ConfigFileName)
+
+	err := WriteFileAtomic(path, config("after"), 0600)
+
+	if err != nil {
+		t.Fatalf("WriteFileAtomic returned error: %v", err)
+	}
+	if cfg, err := Load(path); err != nil || cfg.Project.Owner != "after" {
+		t.Errorf("expected a read through the link to see the write, got %+v, %v", cfg, err)
+	}
+	if got, err := os.ReadFile(bystander); err != nil || string(got) != string(config("bystander")) {
+		t.Errorf("expected a/cfg.json to be unchanged, got %q, %v", got, err)
+	}
+}
