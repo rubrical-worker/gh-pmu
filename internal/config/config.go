@@ -353,7 +353,7 @@ const ConfigFileName = ".gh-pmu.json"
 // Load reads and parses a configuration file from the given path.
 // Detects format (YAML or JSON) based on file extension.
 func Load(path string) (*Config, error) {
-	if err := checkConfigLink(path); err != nil {
+	if _, err := resolveConfigLink(path); err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 	data, err := os.ReadFile(path)
@@ -400,7 +400,7 @@ func FindConfigFile(startDir string) (string, error) {
 	for {
 		configPath := filepath.Join(searchDir, ConfigFileName)
 		// Checked first, because Stat follows a link.
-		if err := checkConfigLink(configPath); errors.Is(err, ErrLinkRootRefused) {
+		if _, err := resolveConfigLink(configPath); errors.Is(err, ErrLinkRootRefused) {
 			return "", err
 		} else if err == nil {
 			if _, err := os.Stat(configPath); err == nil {
@@ -617,22 +617,23 @@ func containedWritePath(path string) (string, error) {
 	return target, nil
 }
 
-// checkConfigLink returns an error when path is a link that must not, or cannot,
-// be followed. os.Stat, os.ReadFile and the like follow a link without asking,
-// and a lookup on a share sends a request to its host, so none of them may be
-// called on path then (#1181).
-func checkConfigLink(path string) error {
+// resolveConfigLink returns the file path leads to: path itself when it is no
+// link, and otherwise what followLinks gives. It returns an error for a link
+// that must not, or cannot, be followed. os.Stat, os.ReadFile and the like
+// follow a link without asking, and a lookup on a share sends a request to its
+// host, so none of them may be called on path then. A write goes to the
+// returned path, so that the file written is the one checked (#1181).
+func resolveConfigLink(path string) (string, error) {
 	info, err := os.Lstat(path)
 	if err != nil || info.Mode()&os.ModeSymlink == 0 {
 		// No link to follow. The caller's own access reports any failure.
-		return nil
+		return path, nil
 	}
 	link, err := filepath.Abs(path)
 	if err != nil {
-		return err
+		return "", err
 	}
-	_, err = followLinks(link)
-	return err
+	return followLinks(link)
 }
 
 // followLinks returns the absolute path with every link on it followed. A
@@ -641,9 +642,9 @@ func checkConfigLink(path string) error {
 // is looked up there.
 //
 // filepath.EvalSymlinks does not serve: it needs the last element to exist, and
-// it fails on a Windows junction inside a path. resolveSymlinkTarget does not
-// either: it cancels a linked folder against a following ".." before the folder
-// is followed, so a target outside can look like one inside (#1173).
+// it fails on a Windows junction inside a path. A linked folder is followed
+// before a following ".." is applied: canceling the two as text can make a
+// target outside look like one inside.
 func followLinks(path string) (string, error) {
 	separator := string(filepath.Separator)
 	volume := filepath.VolumeName(path)
@@ -771,10 +772,7 @@ func SetAtomicWriteFailpoint(fn func(tmpPath string) error) (restore func()) {
 // without that check a read-only file would be silently replaced. A link to
 // another share or device is refused with nothing looked up there (#1181).
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
-	if err = checkConfigLink(path); err != nil {
-		return err
-	}
-	if path, err = resolveSymlinkTarget(path); err != nil {
+	if path, err = resolveConfigLink(path); err != nil {
 		return err
 	}
 	if info, statErr := os.Stat(path); statErr == nil {
@@ -825,31 +823,8 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
 	return os.Rename(tmpPath, path)
 }
 
-// maxSymlinkHops bounds resolveSymlinkTarget so a link cycle ends in an error.
+// maxSymlinkHops bounds followLinks so a link cycle ends in an error.
 const maxSymlinkHops = 40
-
-// resolveSymlinkTarget follows path through any chain of symlinks to the file
-// a write should replace. Unlike filepath.EvalSymlinks it does not require the
-// final target to exist, so a dangling link resolves to the file os.WriteFile
-// would create. A path that is not a symlink, or does not exist, is returned
-// unchanged.
-func resolveSymlinkTarget(path string) (string, error) {
-	for hops := 0; hops < maxSymlinkHops; hops++ {
-		info, err := os.Lstat(path)
-		if err != nil || info.Mode()&os.ModeSymlink == 0 {
-			return path, nil
-		}
-		target, err := os.Readlink(path)
-		if err != nil {
-			return "", fmt.Errorf("failed to read symlink %s: %w", path, err)
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(path), target)
-		}
-		path = target
-	}
-	return "", fmt.Errorf("too many levels of symlinks resolving %s", path)
-}
 
 // RefreshVersion stamps the running version into the config in dir, recording
 // which gh pmu version last wrote the file.

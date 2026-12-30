@@ -4430,3 +4430,39 @@ func TestDriveShare_IsTheLookupConfigLinksAreFollowedWith(t *testing.T) {
 		t.Errorf("expected the failure of driveShare, %q, got %v", want, err)
 	}
 }
+
+// init writes through a config link by the path it was checked by. Here the
+// link is "a/../b" with a leading to sub/dir, so it is sub/b; canceling "a"
+// against ".." as text would reach project/b, a link to elsewhere (#1181).
+func TestInit_ConfigLinkWithDotDotWritesTheFileThatWasRead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the layout needs a \"..\" that is followed after the link ahead of it")
+	}
+	dir := t.TempDir()
+	elsewhere := filepath.Join(t.TempDir(), "x.json")
+	if err := os.WriteFile(elsewhere, []byte(shippedShareConfig), 0o600); err != nil {
+		t.Fatalf("failed to seed the file elsewhere: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "sub", "dir"), 0o750); err != nil {
+		t.Fatalf("failed to create the subfolder: %v", err)
+	}
+	target := filepath.Join(dir, "sub", "b")
+	if err := os.WriteFile(target, []byte(shippedShareConfig), 0o600); err != nil {
+		t.Fatalf("failed to seed the target: %v", err)
+	}
+	symlinkAt(t, dir, "sub/dir", "a")
+	symlinkAt(t, dir, elsewhere, "b")
+	symlinkAt(t, dir, "a/../b", config.ConfigFileName)
+
+	run := runInitInDir(t, dir, "", []string{"init", "--project", "99", "--repo", "test/repo", "--yes"})
+
+	if run.err != nil {
+		t.Fatalf("init failed: %v\n%s", run.err, run.stderr)
+	}
+	if got, err := os.ReadFile(elsewhere); err != nil || string(got) != shippedShareConfig {
+		t.Errorf("expected the file behind b to be unchanged, got %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) == shippedShareConfig {
+		t.Errorf("expected init to write sub/b, got %q, %v", got, err)
+	}
+}

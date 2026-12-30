@@ -3314,3 +3314,61 @@ func TestConfigLink_InAFolderTheUserReachesThroughAShareIsFollowed(t *testing.T)
 		t.Errorf("expected the link's target to hold the saved config, got %q, %v", got, readErr)
 	}
 }
+
+// shipDotDotChain ships project/.gh-pmu.json as a link to "a/../b", where a
+// leads to sub/dir. Following a before the ".." reaches sub/b. Canceling it
+// against a as text reaches project/b, a link to a file that stands in for one
+// on a share.
+func shipDotDotChain(t *testing.T) (project, standIn string) {
+	t.Helper()
+	project = t.TempDir()
+	standIn = filepath.Join(t.TempDir(), "x.json")
+	if err := os.WriteFile(standIn, []byte(standInContent), 0600); err != nil {
+		t.Fatalf("failed to seed the stand-in: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(project, "sub", "dir"), 0750); err != nil {
+		t.Fatalf("failed to create the subfolder: %v", err)
+	}
+	separator := string(filepath.Separator)
+	linkOrSkip(t, filepath.Join("sub", "dir"), filepath.Join(project, "a"))
+	linkOrSkip(t, standIn, filepath.Join(project, "b"))
+	// Not filepath.Join, which would cancel "a" against "..".
+	linkOrSkip(t, "a"+separator+".."+separator+"b", filepath.Join(project, ConfigFileName))
+	return project, standIn
+}
+
+// The file written has to be the one that was checked: a second resolution of
+// the link can end somewhere the check never looked (#1181).
+func TestWriteFileAtomic_ConfigLinkWithDotDotWritesTheFileThatWasChecked(t *testing.T) {
+	// Elsewhere a ".." in a link target is resolved by rules this test does
+	// not claim to know.
+	if runtime.GOOS == "windows" {
+		t.Skip("the layout needs a \"..\" that is followed after the link ahead of it")
+	}
+	for _, tt := range []struct {
+		name string
+		seed bool // whether sub/b exists before the write
+	}{{"existing target", true}, {"missing target", false}} {
+		t.Run(tt.name, func(t *testing.T) {
+			project, standIn := shipDotDotChain(t)
+			checked := filepath.Join(project, "sub", "b")
+			if tt.seed {
+				if err := os.WriteFile(checked, []byte("old"), 0600); err != nil {
+					t.Fatalf("failed to seed the target: %v", err)
+				}
+			}
+
+			err := WriteFileAtomic(filepath.Join(project, ConfigFileName), []byte("new"), 0600)
+
+			if err != nil {
+				t.Fatalf("WriteFileAtomic returned error: %v", err)
+			}
+			if got, err := os.ReadFile(checked); err != nil || string(got) != "new" {
+				t.Errorf("expected sub/b to be written, got %q, %v", got, err)
+			}
+			if got, err := os.ReadFile(standIn); err != nil || string(got) != standInContent {
+				t.Errorf("expected the file behind project/b to be unchanged, got %q, %v", got, err)
+			}
+		})
+	}
+}
