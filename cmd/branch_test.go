@@ -4427,6 +4427,7 @@ func TestRunBranchCloseWithDeps_FindsUnlinkedIssueByTheResolvedBranchField(t *te
 		"mapping differs in case":         {mapped: "branch", board: "Branch"},
 		"no mapping":                      {board: "Branch"},
 		"no mapping on legacy board":      {board: "Release"},
+		"board spells it in lower case":   {mapped: "Branch", board: "branch"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			mock := unlinkedIssueMock(map[string]string{tc.board: own}, tc.board)
@@ -4483,6 +4484,87 @@ func TestRunBranchCloseWithDeps_IgnoresALeftoverBranchValueOnAnUnlinkedIssue(t *
 				t.Errorf("Expected #41 unchanged, got setField=%+v removeLabel=%+v", mock.setFieldCalls, mock.removeLabelCalls)
 			}
 		})
+	}
+}
+
+// #1170: under the default mapping or none, an issue's branch is its Branch
+// value, else its Release value, as list and view read it. close, with or without
+// a sub-issue link, and remove act on the issue exactly when list shows it there.
+func TestBranchCloseAndRemove_AgreeWithListOnTheFieldThatPutsAnIssueOnABranch(t *testing.T) {
+	const own, other = "release/v1.2.0", "patch/v1.1.1"
+	values := []struct {
+		name            string
+		branch, release string
+		on              bool // list shows the issue on own
+	}{
+		{name: "Release alone", release: own, on: true},
+		{name: "Branch over a leftover Release", branch: own, release: other, on: true},
+		{name: "both", branch: own, release: own, on: true},
+		{name: "Branch names another", branch: other, release: own},
+		{name: "Release names another", release: other},
+	}
+	for _, mapped := range []string{"", "Branch"} {
+		for _, v := range values {
+			board := map[string]string{"Branch": v.branch, "Release": v.release}
+			cfg := statusUnreadableConfig()
+			delete(cfg.Fields, "branch")
+			if mapped != "" {
+				cfg.Fields["branch"] = config.Field{Field: mapped}
+			}
+			linked := func() *mockBranchClient {
+				mock := removeIssueFieldMock(api.ProjectField{Name: "Branch"}, "")
+				mock.projectFields = append(mock.projectFields, api.ProjectField{Name: "Release"})
+				mock.branchFieldValues = map[string]map[string]string{
+					"Branch": {"ITEM_1": v.branch}, "Release": {"ITEM_1": v.release},
+				}
+				return mock
+			}
+			closeOpts := &branchCloseOptions{branchName: own, yes: true}
+			runs := map[string]struct {
+				mock *mockBranchClient
+				run  func(*cobra.Command, branchClient) error
+			}{
+				"close linked": {linked(), func(cmd *cobra.Command, c branchClient) error {
+					return runBranchCloseWithDeps(cmd, closeOpts, cfg, c)
+				}},
+				"close unlinked": {unlinkedIssueMock(board, "Branch", "Release"), func(cmd *cobra.Command, c branchClient) error {
+					return runBranchCloseWithDeps(cmd, closeOpts, cfg, c)
+				}},
+				"remove": {linked(), func(cmd *cobra.Command, c branchClient) error {
+					err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 41}, cfg, c)
+					if err != nil && strings.Contains(err.Error(), "is assigned to branch") {
+						return nil // refused: nothing written
+					}
+					return err
+				}},
+			}
+			for command, tc := range runs {
+				t.Run(fmt.Sprintf("%s/mapping %q/%s", command, mapped, v.name), func(t *testing.T) {
+					cmd, _ := newTestBranchCmd()
+
+					err := tc.run(cmd, tc.mock)
+
+					if err != nil {
+						t.Fatalf("Expected no error, got: %v", err)
+					}
+					var cleared []string
+					for _, c := range tc.mock.setFieldCalls {
+						if c.value == "" && board[c.fieldID] != "" {
+							cleared = append(cleared, c.fieldID)
+						}
+					}
+					var want []string // every value goes, so no leftover resurfaces
+					for _, name := range []string{"Branch", "Release"} {
+						if v.on && board[name] != "" {
+							want = append(want, name)
+						}
+					}
+					if !slices.Equal(cleared, want) || (!v.on && len(tc.mock.setFieldCalls) != 0) {
+						t.Errorf("Expected cleared %v, got %v (writes %v)", want, cleared, fieldWrites(tc.mock))
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -4591,7 +4673,7 @@ func TestFindIssuesByBranchField_EmptyBranchMatchesNothing(t *testing.T) {
 		{IssueID: "ISSUE_1", IssueNumber: 41, Repository: "testowner/testrepo"},
 	}}
 
-	found, err := findIssuesByBranchField(mock, "PROJECT_1", "Branch", "testowner", "testrepo", "", nil)
+	found, _, err := findIssuesByBranchField(mock, "PROJECT_1", []string{"Branch"}, "testowner", "testrepo", "", nil)
 
 	if err != nil || len(found) != 0 {
 		t.Errorf("Expected no issues and no error, got %+v, %v", found, err)
