@@ -3481,28 +3481,28 @@ func TestWriteFileAtomic_ConfigLinkReachedThroughALinkedFolderWritesTheFileThatI
 	if runtime.GOOS == "windows" {
 		t.Skip("the layout needs a \"..\" that is followed after the link ahead of it")
 	}
-	config := func(owner string) []byte {
+	configFor := func(owner string) []byte {
 		return []byte(`{"project":{"owner":"` + owner + `","number":1}}`)
 	}
 	root := resolvedPath(t, t.TempDir())
-	real := filepath.Join(root, "x", "y")
-	for _, dir := range []string{real, filepath.Join(root, "a")} {
+	holder := filepath.Join(root, "x", "y")
+	for _, dir := range []string{holder, filepath.Join(root, "a")} {
 		if err := os.MkdirAll(dir, 0750); err != nil {
 			t.Fatalf("failed to create %s: %v", dir, err)
 		}
 	}
 	bystander := filepath.Join(root, "a", "cfg.json")
 	for path, owner := range map[string]string{filepath.Join(root, "x", "cfg.json"): "before", bystander: "bystander"} {
-		if err := os.WriteFile(path, config(owner), 0600); err != nil {
+		if err := os.WriteFile(path, configFor(owner), 0600); err != nil {
 			t.Fatalf("failed to seed %s: %v", path, err)
 		}
 	}
 	linked := filepath.Join(root, "a", "link")
-	linkOrSkip(t, real, linked)
-	linkOrSkip(t, filepath.Join("..", "cfg.json"), filepath.Join(real, ConfigFileName))
+	linkOrSkip(t, holder, linked)
+	linkOrSkip(t, filepath.Join("..", "cfg.json"), filepath.Join(holder, ConfigFileName))
 	path := filepath.Join(linked, ConfigFileName)
 
-	err := WriteFileAtomic(path, config("after"), 0600)
+	err := WriteFileAtomic(path, configFor("after"), 0600)
 
 	if err != nil {
 		t.Fatalf("WriteFileAtomic returned error: %v", err)
@@ -3510,7 +3510,7 @@ func TestWriteFileAtomic_ConfigLinkReachedThroughALinkedFolderWritesTheFileThatI
 	if cfg, err := Load(path); err != nil || cfg.Project.Owner != "after" {
 		t.Errorf("expected a read through the link to see the write, got %+v, %v", cfg, err)
 	}
-	if got, err := os.ReadFile(bystander); err != nil || string(got) != string(config("bystander")) {
+	if got, err := os.ReadFile(bystander); err != nil || string(got) != string(configFor("bystander")) {
 		t.Errorf("expected a/cfg.json to be unchanged, got %q, %v", got, err)
 	}
 }
