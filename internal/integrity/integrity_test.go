@@ -509,6 +509,60 @@ func TestRecordCheck_Link_LeavesTargetUnchanged(t *testing.T) {
 	})
 }
 
+// shipLinkedStateFile ships name in a fresh project directory as a link to a
+// file outside it holding content, and returns the project directory.
+func shipLinkedStateFile(t *testing.T, name string, content []byte) string {
+	t.Helper()
+	dir := t.TempDir()
+	target := filepath.Join(t.TempDir(), "notes.txt")
+	if err := os.WriteFile(target, content, 0600); err != nil {
+		t.Fatalf("failed to seed the link target: %v", err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+	return dir
+}
+
+// #1177: the stored checksum is printed on a mismatch, so a linked checksum
+// file is refused rather than read.
+func TestLoadChecksum_Link_DoesNotReadTarget(t *testing.T) {
+	dir := shipLinkedStateFile(t, ChecksumFileName, []byte("content from outside\n"))
+
+	checksum, err := LoadChecksum(dir)
+
+	if checksum != "" {
+		t.Errorf("expected nothing from the link target, got %q", checksum)
+	}
+	if err == nil || !strings.Contains(err.Error(), "is a link") {
+		t.Errorf("expected the read of %s to be refused as a link, got: %v", ChecksumFileName, err)
+	}
+}
+
+// #1177: a linked throttle state file is not read, so a target that records
+// today's check does not throttle the run.
+func TestIsThrottled_Link_DoesNotReadTarget(t *testing.T) {
+	local := []byte(`{"project":{"owner":"o","number":1}}`)
+	state, err := json.Marshal(ThrottleState{
+		LastCheck:     time.Now().UTC().Format(time.RFC3339),
+		LocalChecksum: contentChecksum(local),
+		HeadCommit:    testHead,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := shipLinkedStateFile(t, ThrottleFileName, state)
+
+	throttled, err := IsThrottled(dir, local, testHead)
+
+	if throttled {
+		t.Error("expected the link target not to throttle the check")
+	}
+	if err == nil || !strings.Contains(err.Error(), "is a link") {
+		t.Errorf("expected the read of %s to be refused as a link, got: %v", ThrottleFileName, err)
+	}
+}
+
 // assertFailedWriteLeavesPrevious seeds name in a fresh directory, forces
 // every atomic write to fail before its rename, runs write, and asserts the
 // write reported the failure, the previous content is unchanged and no

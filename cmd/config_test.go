@@ -2378,3 +2378,32 @@ func TestConfigVerify_ReadDoesNotFollowALinkToAnotherShare(t *testing.T) {
 		t.Errorf("expected the read to refuse the link, got %v", err)
 	}
 }
+
+// #1177: a repository can ship the checksum file as a link to a file of the
+// user's, and verify prints the stored checksum on a mismatch.
+func TestConfigVerify_LinkedChecksum_PrintsNothingFromTarget(t *testing.T) {
+	dir := t.TempDir()
+	content := []byte(`{"project":{"owner":"test","number":1},"repositories":["test/repo"]}`)
+	if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), content, 0o600); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+	target := filepath.Join(t.TempDir(), "notes.txt")
+	if err := os.WriteFile(target, []byte("content-from-outside-the-project\n"), 0o600); err != nil {
+		t.Fatalf("failed to seed the link target: %v", err)
+	}
+	symlinkAt(t, dir, target, integrity.ChecksumFileName)
+	requireRealGit(t, dir)
+
+	cmd := &cobra.Command{}
+	out := new(bytes.Buffer)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+
+	if err := runConfigVerifyWithDeps(cmd, &configVerifyOptions{dir: dir}, nil, nil); err != nil {
+		t.Fatalf("expected no error, got: %v\n%s", err, out)
+	}
+
+	if strings.Contains(out.String(), "content-from-outside-the-project") {
+		t.Errorf("verify printed the link target:\n%s", out)
+	}
+}
