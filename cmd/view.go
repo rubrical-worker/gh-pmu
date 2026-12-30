@@ -80,8 +80,8 @@ type viewOptions struct {
 	// default names, Status and Priority.
 	statusField   string
 	priorityField string
-	// branchField names the board field --json branch reads, as the config
-	// maps it. Empty means Branch or the legacy Release.
+	// branchField names the board field --json branch reads when the config
+	// maps a custom one. Empty means Branch or the legacy Release.
 	branchField string
 }
 
@@ -258,7 +258,7 @@ func runViewWithConfig(cmd *cobra.Command, args []string, opts *viewOptions, cfg
 	// maps them (#1027).
 	opts.statusField = cfg.GetFieldNameOr("status", "Status")
 	opts.priorityField = cfg.GetFieldNameOr("priority", "Priority")
-	opts.branchField = cfg.GetFieldNameOr("branch", "")
+	opts.branchField = customBranchMapping(cfg)
 
 	// Create API client
 	client, err := newClient()

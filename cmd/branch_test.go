@@ -67,7 +67,7 @@ type mockBranchClient struct {
 	// field name -> itemID -> value; when set, it alone answers reads of
 	// "Branch", "Release" and any field it names.
 	branchFieldValues    map[string]map[string]string
-	projectFields        []api.ProjectField
+	projectFields        []api.ProjectField // nil is a board with Status and Branch
 	projectItems         []api.ProjectItem
 	minimalProjectItems  []api.MinimalProjectItem // For GetProjectItemsMinimal
 	projectItemsByIssues []api.ProjectItem        // For GetProjectItemsByIssues
@@ -303,22 +303,31 @@ func (m *mockBranchClient) GetProjectItemFieldValue(projectID, itemID, fieldID s
 	if m.getProjectItemFieldErr != nil {
 		return "", false, m.getProjectItemFieldErr
 	}
-	if m.branchFieldValues != nil && (fieldID == BranchFieldName || fieldID == LegacyReleaseFieldName || m.branchFieldValues[fieldID] != nil) {
+	isBranch := fieldID == BranchFieldName || fieldID == LegacyReleaseFieldName
+	if m.branchFieldValues != nil && (isBranch || m.branchFieldValues[fieldID] != nil) {
 		value := m.branchFieldValues[fieldID][itemID]
 		return value, value != "", nil
 	}
+	value, present := m.projectItemFieldValue, m.projectItemFieldValue != ""
 	// Check per-item mapping first
-	if m.projectItemFieldValues != nil {
-		if value, ok := m.projectItemFieldValues[itemID]; ok {
-			return value, true, nil
-		}
+	if perItem, ok := m.projectItemFieldValues[itemID]; ok {
+		value, present = perItem, true
 	}
-	return m.projectItemFieldValue, m.projectItemFieldValue != "", nil
+	// The values above answer status and branch reads alike, and a status
+	// option is never an issue's branch.
+	if isBranch && slices.Contains([]string{"Parking Lot", "In Progress", "Ready", "Backlog"}, value) {
+		return "", false, nil
+	}
+	return value, present, nil
 }
 
 func (m *mockBranchClient) GetProjectFields(projectID string) ([]api.ProjectField, error) {
 	if m.getProjectFieldsErr != nil {
 		return nil, m.getProjectFieldsErr
+	}
+	// close writes only the fields the board has (#1170).
+	if m.projectFields == nil {
+		return []api.ProjectField{{Name: "Status"}, {Name: "Branch"}}, nil
 	}
 	return m.projectFields, nil
 }
@@ -3321,6 +3330,7 @@ func TestRunBranchCloseWithDeps_ClearsBranchField(t *testing.T) {
 		"ITEM_1": "In Progress",
 	}
 	mock.branchFieldValues = map[string]map[string]string{"Release": {"ITEM_1": "v1.2.0"}}
+	mock.projectFields = []api.ProjectField{{Name: "Status"}, {Name: "Release"}}
 
 	cfg := testBranchConfig()
 	cfg.Fields["status"] = config.Field{
@@ -3552,6 +3562,7 @@ func TestRunBranchCloseWithDeps_NoBranchFieldDoesNotReportCleared(t *testing.T) 
 	}
 	mock.subIssues = []api.SubIssue{{ID: "ISSUE_1", Number: 41, Title: "Incomplete work", State: "OPEN"}}
 	mock.projectItemID = "ITEM_1"
+	mock.projectFields = []api.ProjectField{{Name: "Status"}} // no branch field
 	cmd, buf := newTestBranchCmd()
 
 	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "v1.2.0", yes: true}, testBranchConfig(), mock)
@@ -4286,6 +4297,87 @@ func TestRunBranchRemoveWithDeps_ResolvesTheMappedFieldAgainstTheBoard(t *testin
 	}
 }
 
+// branchFieldCases are the mapping and board pairs on which the mapping as
+// written is not the field `move --branch` writes (#1170).
+var branchFieldCases = map[string]struct{ mapped, board string }{
+	"mapping differs in case":         {mapped: "branch", board: "Branch"},
+	"default mapping on legacy board": {mapped: "Branch", board: "Release"},
+	"no mapping":                      {board: "Branch"},
+	"no mapping on legacy board":      {board: "Release"},
+}
+
+// branchFieldCaseMock is removeIssueFieldMock on a board whose branch field is
+// board, holding value: writing any other branch field name fails.
+func branchFieldCaseMock(board, value string) (*mockBranchClient, *config.Config) {
+	mock := removeIssueFieldMock(api.ProjectField{Name: board}, "")
+	mock.branchFieldValues = map[string]map[string]string{board: {"ITEM_1": value}}
+	mock.setFieldErrs = map[string]error{}
+	for _, name := range []string{"branch", "Branch", "Release"} {
+		if name != board {
+			mock.setFieldErrs[name] = errors.New("field not found in project")
+		}
+	}
+	return mock, testBranchConfig()
+}
+
+func TestRunBranchAddWithDeps_WritesTheFieldMoveWrites(t *testing.T) {
+	for name, tc := range branchFieldCases {
+		t.Run(name, func(t *testing.T) {
+			mock, cfg := branchFieldCaseMock(tc.board, "")
+			if tc.mapped != "" {
+				cfg.Fields["branch"] = config.Field{Field: tc.mapped}
+			}
+			cmd, _ := newTestBranchCmd()
+
+			err := runBranchAddWithDeps(cmd, &branchAddOptions{issueNumber: 41}, cfg, mock)
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			if got, want := fieldWrites(mock), []string{"ITEM_1 " + tc.board + "=release/v1.2.0"}; !slices.Equal(got, want) {
+				t.Errorf("Expected writes %v, got %v", want, got)
+			}
+		})
+	}
+}
+
+// Without the board's fields add cannot tell which one to write.
+func TestRunBranchAddWithDeps_FieldLookupFailureWritesNothing(t *testing.T) {
+	mock, cfg := branchFieldCaseMock("Branch", "")
+	mock.getProjectFieldsErr = errors.New("fields refused")
+	cmd, _ := newTestBranchCmd()
+
+	err := runBranchAddWithDeps(cmd, &branchAddOptions{issueNumber: 41}, cfg, mock)
+
+	if err == nil || !strings.Contains(err.Error(), "failed to get project fields: fields refused") {
+		t.Fatalf("Expected the field lookup error, got: %v", err)
+	}
+	if len(mock.setFieldCalls) != 0 || len(mock.addSubIssueCalls) != 0 {
+		t.Errorf("Expected nothing written, got setField=%+v link=%+v", mock.setFieldCalls, mock.addSubIssueCalls)
+	}
+}
+
+func TestRunBranchRemoveWithDeps_ClearsTheFieldMoveWrites(t *testing.T) {
+	for name, tc := range branchFieldCases {
+		t.Run(name, func(t *testing.T) {
+			mock, cfg := branchFieldCaseMock(tc.board, "release/v1.2.0")
+			if tc.mapped != "" {
+				cfg.Fields["branch"] = config.Field{Field: tc.mapped}
+			}
+			cmd, _ := newTestBranchCmd()
+
+			err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 41}, cfg, mock)
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			if got, want := fieldWrites(mock), []string{"ITEM_1 " + tc.board + "="}; !slices.Equal(got, want) {
+				t.Errorf("Expected writes %v, got %v", want, got)
+			}
+		})
+	}
+}
+
 // close reads the fields through the same helper as remove.
 func TestRunBranchCloseWithDeps_ClearsReleaseForTheDefaultMappingOnALegacyBoard(t *testing.T) {
 	mock := reassignedMock()
@@ -4302,6 +4394,229 @@ func TestRunBranchCloseWithDeps_ClearsReleaseForTheDefaultMappingOnALegacyBoard(
 	}
 	if got, want := fieldWrites(mock), []string{"ITEM_1 Status=Backlog", "ITEM_1 Release="}; !slices.Equal(got, want) {
 		t.Errorf("Expected writes %v, got %v", want, got)
+	}
+}
+
+// unlinkedIssueMock has no sub-issues, and one open issue on a board with
+// fields: only the search by field value can find #41, whose fields hold values.
+func unlinkedIssueMock(values map[string]string, fields ...string) *mockBranchClient {
+	mock := reassignedMock()
+	mock.subIssues = nil
+	mock.projectFields = []api.ProjectField{{Name: "Status"}}
+	mock.branchFieldValues = map[string]map[string]string{}
+	item := api.MinimalProjectItem{
+		IssueID: "ISSUE_1", IssueNumber: 41, IssueState: "OPEN", Repository: "testowner/testrepo",
+	}
+	for _, name := range fields {
+		mock.projectFields = append(mock.projectFields, api.ProjectField{Name: name})
+		mock.branchFieldValues[name] = map[string]string{"ITEM_1": values[name]}
+		if values[name] != "" {
+			item.FieldValues = append(item.FieldValues, api.FieldValue{Field: name, Value: values[name]})
+		}
+	}
+	mock.minimalProjectItems = []api.MinimalProjectItem{item}
+	return mock
+}
+
+// #1170: close searches the field resolved against the board, not the raw
+// mapping, so an issue with no sub-issue link is found on every board move writes.
+func TestRunBranchCloseWithDeps_FindsUnlinkedIssueByTheResolvedBranchField(t *testing.T) {
+	const own = "release/v1.2.0"
+	for name, tc := range map[string]struct{ mapped, board string }{
+		"default mapping on legacy board": {mapped: "Branch", board: "Release"},
+		"mapping differs in case":         {mapped: "branch", board: "Branch"},
+		"no mapping":                      {board: "Branch"},
+		"no mapping on legacy board":      {board: "Release"},
+		"board spells it in lower case":   {mapped: "Branch", board: "branch"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := unlinkedIssueMock(map[string]string{tc.board: own}, tc.board)
+			cfg := statusUnreadableConfig()
+			delete(cfg.Fields, "branch")
+			if tc.mapped != "" {
+				cfg.Fields["branch"] = config.Field{Field: tc.mapped}
+			}
+			cmd, _ := newTestBranchCmd()
+
+			err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: own, yes: true}, cfg, mock)
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			want := []string{"ITEM_1 Status=Backlog", "ITEM_1 " + tc.board + "="}
+			if got := fieldWrites(mock); !slices.Equal(got, want) {
+				t.Errorf("Expected writes %v, got %v", want, got)
+			}
+		})
+	}
+}
+
+// #1170: move, list and view use only the mapped field, so a value left in
+// another field does not put an unlinked issue on the closing branch.
+func TestRunBranchCloseWithDeps_IgnoresALeftoverBranchValueOnAnUnlinkedIssue(t *testing.T) {
+	const own, other = "release/v1.2.0", "patch/v1.1.1"
+	for name, tc := range map[string]struct {
+		mapped string
+		board  []string
+		values map[string]string
+	}{
+		"mapped field empty": {mapped: "Target Line", board: []string{"Target Line", "Branch"},
+			values: map[string]string{"Branch": own}},
+		"mapped field names another branch": {mapped: "Target Line", board: []string{"Target Line", "Branch"},
+			values: map[string]string{"Target Line": other, "Branch": own}},
+		"mapped Release beside Branch": {mapped: "Release", board: []string{"Release", "Branch"},
+			values: map[string]string{"Branch": own}},
+		"mapped field missing": {mapped: "Target Line", board: []string{"Branch"},
+			values: map[string]string{"Branch": own}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := unlinkedIssueMock(tc.values, tc.board...)
+			cfg := statusUnreadableConfig()
+			cfg.Fields["branch"] = config.Field{Field: tc.mapped}
+			cmd, _ := newTestBranchCmd()
+
+			err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: own, yes: true}, cfg, mock)
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			if len(mock.setFieldCalls) != 0 || len(mock.removeLabelCalls) != 0 {
+				t.Errorf("Expected #41 unchanged, got setField=%+v removeLabel=%+v", mock.setFieldCalls, mock.removeLabelCalls)
+			}
+		})
+	}
+}
+
+// #1170: under the default mapping or none, an issue's branch is its Branch
+// value, else its Release value, as list and view read it. close, with or without
+// a sub-issue link, and remove act on the issue exactly when list shows it there.
+func TestBranchCloseAndRemove_AgreeWithListOnTheFieldThatPutsAnIssueOnABranch(t *testing.T) {
+	const own, other = "release/v1.2.0", "patch/v1.1.1"
+	values := []struct {
+		name            string
+		branch, release string
+		on              bool // list shows the issue on own
+	}{
+		{name: "Release alone", release: own, on: true},
+		{name: "Branch over a leftover Release", branch: own, release: other, on: true},
+		{name: "both", branch: own, release: own, on: true},
+		{name: "Branch names another", branch: other, release: own},
+		{name: "Release names another", release: other},
+	}
+	for _, mapped := range []string{"", "Branch"} {
+		for _, v := range values {
+			board := map[string]string{"Branch": v.branch, "Release": v.release}
+			cfg := statusUnreadableConfig()
+			delete(cfg.Fields, "branch")
+			if mapped != "" {
+				cfg.Fields["branch"] = config.Field{Field: mapped}
+			}
+			linked := func() *mockBranchClient {
+				mock := removeIssueFieldMock(api.ProjectField{Name: "Branch"}, "")
+				mock.projectFields = append(mock.projectFields, api.ProjectField{Name: "Release"})
+				mock.branchFieldValues = map[string]map[string]string{
+					"Branch": {"ITEM_1": v.branch}, "Release": {"ITEM_1": v.release},
+				}
+				return mock
+			}
+			closeOpts := &branchCloseOptions{branchName: own, yes: true}
+			runs := map[string]struct {
+				mock *mockBranchClient
+				run  func(*cobra.Command, branchClient) error
+			}{
+				"close linked": {linked(), func(cmd *cobra.Command, c branchClient) error {
+					return runBranchCloseWithDeps(cmd, closeOpts, cfg, c)
+				}},
+				"close unlinked": {unlinkedIssueMock(board, "Branch", "Release"), func(cmd *cobra.Command, c branchClient) error {
+					return runBranchCloseWithDeps(cmd, closeOpts, cfg, c)
+				}},
+				"remove": {linked(), func(cmd *cobra.Command, c branchClient) error {
+					err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 41}, cfg, c)
+					if err != nil && strings.Contains(err.Error(), "is assigned to branch") {
+						return nil // refused: nothing written
+					}
+					return err
+				}},
+			}
+			for command, tc := range runs {
+				t.Run(fmt.Sprintf("%s/mapping %q/%s", command, mapped, v.name), func(t *testing.T) {
+					cmd, _ := newTestBranchCmd()
+
+					err := tc.run(cmd, tc.mock)
+
+					if err != nil {
+						t.Fatalf("Expected no error, got: %v", err)
+					}
+					var cleared []string
+					for _, c := range tc.mock.setFieldCalls {
+						if c.value == "" && board[c.fieldID] != "" {
+							cleared = append(cleared, c.fieldID)
+						}
+					}
+					var want []string // every value goes, so no leftover resurfaces
+					for _, name := range []string{"Branch", "Release"} {
+						if v.on && board[name] != "" {
+							want = append(want, name)
+						}
+					}
+					if !slices.Equal(cleared, want) || (!v.on && len(tc.mock.setFieldCalls) != 0) {
+						t.Errorf("Expected cleared %v, got %v (writes %v)", want, cleared, fieldWrites(tc.mock))
+					}
+				})
+			}
+		}
+	}
+}
+
+// #1170: a mapped field the project lacks holds nothing to clear, and trying to
+// clear it would stop the other fields from being cleared.
+func TestRunBranchCloseWithDeps_DoesNotClearAFieldTheProjectLacks(t *testing.T) {
+	mock := reassignedMock()
+	mock.subIssues = mock.subIssues[:1]
+	mock.projectFields = []api.ProjectField{{Name: "Status"}, {Name: "Branch"}}
+	mock.branchFieldValues = map[string]map[string]string{"Branch": {"ITEM_1": "release/v1.2.0"}, "Target Line": {}}
+	mock.setFieldErrs = map[string]error{"Target Line": errors.New("field not found in project")}
+	cfg := statusUnreadableConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Target Line"}
+	cmd, _ := newTestBranchCmd()
+
+	err := runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", yes: true}, cfg, mock)
+
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if got, want := fieldWrites(mock), []string{"ITEM_1 Status=Backlog", "ITEM_1 Branch="}; !slices.Equal(got, want) {
+		t.Errorf("Expected writes %v, got %v", want, got)
+	}
+}
+
+// #1170: move and create refuse a custom mapped field the project lacks, so
+// close and remove, which leave it out, say so.
+func TestRunBranchCloseAndRemove_WarnAboutAMappedFieldTheProjectLacks(t *testing.T) {
+	for name, run := range map[string]func(*cobra.Command, *config.Config, branchClient) error{
+		"close": func(cmd *cobra.Command, cfg *config.Config, client branchClient) error {
+			return runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", yes: true}, cfg, client)
+		},
+		"remove": func(cmd *cobra.Command, cfg *config.Config, client branchClient) error {
+			return runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 41}, cfg, client)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := removeIssueFieldMock(api.ProjectField{Name: "Branch"}, "")
+			cfg := statusUnreadableConfig()
+			cfg.Fields["branch"] = config.Field{Field: "Target Line"}
+			cmd, buf := newTestBranchCmd()
+
+			err := run(cmd, cfg, mock)
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			want := `Warning: no field named "Target Line" in the project; it was not read or cleared`
+			if !strings.Contains(buf.String(), want) {
+				t.Errorf("Expected %q, got %q", want, buf.String())
+			}
+		})
 	}
 }
 
@@ -4358,7 +4673,7 @@ func TestFindIssuesByBranchField_EmptyBranchMatchesNothing(t *testing.T) {
 		{IssueID: "ISSUE_1", IssueNumber: 41, Repository: "testowner/testrepo"},
 	}}
 
-	found, err := findIssuesByBranchField(mock, "PROJECT_1", "Branch", "testowner", "testrepo", "", nil)
+	found, _, err := findIssuesByBranchField(mock, "PROJECT_1", []string{"Branch"}, "testowner", "testrepo", "", nil)
 
 	if err != nil || len(found) != 0 {
 		t.Errorf("Expected no issues and no error, got %+v, %v", found, err)
@@ -5193,6 +5508,9 @@ func TestRunBranchCloseWithDeps_UsesSubIssuesInsteadOfProjectScan(t *testing.T) 
 		},
 	}
 
+	// With no branch field on the board, there is nothing to search by.
+	mock.projectFields = []api.ProjectField{{Name: "Status"}}
+
 	cfg := testBranchConfig()
 	cleanup := setupBranchTestDir(t, cfg)
 	defer cleanup()
@@ -5258,6 +5576,9 @@ func TestRunBranchCloseWithDeps_SubIssues_IncompleteMovedToBacklog(t *testing.T)
 	mock.projectItemIDs = map[string]string{
 		"ISSUE_B": "ITEM_B",
 	}
+
+	// With no branch field on the board, there is nothing to search by.
+	mock.projectFields = []api.ProjectField{{Name: "Status"}}
 
 	cfg := testBranchConfig()
 	cleanup := setupBranchTestDir(t, cfg)

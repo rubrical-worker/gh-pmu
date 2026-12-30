@@ -3718,3 +3718,68 @@ func TestOutputTable_ReturnsWriteError(t *testing.T) {
 		t.Error("expected the write error to be returned")
 	}
 }
+
+// #1170: the default mapping, as init writes it, stands for the legacy Release
+// field on a board that has no Branch, as move and create write it.
+func TestRunListWithDeps_BranchFiltersReadReleaseForTheDefaultMapping(t *testing.T) {
+	tests := []struct {
+		name string
+		opts listOptions
+		want []int
+	}{
+		{"branch", listOptions{branch: "release/v1.0.0", jsonFields: "number"}, []int{1}},
+		{"no-branch", listOptions{noBranch: true, jsonFields: "number"}, []int{2}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockListClient()
+			mock.projectItems = []api.ProjectItem{
+				{ID: "on", Issue: &api.Issue{Number: 1}, FieldValues: []api.FieldValue{{Field: "Release", Value: "release/v1.0.0"}}},
+				{ID: "off", Issue: &api.Issue{Number: 2}},
+			}
+			cfg := &config.Config{
+				Project: config.Project{Owner: "test-org", Number: 1},
+				Fields:  map[string]config.Field{"branch": {Field: "Branch"}},
+			}
+			cmd := newListCommand()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+
+			if err := runListWithDeps(cmd, &tt.opts, cfg, mock); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var out struct {
+				Items []struct {
+					Number int `json:"number"`
+				} `json:"items"`
+			}
+			if err := json.Unmarshal(buf.Bytes(), &out); err != nil {
+				t.Fatalf("expected valid JSON, got error: %v\noutput: %s", err, buf.String())
+			}
+			var got []int
+			for _, item := range out.Items {
+				got = append(got, item.Number)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("got issues %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// #1170: Branch is read before the legacy Release, as view reads them, so a
+// value left in Release does not put an issue with a Branch on that branch too.
+func TestFilterByBranchFieldValue_ReadsBranchBeforeRelease(t *testing.T) {
+	items := []api.ProjectItem{{ID: "both", FieldValues: []api.FieldValue{
+		{Field: "Release", Value: "release/v1.0.0"},
+		{Field: "Branch", Value: "release/v2.0.0"},
+	}}}
+
+	got := filterByBranchFieldValue(items, "", "release/v1.0.0")
+
+	if len(got) != 0 {
+		t.Errorf("Expected no issue on release/v1.0.0, got %+v", got)
+	}
+}
