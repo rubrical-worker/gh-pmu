@@ -194,6 +194,13 @@ func runHistoryWithDeps(cmd *cobra.Command, args []string, opts *historyOptions,
 	if err != nil {
 		return err
 	}
+	// Both names go into the path of the commit comments request as they are.
+	// Both are empty without a configured repository.
+	if repoOwner != "" {
+		if err := api.ValidateOwnerRepo(repoOwner, repoName); err != nil {
+			return fmt.Errorf("invalid configured repository: %w", err)
+		}
+	}
 
 	// Safety validation
 	if err := validateHistorySafety(paths, opts); err != nil {
