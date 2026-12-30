@@ -282,6 +282,71 @@ func TestSetProjectItemField_IssueFieldUnresolvableValueFails(t *testing.T) {
 	}
 }
 
+// The call `branch remove` and `branch close` make on a board whose Branch is a
+// TEXT issue field (#1195).
+func TestSetProjectItemField_ClearsBranchHeldInTextIssueField(t *testing.T) {
+	c, transport := newScriptedClient(t, withWrites(func(req scriptedRequest) string {
+		switch req.Op {
+		case "GetProjectFields":
+			return projectFieldsJSON("Organization", "acme",
+				plainFieldNode("PVTF_branch", "Branch", "TEXT"))
+		case "GetOrganizationIssueFields":
+			return orgIssueFieldsJSON(false, "",
+				issueFieldNode("IssueFieldText", "IFT_branch", "Branch", "TEXT"))
+		case "GetProjectIssueFieldPairs":
+			return emptyPairsJSON
+		}
+		return ""
+	}))
+
+	if err := c.SetProjectItemField("PVT_org", "PVTI_1", "Branch", ""); err != nil {
+		t.Fatalf("clear Branch: %v", err)
+	}
+	writes := transport.requestsFor("SetIssueFieldValue")
+	if len(writes) != 1 {
+		t.Fatalf("setIssueFieldValue calls = %d, want 1", len(writes))
+	}
+	if _, entry := issueFieldInput(t, writes[0]); entry["fieldId"] != "IFT_branch" || entry["delete"] != true {
+		t.Errorf("clear entry = %v, want IFT_branch with delete:true", entry)
+	}
+}
+
+func TestSetProjectItemField_EmptyValueDeletesIssueField(t *testing.T) {
+	for _, kind := range []string{"TEXT", "NUMBER", "MULTI_SELECT"} {
+		t.Run(kind, func(t *testing.T) {
+			c, transport := newScriptedClient(t, withWrites(rubricalOrgHandler))
+			fields := []ProjectField{{
+				ID: "PVTF_x", Name: "Tags", DataType: "TEXT",
+				IssueField: &IssueFieldInfo{ID: "IF_x", DataType: kind},
+			}}
+
+			if err := c.SetProjectItemFieldWithFields("PVT_org", "PVTI_1", "Tags", "", fields); err != nil {
+				t.Fatalf("clear: %v", err)
+			}
+			results, err := c.BatchUpdateProjectItemFields("PVT_org", []FieldUpdate{
+				{ItemID: "PVTI_1", FieldName: "Tags", Value: ""},
+			}, fields)
+			if err != nil {
+				t.Fatalf("BatchUpdateProjectItemFields: %v", err)
+			}
+			if len(results) != 1 || !results[0].Success {
+				t.Fatalf("batch result = %+v, want one success", results)
+			}
+
+			writes := transport.requestsFor("SetIssueFieldValue")
+			if len(writes) != 2 {
+				t.Fatalf("setIssueFieldValue calls = %d, want 2 (single and batch)", len(writes))
+			}
+			for _, w := range writes {
+				_, entry := issueFieldInput(t, w)
+				if len(entry) != 2 || entry["fieldId"] != "IF_x" || entry["delete"] != true {
+					t.Errorf("clear entry = %v, want only fieldId IF_x and delete:true", entry)
+				}
+			}
+		})
+	}
+}
+
 func TestSetProjectItemField_UnsupportedIssueFieldKindFails(t *testing.T) {
 	for _, kind := range []string{"MULTI_SELECT", "NUMBER", "TEXT"} {
 		t.Run(kind, func(t *testing.T) {
