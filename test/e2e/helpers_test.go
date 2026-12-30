@@ -1681,6 +1681,10 @@ func TestPreflight_ParseRateLimitReadsTheRecordedResponse(t *testing.T) {
 // useUnansweringGH puts a stand-in gh that does not answer alone on PATH, so
 // nothing the test runs can reach GitHub. The stand-in runs sleep as a child,
 // which keeps the output pipes open after the stand-in itself is killed.
+//
+// With nothing to pace, the shared limiter is replaced by one that does not
+// wait, until the test ends, so the time a test measures holds only the gh
+// call, whatever intervals the run sets (#1169).
 func useUnansweringGH(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -1691,6 +1695,9 @@ func useUnansweringGH(t *testing.T) {
 		t.Fatalf("write the stand-in gh: %v", err)
 	}
 	t.Setenv("PATH", dir)
+	shared := limiter
+	t.Cleanup(func() { limiter = shared })
+	limiter = ratelimit.New(ratelimit.Config{}, ratelimit.RealClock{})
 }
 
 func TestRunGH_GivesUpOnAGHThatDoesNotAnswer(t *testing.T) {
