@@ -5788,24 +5788,24 @@ func TestFieldValuesContinuation_OmitsIssueFieldsTheServerRejected(t *testing.T)
 
 // pagedFieldValueReads are reads of pagedFieldValuesBoard's one item, each
 // returning the field values it got for it (#1167).
-var pagedFieldValueReads = map[string]func(c *Client) ([]FieldValue, error){
-	"project items": func(c *Client) ([]FieldValue, error) {
-		items, err := c.GetProjectItems("PVT_org", nil)
+var pagedFieldValueReads = map[string]func(c *Client, projectID string) ([]FieldValue, error){
+	"project items": func(c *Client, projectID string) ([]FieldValue, error) {
+		items, err := c.GetProjectItems(projectID, nil)
 		if len(items) != 1 {
 			return nil, err
 		}
 		return items[0].FieldValues, err
 	},
-	"issue with project fields": func(c *Client) ([]FieldValue, error) {
-		_, values, err := c.GetIssueWithProjectFields("PVT_org", "acme", "app", 41)
+	"issue with project fields": func(c *Client, projectID string) ([]FieldValue, error) {
+		_, values, err := c.GetIssueWithProjectFields(projectID, "acme", "app", 41)
 		return values, err
 	},
-	"project fields for issues": func(c *Client) ([]FieldValue, error) {
-		byIssue, err := c.GetProjectFieldsForIssues("PVT_org", []string{"I_kwDOAAAAAA1"})
+	"project fields for issues": func(c *Client, projectID string) ([]FieldValue, error) {
+		byIssue, err := c.GetProjectFieldsForIssues(projectID, []string{"I_kwDOAAAAAA1"})
 		return byIssue["I_kwDOAAAAAA1"], err
 	},
-	"issues with project fields": func(c *Client) ([]FieldValue, error) {
-		_, values, _, err := c.GetIssuesWithProjectFieldsBatch("PVT_org", "acme", "app", []int{41})
+	"issues with project fields": func(c *Client, projectID string) ([]FieldValue, error) {
+		_, values, _, err := c.GetIssuesWithProjectFieldsBatch(projectID, "acme", "app", []int{41})
 		return values[41], err
 	},
 }
@@ -5815,7 +5815,7 @@ func TestFieldValueReads_ReturnValuesPastTheFirstPage(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			client, _ := newScriptedClient(t, pagedFieldValuesBoard)
 
-			got, err := read(client)
+			got, err := read(client, "PVT_org")
 
 			if err != nil {
 				t.Fatalf("read: %v", err)
@@ -5838,10 +5838,29 @@ func TestFieldValueReads_UnreadableContinuationIsAnError(t *testing.T) {
 				return pagedFieldValuesBoard(req)
 			})
 
-			got, err := read(client)
+			got, err := read(client, "PVT_org")
 
 			if got != nil || err == nil || !strings.Contains(err.Error(), "PVTI_1") {
 				t.Errorf("Expected no values and an error naming the item, got values=%d err=%v", len(got), err)
+			}
+		})
+	}
+}
+
+// An item of another project contributes no values, so its later pages are not
+// requested. The project items read has no such item: it reads one project's.
+func TestFieldValueReads_DoNotPageAnotherProjectsItem(t *testing.T) {
+	for name, read := range pagedFieldValueReads {
+		if name == "project items" {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			client, transport := newScriptedClient(t, pagedFieldValuesBoard)
+
+			got, err := read(client, "PVT_other")
+
+			if err != nil || len(got) != 0 || len(transport.requests) != 1 {
+				t.Errorf("Expected one request and no values, got requests=%d values=%d err=%v", len(transport.requests), len(got), err)
 			}
 		})
 	}
