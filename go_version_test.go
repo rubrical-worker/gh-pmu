@@ -69,7 +69,7 @@ func goVersionValues(node *yaml.Node) []string {
 
 func TestGoVersion_WorkflowsSetUpTheVersionGoModRequires(t *testing.T) {
 	want := goModVersion(t)
-	paths, err := filepath.Glob(".github/workflows/*.yml")
+	paths, err := filepath.Glob(".github/workflows/*.y*ml")
 	if err != nil {
 		t.Fatalf("list workflows: %v", err)
 	}
