@@ -3304,9 +3304,13 @@ func TestConfigLink_InAFolderTheUserReachesThroughAShareIsFollowed(t *testing.T)
 	linkOrSkip(t, "/"+project, work)
 	stubLinkVolumes(t, "", "", "/"+filepath.Dir(project))
 
-	err := (&Config{}).Save(work)
+	err := (&Config{Version: "9.9.9"}).Save(work)
 
 	if err != nil {
 		t.Fatalf("expected the save to be written through, got %v", err)
+	}
+	got, readErr := os.ReadFile(filepath.Join(project, "real.json"))
+	if readErr != nil || !strings.Contains(string(got), `"version": "9.9.9"`) {
+		t.Errorf("expected the link's target to hold the saved config, got %q, %v", got, readErr)
 	}
 }
