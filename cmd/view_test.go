@@ -3446,3 +3446,24 @@ func TestApplyJQFilter_ReportsFailedWriteOnTerminal(t *testing.T) {
 		t.Errorf("want the failed write to be returned, got: %v", err)
 	}
 }
+
+// #1170: the default mapping, as init writes it, stands for the legacy Release
+// field on a board that has no Branch.
+func TestRunViewWithConfig_JSONBranchReadsReleaseForTheDefaultMapping(t *testing.T) {
+	mock := newMockViewClient()
+	mock.fieldValues = []api.FieldValue{{Field: "Release", Value: "release/v1.0.0"}}
+	cfg := &config.Config{
+		Project:      config.Project{Owner: "o", Number: 1},
+		Repositories: []string{"o/r"},
+		Fields:       map[string]config.Field{"branch": {Field: "Branch"}},
+	}
+
+	var decoded map[string]interface{}
+	out := runBranchView(t, mock, cfg, "42")
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		t.Fatalf("expected valid JSON, got error: %v\noutput: %s", err, out)
+	}
+	if decoded["branch"] != "release/v1.0.0" {
+		t.Errorf("branch = %v, want release/v1.0.0 from the Release field", decoded["branch"])
+	}
+}
