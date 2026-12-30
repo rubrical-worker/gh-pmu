@@ -949,3 +949,100 @@ func TestRunDailyIntegrityCheck_WarningHoldsNoControlCharacters(t *testing.T) {
 	}
 	assertNoControlChars(t, stderr.String())
 }
+
+// The version refresh looks the config up by name in two places. Both refuse a
+// link it has not checked, whatever found the folder (#1181).
+func TestRefreshConfigVersion_ReadsDoNotFollowALinkToAnotherShare(t *testing.T) {
+	t.Run("existence check", func(t *testing.T) {
+		dir := t.TempDir()
+		shipConfigLinkToShare(t, dir)
+		var buf bytes.Buffer
+
+		refreshConfigVersionInDir(dir, "9.9.9", &buf)
+
+		// Getting past the check would warn that the refresh failed.
+		if buf.Len() != 0 {
+			t.Errorf("expected the refresh to stop at the link, got %q", buf.String())
+		}
+	})
+	t.Run("hint read", func(t *testing.T) {
+		dir := t.TempDir()
+		shipConfigLinkToShare(t, dir)
+
+		content, err := readConfigForHint(filepath.Join(dir, config.ConfigFileName))
+
+		if !errors.Is(err, config.ErrLinkRootRefused) {
+			t.Errorf("expected the link to be refused, got %q, %v", content, err)
+		}
+	})
+}
+
+// A config link that is not followed is a config that is there, so whether the
+// terms were accepted is unknown and the gate stays shut (#1181). Exempt
+// commands and --help still pass, and so does a config that cannot be parsed,
+// which the command's own load reports.
+func TestCheckAcceptance_ConfigLinkThatIsNotFollowed(t *testing.T) {
+	setTestVersion(t, "1.6.0")
+	gate := func(name string, help bool) error {
+		cmd := &cobra.Command{Use: name}
+		cmd.SetErr(new(bytes.Buffer))
+		cmd.Flags().Bool("help", help, "")
+		return checkAcceptance(cmd)
+	}
+
+	t.Run("refused link", func(t *testing.T) {
+		dir := t.TempDir()
+		shipConfigLinkToShare(t, dir)
+		chdirTemp(t, dir)
+
+		if err := gate("list", false); !errors.Is(err, config.ErrLinkRootRefused) {
+			t.Errorf("expected the refusal of the link, got %v", err)
+		}
+		for _, exempt := range []string{"init", "accept", "help"} {
+			if err := gate(exempt, false); err != nil {
+				t.Errorf("expected %s to pass, got %v", exempt, err)
+			}
+		}
+		if err := gate("list", true); err != nil {
+			t.Errorf("expected --help to pass, got %v", err)
+		}
+	})
+	t.Run("unparseable config", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), []byte(`{`), 0o600); err != nil {
+			t.Fatalf("failed to write config: %v", err)
+		}
+		chdirTemp(t, dir)
+
+		if err := gate("list", false); err != nil {
+			t.Errorf("expected the gate to be skipped, got %v", err)
+		}
+	})
+}
+
+// The daily check cannot compare what it may not read, and says so (#1181).
+func TestRunDailyIntegrityCheck_ConfigLinkThatIsNotFollowedIsReported(t *testing.T) {
+	dir := t.TempDir()
+	shipConfigLinkToShare(t, dir)
+	chdirTemp(t, dir)
+	previous := integrityReadHEAD
+	t.Cleanup(func() { integrityReadHEAD = previous })
+	integrityReadHEAD = func(string, string) ([]byte, error) {
+		t.Error("expected no comparison with HEAD")
+		return nil, errors.New("not to be asked")
+	}
+	buf := new(bytes.Buffer)
+	cmd := &cobra.Command{Use: "list"}
+	cmd.SetErr(buf)
+
+	err := runDailyIntegrityCheck(cmd)
+
+	if err != nil {
+		t.Fatalf("expected a warning, not an error, got %v", err)
+	}
+	for _, want := range []string{"Warning: .gh-pmu config integrity could not be checked", "another share or device"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("expected the output to contain %q, got %q", want, buf.String())
+		}
+	}
+}

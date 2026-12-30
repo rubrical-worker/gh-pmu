@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -244,7 +245,7 @@ func refreshConfigVersion(cmd *cobra.Command) {
 // readConfigForHint reads the just-stamped config for the missing default
 // options hint. A test seam: the file was written a moment earlier, so a read
 // failure cannot be provoked portably through the file system.
-var readConfigForHint = os.ReadFile
+var readConfigForHint = config.ReadFile
 
 // refreshConfigVersionInDir is the testable half of refreshConfigVersion: it
 // takes the config directory outright rather than resolving it from the process
@@ -258,7 +259,13 @@ func refreshConfigVersionInDir(dir string, currentVersion string, w io.Writer) {
 		return
 	}
 
-	if _, err := os.Stat(filepath.Join(dir, config.ConfigFileName)); err != nil {
+	// A link is stated by the path that was checked, and one that is not followed
+	// is left to the command's own load to report.
+	target, err := config.ResolveLink(filepath.Join(dir, config.ConfigFileName))
+	if err != nil {
+		return
+	}
+	if _, err := os.Stat(target); err != nil {
 		// No config file — expected for uninitialized repos
 		return
 	}
@@ -398,6 +405,11 @@ func checkAcceptance(cmd *cobra.Command) error {
 	}
 
 	cfg, err := config.LoadFromDirectory(cwd)
+	// A refused link is a config that is there, so whether the terms were
+	// accepted is unknown and the command stops (#1181).
+	if errors.Is(err, config.ErrLinkRootRefused) {
+		return fmt.Errorf("failed to load configuration: %w", err)
+	}
 	if err != nil {
 		// No config file — not initialized yet, skip acceptance check
 		return nil
@@ -433,6 +445,11 @@ func runDailyIntegrityCheck(cmd *cobra.Command) error {
 	}
 
 	configPath, err := config.FindConfigFile(cwd)
+	// A refused link is a config that is there, and one that cannot be compared.
+	if errors.Is(err, config.ErrLinkRootRefused) {
+		_, _ = fmt.Fprintf(controlStripper{cmd.ErrOrStderr()}, "Warning: .gh-pmu config integrity could not be checked: %v\n", err)
+		return nil
+	}
 	if err != nil {
 		return nil // No config — skip
 	}

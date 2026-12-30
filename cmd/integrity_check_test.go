@@ -687,3 +687,29 @@ func TestRunIntegrityCheck_Performance(t *testing.T) {
 		t.Errorf("Integrity check took %v, expected <200ms", elapsed)
 	}
 }
+
+// The check reads the config on every command that is not exempt. A link it has
+// not checked is one it cannot read, so it says nothing and asks git nothing,
+// even where the file behind the link would declare strict mode (#1181).
+func TestRunIntegrityCheck_ConfigLinkToAnotherShareIsNotRead(t *testing.T) {
+	dir := t.TempDir()
+	standIn := shipConfigLinkToShare(t, dir)
+	strict := `{"project":{"owner":"test","number":1},"repositories":["test/repo"],"configIntegrity":"strict"}`
+	if err := os.WriteFile(standIn, []byte(strict), 0o600); err != nil {
+		t.Fatalf("failed to seed the stand-in: %v", err)
+	}
+	previous := integrityReadHEAD
+	t.Cleanup(func() { integrityReadHEAD = previous })
+	headReads := 0
+	integrityReadHEAD = func(string, string) ([]byte, error) {
+		headReads++
+		return nil, errors.New("not to be asked")
+	}
+	buf := new(bytes.Buffer)
+
+	err := runIntegrityCheck(filepath.Join(dir, ".gh-pmu.json"), buf)
+
+	if err != nil || buf.Len() != 0 || headReads != 0 {
+		t.Errorf("expected the link not to be read, got %v, output %q, %d HEAD reads", err, buf.String(), headReads)
+	}
+}

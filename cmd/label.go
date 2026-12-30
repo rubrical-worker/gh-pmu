@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -515,6 +516,10 @@ func resolveRepo(repoOverride string) (string, string, error) {
 
 	dir := mustGetwd()
 	configPath, err := config.FindConfigFile(dir)
+	// A refused link is a config that is there, so say why it is not read.
+	if errors.Is(err, config.ErrLinkRootRefused) {
+		return "", "", fmt.Errorf("failed to load config: %w", err)
+	}
 	if err != nil {
 		return "", "", fmt.Errorf("no repository specified and no config found (use --repo or run gh pmu init)")
 	}

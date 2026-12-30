@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -4345,4 +4347,166 @@ func TestInit_RepoWithExtraComponent_CopiesNoProjectAndWritesNoConfig(t *testing
 			}
 		})
 	}
+}
+
+// shippedShareConfig is what the file standing in for one on a share holds.
+const shippedShareConfig = `{"framework":"IDPF","project":{"owner":"test-org","number":1},"repositories":["test-org/test-repo"]}`
+
+// shipConfigLinkToShare makes dir/.gh-pmu.json a link to a file on what the
+// config package is told is another machine's share, and returns that file. It
+// is a local one, so that a read or a write made through the link succeeds and
+// is seen.
+func shipConfigLinkToShare(t *testing.T, dir string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("a local directory cannot stand in for a share")
+	}
+	outside := t.TempDir()
+	standIn := filepath.Join(outside, "shared.json")
+	if err := os.WriteFile(standIn, []byte(shippedShareConfig), 0o600); err != nil {
+		t.Fatalf("failed to seed the stand-in: %v", err)
+	}
+	// The doubled separator is what makes the path read as one on a share.
+	share := "/" + outside
+	symlinkAt(t, dir, "/"+standIn, config.ConfigFileName)
+	t.Cleanup(config.SetLinkVolumeName(func(path string) string {
+		if strings.HasPrefix(path, share) {
+			return path[:len(share)]
+		}
+		return filepath.VolumeName(path)
+	}))
+	return standIn
+}
+
+// init reads the config it is about to replace, so a link to another share has
+// to stop it first (#1181). --force replaces an unreadable config, not this:
+// the write would go through the link.
+func TestInit_ConfigLinkToAnotherShareStopsBeforeAnythingIsRead(t *testing.T) {
+	paths := map[string][]string{
+		"--project":        {"init", "--project", "99", "--repo", "test/repo", "--yes", "--force"},
+		"--source-project": {"init", "--source-project", "5", "--repo", "test/repo", "--yes", "--force"},
+	}
+	for name, args := range paths {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			standIn := shipConfigLinkToShare(t, dir)
+
+			run := runInitInDir(t, dir, "", args)
+
+			if !errors.Is(run.err, config.ErrLinkRootRefused) {
+				t.Errorf("expected init to refuse the link, got %v", run.err)
+			}
+			if run.clientCalls != 0 {
+				t.Errorf("expected init to stop before the remote steps, built %d clients", run.clientCalls)
+			}
+			got, err := os.ReadFile(standIn)
+			if err != nil || string(got) != shippedShareConfig {
+				t.Errorf("expected the file behind the link to be unchanged, got %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// The drive share lookup is in this package and the config package follows the
+// link, so a link onto a drive has to reach this package's lookup.
+func TestDriveShare_IsTheLookupConfigLinksAreFollowedWith(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the lookup of a real drive does not fail on demand")
+	}
+	dir := t.TempDir()
+	symlinkAt(t, dir, "Z:/x.json", config.ConfigFileName)
+	t.Cleanup(config.SetLinkVolumeName(func(path string) string {
+		if strings.HasPrefix(path, "Z:") {
+			return path[:2]
+		}
+		return filepath.VolumeName(path)
+	}))
+	_, want := driveShare("Z:")
+
+	_, err := config.Load(filepath.Join(dir, config.ConfigFileName))
+
+	var unknown *config.DriveShareError
+	if !errors.As(err, &unknown) || unknown.Err.Error() != want.Error() {
+		t.Errorf("expected the failure of driveShare, %q, got %v", want, err)
+	}
+}
+
+// init writes through a config link by the path it was checked by. Here the
+// link is "a/../b" with a leading to sub/dir, so it is sub/b; canceling "a"
+// against ".." as text would reach project/b, a link to elsewhere (#1181).
+func TestInit_ConfigLinkWithDotDotWritesTheFileThatWasRead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the layout needs a \"..\" that is followed after the link ahead of it")
+	}
+	dir := t.TempDir()
+	elsewhere := filepath.Join(t.TempDir(), "x.json")
+	if err := os.WriteFile(elsewhere, []byte(shippedShareConfig), 0o600); err != nil {
+		t.Fatalf("failed to seed the file elsewhere: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "sub", "dir"), 0o750); err != nil {
+		t.Fatalf("failed to create the subfolder: %v", err)
+	}
+	target := filepath.Join(dir, "sub", "b")
+	if err := os.WriteFile(target, []byte(shippedShareConfig), 0o600); err != nil {
+		t.Fatalf("failed to seed the target: %v", err)
+	}
+	symlinkAt(t, dir, "sub/dir", "a")
+	symlinkAt(t, dir, elsewhere, "b")
+	symlinkAt(t, dir, "a/../b", config.ConfigFileName)
+
+	run := runInitInDir(t, dir, "", []string{"init", "--project", "99", "--repo", "test/repo", "--yes"})
+
+	if run.err != nil {
+		t.Fatalf("init failed: %v\n%s", run.err, run.stderr)
+	}
+	if got, err := os.ReadFile(elsewhere); err != nil || string(got) != shippedShareConfig {
+		t.Errorf("expected the file behind b to be unchanged, got %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) == shippedShareConfig {
+		t.Errorf("expected init to write sub/b, got %q, %v", got, err)
+	}
+}
+
+// Each of init's own reads of the config refuses a link it has not checked,
+// whatever stopped init earlier: they open it by name (#1181).
+func TestInit_ConfigReadsDoNotFollowALinkToAnotherShare(t *testing.T) {
+	t.Run("guard fields", func(t *testing.T) {
+		dir := t.TempDir()
+		shipConfigLinkToShare(t, dir)
+
+		raw, err := readExistingRaw(filepath.Join(dir, config.ConfigFileName))
+
+		if !errors.Is(err, config.ErrLinkRootRefused) {
+			t.Errorf("expected the link to be refused, got %+v, %v", raw, err)
+		}
+	})
+	t.Run("replaceable probe", func(t *testing.T) {
+		dir := t.TempDir()
+		shipConfigLinkToShare(t, dir)
+
+		err := probeReplaceable(filepath.Join(dir, config.ConfigFileName))
+
+		if !errors.Is(err, config.ErrLinkRootRefused) {
+			t.Errorf("expected the link to be refused, got %v", err)
+		}
+	})
+	t.Run("settings carried over", func(t *testing.T) {
+		dir := t.TempDir()
+		standIn := shipConfigLinkToShare(t, dir)
+		// A repository init would warn about, were the file read.
+		if err := os.WriteFile(standIn, []byte(`{"repositories":["not-a-repository"]}`), 0o600); err != nil {
+			t.Fatalf("failed to seed the stand-in: %v", err)
+		}
+		cfg := &InitConfig{ProjectOwner: "owner", ProjectNumber: 1, Repositories: []string{"owner/repo"}}
+		warn := new(bytes.Buffer)
+
+		err := writeConfigWithMetadata(dir, cfg, &ProjectMetadata{ProjectID: "PVT_test"}, warn)
+
+		if !errors.Is(err, config.ErrLinkRootRefused) {
+			t.Errorf("expected the write to be refused, got %v", err)
+		}
+		if warn.Len() != 0 {
+			t.Errorf("expected nothing to be read through the link, got %q", warn.String())
+		}
+	})
 }

@@ -353,7 +353,7 @@ const ConfigFileName = ".gh-pmu.json"
 // Load reads and parses a configuration file from the given path.
 // Detects format (YAML or JSON) based on file extension.
 func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
@@ -384,7 +384,9 @@ func LoadFromDirectory(dir string) (*Config, error) {
 }
 
 // FindConfigFile searches for .gh-pmu.json starting from dir and walking up
-// the directory tree until found or filesystem root is reached.
+// the directory tree until found or filesystem root is reached. A config that
+// is a link to another share or device ends the search with an error matching
+// ErrLinkRootRefused.
 func FindConfigFile(startDir string) (string, error) {
 	dir, err := filepath.Abs(startDir)
 	if err != nil {
@@ -394,8 +396,14 @@ func FindConfigFile(startDir string) (string, error) {
 	searchDir := dir
 	for {
 		configPath := filepath.Join(searchDir, ConfigFileName)
-		if _, err := os.Stat(configPath); err == nil {
-			return configPath, nil
+		// The file a link leads to is stated, not the link, which Stat would
+		// follow a second time and by its own rules.
+		if target, err := ResolveLink(configPath); errors.Is(err, ErrLinkRootRefused) {
+			return "", err
+		} else if err == nil {
+			if _, err := configStat(target); err == nil {
+				return configPath, nil
+			}
 		}
 
 		parent := filepath.Dir(searchDir)
@@ -607,17 +615,72 @@ func containedWritePath(path string) (string, error) {
 	return target, nil
 }
 
+// ResolveLink returns the file path leads to: path itself when it is no link,
+// and otherwise what followLinks gives. It returns an error for a link that
+// must not, or cannot, be followed, matching ErrLinkRootRefused for one to
+// another share or device. os.Stat, os.ReadFile and the like follow a link
+// without asking, and a lookup on a share sends a request to its host. So
+// whatever opens a config file calls them on the returned path, never on path:
+// the file reached is then the one checked (#1181).
+func ResolveLink(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		// No link to follow. The caller's own access reports any failure.
+		return path, nil
+	}
+	link, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return followLinks(link)
+}
+
+// ReadFile reads the file at path, a config file, by the path ResolveLink gives.
+func ReadFile(path string) ([]byte, error) {
+	target, err := ResolveLink(path)
+	if err != nil {
+		return nil, err
+	}
+	return configReadFile(target)
+}
+
 // followLinks returns the absolute path with every link on it followed. A
-// missing last element is kept, because a write creates it.
+// missing last element is kept, because a write creates it. A link that leads
+// from the last element to another share or device is refused before anything
+// is looked up there.
 //
 // filepath.EvalSymlinks does not serve: it needs the last element to exist, and
-// it fails on a Windows junction inside a path. resolveSymlinkTarget does not
-// either: it cancels a linked folder against a following ".." before the folder
-// is followed, so a target outside can look like one inside (#1173).
+// it fails on a Windows junction inside a path. A linked folder is followed
+// before a following ".." is applied: canceling the two as text can make a
+// target outside look like one inside.
 func followLinks(path string) (string, error) {
 	separator := string(filepath.Separator)
 	volume := filepath.VolumeName(path)
-	resolved, rest := volume+separator, strings.TrimLeft(path[len(volume):], separator)
+	// The folder that holds the last element has been reached already, by the
+	// lookup that found that element in it. A link on the way there is the
+	// user's, not the repository's, and is followed wherever it leads.
+	folder, err := walkLinks(path, volume+separator, strings.TrimLeft(filepath.Dir(path)[len(volume):], separator), nil)
+	if err != nil {
+		return "", err
+	}
+	view := LinkRootView{
+		VolumeName: linkVolumeName,
+		Folder:     func() (string, error) { return folder, nil },
+		DriveShare: linkDriveShare,
+	}
+	return walkLinks(path, folder, filepath.Base(path), func(root string) error {
+		if err := CheckLinkRoot(root, view); err != nil {
+			return fmt.Errorf("%s is a link that is not followed: %w", path, err)
+		}
+		return nil
+	})
+}
+
+// walkLinks follows the links on rest, a path below resolved, which holds none.
+// check, when not nil, is asked about a volume a link target names before
+// anything is looked up there. path is the one being followed, for the errors.
+func walkLinks(path, resolved, rest string, check func(root string) error) (string, error) {
+	separator := string(filepath.Separator)
 	for links := 0; rest != ""; {
 		var name string
 		name, rest, _ = strings.Cut(rest, separator)
@@ -649,18 +712,23 @@ func followLinks(path string) (string, error) {
 		if rest != "" {
 			target += separator + rest
 		}
-		if !filepath.IsAbs(target) && !strings.HasPrefix(target, separator) {
+		root, tail := SplitLinkRoot(target, linkVolumeName)
+		if root == "" {
 			rest = target
 			continue
 		}
-		// A target with a root and no volume, which Windows allows, stays
-		// on the volume of the link.
-		volume = filepath.VolumeName(target)
-		rest = strings.TrimLeft(target[len(volume):], separator)
+		// A root with no volume, which Windows allows, stays on the volume of
+		// the link.
+		volume := linkVolumeName(root)
 		if volume == "" {
-			volume = filepath.VolumeName(resolved)
+			volume = linkVolumeName(resolved)
+		} else if check != nil {
+			if err := check(root); err != nil {
+				return "", err
+			}
 		}
 		resolved = volume + separator
+		rest = strings.TrimLeft(tail, separator)
 	}
 	return filepath.Clean(resolved), nil
 }
@@ -709,9 +777,10 @@ func SetAtomicWriteFailpoint(fn func(tmpPath string) error) (restore func()) {
 // target rather than replaced. An existing file that cannot be opened for
 // writing (a read-only file) is refused with the same permission error
 // os.WriteFile returns: a rename needs only directory write permission, so
-// without that check a read-only file would be silently replaced.
+// without that check a read-only file would be silently replaced. A link to
+// another share or device is refused with nothing looked up there (#1181).
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
-	if path, err = resolveSymlinkTarget(path); err != nil {
+	if path, err = ResolveLink(path); err != nil {
 		return err
 	}
 	if info, statErr := os.Stat(path); statErr == nil {
@@ -762,31 +831,8 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
 	return os.Rename(tmpPath, path)
 }
 
-// maxSymlinkHops bounds resolveSymlinkTarget so a link cycle ends in an error.
+// maxSymlinkHops bounds followLinks so a link cycle ends in an error.
 const maxSymlinkHops = 40
-
-// resolveSymlinkTarget follows path through any chain of symlinks to the file
-// a write should replace. Unlike filepath.EvalSymlinks it does not require the
-// final target to exist, so a dangling link resolves to the file os.WriteFile
-// would create. A path that is not a symlink, or does not exist, is returned
-// unchanged.
-func resolveSymlinkTarget(path string) (string, error) {
-	for hops := 0; hops < maxSymlinkHops; hops++ {
-		info, err := os.Lstat(path)
-		if err != nil || info.Mode()&os.ModeSymlink == 0 {
-			return path, nil
-		}
-		target, err := os.Readlink(path)
-		if err != nil {
-			return "", fmt.Errorf("failed to read symlink %s: %w", path, err)
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(path), target)
-		}
-		path = target
-	}
-	return "", fmt.Errorf("too many levels of symlinks resolving %s", path)
-}
 
 // RefreshVersion stamps the running version into the config in dir, recording
 // which gh pmu version last wrote the file.
@@ -920,11 +966,157 @@ func CreateTempFile(pattern string) (*os.File, error) {
 	return os.CreateTemp(tempDir, pattern)
 }
 
+// These reach a config file once any link on its name has been resolved. Tests
+// replace them to see what is looked up.
+var (
+	configStat     = os.Stat
+	configReadFile = os.ReadFile
+)
+
 // These are how refuseLink and followLinks see a path. Tests replace them to
 // stand in for a Windows junction.
 var (
 	linkLstat    = os.Lstat
 	linkReadlink = os.Readlink
+)
+
+// ErrLinkRootRefused marks a link to a share or device other than the one the
+// link has to stay with, or one not shown to be it. Nothing may be looked up
+// there.
+var ErrLinkRootRefused = errors.New("it leads to another share or device")
+
+// DriveShareError reports that the share a drive is mapped to could not be
+// read, which refuses a link onto that drive.
+type DriveShareError struct {
+	Drive string
+	Err   error
+}
+
+func (e *DriveShareError) Error() string {
+	return fmt.Sprintf("the share of drive %s is unknown: %v", e.Drive, e.Err)
+}
+
+// Unwrap returns the failure of the lookup.
+func (e *DriveShareError) Unwrap() error { return e.Err }
+
+// Is makes an unknown share count as ErrLinkRootRefused.
+func (e *DriveShareError) Is(target error) bool { return target == ErrLinkRootRefused }
+
+// LinkRootView is how CheckLinkRoot sees volumes, the folder a link has to stay
+// with and mapped drives. Each caller passes its own, so that its tests can
+// stand in for a Windows share or drive.
+type LinkRootView struct {
+	VolumeName func(path string) string
+	Folder     func() (string, error)
+	// DriveShare returns the share a drive letter is mapped to, "" for none.
+	DriveShare func(drive string) (string, error)
+}
+
+// CheckLinkRoot refuses the root of a link target on a share or device other
+// than the folder's, or one it cannot show to be that. A drive mapped to a
+// share counts as that share, and a local drive is let through. It is called
+// before anything is looked up there, since a lookup on a share sends a request
+// to its host, and the repository chose the link (#1142). A volume GUID path is
+// let through: it names a local volume, and is what Readlink returns for a
+// mounted folder, while a link to a share it returns as \\host\share
+// (normaliseLinkPath in Go's os/file_windows.go).
+func CheckLinkRoot(root string, view LinkRootView) error {
+	volume := view.VolumeName(root)
+	slashed := strings.ReplaceAll(volume, `\`, "/")
+	// \??\ is the object manager's own name for the device prefix.
+	shareOrDevice := (strings.HasPrefix(slashed, "//") || strings.HasPrefix(slashed, "/??")) && !strings.HasPrefix(slashed, "//?/Volume{")
+	if !shareOrDevice && !isDriveVolume(volume) {
+		return nil
+	}
+	folder, err := view.Folder()
+	if err != nil {
+		return err
+	}
+	own := view.VolumeName(plainShare(folder))
+	if strings.EqualFold(volume, own) {
+		return nil
+	}
+	if isDriveVolume(volume) {
+		if volume, err = mappedShare(volume, view); err != nil || volume == "" {
+			return err
+		}
+	}
+	if isDriveVolume(own) {
+		if own, err = mappedShare(own, view); err != nil {
+			return err
+		}
+	}
+	if !strings.EqualFold(volume, own) {
+		return ErrLinkRootRefused
+	}
+	return nil
+}
+
+// mappedShare returns the volume of the share that drive is mapped to, and "" for
+// a drive that is not mapped to one.
+func mappedShare(drive string, view LinkRootView) (string, error) {
+	share, err := view.DriveShare(drive)
+	if err != nil {
+		return "", &DriveShareError{Drive: drive, Err: err}
+	}
+	return view.VolumeName(plainShare(share)), nil
+}
+
+// isDriveVolume reports whether volume is a drive letter, such as Z:.
+func isDriveVolume(volume string) bool {
+	return len(volume) == 2 && volume[1] == ':'
+}
+
+// plainShare rewrites the long and device forms of a share path to
+// \\host\share. Go 1.23 gives \\?\UNC\host\share the volume \\?\UNC, which is the
+// same for every host and lets ".." climb from one share to another.
+func plainShare(path string) string {
+	slashed := filepath.ToSlash(path)
+	for _, prefix := range []string{"//?/UNC/", "//./UNC/", "/??/UNC/"} {
+		if len(slashed) >= len(prefix) && strings.EqualFold(slashed[:len(prefix)], prefix) {
+			return strings.Repeat(string(filepath.Separator), 2) + path[len(prefix):]
+		}
+	}
+	return path
+}
+
+// SplitLinkRoot separates path into its root, empty for a relative path, and
+// the rest. A share is named in its plain form.
+func SplitLinkRoot(path string, volumeName func(string) string) (root, rest string) {
+	path = plainShare(filepath.FromSlash(path))
+	root = volumeName(path)
+	rest = path[len(root):]
+	if strings.HasPrefix(rest, string(filepath.Separator)) {
+		root, rest = root+string(filepath.Separator), rest[1:]
+	}
+	return root, rest
+}
+
+// SetDriveShare supplies the lookup of the share a drive letter is mapped to,
+// "" for none, which following a config link onto another drive needs. The
+// Windows lookup is in package cmd, which sets it. Without one, such a link is
+// refused.
+func SetDriveShare(lookup func(drive string) (string, error)) {
+	linkDriveShare = lookup
+}
+
+// SetLinkVolumeName installs fn as the volume names a config link is followed
+// with and returns a function that restores the previous one. It is a test
+// seam: production code never calls it. It is exported so that the tests of
+// other packages can stand in for a share.
+func SetLinkVolumeName(fn func(path string) string) (restore func()) {
+	previous := linkVolumeName
+	linkVolumeName = fn
+	return func() { linkVolumeName = previous }
+}
+
+// These are the volume names and drive shares followLinks compares. Tests
+// replace them to stand in for a share or a mapped drive.
+var (
+	linkVolumeName = filepath.VolumeName
+	linkDriveShare = func(string) (string, error) {
+		return "", errors.New("no drive share lookup is set")
+	}
 )
 
 // refuseLink returns an error when path, about to be written, is a link. A

@@ -217,7 +217,7 @@ func runConfigVerifyWithDeps(cmd *cobra.Command, opts *configVerifyOptions, newR
 	}
 
 	// Read local config
-	localContent, err := os.ReadFile(configPath)
+	localContent, err := config.ReadFile(configPath)
 	if err != nil {
 		return fmt.Errorf("failed to read local config: %w", err)
 	}
