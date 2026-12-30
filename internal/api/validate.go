@@ -19,7 +19,8 @@ import (
 //   - nodeID: opaque GraphQL node identifiers ([A-Za-z0-9_=-]).
 //   - login: a user login is [a-zA-Z0-9] or hyphens (no leading/trailing
 //     hyphen), optionally followed by the Enterprise Managed Users suffix: one
-//     underscore and the enterprise's shortcode, "an alphanumeric string between three and eight characters"
+//     underscore and the enterprise's shortcode, "an alphanumeric string
+//     between three and eight characters"
 //     (IDP-USERNAME_SHORT-CODE, e.g. "mona-cat_octo"). The setup user is
 //     SHORT-CODE_admin (e.g. "octo_admin"), which has the same shape.
 //     "Usernames, including underscore and short code, must not exceed 39
