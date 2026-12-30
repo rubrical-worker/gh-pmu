@@ -4103,6 +4103,184 @@ func TestRunBranchCloseWithDeps_UnreadableIssueFieldHoldsTheClose(t *testing.T) 
 	}
 }
 
+// removeIssueFieldMock is issueFieldMock set up for `branch remove 41`.
+func removeIssueFieldMock(field api.ProjectField, value string) *mockBranchClient {
+	mock := issueFieldMock(field, value)
+	mock.issueByNumber = &api.Issue{ID: "ISSUE_1", Number: 41, State: "OPEN",
+		Repository: api.Repository{Owner: "testowner", Name: "testrepo"}}
+	return mock
+}
+
+// #1171: an issue on the active branch by an organization issue field is
+// removed, not reported as unassigned.
+func TestRunBranchRemoveWithDeps_ReadsBranchFromOrganizationIssueField(t *testing.T) {
+	for name, field := range map[string]api.ProjectField{
+		"issue field": {Name: "Branch", IssueField: &api.IssueFieldInfo{ID: "IF_1", DataType: "SINGLE_SELECT"}},
+		// Fetched without classification, so it may be an issue field.
+		"unclassified": {Name: "Branch", Unclassified: true},
+		"cached":       {Name: "Branch", FromCache: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := removeIssueFieldMock(field, "release/v1.2.0")
+			cmd, buf := newTestBranchCmd()
+
+			err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 41}, statusUnreadableConfig(), mock)
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			if got, want := fieldWrites(mock), []string{"ITEM_1 Branch="}; !slices.Equal(got, want) {
+				t.Errorf("Expected writes %v, got %v", want, got)
+			}
+			if len(mock.removeSubIssueCalls) != 1 || len(mock.removeLabelCalls) != 1 {
+				t.Errorf("Expected the sub-issue unlinked and the label removed, got unlink=%+v removeLabel=%+v",
+					mock.removeSubIssueCalls, mock.removeLabelCalls)
+			}
+			if want := "Removed #41 from release release/v1.2.0"; !strings.Contains(buf.String(), want) {
+				t.Errorf("Expected %q, got %q", want, buf.String())
+			}
+		})
+	}
+}
+
+// An issue field value remove cannot get may name the active branch or another.
+func TestRunBranchRemoveWithDeps_UnreadableIssueFieldFails(t *testing.T) {
+	for name, tc := range map[string]struct {
+		breakIt func(*mockBranchClient)
+		want    string
+	}{
+		"item query fails": {
+			breakIt: func(m *mockBranchClient) { m.getProjectItemsByIssuesErr = errors.New("items refused") },
+			want:    "items refused",
+		},
+		"item not returned": {
+			breakIt: func(m *mockBranchClient) { m.projectItems = nil },
+			want:    "the project item was not returned",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := removeIssueFieldMock(api.ProjectField{Name: "Branch", IssueField: &api.IssueFieldInfo{ID: "IF_1"}}, "release/v1.2.0")
+			tc.breakIt(mock)
+			cmd, buf := newTestBranchCmd()
+
+			err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 41}, statusUnreadableConfig(), mock)
+
+			if err == nil || !strings.Contains(err.Error(), "failed to get current branch field value") ||
+				!strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Expected a read error containing %q, got: %v (output %q)", tc.want, err, buf.String())
+			}
+			if len(mock.setFieldCalls) != 0 || len(mock.removeSubIssueCalls) != 0 || len(mock.removeLabelCalls) != 0 {
+				t.Errorf("Expected nothing written, got setField=%+v unlink=%+v removeLabel=%+v",
+					mock.setFieldCalls, mock.removeSubIssueCalls, mock.removeLabelCalls)
+			}
+		})
+	}
+}
+
+// Another branch named by an organization issue field is refused, and an empty
+// one is still reported as unassigned.
+func TestRunBranchRemoveWithDeps_LeavesOrganizationIssueFieldNotOnTheActiveBranch(t *testing.T) {
+	issueField := api.ProjectField{Name: "Branch", IssueField: &api.IssueFieldInfo{ID: "IF_1", DataType: "SINGLE_SELECT"}}
+	for name, tc := range map[string]struct {
+		value   string
+		wantOut string
+		wantErr string
+	}{
+		"another branch": {value: "patch/v1.1.1",
+			wantErr: "issue #41 is assigned to branch patch/v1.1.1, not to the active branch release/v1.2.0"},
+		"empty": {wantOut: "Issue #41 is not assigned to a release\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := removeIssueFieldMock(issueField, tc.value)
+			cmd, buf := newTestBranchCmd()
+
+			err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 41}, statusUnreadableConfig(), mock)
+
+			gotErr := ""
+			if err != nil {
+				gotErr = err.Error()
+			}
+			if gotErr != tc.wantErr || buf.String() != tc.wantOut {
+				t.Errorf("Expected error %q and output %q, got %q and %q", tc.wantErr, tc.wantOut, gotErr, buf.String())
+			}
+			if len(mock.setFieldCalls) != 0 || len(mock.removeSubIssueCalls) != 0 || len(mock.removeLabelCalls) != 0 {
+				t.Errorf("Expected nothing written, got setField=%+v unlink=%+v removeLabel=%+v",
+					mock.setFieldCalls, mock.removeSubIssueCalls, mock.removeLabelCalls)
+			}
+		})
+	}
+}
+
+// #1163, for remove: the config maps "Release" while `move --branch` writes the
+// board's "Branch" field, so either one can hold the issue's branch.
+func TestRunBranchRemoveWithDeps_ChecksTheMappedFieldAndTheFieldMoveWrites(t *testing.T) {
+	const own, other = "release/v1.2.0", "patch/v1.1.1"
+	for _, tc := range []struct {
+		name          string
+		mapped, moved string   // values of "Release" and "Branch"
+		writes        []string // empty when the issue is left unchanged
+		wantErr       bool
+	}{
+		{name: "move field names another branch", mapped: own, moved: other, wantErr: true},
+		{name: "mapped empty, move field names another branch", moved: other, wantErr: true},
+		{name: "both name the active branch", mapped: own, moved: own,
+			writes: []string{"ITEM_1 Release=", "ITEM_1 Branch="}},
+		{name: "only the move field names the active branch", moved: own,
+			writes: []string{"ITEM_1 Release=", "ITEM_1 Branch="}},
+		{name: "both empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := removeIssueFieldMock(api.ProjectField{Name: "Branch"}, "")
+			mock.projectFields = append(mock.projectFields, api.ProjectField{Name: "Release"})
+			mock.branchFieldValues = map[string]map[string]string{
+				"Release": {"ITEM_1": tc.mapped},
+				"Branch":  {"ITEM_1": tc.moved},
+			}
+			cfg := testBranchConfig()
+			cfg.Fields["branch"] = config.Field{Field: "Release"}
+			cmd, _ := newTestBranchCmd()
+
+			err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 41}, cfg, mock)
+
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Expected a refusal: %v, got: %v", tc.wantErr, err)
+			}
+			if got := fieldWrites(mock); !slices.Equal(got, tc.writes) {
+				t.Errorf("Expected writes %v, got %v", tc.writes, got)
+			}
+			if (len(mock.removeSubIssueCalls) == 0) != (tc.writes == nil) {
+				t.Errorf("Unexpected unlinks: %+v", mock.removeSubIssueCalls)
+			}
+		})
+	}
+}
+
+// A second field that cannot be cleared leaves the first one cleared, which the
+// error has to say. The sub-issue link stays for the next run.
+func TestRunBranchRemoveWithDeps_ReportsPartlyClearedBranchFields(t *testing.T) {
+	mock := removeIssueFieldMock(api.ProjectField{Name: "Branch"}, "")
+	mock.projectFields = append(mock.projectFields, api.ProjectField{Name: "Release"})
+	mock.branchFieldValues = map[string]map[string]string{
+		"Release": {"ITEM_1": "release/v1.2.0"},
+		"Branch":  {"ITEM_1": "release/v1.2.0"},
+	}
+	mock.setFieldErrs = map[string]error{"Branch": errors.New("write refused")}
+	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "Release"}
+	cmd, buf := newTestBranchCmd()
+
+	err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 41}, cfg, mock)
+
+	want := "partial success: cleared the Release field of #41, but clear the Branch field failed: write refused"
+	if !api.IsPartialSuccess(err) || err.Error() != want {
+		t.Errorf("Expected a partial success %q, got: %v", want, err)
+	}
+	if len(mock.removeSubIssueCalls) != 0 || len(mock.removeLabelCalls) != 0 || buf.Len() != 0 {
+		t.Errorf("Expected nothing further, got unlink=%+v removeLabel=%+v output=%q",
+			mock.removeSubIssueCalls, mock.removeLabelCalls, buf.String())
+	}
+}
+
 // An issue whose Branch value cannot be read may be on another branch, so the
 // close changes nothing, as for an unreadable status.
 func TestRunBranchCloseWithDeps_UnreadableBranchFieldHoldsTheClose(t *testing.T) {
