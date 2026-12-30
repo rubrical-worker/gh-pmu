@@ -4495,6 +4495,36 @@ func TestRunBranchCloseWithDeps_DoesNotClearAFieldTheProjectLacks(t *testing.T) 
 	}
 }
 
+// #1170: move and create refuse a custom mapped field the project lacks, so
+// close and remove, which leave it out, say so.
+func TestRunBranchCloseAndRemove_WarnAboutAMappedFieldTheProjectLacks(t *testing.T) {
+	for name, run := range map[string]func(*cobra.Command, *config.Config, branchClient) error{
+		"close": func(cmd *cobra.Command, cfg *config.Config, client branchClient) error {
+			return runBranchCloseWithDeps(cmd, &branchCloseOptions{branchName: "release/v1.2.0", yes: true}, cfg, client)
+		},
+		"remove": func(cmd *cobra.Command, cfg *config.Config, client branchClient) error {
+			return runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 41}, cfg, client)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := removeIssueFieldMock(api.ProjectField{Name: "Branch"}, "")
+			cfg := statusUnreadableConfig()
+			cfg.Fields["branch"] = config.Field{Field: "Target Line"}
+			cmd, buf := newTestBranchCmd()
+
+			err := run(cmd, cfg, mock)
+
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			want := `Warning: no field named "Target Line" in the project; it was not read or cleared`
+			if !strings.Contains(buf.String(), want) {
+				t.Errorf("Expected %q, got %q", want, buf.String())
+			}
+		})
+	}
+}
+
 // A second field that cannot be cleared leaves the first one cleared, which the
 // error has to say. The sub-issue link stays for the next run.
 func TestRunBranchRemoveWithDeps_ReportsPartlyClearedBranchFields(t *testing.T) {

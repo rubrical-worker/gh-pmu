@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"slices"
@@ -866,6 +867,7 @@ func runBranchRemoveWithDeps(cmd *cobra.Command, opts *branchRemoveOptions, cfg 
 	if err != nil {
 		return fmt.Errorf("failed to get current branch field value: %w", err)
 	}
+	branchFields.warnAbsent(controlStripper{cmd.ErrOrStderr()})
 	other, clears, named, err := branchFields.check(client, project.ID, itemID, issue.ID, releaseVersion, "")
 	if err != nil {
 		return fmt.Errorf("failed to get current branch field value: %w", err)
@@ -1183,20 +1185,6 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		return fmt.Errorf("failed to get branch issues: %w", err)
 	}
 
-	// Lazy-load project: needed to search the Branch field and for field
-	// operations on incomplete issues
-	var project *api.Project
-	getProject := func() (*api.Project, error) {
-		if project == nil {
-			var pErr error
-			project, pErr = client.GetProject(cfg.Project.Owner, cfg.Project.Number)
-			if pErr != nil {
-				return nil, fmt.Errorf("failed to get project: %w", pErr)
-			}
-		}
-		return project, nil
-	}
-
 	var members []api.Issue
 	known := map[string]bool{targetBranch.ID: true}
 	for _, si := range subIssues {
@@ -1213,14 +1201,15 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 
 	// branch add sets the Branch field before it links the sub-issue, and the
 	// link can fail, so the Branch fields are searched too (#1151).
-	proj, pErr := getProject()
-	if pErr != nil {
-		return pErr
+	proj, err := client.GetProject(cfg.Project.Owner, cfg.Project.Number)
+	if err != nil {
+		return fmt.Errorf("failed to get project: %w", err)
 	}
 	branchFields, err := resolveIssueBranchFields(client, cfg, proj.ID)
 	if err != nil {
 		return err
 	}
+	branchFields.warnAbsent(errOut)
 	byField, foundBy, err := findIssuesByBranchField(client, proj.ID, branchFields.names, owner, repo, releaseVersion, known)
 	if err != nil {
 		return fmt.Errorf("failed to find branch issues by the Branch field: %w", err)
@@ -1286,10 +1275,6 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 	}
 
 	for _, issue := range incompleteIssues {
-		proj, pErr := getProject()
-		if pErr != nil {
-			return pErr
-		}
 		itemID, err := client.GetProjectItemID(proj.ID, issue.ID)
 		if err != nil {
 			unread("status", issue.Number, err)
@@ -1403,11 +1388,6 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 		// Move non-parking-lot incomplete issues to backlog and clear Branch field
 		if len(issuesToMove) > 0 {
 			_, _ = fmt.Fprintln(w, "Moving incomplete issues to backlog...")
-
-			proj, pErr := getProject()
-			if pErr != nil {
-				return pErr
-			}
 
 			for _, issue := range issuesToMove {
 				// Get project item ID
@@ -1528,6 +1508,7 @@ func runBranchCloseWithDeps(cmd *cobra.Command, opts *branchCloseOptions, cfg *c
 type issueBranchFields struct {
 	names  []string // the project's fields that can hold an issue's branch
 	mapped string   // the field the config maps, or ""
+	absent string   // a custom mapped field the project lacks, or ""
 	// issueField says one of names may show an organization issue field, which
 	// GetProjectItemFieldValue reads as empty, so issueValues has to be read.
 	issueField  bool
@@ -1570,11 +1551,21 @@ func resolveIssueBranchFields(client branchClient, cfg *config.Config, projectID
 	// writes match names exactly, and the default mapping stands for Release on
 	// a board that has no Branch.
 	written := resolveConfiguredBranchFieldName(cfg, fields)
-	if add(written) && cfg.GetFieldNameOr("branch", "") != "" {
+	if !add(written) {
+		found.absent = customBranchMapping(cfg)
+	} else if cfg.GetFieldNameOr("branch", "") != "" {
 		found.mapped = written
 	}
 	add(ResolveBranchFieldName(fields))
 	return found, nil
+}
+
+// warnAbsent says that a custom mapped field the project lacks was left out:
+// move and create refuse to write one (#1162).
+func (f issueBranchFields) warnAbsent(w io.Writer) {
+	if f.absent != "" {
+		_, _ = fmt.Fprintf(w, "Warning: no field named %q in the project; it was not read or cleared\n", f.absent)
+	}
 }
 
 // readValues reads the issues' field values when a Branch field may be an
