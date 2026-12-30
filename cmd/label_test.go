@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -618,4 +619,30 @@ func TestSyncLabels_APIFailuresSetExitCode(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A refused config link is a config that is there, so the message says why it
+// is not read and not that there is none (#1181).
+func TestResolveRepo_SaysWhyAConfigIsNotRead(t *testing.T) {
+	t.Run("refused link", func(t *testing.T) {
+		dir := t.TempDir()
+		shipConfigLinkToShare(t, dir)
+		chdirTemp(t, dir)
+
+		_, _, err := resolveRepo("")
+
+		if !errors.Is(err, config.ErrLinkRootRefused) || strings.Contains(err.Error(), "no config found") {
+			t.Errorf("expected the refusal of the link, got %v", err)
+		}
+	})
+	t.Run("no config", func(t *testing.T) {
+		chdirTemp(t, t.TempDir())
+
+		_, _, err := resolveRepo("")
+
+		want := "no repository specified and no config found (use --repo or run gh pmu init)"
+		if err == nil || err.Error() != want {
+			t.Errorf("expected %q, got %v", want, err)
+		}
+	})
 }
