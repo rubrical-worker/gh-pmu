@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/rubrical-works/gh-pmu/internal/testutil/githubschema"
 	"github.com/vektah/gqlparser/v2"
 	"github.com/vektah/gqlparser/v2/ast"
 	"github.com/vektah/gqlparser/v2/validator"
@@ -262,9 +263,9 @@ func loadVendoredSchema(t *testing.T) *ast.Schema {
 	if err != nil {
 		t.Fatalf("vendored schema not found at %s: %v", vendoredSchemaPath, err)
 	}
-	schema, gerr := gqlparser.LoadSchema(&ast.Source{Name: "github.docs", Input: string(raw)})
-	if gerr != nil {
-		t.Fatalf("vendored schema failed to parse: %v", gerr)
+	schema, err := githubschema.Load(&ast.Source{Name: "github.docs", Input: string(raw)})
+	if err != nil {
+		t.Fatalf("vendored schema failed to parse: %v", err)
 	}
 	return schema
 }

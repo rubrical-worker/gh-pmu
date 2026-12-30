@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rubrical-works/gh-pmu/internal/testutil/githubschema"
 	"github.com/rubrical-works/gh-pmu/internal/testutil/ratelimit"
 	"github.com/vektah/gqlparser/v2"
 	"github.com/vektah/gqlparser/v2/ast"
@@ -1654,7 +1655,7 @@ func TestPreflight_TemplateFieldsQueryMatchesTheVendoredSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read the vendored schema: %v", err)
 	}
-	schema, err := gqlparser.LoadSchema(&ast.Source{Name: "github.docs", Input: string(raw)})
+	schema, err := githubschema.Load(&ast.Source{Name: "github.docs", Input: string(raw)})
 	if err != nil {
 		t.Fatalf("load the vendored schema: %v", err)
 	}
