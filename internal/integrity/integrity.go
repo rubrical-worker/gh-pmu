@@ -190,31 +190,50 @@ func ComputeChecksum(path string) (string, error) {
 	return fmt.Sprintf("%x", hash), nil
 }
 
-// writeStateFile writes one of gh pmu's own state files through a temporary
-// file and rename. A repository can ship such a name as a link, and
-// config.WriteFileAtomic writes through a link to its target, which can lie
-// outside the project (#1176). The user makes no link here to preserve, so a
-// link is refused.
-func writeStateFile(path string, data []byte) error {
+// refuseLinkedStateFile returns an error when one of gh pmu's own state files
+// is a link. A repository can ship such a name as a link to a file outside the
+// project, and the user makes no link here to preserve, so it is neither
+// written through (#1176) nor read through (#1177).
+func refuseLinkedStateFile(path string) error {
 	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%s is a link", path)
+	}
+	return nil
+}
+
+// readStateFile reads a state file. A link is refused without its target being
+// opened (see refuseLinkedStateFile).
+func readStateFile(path string) ([]byte, error) {
+	if err := refuseLinkedStateFile(path); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
+// writeStateFile writes a state file through a temporary file and rename. A
+// link is refused (see refuseLinkedStateFile): config.WriteFileAtomic would
+// write through it to its target.
+func writeStateFile(path string, data []byte) error {
+	if err := refuseLinkedStateFile(path); err != nil {
+		return err
 	}
 	return config.WriteFileAtomic(path, data, 0600)
 }
 
 // SaveChecksum writes a checksum string to the checksum file in dir, through
 // a temporary file and rename so a failed write keeps the previous checksum.
-// A checksum file that is a link is refused (see writeStateFile).
+// A checksum file that is a link is refused (see refuseLinkedStateFile).
 func SaveChecksum(dir, checksum string) error {
 	path := filepath.Join(dir, ChecksumFileName)
 	return writeStateFile(path, []byte(checksum+"\n"))
 }
 
 // LoadChecksum reads the stored checksum from the checksum file in dir.
-// Returns empty string with no error if the file does not exist.
+// Returns empty string with no error if the file does not exist. A checksum
+// file that is a link is refused (see refuseLinkedStateFile).
 func LoadChecksum(dir string) (string, error) {
 	path := filepath.Join(dir, ChecksumFileName)
-	data, err := os.ReadFile(path)
+	data, err := readStateFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", nil
@@ -230,13 +249,14 @@ func LoadChecksum(dir string) (string, error) {
 // boundary in UTC). A state with no checksum or HEAD commit (written before
 // #1005), a different checksum, a different commit, or an empty head reads as
 // not throttled, so any local edit or HEAD move since the recorded check is
-// checked again.
+// checked again. A state file that is a link is refused (see
+// refuseLinkedStateFile).
 func IsThrottled(dir string, local []byte, head string) (bool, error) {
 	if head == "" {
 		return false, nil
 	}
 	path := filepath.Join(dir, ThrottleFileName)
-	data, err := os.ReadFile(path)
+	data, err := readStateFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
@@ -271,7 +291,7 @@ func IsThrottled(dir string, local []byte, head string) (bool, error) {
 // content the check read and the HEAD commit id it ran against (from
 // HeadCommit, read before HEAD's content) to the throttle state file, through
 // a temporary file and rename. A state file that is a link is refused (see
-// writeStateFile).
+// refuseLinkedStateFile).
 func RecordCheck(dir string, local []byte, head string) error {
 	state := ThrottleState{
 		LastCheck:     time.Now().UTC().Format(time.RFC3339),
