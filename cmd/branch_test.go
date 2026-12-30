@@ -4255,6 +4255,29 @@ func TestRunBranchRemoveWithDeps_ChecksTheMappedFieldAndTheFieldMoveWrites(t *te
 	}
 }
 
+// Field reads and writes match names exactly, so a mapping that differs from the
+// board's spelling in case only must be spelled as the board spells it.
+func TestRunBranchRemoveWithDeps_SpellsTheMappedFieldAsTheBoardDoes(t *testing.T) {
+	mock := removeIssueFieldMock(api.ProjectField{Name: "Branch"}, "")
+	mock.branchFieldValues = map[string]map[string]string{
+		"Branch": {"ITEM_1": "release/v1.2.0"},
+		"branch": {},
+	}
+	mock.setFieldErrs = map[string]error{"branch": errors.New(`field "branch" not found in project`)}
+	cfg := testBranchConfig()
+	cfg.Fields["branch"] = config.Field{Field: "branch"}
+	cmd, _ := newTestBranchCmd()
+
+	err := runBranchRemoveWithDeps(cmd, &branchRemoveOptions{issueNumber: 41}, cfg, mock)
+
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if got, want := fieldWrites(mock), []string{"ITEM_1 Branch="}; !slices.Equal(got, want) {
+		t.Errorf("Expected writes %v, got %v", want, got)
+	}
+}
+
 // A second field that cannot be cleared leaves the first one cleared, which the
 // error has to say. The sub-issue link stays for the next run.
 func TestRunBranchRemoveWithDeps_ReportsPartlyClearedBranchFields(t *testing.T) {

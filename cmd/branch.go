@@ -1547,12 +1547,17 @@ type issueBranchFields struct {
 // project's fields whatever the config maps (#1163).
 func readIssueBranchFields(client branchClient, cfg *config.Config, projectID string, issues []api.Issue) (issueBranchFields, error) {
 	found := issueBranchFields{mapped: cfg.GetFieldNameOr("branch", "")}
-	if found.mapped != "" {
-		found.names = append(found.names, found.mapped)
-	}
 	fields, err := client.GetProjectFields(projectID)
 	if err != nil {
 		return found, fmt.Errorf("failed to get project fields: %w", err)
+	}
+	// Field reads and writes match names exactly, so the mapped field is
+	// spelled as the board spells it.
+	if field := findProjectField(fields, found.mapped); field != nil {
+		found.mapped = field.Name
+	}
+	if found.mapped != "" {
+		found.names = append(found.names, found.mapped)
 	}
 	written := ResolveBranchFieldName(fields)
 	if written != found.mapped && slices.ContainsFunc(fields, func(f api.ProjectField) bool { return f.Name == written }) {
